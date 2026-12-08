@@ -37,6 +37,85 @@ describe("ESLint/TypeScript/Biome Bypass Prevention Hook", () => {
     expect(hook.timeout).toBe(10000);
   });
 
+  describe("Lint and format suppressions", () => {
+    const input = {
+      session_id: "test",
+      tool_use_id: "call",
+      transcript_path: "/test/transcript.jsonl",
+      cwd: "/test",
+      hook_event_name: "PreToolUse",
+    } as const;
+
+    it.each([
+      [`/* ${ESLINT}-${DISABLE}-next-line no-debugger */`, "ESLint"],
+      [`/* ${BIOME}-${IGNORE}-all lint/suspicious/noDebugger: reason */`, "Biome"],
+      ["// oxlint-disable no-debugger", "Oxlint"],
+      ["debugger; // oxlint-disable-line no-debugger", "Oxlint"],
+      ["/* oxlint-disable-next-line no-debugger */", "Oxlint"],
+      ["/* oxlint-disable*/", "Oxlint"],
+      ["// oxfmt-ignore", "Oxfmt"],
+      ["const element = <>{/* oxfmt-ignore */}<span /></>;", "Oxfmt"],
+      ["/* prettier-ignore */", "Oxfmt"],
+      ["// deno-lint-ignore no-debugger", "Deno"],
+      ["// deno-lint-ignore-file", "Deno"],
+    ])("denies %s", async (content, tool) => {
+      const result = await hook(
+        { ...input, tool_name: "Write", tool_input: { file_path: "/test/file.tsx", content } },
+        { logger },
+      );
+      expect(result).toMatchObject({
+        stdout: {
+          hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: expect.stringContaining(tool) },
+        },
+      });
+    });
+
+    it.each([
+      [`// ${ESLINT}-${DISABLE}-next-line no-console`, `// ${ESLINT}-${DISABLE}-next-line`, "deny"],
+      [`// ${BIOME}-${IGNORE} lint/suspicious/noDebugger: reason`, `// ${BIOME}-${IGNORE} lint: reason`, "deny"],
+      ["/* notes", "/* oxlint-disable no-debugger", "deny"],
+      ["/* notes", "/* oxlint-disable", "deny"],
+      ["// oxlint-disable no-console", "// oxlint-disable", "deny"],
+      ["// oxlint-disable no-console", "// oxlint-disable no-console, no-debugger", "deny"],
+      ["// oxfmt-ignore\nconst a = 1;", "// oxfmt-ignore\nconst a = 1;\n// oxfmt-ignore\nconst b = 2;", "deny"],
+      ["// deno-lint-ignore-file no-debugger", "// deno-lint-ignore-file", "deny"],
+      ["// oxlint-disable no-console -- old reason", "// oxlint-disable no-console -- new reason", "allow"],
+      [`/* ${ESLINT}-${DISABLE} no-debugger, no-alert */`, `/* ${ESLINT}-${DISABLE} no-alert, no-debugger */`, "allow"],
+      [
+        `// ${BIOME}-${IGNORE} lint/suspicious/noDebugger: old`,
+        `// ${BIOME}-${IGNORE} lint/suspicious/noDebugger: new`,
+        "allow",
+      ],
+      ["// deno-lint-ignore no-debugger -- old", "// deno-lint-ignore no-debugger -- new", "allow"],
+      ["/* oxfmt-ignore */\nconst a = 1;", "const a = 2;", "allow"],
+      ["", "// oxlint-enable no-console\n// oxlint-disable-typo", "allow"],
+    ])("compares old and new directives %j -> %j", async (old_string, new_string, permissionDecision) => {
+      const result = await hook(
+        { ...input, tool_name: "Edit", tool_input: { file_path: "/test/file.ts", old_string, new_string } },
+        { logger },
+      );
+      expect(result).toMatchObject({ stdout: { hookSpecificOutput: { permissionDecision } } });
+    });
+
+    it("compares each MultiEdit separately", async () => {
+      const result = await hook(
+        {
+          ...input,
+          tool_name: "MultiEdit",
+          tool_input: {
+            file_path: "/test/file.ts",
+            edits: [
+              { old_string: "// deno-lint-ignore no-debugger\ndebugger;", new_string: "const a = 1;" },
+              { old_string: "debugger;", new_string: "// deno-lint-ignore no-debugger\ndebugger;" },
+            ],
+          },
+        },
+        { logger },
+      );
+      expect(result).toMatchObject({ stdout: { hookSpecificOutput: { permissionDecision: "deny" } } });
+    });
+  });
+
   describe("Write operations", () => {
     it("allows TypeScript file without bypass patterns", async () => {
       const mockInput: PreToolUseInput = {

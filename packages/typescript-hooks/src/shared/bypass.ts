@@ -1,65 +1,71 @@
-// Build pattern strings dynamically to avoid self-matching
-const ESLINT = "eslint";
+// Build pattern strings dynamically to avoid self-matching.
 const DISABLE = "disable";
-const TS = "ts";
 const IGNORE = "ignore";
-const EXPECT = "expect";
-const ERROR = "error";
-const NOCHECK = "nocheck";
-const BIOME = "biome";
 const AS = "as";
 const ANY = "any";
+const TS = "ts";
 
-/**
- * Pattern definitions with descriptions for error messages.
- */
-export const BYPASS_PATTERNS: ReadonlyArray<{ pattern: RegExp; description: string }> = [
-  // ESLint patterns
+interface BypassPattern {
+  pattern: RegExp;
+  description: string;
+  key?: (match: RegExpMatchArray) => string;
+}
+
+type CommentKind = "line" | "block";
+type SelectorKey = (text: string) => string;
+
+function suppression(
+  kind: CommentKind,
+  directive: string,
+  description: string,
+  selectorKey: SelectorKey = () => "",
+): BypassPattern {
+  const pattern =
+    kind === "line"
+      ? new RegExp(String.raw`//[^\S\r\n\u2028\u2029]*(${directive})(?=\s|$)([^\r\n\u2028\u2029]*)`, "g")
+      : new RegExp(String.raw`/\*\s*(${directive})(?=\s|\*/|$)([\s\S]*?)(?:\*/|$)`, "g");
+  return { pattern, description, key: (match) => `${match[1]}:${selectorKey(match[2])}` };
+}
+
+function ruleList(text: string, separator: string | RegExp): string {
+  const [selectors] = text.split(/(?:^|\s)-{2,}(?=\s|$)/, 1);
+  return [
+    ...new Set(
+      selectors
+        .split(separator)
+        .map((rule) => rule.trim())
+        .filter(Boolean),
+    ),
+  ]
+    .sort()
+    .join(",");
+}
+
+const disableForms = `${DISABLE}(?:-next-line|-line)?`;
+const biomeForms = `biome-${IGNORE}(?:-all|-start|-end)?`;
+const kinds = ["line", "block"] as const;
+const bypassPatterns: ReadonlyArray<BypassPattern> = [
+  ...kinds.flatMap((kind) => [
+    suppression(
+      kind,
+      `eslint-${disableForms}`,
+      `ESLint ${kind === "block" ? "block " : ""}${DISABLE} comment`,
+      (text) => ruleList(text, ","),
+    ),
+    suppression(kind, `oxlint-${disableForms}`, `Oxlint ${DISABLE} comment`, (text) => ruleList(text, ",")),
+    suppression(kind, biomeForms, "Biome suppress comment", (text) =>
+      text.split(":", 1)[0].trim().replace(/\s+/g, " "),
+    ),
+    suppression(kind, `(?:oxfmt|prettier)-${IGNORE}`, "Oxfmt ignore comment"),
+  ]),
+  suppression("line", `deno-lint-${IGNORE}(?:-file)?`, "Deno lint ignore comment", (text) => ruleList(text, /\s+/)),
+  ...[IGNORE, "expect-error", "nocheck"].map((directive) => ({
+    pattern: new RegExp(String.raw`//\s*@${TS}-${directive}\b`, "g"),
+    description: `TypeScript @${TS}-${directive} comment`,
+  })),
   {
-    pattern: new RegExp(`\\/\\/\\s*${ESLINT}-${DISABLE}(-next-line|-line)?\\b`, "g"),
-    description: `ESLint ${DISABLE} comment`,
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${ESLINT}-${DISABLE}\\b`, "g"),
-    description: `ESLint block ${DISABLE} comment`,
-  },
-  // TypeScript patterns
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${IGNORE}\\b`, "g"),
-    description: `TypeScript @${TS}-${IGNORE} comment`,
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${EXPECT}-${ERROR}\\b`, "g"),
-    description: `TypeScript @${TS}-${EXPECT}-${ERROR} comment`,
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${NOCHECK}\\b`, "g"),
-    description: `TypeScript @${TS}-${NOCHECK} comment`,
-  },
-  {
-    pattern: new RegExp(`\\b${AS}\\s+${ANY}\\b`, "g"),
+    pattern: new RegExp(String.raw`\b${AS}\s+${ANY}\b`, "g"),
     description: `TypeScript '${AS} ${ANY}' type casting`,
-  },
-  // Biome v2 patterns (order matters - more specific patterns first)
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-all\\b`, "g"),
-    description: "Biome file-level suppress comment",
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-start\\b`, "g"),
-    description: "Biome range suppress start comment",
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-end\\b`, "g"),
-    description: "Biome range suppress end comment",
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}[^-]`, "g"),
-    description: "Biome suppress comment",
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${BIOME}-${IGNORE}`, "g"),
-    description: "Biome block suppress comment",
   },
 ];
 
@@ -67,23 +73,30 @@ export const BYPASS_PATTERNS: ReadonlyArray<{ pattern: RegExp; description: stri
  * Guidance message shown when denying an operation.
  */
 export const GUIDANCE_MESSAGE = `Instead of bypassing rules, please:
-- Fix the underlying type or linting issue
+- Fix the underlying type, lint, or formatting issue
 - Refactor the code to be type-safe
 - Use more specific types instead of '${ANY}'
-- Configure ESLint/TypeScript/Biome rules in project configuration files if needed`;
+- Configure tool rules in project configuration files if needed`;
 
-// Compare each edit separately so a bypass elsewhere cannot hide a new one.
+// Compare counts for each directive and rule selection. A retained suppression cannot hide another occurrence,
+// and broadening the selected rules is a new suppression. Reasons alone do not change the suppression.
 export function findBypassViolations(oldContent: string, newContent: string): string[] {
-  return BYPASS_PATTERNS.filter(({ pattern }) => {
+  const violations = new Set<string>();
+  for (const { pattern, description, key = (match: RegExpMatchArray) => match[0] } of bypassPatterns) {
     const remaining = new Map<string, number>();
     for (const match of oldContent.matchAll(pattern)) {
-      remaining.set(match[0], (remaining.get(match[0]) ?? 0) + 1);
+      const id = key(match);
+      remaining.set(id, (remaining.get(id) ?? 0) + 1);
     }
     for (const match of newContent.matchAll(pattern)) {
-      const count = remaining.get(match[0]) ?? 0;
-      if (!count) return true;
-      remaining.set(match[0], count - 1);
+      const id = key(match);
+      const count = remaining.get(id) ?? 0;
+      if (!count) {
+        violations.add(description);
+        break;
+      }
+      remaining.set(id, count - 1);
     }
-    return false;
-  }).map(({ description }) => description);
+  }
+  return [...violations];
 }

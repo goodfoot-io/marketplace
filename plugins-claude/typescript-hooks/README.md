@@ -1,3 +1,8 @@
+---
+title: TypeScript Hooks for Claude Code
+summary: Install and use the Claude Code plugin for JS and TypeScript suppression detection and post-edit validation.
+---
+
 # TypeScript Hooks Plugin
 
 A Claude Code plugin that enforces TypeScript and ESLint quality standards through automated hooks.
@@ -6,25 +11,21 @@ A Claude Code plugin that enforces TypeScript and ESLint quality standards throu
 
 This plugin provides two hooks that run automatically during Write/Edit/MultiEdit operations:
 
-1. **ESLint/TypeScript/Biome Bypass Prevention** (PreToolUse)
+1. **Bypass Prevention** (PreToolUse)
 2. **TypeScript/ESLint Validation** (PostToolUse)
 
 ## Features
 
-### 1. ESLint/TypeScript/Biome Bypass Prevention
+### 1. Bypass Prevention
 
-**Prevents the following patterns from being added:**
-- ESLint disable comments (`// eslint-disable`, `/* eslint-disable */`)
-- TypeScript suppression comments (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`)
-- TypeScript `as any` type casting
-- Biome suppress comments (`biome-ignore`, `biome-ignore-all`, etc.)
+Blocks newly added suppressions for ESLint, Biome, Oxlint, Oxfmt, Deno lint, and TypeScript, as well as `as any` casts. See the [shared bypass rules](../../packages/typescript-hooks/README.md#1-bypass-prevention-pretooluse) for the supported directives. This hook does not run a linter or formatter.
 
 **Why?** Forces proper type-safe code and encourages fixing underlying issues rather than bypassing rules.
 
 **When it runs:** Before Write/Edit/MultiEdit operations on JavaScript/TypeScript files
 
 **Behavior:**
-- Only flags patterns being **added** (not existing patterns)
+- On edits, blocks new suppression matches while allowing retained or removed matches
 - Denies the operation if bypass patterns are detected
 - Provides detailed guidance on fixing the underlying issue
 
@@ -132,7 +133,7 @@ yarn test
 
 ## File Pattern Support
 
-- **ESLint/TypeScript/Biome Bypass Prevention**: `*.js`, `*.jsx`, `*.ts`, `*.tsx`, `*.mjs`, `*.cjs`, `*.mts`, `*.cts`
+- **Bypass Prevention**: `*.js`, `*.jsx`, `*.ts`, `*.tsx`, `*.mjs`, `*.cjs`, `*.mts`, `*.cts`
 - **TypeScript Validation**: `*.ts`, `*.tsx`, `*.mts`, `*.cts`
 
 ## Dependencies

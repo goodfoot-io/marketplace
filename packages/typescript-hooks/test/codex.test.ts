@@ -45,6 +45,13 @@ describe("Codex bypass prevention", () => {
     "// biome-ignore-start lint/rule",
     "// biome-ignore-end lint/rule",
     "/* biome-ignore lint/rule */",
+    "/* oxlint-disable no-debugger */",
+    "// oxlint-disable-next-line no-debugger",
+    "debugger; // oxlint-disable-line no-debugger",
+    "/* oxfmt-ignore */",
+    "// prettier-ignore",
+    "// deno-lint-ignore no-debugger",
+    "// deno-lint-ignore-file",
   ])("denies added bypass %s", async (content) => {
     expect(await decision(`*** Add File: src/test.ts\n+${content}`)).toMatchObject({ permissionDecision: "deny" });
   });
@@ -76,6 +83,20 @@ describe("Codex bypass prevention", () => {
     expect(
       await decision("*** Update File: a.ts\n@@\n // @ts-ignore\n const a = 1;\n+// @ts-ignore\n+const b = 2;"),
     ).toMatchObject({ permissionDecision: "deny" });
+  });
+  it("denies broadening an existing Oxlint directive to all rules", async () => {
+    expect(
+      await decision("*** Update File: a.ts\n@@\n-/* oxlint-disable no-console */\n+/* oxlint-disable */"),
+    ).toMatchObject({
+      permissionDecision: "deny",
+    });
+  });
+  it("permits retaining an Oxfmt ignore and deleting an Oxlint directive", async () => {
+    expect(
+      await decision(
+        "*** Update File: a.ts\n@@\n-/* oxlint-disable */\n /* oxfmt-ignore */\n-const a = 1;\n+const a = 2;",
+      ),
+    ).not.toHaveProperty("permissionDecision");
   });
   it("checks rename destinations and multiline casts", async () => {
     expect(await decision("*** Update File: a.txt\n*** Move to: b.mts\n@@\n+const a = value as\n+any;")).toMatchObject({

@@ -547,66 +547,38 @@ function getFilePath(input) {
 function isJsTsFile(filePath) {
   return /\.[cm]?[jt]sx?$/.test(filePath);
 }
-function checkContentForPattern(input, pattern) {
-  const globalPattern = pattern.global ? pattern : new RegExp(pattern.source, `${pattern.flags}g`);
+function forEachContent(input, callback) {
   if (isWriteTool(input)) {
-    const matches = [...input.tool_input.content.matchAll(globalPattern)].map((m) => m[0]);
-    const uniqueMatches = [...new Set(matches)];
-    return {
-      found: uniqueMatches.length > 0,
-      isAddition: uniqueMatches.length > 0,
-      // For Write, any match is an addition
-      matches: uniqueMatches
-    };
+    return callback({
+      newContent: input.tool_input.content,
+      oldContent: null,
+      index: 0,
+      isWrite: true
+    });
   }
   if (isEditTool(input)) {
-    const newMatches = [...input.tool_input.new_string.matchAll(globalPattern)].map((m) => m[0]);
-    const oldMatches = [...input.tool_input.old_string.matchAll(globalPattern)].map((m) => m[0]);
-    const uniqueNewMatches = [...new Set(newMatches)];
-    const uniqueOldMatches = new Set(oldMatches);
-    const additions = uniqueNewMatches.filter((m) => !uniqueOldMatches.has(m));
-    return {
-      found: uniqueNewMatches.length > 0,
-      isAddition: additions.length > 0,
-      matches: uniqueNewMatches
-    };
+    return callback({
+      newContent: input.tool_input.new_string,
+      oldContent: input.tool_input.old_string,
+      index: 0,
+      isWrite: false
+    });
   }
   if (isMultiEditTool(input)) {
-    const details = [];
-    const allMatches = /* @__PURE__ */ new Set();
-    let anyFound = false;
-    let anyAddition = false;
     for (let i = 0; i < input.tool_input.edits.length; i++) {
       const edit = input.tool_input.edits[i];
-      const newMatches = [...edit.new_string.matchAll(globalPattern)].map((m) => m[0]);
-      const oldMatches = [...edit.old_string.matchAll(globalPattern)].map((m) => m[0]);
-      const uniqueNewMatches = [...new Set(newMatches)];
-      const uniqueOldMatches = new Set(oldMatches);
-      const additions = uniqueNewMatches.filter((m) => !uniqueOldMatches.has(m));
-      const found = uniqueNewMatches.length > 0;
-      const isAddition = additions.length > 0;
-      if (found)
-        anyFound = true;
-      if (isAddition)
-        anyAddition = true;
-      for (const m of uniqueNewMatches) {
-        allMatches.add(m);
-      }
-      details.push({
+      const shouldContinue = callback({
+        newContent: edit.new_string,
+        oldContent: edit.old_string,
         index: i,
-        found,
-        isAddition,
-        matches: uniqueNewMatches
+        isWrite: false
       });
+      if (!shouldContinue)
+        return false;
     }
-    return {
-      found: anyFound,
-      isAddition: anyAddition,
-      matches: [...allMatches],
-      details
-    };
+    return true;
   }
-  return null;
+  return false;
 }
 
 // node_modules/@goodfoot/agent-hooks/dist/core/stdin.js
@@ -679,12 +651,22 @@ function classify(error, phase, policy, onUnexpectedError) {
   }
   return { kind: "handlerError", error, phase };
 }
-function writeUnexpectedErrorStderr(error) {
+function writeStream(stream, content) {
+  return new Promise((resolve, reject) => {
+    stream.write(content, (error) => {
+      if (error)
+        reject(error);
+      else
+        resolve();
+    });
+  });
+}
+async function writeUnexpectedErrorStderr(error) {
   if (error instanceof Error) {
-    process.stderr.write(`${error.stack ?? error.message}
+    await writeStream(process.stderr, `${error.stack ?? error.message}
 `);
   } else {
-    process.stderr.write(`${String(error)}
+    await writeStream(process.stderr, `${String(error)}
 `);
   }
 }
@@ -735,29 +717,29 @@ async function drive(transport, hookFn) {
       cleanupQuietly();
       process.exit(FALLBACK_EXIT_SUCCESS);
     }
-    writeUnexpectedErrorStderr(error);
+    await writeUnexpectedErrorStderr(error);
     cleanupQuietly();
     process.exit(FALLBACK_EXIT_ERROR);
   }
   try {
     cleanup(policy, onUnexpectedError);
   } catch (error) {
-    writeUnexpectedErrorStderr(error);
+    await writeUnexpectedErrorStderr(error);
     process.exit(FALLBACK_EXIT_ERROR);
   }
   if (finalized.stderr !== void 0) {
-    process.stderr.write(finalized.stderr);
+    await writeStream(process.stderr, finalized.stderr);
   }
   if (finalized.stdout !== void 0) {
     try {
-      process.stdout.write(finalized.stdout);
+      await writeStream(process.stdout, finalized.stdout);
     } catch (error) {
       if (policy === "continue") {
         reportUnexpectedError(onUnexpectedError, error, "write");
         cleanupQuietly();
         process.exit(FALLBACK_EXIT_SUCCESS);
       }
-      writeUnexpectedErrorStderr(error);
+      await writeUnexpectedErrorStderr(error);
       cleanupQuietly();
       process.exit(FALLBACK_EXIT_ERROR);
     }
@@ -859,70 +841,78 @@ async function execute(hookFn) {
 }
 
 // packages/typescript-hooks/src/shared/bypass.ts
-var ESLINT = "eslint";
 var DISABLE = "disable";
-var TS = "ts";
 var IGNORE = "ignore";
-var EXPECT = "expect";
-var ERROR = "error";
-var NOCHECK = "nocheck";
-var BIOME = "biome";
 var AS = "as";
 var ANY = "any";
-var BYPASS_PATTERNS = [
-  // ESLint patterns
+var TS = "ts";
+function suppression(kind, directive, description, selectorKey = () => "") {
+  const pattern = kind === "line" ? new RegExp(String.raw`//[^\S\r\n\u2028\u2029]*(${directive})(?=\s|$)([^\r\n\u2028\u2029]*)`, "g") : new RegExp(String.raw`/\*\s*(${directive})(?=\s|\*/|$)([\s\S]*?)(?:\*/|$)`, "g");
+  return { pattern, description, key: (match) => `${match[1]}:${selectorKey(match[2])}` };
+}
+function ruleList(text, separator) {
+  const [selectors] = text.split(/(?:^|\s)-{2,}(?=\s|$)/, 1);
+  return [
+    ...new Set(
+      selectors.split(separator).map((rule) => rule.trim()).filter(Boolean)
+    )
+  ].sort().join(",");
+}
+var disableForms = `${DISABLE}(?:-next-line|-line)?`;
+var biomeForms = `biome-${IGNORE}(?:-all|-start|-end)?`;
+var kinds = ["line", "block"];
+var bypassPatterns = [
+  ...kinds.flatMap((kind) => [
+    suppression(
+      kind,
+      `eslint-${disableForms}`,
+      `ESLint ${kind === "block" ? "block " : ""}${DISABLE} comment`,
+      (text) => ruleList(text, ",")
+    ),
+    suppression(kind, `oxlint-${disableForms}`, `Oxlint ${DISABLE} comment`, (text) => ruleList(text, ",")),
+    suppression(
+      kind,
+      biomeForms,
+      "Biome suppress comment",
+      (text) => text.split(":", 1)[0].trim().replace(/\s+/g, " ")
+    ),
+    suppression(kind, `(?:oxfmt|prettier)-${IGNORE}`, "Oxfmt ignore comment")
+  ]),
+  suppression("line", `deno-lint-${IGNORE}(?:-file)?`, "Deno lint ignore comment", (text) => ruleList(text, /\s+/)),
+  ...[IGNORE, "expect-error", "nocheck"].map((directive) => ({
+    pattern: new RegExp(String.raw`//\s*@${TS}-${directive}\b`, "g"),
+    description: `TypeScript @${TS}-${directive} comment`
+  })),
   {
-    pattern: new RegExp(`\\/\\/\\s*${ESLINT}-${DISABLE}(-next-line|-line)?\\b`, "g"),
-    description: `ESLint ${DISABLE} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${ESLINT}-${DISABLE}\\b`, "g"),
-    description: `ESLint block ${DISABLE} comment`
-  },
-  // TypeScript patterns
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${IGNORE}\\b`, "g"),
-    description: `TypeScript @${TS}-${IGNORE} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${EXPECT}-${ERROR}\\b`, "g"),
-    description: `TypeScript @${TS}-${EXPECT}-${ERROR} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${NOCHECK}\\b`, "g"),
-    description: `TypeScript @${TS}-${NOCHECK} comment`
-  },
-  {
-    pattern: new RegExp(`\\b${AS}\\s+${ANY}\\b`, "g"),
+    pattern: new RegExp(String.raw`\b${AS}\s+${ANY}\b`, "g"),
     description: `TypeScript '${AS} ${ANY}' type casting`
-  },
-  // Biome v2 patterns (order matters - more specific patterns first)
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-all\\b`, "g"),
-    description: "Biome file-level suppress comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-start\\b`, "g"),
-    description: "Biome range suppress start comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-end\\b`, "g"),
-    description: "Biome range suppress end comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}[^-]`, "g"),
-    description: "Biome suppress comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${BIOME}-${IGNORE}`, "g"),
-    description: "Biome block suppress comment"
   }
 ];
 var GUIDANCE_MESSAGE = `Instead of bypassing rules, please:
-- Fix the underlying type or linting issue
+- Fix the underlying type, lint, or formatting issue
 - Refactor the code to be type-safe
 - Use more specific types instead of '${ANY}'
-- Configure ESLint/TypeScript/Biome rules in project configuration files if needed`;
+- Configure tool rules in project configuration files if needed`;
+function findBypassViolations(oldContent, newContent) {
+  const violations = /* @__PURE__ */ new Set();
+  for (const { pattern, description, key = (match) => match[0] } of bypassPatterns) {
+    const remaining = /* @__PURE__ */ new Map();
+    for (const match of oldContent.matchAll(pattern)) {
+      const id = key(match);
+      remaining.set(id, (remaining.get(id) ?? 0) + 1);
+    }
+    for (const match of newContent.matchAll(pattern)) {
+      const id = key(match);
+      const count = remaining.get(id) ?? 0;
+      if (!count) {
+        violations.add(description);
+        break;
+      }
+      remaining.set(id, count - 1);
+    }
+  }
+  return [...violations];
+}
 
 // packages/typescript-hooks/src/eslint-typescript-bypass.ts
 var eslint_typescript_bypass_default = preToolUseHook({ matcher: "Write|Edit|MultiEdit", timeout: 1e4 }, (input, { logger: logger2 }) => {
@@ -937,31 +927,28 @@ var eslint_typescript_bypass_default = preToolUseHook({ matcher: "Write|Edit|Mul
     });
   }
   logger2.debug("Checking file for bypass patterns", { filePath });
-  const violations = [];
-  for (const { pattern, description } of BYPASS_PATTERNS) {
-    const result = checkContentForPattern(input, pattern);
-    if (result?.isAddition) {
-      violations.push(description);
-      logger2.warn("Bypass pattern being added", { pattern: description, matches: result.matches });
-    }
-  }
-  if (violations.length === 0) {
+  const violations = /* @__PURE__ */ new Set();
+  forEachContent(input, ({ oldContent, newContent }) => {
+    for (const violation of findBypassViolations(oldContent ?? "", newContent)) violations.add(violation);
+    return true;
+  });
+  if (violations.size === 0) {
     logger2.debug("No violations found");
     return preToolUseOutput({
       hookSpecificOutput: {
         permissionDecision: "allow",
-        permissionDecisionReason: "No ESLint/TypeScript/Biome rule bypasses detected"
+        permissionDecisionReason: "No rule bypasses detected"
       }
     });
   }
-  const violationList = violations.map((v) => `- ${v}`).join("\n");
-  const reason = `The following ESLint/TypeScript/Biome rule bypasses are not allowed:
+  const violationList = [...violations].map((v) => `- ${v}`).join("\n");
+  const reason = `The following rule bypasses are not allowed:
 ${violationList}
 
 ${GUIDANCE_MESSAGE}`;
-  logger2.info("Denying operation due to bypass patterns", { violations });
+  logger2.info("Denying operation due to bypass patterns", { violations: [...violations] });
   return preToolUseOutput({
-    systemMessage: "ESLint/TypeScript/Biome bypass prevention: Fix the underlying issue instead of using bypass comments or type casts.",
+    systemMessage: "Rule bypass prevention: Fix the underlying issue instead of using bypass comments or type casts.",
     hookSpecificOutput: {
       permissionDecision: "deny",
       permissionDecisionReason: reason

@@ -44,6 +44,9 @@ try {
   const denied = invoke("PreToolUse", "*** Add File: blocked.ts\n+// @ts-ignore\n+const blocked = 1;");
   assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
   assert.equal(denied.hookSpecificOutput.hookEventName, "PreToolUse");
+  const oxcDenied = invoke("PreToolUse", "*** Add File: blocked.ts\n+/* oxlint-disable no-debugger */\n+debugger;");
+  assert.equal(oxcDenied.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(oxcDenied.hookSpecificOutput.permissionDecisionReason, /Oxlint/);
   const allowed = invoke("PreToolUse", "*** Add File: clean.ts\n+const clean = 1;");
   assert.equal(allowed.hookSpecificOutput?.permissionDecision, undefined);
   const removed = invoke("PreToolUse", "*** Update File: old.ts\n@@\n-// @ts-ignore\n+const clean = 1;");

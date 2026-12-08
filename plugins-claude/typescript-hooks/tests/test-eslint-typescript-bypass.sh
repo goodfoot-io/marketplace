@@ -105,7 +105,7 @@ echo "=============================================================="
 run_test "Allow clean Write tool usage" \
     '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": "export function add(a: number, b: number): number {\\n  return a + b;\\n}"}}' \
     "allow" \
-    "No ESLint/TypeScript/Biome rule bypasses detected" \
+    "No rule bypasses detected" \
     ""
 
 # Test 2: ESLint disable-next-line (should deny)
@@ -127,6 +127,13 @@ run_test "Deny eslint-disable block" \
     '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": "/* eslint-disable no-console */\\nconsole.log(\"debug\");\\n/* eslint-enable no-console */"}}' \
     "deny" \
     "ESLint block disable comment" \
+    ""
+
+# Oxlint suppression (should deny)
+run_test "Deny Oxlint suppression" \
+    '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": "/* oxlint-disable no-debugger */\ndebugger;"}}' \
+    "deny" \
+    "Oxlint disable comment" \
     ""
 
 # Test 5: @ts-ignore (should deny)
@@ -166,7 +173,7 @@ run_test "Deny Edit tool with @ts-ignore" \
 
 # Test 10: MultiEdit tool with violations (should deny)
 run_test "Deny MultiEdit tool with violations" \
-    '{"tool_name": "MultiEdit", "tool_input": {"file_path": "/tmp/test.ts", "edits": [{"old_string": "x", "new_string": "// eslint-disable-next-line\\nx"}]}}' \
+    '{"tool_name": "MultiEdit", "tool_input": {"file_path": "/tmp/test.ts", "edits": [{"old_string": "x", "new_string": "// eslint-disable-next-line\nx"}]}}' \
     "deny" \
     "ESLint disable comment" \
     ""
@@ -182,14 +189,14 @@ run_test "Deny MultiEdit with multiple violations" \
 run_test "Allow clean Edit tool usage" \
     '{"tool_name": "Edit", "tool_input": {"file_path": "/tmp/test.ts", "old_string": "const x = 42;", "new_string": "const x: number = 42;"}}' \
     "allow" \
-    "No ESLint/TypeScript/Biome rule bypasses detected" \
+    "No rule bypasses detected" \
     ""
 
 # Test 13: Clean MultiEdit tool usage (should allow)
 run_test "Allow clean MultiEdit tool usage" \
     '{"tool_name": "MultiEdit", "tool_input": {"file_path": "/tmp/test.ts", "edits": [{"old_string": "x", "new_string": "y"}, {"old_string": "a", "new_string": "b"}]}}' \
     "allow" \
-    "No ESLint/TypeScript/Biome rule bypasses detected" \
+    "No rule bypasses detected" \
     ""
 
 # Test 14: Invalid JSON input returns the SDK empty output object
@@ -217,14 +224,14 @@ run_test "Allow unsupported tool" \
 run_test "Allow empty content" \
     '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": ""}}' \
     "allow" \
-    "No ESLint/TypeScript/Biome rule bypasses detected" \
+    "No rule bypasses detected" \
     ""
 
 # Test 18: Content with false positives (should allow)
 run_test "Allow content with false positives" \
     '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": "// This is a comment about ts-ignore but not actually using it\nconst message = \"eslint-disable-next-line is mentioned here\";"}}' \
     "allow" \
-    "No ESLint/TypeScript/Biome rule bypasses detected" \
+    "No rule bypasses detected" \
     ""
 
 # Test 19: Mixed violations (should deny and list all)
@@ -266,7 +273,7 @@ run_test "Deny complex nested violations" \
 run_test "Check helpful alternatives in reason" \
     '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/test.ts", "content": "// @ts-ignore\ntest"}}' \
     "deny" \
-    "Fix the underlying type or linting issue" \
+    "Fix the underlying type, lint, or formatting issue" \
     ""
 
 # Test 25: File filtering - should allow bypasses in non-JS/TS files
@@ -299,7 +306,7 @@ run_test "Still check .js files" \
 
 # Test 29: File filtering - should still check .jsx files
 run_test "Still check .jsx files" \
-    '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/component.jsx", "content": "// eslint-disable-next-line\\nconst Component = () => <div />;"}}' \
+    '{"tool_name": "Write", "tool_input": {"file_path": "/tmp/component.jsx", "content": "// eslint-disable-next-line\nconst Component = () => <div />;"}}' \
     "deny" \
     "ESLint disable comment" \
     ""

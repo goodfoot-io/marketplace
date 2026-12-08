@@ -518,12 +518,22 @@ function classify(error, phase, policy, onUnexpectedError) {
   }
   return { kind: "handlerError", error, phase };
 }
-function writeUnexpectedErrorStderr(error) {
+function writeStream(stream, content) {
+  return new Promise((resolve, reject) => {
+    stream.write(content, (error) => {
+      if (error)
+        reject(error);
+      else
+        resolve();
+    });
+  });
+}
+async function writeUnexpectedErrorStderr(error) {
   if (error instanceof Error) {
-    process.stderr.write(`${error.stack ?? error.message}
+    await writeStream(process.stderr, `${error.stack ?? error.message}
 `);
   } else {
-    process.stderr.write(`${String(error)}
+    await writeStream(process.stderr, `${String(error)}
 `);
   }
 }
@@ -574,29 +584,29 @@ async function drive(transport, hookFn) {
       cleanupQuietly();
       process.exit(FALLBACK_EXIT_SUCCESS);
     }
-    writeUnexpectedErrorStderr(error);
+    await writeUnexpectedErrorStderr(error);
     cleanupQuietly();
     process.exit(FALLBACK_EXIT_ERROR);
   }
   try {
     cleanup(policy, onUnexpectedError);
   } catch (error) {
-    writeUnexpectedErrorStderr(error);
+    await writeUnexpectedErrorStderr(error);
     process.exit(FALLBACK_EXIT_ERROR);
   }
   if (finalized.stderr !== void 0) {
-    process.stderr.write(finalized.stderr);
+    await writeStream(process.stderr, finalized.stderr);
   }
   if (finalized.stdout !== void 0) {
     try {
-      process.stdout.write(finalized.stdout);
+      await writeStream(process.stdout, finalized.stdout);
     } catch (error) {
       if (policy === "continue") {
         reportUnexpectedError(onUnexpectedError, error, "write");
         cleanupQuietly();
         process.exit(FALLBACK_EXIT_SUCCESS);
       }
-      writeUnexpectedErrorStderr(error);
+      await writeUnexpectedErrorStderr(error);
       cleanupQuietly();
       process.exit(FALLBACK_EXIT_ERROR);
     }
@@ -733,7 +743,7 @@ function createCodexTransport() {
 }
 async function execute(hookFn) {
   const eventName = hookFn.hookEventName;
-  const composed = (input, context) => {
+  const composed = ((input, context) => {
     const result = hookFn(input, context);
     const normalize = (value) => {
       if (typeof value === "string") {
@@ -742,7 +752,7 @@ async function execute(hookFn) {
       return value;
     };
     return result instanceof Promise ? result.then(normalize) : normalize(result);
-  };
+  });
   composed.eventName = hookFn.eventName ?? eventName;
   composed.matcher = hookFn.matcher;
   composed.timeout = hookFn.timeout;
@@ -753,83 +763,77 @@ async function execute(hookFn) {
 }
 
 // packages/typescript-hooks/src/shared/bypass.ts
-var ESLINT = "eslint";
 var DISABLE = "disable";
-var TS = "ts";
 var IGNORE = "ignore";
-var EXPECT = "expect";
-var ERROR = "error";
-var NOCHECK = "nocheck";
-var BIOME = "biome";
 var AS = "as";
 var ANY = "any";
-var BYPASS_PATTERNS = [
-  // ESLint patterns
+var TS = "ts";
+function suppression(kind, directive, description, selectorKey = () => "") {
+  const pattern = kind === "line" ? new RegExp(String.raw`//[^\S\r\n\u2028\u2029]*(${directive})(?=\s|$)([^\r\n\u2028\u2029]*)`, "g") : new RegExp(String.raw`/\*\s*(${directive})(?=\s|\*/|$)([\s\S]*?)(?:\*/|$)`, "g");
+  return { pattern, description, key: (match) => `${match[1]}:${selectorKey(match[2])}` };
+}
+function ruleList(text, separator) {
+  const [selectors] = text.split(/(?:^|\s)-{2,}(?=\s|$)/, 1);
+  return [
+    ...new Set(
+      selectors.split(separator).map((rule) => rule.trim()).filter(Boolean)
+    )
+  ].sort().join(",");
+}
+var disableForms = `${DISABLE}(?:-next-line|-line)?`;
+var biomeForms = `biome-${IGNORE}(?:-all|-start|-end)?`;
+var kinds = ["line", "block"];
+var bypassPatterns = [
+  ...kinds.flatMap((kind) => [
+    suppression(
+      kind,
+      `eslint-${disableForms}`,
+      `ESLint ${kind === "block" ? "block " : ""}${DISABLE} comment`,
+      (text) => ruleList(text, ",")
+    ),
+    suppression(kind, `oxlint-${disableForms}`, `Oxlint ${DISABLE} comment`, (text) => ruleList(text, ",")),
+    suppression(
+      kind,
+      biomeForms,
+      "Biome suppress comment",
+      (text) => text.split(":", 1)[0].trim().replace(/\s+/g, " ")
+    ),
+    suppression(kind, `(?:oxfmt|prettier)-${IGNORE}`, "Oxfmt ignore comment")
+  ]),
+  suppression("line", `deno-lint-${IGNORE}(?:-file)?`, "Deno lint ignore comment", (text) => ruleList(text, /\s+/)),
+  ...[IGNORE, "expect-error", "nocheck"].map((directive) => ({
+    pattern: new RegExp(String.raw`//\s*@${TS}-${directive}\b`, "g"),
+    description: `TypeScript @${TS}-${directive} comment`
+  })),
   {
-    pattern: new RegExp(`\\/\\/\\s*${ESLINT}-${DISABLE}(-next-line|-line)?\\b`, "g"),
-    description: `ESLint ${DISABLE} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${ESLINT}-${DISABLE}\\b`, "g"),
-    description: `ESLint block ${DISABLE} comment`
-  },
-  // TypeScript patterns
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${IGNORE}\\b`, "g"),
-    description: `TypeScript @${TS}-${IGNORE} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${EXPECT}-${ERROR}\\b`, "g"),
-    description: `TypeScript @${TS}-${EXPECT}-${ERROR} comment`
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*@${TS}-${NOCHECK}\\b`, "g"),
-    description: `TypeScript @${TS}-${NOCHECK} comment`
-  },
-  {
-    pattern: new RegExp(`\\b${AS}\\s+${ANY}\\b`, "g"),
+    pattern: new RegExp(String.raw`\b${AS}\s+${ANY}\b`, "g"),
     description: `TypeScript '${AS} ${ANY}' type casting`
-  },
-  // Biome v2 patterns (order matters - more specific patterns first)
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-all\\b`, "g"),
-    description: "Biome file-level suppress comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-start\\b`, "g"),
-    description: "Biome range suppress start comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}-end\\b`, "g"),
-    description: "Biome range suppress end comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\/\\s*${BIOME}-${IGNORE}[^-]`, "g"),
-    description: "Biome suppress comment"
-  },
-  {
-    pattern: new RegExp(`\\/\\*\\s*${BIOME}-${IGNORE}`, "g"),
-    description: "Biome block suppress comment"
   }
 ];
 var GUIDANCE_MESSAGE = `Instead of bypassing rules, please:
-- Fix the underlying type or linting issue
+- Fix the underlying type, lint, or formatting issue
 - Refactor the code to be type-safe
 - Use more specific types instead of '${ANY}'
-- Configure ESLint/TypeScript/Biome rules in project configuration files if needed`;
+- Configure tool rules in project configuration files if needed`;
 function findBypassViolations(oldContent, newContent) {
-  return BYPASS_PATTERNS.filter(({ pattern }) => {
+  const violations = /* @__PURE__ */ new Set();
+  for (const { pattern, description, key = (match) => match[0] } of bypassPatterns) {
     const remaining = /* @__PURE__ */ new Map();
     for (const match of oldContent.matchAll(pattern)) {
-      remaining.set(match[0], (remaining.get(match[0]) ?? 0) + 1);
+      const id = key(match);
+      remaining.set(id, (remaining.get(id) ?? 0) + 1);
     }
     for (const match of newContent.matchAll(pattern)) {
-      const count = remaining.get(match[0]) ?? 0;
-      if (!count) return true;
-      remaining.set(match[0], count - 1);
+      const id = key(match);
+      const count = remaining.get(id) ?? 0;
+      if (!count) {
+        violations.add(description);
+        break;
+      }
+      remaining.set(id, count - 1);
     }
-    return false;
-  }).map(({ description }) => description);
+  }
+  return [...violations];
 }
 
 // packages/typescript-hooks/src/shared/codex-patch.ts
@@ -897,7 +901,7 @@ var eslint_typescript_bypass_default = preToolUseHook({ matcher: "^apply_patch$"
   if (!violations.length) return preToolUseOutput({});
   logger2.warn("Denying patch containing rule bypasses", { violations });
   return preToolUseOutput({
-    systemMessage: "ESLint/TypeScript/Biome bypass prevention: Fix the underlying issue.",
+    systemMessage: "Rule bypass prevention: Fix the underlying issue.",
     permissionDecision: "deny",
     permissionDecisionReason: `The following rule bypasses are not allowed:
 ${violations.map((v) => `- ${v}`).join("\n")}

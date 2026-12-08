@@ -1,23 +1,31 @@
+---
+title: TypeScript Hooks Package
+summary: Shared pre-edit suppression detection and post-edit TypeScript and ESLint validation for Claude Code and Codex.
+---
+
 # typescript-hooks
 
 TypeScript hooks for Claude Code and Codex built with the `@goodfoot/agent-hooks` SDK. Both plugins share bypass detection and TypeScript/ESLint validation checks. Claude Code checks Write/Edit/MultiEdit operations; Codex checks `apply_patch` operations; shell and other tools are outside that scope. Review the generated hook commands when granting hook trust. See the [Codex plugin](../../plugins-codex/typescript-hooks/README.md) for installation and supported patch formats.
 
 ## Hooks
 
-### 1. ESLint/TypeScript/Biome Bypass Prevention (PreToolUse)
+### 1. Bypass Prevention (PreToolUse)
 
 Prevents the following patterns from being added to JS/TS files:
-- ESLint disable comments (`// eslint-disable`, `/* eslint-disable */`)
+- ESLint and Oxlint disable comments (`eslint-disable` and `oxlint-disable`, including line and next-line variants)
+- Biome suppressions (`biome-ignore`, `biome-ignore-all`, `biome-ignore-start`, `biome-ignore-end`)
+- Deno lint suppressions (`deno-lint-ignore`, `deno-lint-ignore-file`)
+- Oxfmt ignore comments (`oxfmt-ignore` and its `prettier-ignore` alias)
 - TypeScript suppression comments (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`)
 - TypeScript `as any` type casting
-- Biome suppress comments (`biome-ignore`, `biome-ignore-all`, etc.)
 
 **When it runs:** Before Claude Code Write/Edit/MultiEdit operations or Codex `apply_patch` operations on JavaScript/TypeScript files
 
 **Behavior:**
-- Only flags patterns being **added** (not existing patterns)
+- On edits, blocks new suppression matches while allowing retained or removed matches
 - Denies the operation if bypass patterns are detected
 - Provides detailed guidance on fixing the underlying issue
+- Inspects text only. It does not run Vite+, Biome, Oxlint, Oxfmt, or Deno lint, and it does not check formatting.
 
 ### 2. TypeScript/ESLint Validation (PostToolUse)
 

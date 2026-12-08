@@ -1,10 +1,15 @@
+---
+title: TypeScript Hooks for Codex
+summary: Install and use the Codex plugin for JS and TypeScript suppression detection and post-edit validation.
+---
+
 # TypeScript Hooks for Codex
 
 Codex command hooks for `apply_patch`, built from [the shared source package](../../packages/typescript-hooks/README.md).
 
 ## Behavior
 
-- **PreToolUse:** denies added ESLint, TypeScript, and Biome suppressions and `as any` casts in JavaScript and TypeScript files. Checks each file and patch hunk; retained or removed matches are permitted.
+- **PreToolUse:** denies added ESLint, Biome, Oxlint, Oxfmt, Deno lint, and TypeScript suppressions and `as any` casts in JavaScript and TypeScript files. Checks each file and patch hunk, allowing retained or removed matches. See the [shared bypass rules](../../packages/typescript-hooks/README.md#1-bypass-prevention-pretooluse) for the supported directives. This hook does not run a linter or formatter.
 - **PostToolUse:** checks existing TypeScript files at their destination paths after a successful patch. Runs the project compiler once per affected package, ESLint per file, and the swallowed-error scan. Reports diagnostics as model context.
 
 Additions, updates, multiple files, and renames are supported. Deleted files are skipped. Edits made through shell commands or other tools are outside this plugin's coverage. Pattern checks use text matching and may flag matching text inside strings.

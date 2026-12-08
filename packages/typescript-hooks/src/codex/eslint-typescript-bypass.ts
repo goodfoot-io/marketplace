@@ -15,7 +15,7 @@ export default preToolUseHook({ matcher: "^apply_patch$", timeout: 10000 }, (inp
   if (!violations.length) return preToolUseOutput({});
   logger.warn("Denying patch containing rule bypasses", { violations });
   return preToolUseOutput({
-    systemMessage: "ESLint/TypeScript/Biome bypass prevention: Fix the underlying issue.",
+    systemMessage: "Rule bypass prevention: Fix the underlying issue.",
     permissionDecision: "deny",
     permissionDecisionReason: `The following rule bypasses are not allowed:\n${violations.map((v) => `- ${v}`).join("\n")}\n\n${GUIDANCE_MESSAGE}`,
   });
