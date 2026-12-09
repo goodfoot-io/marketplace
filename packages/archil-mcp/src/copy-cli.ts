@@ -33,7 +33,7 @@ export async function runCopyCommand(argv: readonly string[], io: CopyProcess): 
   let parsed: ReturnType<typeof parseCopyConfig>;
   let plan: ReturnType<typeof planCopy>;
   try {
-    parsed = parseCopyConfig(argv, io.env);
+    parsed = parseCopyConfig(argv, io.env, io.cwd);
     plan = planCopy(parsed.operands, parsed.options, io.cwd);
   } catch (error) {
     if (error instanceof HelpRequested) {

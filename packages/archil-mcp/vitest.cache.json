@@ -17,11 +17,13 @@
       "packages/archil-mcp/README.md",
       "packages/archil-mcp/docs/configuration.md",
       "packages/archil-mcp/docs/results.md",
-      "packages/archil-mcp/docs/tools.json"
+      "packages/archil-mcp/docs/tools.json",
+      "packages/archil-mcp/archil-mcp.schema.json"
     ],
     "packages/archil-mcp/tests/shell.test.ts": [],
     "packages/archil-mcp/tests/copy.test.ts": [],
-    "packages/archil-mcp/tests/copy-cli.test.ts": []
+    "packages/archil-mcp/tests/copy-cli.test.ts": [],
+    "packages/archil-mcp/tests/config-file.test.ts": []
   },
   "executables": {
     "files": {

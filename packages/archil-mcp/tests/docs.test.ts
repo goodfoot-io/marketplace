@@ -3,13 +3,17 @@ import { describe, expect, it } from "vitest";
 import {
   BLOCK_FILES,
   fillBlocks,
+  renderConfigHelp,
+  renderConfigKeys,
+  renderConfigSchema,
   renderCopyHelp,
   renderErrors,
   renderShellHelp,
   renderTools,
   WHOLE_FILES,
 } from "../scripts/docs/render.js";
-import { COPY_USAGE, SHELL_USAGE } from "../src/config.js";
+import { CONFIG_USAGE, COPY_USAGE, SHELL_USAGE } from "../src/config.js";
+import { CONFIG_FILE_KEYS } from "../src/config-file.js";
 import { TOOL_NAMES } from "../src/contracts.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
 
@@ -46,6 +50,32 @@ describe("generated documentation", () => {
     expect(
       fillBlocks("<!-- BEGIN GENERATED: copy-help (yarn run docs) -->\n<!-- END GENERATED: copy-help -->", "x.md"),
     ).toContain(COPY_USAGE);
+  });
+
+  it("renders the config help verbatim and a row for every config key", () => {
+    expect(renderConfigHelp()).toBe(`\`\`\`text\n${CONFIG_USAGE}\n\`\`\``);
+    const table = renderConfigKeys();
+    for (const spec of CONFIG_FILE_KEYS) expect(table).toContain(`| \`${spec.key}\` |`);
+  });
+
+  it("generates a closed config schema with every key, its bounds and the image exclusion", () => {
+    const schema: unknown = JSON.parse(renderConfigSchema());
+    expect(schema).toMatchObject({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      additionalProperties: false,
+      not: { required: ["baseImage", "imageId"] },
+      properties: { $schema: { type: "string" }, cp: { type: "object", additionalProperties: false } },
+    });
+    for (const spec of CONFIG_FILE_KEYS) {
+      const path = spec.key.startsWith("cp.")
+        ? ["properties", "cp", "properties", spec.key.slice(3)]
+        : ["properties", spec.key];
+      const expected =
+        spec.type === "integer"
+          ? { type: "integer", minimum: spec.minimum, maximum: spec.maximum }
+          : { type: spec.type === "string[]" ? "array" : "string" };
+      expect(schema).toHaveProperty(path, expect.objectContaining(expected));
+    }
   });
 
   it("rejects an unknown generated block", () => {

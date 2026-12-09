@@ -1,9 +1,9 @@
-packages/archil-mcp/README.md#L251-L273 rk64:b88712516eda09a8
-packages/archil-mcp/src/config.ts#L281-L343 rk64:f08c92ff54b7dfbc
-packages/archil-mcp/src/config.ts#L533-L533 rk64:2690a93127fe75bc
+packages/archil-mcp/README.md#L274-L296 rk64:b88712516eda09a8
+packages/archil-mcp/src/config-file.ts#L197-L206 rk64:8bf28bacdf2ea5ad
+packages/archil-mcp/src/config.ts#L295-L359 rk64:1fba56ab3e97984c
 packages/archil-mcp/src/copy-cli.ts#L15-L16 rk64:70b61058197235f2
 packages/archil-mcp/src/copy-cli.ts#L88-L90 rk64:26161b913a1c8a41
 packages/archil-mcp/src/copy.ts#L26-L28 rk64:37c3dfa5e2a951cd
 packages/archil-mcp/src/copy.ts#L441-L444 rk64:7c5fa5d461d2366a
 
-COPY_USAGE and the README's Copying files section restate the copy engine's numbers by hand: the 64 MiB multipart threshold and 16 MiB parts, the --parallel default of 8 and bound of 64, the 0o755 default and 0o777 --preserve permission masks, and exit statuses 0, 1, 2, 23 and 130. The code is authoritative, and the README's measured ~20 MiB/s single-stream download rate is evidence from one live run rather than a guarantee.
+COPY_USAGE and the README's Copying files section restate the copy engine's numbers by hand: the 64 MiB multipart threshold and 16 MiB parts, the cp.parallel default of 8 and bound of 64 from CONFIG_FILE_KEYS, the 0o755 default and 0o777 --preserve permission masks, and exit statuses 0, 1, 2, 23 and 130. The code is authoritative, and the README's measured ~20 MiB/s single-stream download rate is evidence from one live run rather than a guarantee.

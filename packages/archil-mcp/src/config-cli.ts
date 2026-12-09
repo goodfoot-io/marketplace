@@ -1,0 +1,67 @@
+/**
+ * `archil-mcp config`: print the config files consulted and every resolved
+ * setting with its source. Contacts nothing and never prints the API key.
+ */
+
+import {
+  CONFIG_USAGE,
+  ConfigError,
+  type ConfigExplanation,
+  explainConfig,
+  HelpRequested,
+  VersionRequested,
+} from "./config.js";
+import { sanitize } from "./errors.js";
+import { SERVER_VERSION } from "./server.js";
+
+export interface ConfigProcess {
+  stdout: NodeJS.WritableStream;
+  stderr: NodeJS.WritableStream;
+  env: Readonly<Record<string, string | undefined>>;
+  cwd: string;
+}
+
+/** Run `archil-mcp config` with `argv` after the `config` word; resolves with the exit status. */
+export function runConfigCommand(argv: readonly string[], io: ConfigProcess): number {
+  let explanation: ConfigExplanation;
+  try {
+    explanation = explainConfig(argv, io.env, io.cwd);
+  } catch (error) {
+    if (error instanceof HelpRequested) {
+      io.stdout.write(`${CONFIG_USAGE}\n`);
+      return 0;
+    }
+    if (error instanceof VersionRequested) {
+      io.stdout.write(`${SERVER_VERSION}\n`);
+      return 0;
+    }
+    if (error instanceof ConfigError) {
+      io.stderr.write(`archil-mcp config: ${sanitize(error.message)}\n`);
+      return 2;
+    }
+    throw error;
+  }
+  io.stdout.write(formatExplanation(explanation));
+  if (explanation.missing.length > 0) {
+    io.stderr.write(`archil-mcp config: missing required settings: ${explanation.missing.join(", ")}.\n`);
+    return 2;
+  }
+  return 0;
+}
+
+export function formatExplanation(explanation: ConfigExplanation): string {
+  const lines = ["Config files"];
+  for (const file of explanation.files) {
+    const status =
+      file.origin === "explicit"
+        ? `explicit (named by ${file.namedBy ?? "--config"})`
+        : `${file.origin}, ${file.found ? "read" : "not found"}`;
+    lines.push(`  ${file.path}  ${status}`);
+  }
+  lines.push("", "Settings");
+  const keyWidth = Math.max(...explanation.rows.map((row) => row.key.length));
+  const valueWidth = Math.min(48, Math.max(...explanation.rows.map((row) => row.value.length)));
+  for (const row of explanation.rows)
+    lines.push(`  ${row.key.padEnd(keyWidth)}  ${row.value.padEnd(valueWidth)}  ${row.source}`);
+  return `${lines.join("\n")}\n`;
+}

@@ -66,7 +66,11 @@ describe("configuration errors exit 2", () => {
       { ARCHIL_DISK_ID: "dsk-abc123" },
       "archil-mcp: ARCHIL_API_KEY is required in the server process environment.\n",
     ],
-    [[], { ARCHIL_API_KEY: SECRET }, "archil-mcp: specify an existing disk with --disk-id or ARCHIL_DISK_ID.\n"],
+    [
+      [],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file.\n",
+    ],
     [
       ["--disk-id=dsk-abc123", "--max-wait-seconds=21"],
       { ARCHIL_API_KEY: SECRET },
@@ -80,7 +84,7 @@ describe("configuration errors exit 2", () => {
     [
       ["--disk-id=dsk-abc123", "--base-url=https://control.example.test"],
       { ARCHIL_API_KEY: SECRET },
-      "archil-mcp: a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.\n",
+      "archil-mcp: a custom control endpoint requires --s3-base-url, ARCHIL_S3_BASE_URL or s3BaseUrl.\n",
     ],
     [
       ["--disk-id=dsk-abc123", "--base-image=debian:bookworm", "--image-id=img-example"],

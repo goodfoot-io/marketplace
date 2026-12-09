@@ -1,5 +1,11 @@
 # @goodfoot/archil-mcp npm package changelog
 
+## 0.4.0
+- Added the `archil-mcp.json` config file for settings other than credentials, using the camelCase option names plus a `cp` section (`parallel`, `exclude`). `./archil-mcp.json` is merged key by key over `~/.config/archil-mcp.json` (or `$XDG_CONFIG_HOME/archil-mcp.json`); `--config=<path>` or `ARCHIL_MCP_CONFIG` reads one named file instead. Options and environment variables still take precedence
+- Refused credentials in config files: unknown keys, credential-like keys and values that look like an API key are errors, and a project file cannot set `baseUrl` or `s3BaseUrl`
+- Added `archil-mcp config`, which shows every effective setting and its source without contacting Archil
+- Published `archil-mcp.schema.json`, a JSON Schema for the config file generated from the same key table the parser uses
+
 ## 0.3.0
 - Added `archil-mcp cp`, which copies files and directories between your computer and the disk through Archil's object API, written `archil-mcp cp [options] SOURCE... DEST` with disk paths as `archil:PATH`. It follows `cp` placement rules, replaces existing files by default, and supports `-r`, `-p`, `-n`, `-L`, `--exclude`, `--dry-run`, `-j`, `-q`, `-v` and `-` for stdin or stdout
 - Made each copied file appear in one step: uploads over 64 MiB go in 16 MiB parts, downloads are renamed into place, failed requests are retried and a download whose connection drops resumes where it stopped

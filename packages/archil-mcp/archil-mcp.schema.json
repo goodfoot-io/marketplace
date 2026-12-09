@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://unpkg.com/@goodfoot/archil-mcp/archil-mcp.schema.json",
+  "title": "archil-mcp.json",
+  "description": "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "description": "The JSON Schema for this file, for editor completion.",
+      "type": "string"
+    },
+    "diskId": {
+      "description": "Existing writable disk ID. Same as --disk-id or ARCHIL_DISK_ID.",
+      "type": "string",
+      "minLength": 1
+    },
+    "region": {
+      "description": "Disk and compute region. Same as --region or ARCHIL_REGION.",
+      "type": "string",
+      "minLength": 1,
+      "default": "aws-us-east-1"
+    },
+    "baseUrl": {
+      "description": "Control API URL (default regional). Not allowed in a project file. Same as --base-url or ARCHIL_BASE_URL.",
+      "type": "string",
+      "minLength": 1
+    },
+    "s3BaseUrl": {
+      "description": "Object API URL (default regional). Not allowed in a project file. Same as --s3-base-url or ARCHIL_S3_BASE_URL.",
+      "type": "string",
+      "minLength": 1
+    },
+    "baseImage": {
+      "description": "Public Linux/amd64 OCI image, tag or digest. Set at most one of baseImage and imageId. Same as --base-image or ARCHIL_BASE_IMAGE.",
+      "type": "string",
+      "minLength": 1
+    },
+    "imageId": {
+      "description": "Existing Archil image with a successful build. Same as --image-id or ARCHIL_IMAGE_ID.",
+      "type": "string",
+      "minLength": 1
+    },
+    "workdir": {
+      "description": "Default starting directory (absolute guest path). Same as --workdir or ARCHIL_MCP_WORKDIR.",
+      "type": "string",
+      "minLength": 1,
+      "default": "/mnt/archil"
+    },
+    "toolsDir": {
+      "description": "Directory on the disk for installed tools and caches (absolute guest path). Same as --tools-dir or ARCHIL_MCP_TOOLS_DIR.",
+      "type": "string",
+      "minLength": 1,
+      "default": "/mnt/archil/.tools"
+    },
+    "vcpuCount": {
+      "description": "Virtual CPUs per execution. Same as --vcpu-count or ARCHIL_MCP_VCPU_COUNT.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32,
+      "default": 2
+    },
+    "memSizeMib": {
+      "description": "Memory per execution in MiB. Same as --mem-size-mib or ARCHIL_MCP_MEM_SIZE_MIB.",
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 65536,
+      "default": 4096
+    },
+    "timeoutSeconds": {
+      "description": "Default execution deadline in seconds. Same as --timeout-seconds or ARCHIL_MCP_TIMEOUT_SECONDS.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 86400,
+      "default": 300
+    },
+    "maxConcurrentExecutions": {
+      "description": "Active executions at once. Same as --max-concurrent-executions or ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256,
+      "default": 16
+    },
+    "maxWaitSeconds": {
+      "description": "Longest wait for an observation in seconds. Same as --max-wait-seconds or ARCHIL_MCP_MAX_WAIT_SECONDS.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 20,
+      "default": 20
+    },
+    "stateDir": {
+      "description": "Local directory for the cleanup owner and orphan ledger. Same as --state-dir or ARCHIL_MCP_STATE_DIR.",
+      "type": "string",
+      "minLength": 1
+    },
+    "spoolDir": {
+      "description": "Local directory for execution output. Same as --spool-dir or ARCHIL_MCP_SPOOL_DIR.",
+      "type": "string",
+      "minLength": 1
+    },
+    "log": {
+      "description": "Append private JSONL diagnostics to this local file. Same as --log or ARCHIL_MCP_LOG.",
+      "type": "string",
+      "minLength": 1
+    },
+    "cp": {
+      "description": "Settings for archil-mcp cp.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "parallel": {
+          "description": "archil-mcp cp: requests in flight at once. Same as --parallel.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 8
+        },
+        "exclude": {
+          "description": "archil-mcp cp: globs to skip, applied before any --exclude options. Same as --exclude.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  },
+  "not": {
+    "required": [
+      "baseImage",
+      "imageId"
+    ]
+  }
+}

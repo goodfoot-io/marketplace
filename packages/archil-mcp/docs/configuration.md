@@ -7,6 +7,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 ## Contents
 
 - [Credentials](#credentials)
+- [Config file](#config-file)
 - [Disk and region](#disk-and-region)
 - [Guest image](#guest-image)
 - [Resources and routing](#resources-and-routing)
@@ -30,6 +31,119 @@ archil-mcp: ARCHIL_API_KEY is required in the server process environment.
 ```
 
 The key is never passed to the guest and never written to tool results, transcripts, the diagnostic log or the local state directory. Error text that might contain `key-…` values, bearer headers or disk tokens is redacted before it is printed.
+
+## Config file
+
+Settings other than credentials can live in `archil-mcp.json`, a JSON object whose keys are the camelCase names of the options (`diskId`, `region`, `vcpuCount`, ...) plus a `cp` section for `archil-mcp cp`. The server, `archil-mcp shell` and `archil-mcp cp` all read it.
+
+```json
+{
+  "$schema": "https://unpkg.com/@goodfoot/archil-mcp/archil-mcp.schema.json",
+  "diskId": "dsk-0123456789abcdef",
+  "region": "aws-us-west-2",
+  "vcpuCount": 4,
+  "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
+}
+```
+
+The `$schema` line gives editors completion and checking; the schema ships in the package and is generated from the same key table the parser uses.
+
+**Where it is read from.** With `--config=<path>` (or `ARCHIL_MCP_CONFIG`), only that file is read, and a missing or invalid file is an error. Otherwise two files are looked for, and either may be absent:
+
+1. the project file, `./archil-mcp.json` in the working directory (parent directories are not searched);
+2. the user file, `$XDG_CONFIG_HOME/archil-mcp.json` when `XDG_CONFIG_HOME` is an absolute path, otherwise `~/.config/archil-mcp.json`.
+
+The project file is merged over the user file key by key, so the user file can hold your region and machine size and each project its disk ID. A list such as `cp.exclude` is replaced as a whole, not combined. A file that sets `baseImage` or `imageId` replaces the image selection of every source below it.
+
+**Precedence.** A command-line option beats its environment variable, which beats the project file, which beats the user file, which beats the built-in default. For `cp`, `--exclude` patterns are added after the file's `exclude` list, and `-j` overrides `cp.parallel`.
+
+**Paths.** Relative `stateDir`, `spoolDir` and `log` values resolve from the directory of the file that sets them. `workdir` and `toolsDir` are absolute guest paths, as on the command line. A `stateDir` from a file is used as written by the shell too, so a shell and a server sharing one cannot run at the same time.
+
+**No secrets.** The API key comes only from `ARCHIL_API_KEY` in the environment. A file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`).
+
+**Endpoints.** `baseUrl` and `s3BaseUrl` decide where the API key is sent. A project file cannot set them: otherwise running `archil-mcp` inside a cloned repository could send your key to a server that repository chose. Put them in the user file, or in a file you name with `--config`.
+
+**Which clients find the project file.** The project file is read from the directory the process starts in. Clients that launch the server from your project, such as Claude Code, pick it up; clients that start it elsewhere, such as Claude Desktop, should use the user file or `--config`.
+
+**Checking the result.** `archil-mcp config` prints the files it consulted and every effective setting with its source, without contacting anything; the API key is shown only as set or not set. It exits 2 when a file or setting is invalid or a required setting is missing.
+
+### Keys
+
+<!-- BEGIN GENERATED: config-keys (yarn run docs) -->
+
+| Key | Type | Option | Environment | Default | Project file | Description |
+|---|---|---|---|---|---|---|
+| `diskId` | string | `--disk-id` | `ARCHIL_DISK_ID` | — | yes | Existing writable disk ID. |
+| `region` | string | `--region` | `ARCHIL_REGION` | `aws-us-east-1` | yes | Disk and compute region. |
+| `baseUrl` | string | `--base-url` | `ARCHIL_BASE_URL` | — | no | Control API URL (default regional). Not allowed in a project file. |
+| `s3BaseUrl` | string | `--s3-base-url` | `ARCHIL_S3_BASE_URL` | — | no | Object API URL (default regional). Not allowed in a project file. |
+| `baseImage` | string | `--base-image` | `ARCHIL_BASE_IMAGE` | — | yes | Public Linux/amd64 OCI image, tag or digest. Set at most one of baseImage and imageId. |
+| `imageId` | string | `--image-id` | `ARCHIL_IMAGE_ID` | — | yes | Existing Archil image with a successful build. |
+| `workdir` | string | `--workdir` | `ARCHIL_MCP_WORKDIR` | `/mnt/archil` | yes | Default starting directory (absolute guest path). |
+| `toolsDir` | string | `--tools-dir` | `ARCHIL_MCP_TOOLS_DIR` | `/mnt/archil/.tools` | yes | Directory on the disk for installed tools and caches (absolute guest path). |
+| `vcpuCount` | integer (1–32) | `--vcpu-count` | `ARCHIL_MCP_VCPU_COUNT` | `2` | yes | Virtual CPUs per execution. |
+| `memSizeMib` | integer (256–65536) | `--mem-size-mib` | `ARCHIL_MCP_MEM_SIZE_MIB` | `4096` | yes | Memory per execution in MiB. |
+| `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `300` | yes | Default execution deadline in seconds. |
+| `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
+| `maxWaitSeconds` | integer (0–20) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `20` | yes | Longest wait for an observation in seconds. |
+| `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledger. |
+| `spoolDir` | string | `--spool-dir` | `ARCHIL_MCP_SPOOL_DIR` | — | yes | Local directory for execution output. |
+| `log` | string | `--log` | `ARCHIL_MCP_LOG` | — | yes | Append private JSONL diagnostics to this local file. |
+| `cp.parallel` | integer (1–64) | `--parallel` | — | `8` | yes | archil-mcp cp: requests in flight at once. |
+| `cp.exclude` | string[] | `--exclude` | — | — | yes | archil-mcp cp: globs to skip, applied before any --exclude options. |
+
+<!-- END GENERATED: config-keys -->
+
+### `archil-mcp config`
+
+<!-- BEGIN GENERATED: config-help (yarn run docs) -->
+
+```text
+Usage
+  archil-mcp config [options]
+  archil-mcp config --help
+
+Show the settings archil-mcp would use, where each one comes from, and which
+config files were read. Nothing is contacted and the API key is never
+printed. Exits 2 when a config file or setting is invalid, or when a required
+setting (ARCHIL_API_KEY, the disk ID) is missing.
+
+Config files
+  archil-mcp.json holds non-secret settings as one JSON object: the camelCase
+  names of the server options (diskId, region, baseImage, vcpuCount,
+  stateDir, ...) and a "cp" section with parallel and exclude for
+  archil-mcp cp. With --config=<path> or ARCHIL_MCP_CONFIG only that file is
+  read. Otherwise ./archil-mcp.json (the working directory only) is merged
+  key by key over the user file, $XDG_CONFIG_HOME/archil-mcp.json or
+  ~/.config/archil-mcp.json; a missing file is skipped.
+
+  A CLI option overrides its environment variable, which overrides the project
+  file, which overrides the user file. A file that sets baseImage or imageId
+  replaces the selection of every file below it. Relative stateDir, spoolDir
+  and log paths resolve from the file's own directory.
+
+  Files never hold credentials: unknown keys, credential-like keys and values
+  that look like an Archil API key are refused. A project file cannot set
+  baseUrl or s3BaseUrl, because they decide where the API key is sent; put
+  them in the user file or in a file named with --config.
+
+Options
+  --config=<path>               Read only this config file.
+                                Environment ARCHIL_MCP_CONFIG.
+
+  Every MCP server option also applies, so the output shows its effect; run
+  `archil-mcp --help` for the list.
+
+Example
+  {
+    "diskId": "dsk-abc123",
+    "region": "aws-us-west-2",
+    "vcpuCount": 4,
+    "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
+  }
+```
+
+<!-- END GENERATED: config-help -->
 
 ## Disk and region
 
@@ -230,15 +344,16 @@ Usage
   archil-mcp [options]
   archil-mcp shell [options]
   archil-mcp cp [options] SOURCE... DEST
+  archil-mcp config [options]
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
-`archil-mcp shell` opens a command shell on the same disk instead, and
-`archil-mcp cp` copies files to and from it; run either with --help for
-its options.
+`archil-mcp shell` opens a command shell on the same disk instead,
+`archil-mcp cp` copies files to and from it, and `archil-mcp config` shows
+the settings in effect; run any of them with --help for its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -298,11 +413,19 @@ Execution and local storage
                                 Environment ARCHIL_MCP_SPOOL_DIR.
   --log=<path>                  Append private JSONL diagnostics (default off).
                                 Environment ARCHIL_MCP_LOG.
+  --config=<path>               Read settings from this archil-mcp.json file
+                                only. Environment ARCHIL_MCP_CONFIG. Without
+                                it, ./archil-mcp.json is merged over
+                                ~/.config/archil-mcp.json. Files hold
+                                non-secret settings only; run
+                                `archil-mcp config --help` for details.
   -h, --help                    Print this help and exit.
   --version                     Print the package version and exit.
 
-  A CLI value overrides its environment setting. Relative local paths resolve
-  from the original working directory. <state-base> uses absolute XDG_STATE_HOME
+  A CLI value overrides its environment variable, which overrides the project
+  config file, which overrides the user config file. Relative local paths
+  resolve from the original working directory, or in a config file from that
+  file's directory. <state-base> uses absolute XDG_STATE_HOME
   or the OS user's home directory plus /.local/state. Retain up to 64 safely
   completed operation records plus all active and unresolved records. Shutdown
   cleanup grace is 30 seconds.
@@ -340,8 +463,9 @@ command line per input line and exits with the last status.
 Shell options
   --command=<command-line>      Run one command line, then exit with its status.
 
-  Every MCP server option and environment variable also applies; run
-  `archil-mcp --help` for the full list. ARCHIL_API_KEY is required.
+  Every MCP server option, environment variable and archil-mcp.json setting
+  also applies, including --config; run `archil-mcp --help` for the full
+  list. ARCHIL_API_KEY is required.
   The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
   shell can run beside an MCP server for the same disk.
 
@@ -419,9 +543,11 @@ Copy options
   -v, --verbose                 Print each file as it is copied.
 
 Archil connection
-  --disk-id, --region, --base-url and --s3-base-url work as for the MCP
-  server, with the same environment variables; ARCHIL_API_KEY is required.
-  Run `archil-mcp --help` for details.
+  --disk-id, --region, --base-url, --s3-base-url and --config (or
+  --config <path>) work as for the MCP server, with the same environment
+  variables and archil-mcp.json files; ARCHIL_API_KEY is required. A file's
+  "cp" section sets the --parallel default and exclude patterns, which apply
+  before any --exclude options. Run `archil-mcp config --help` for details.
 
 Behavior
   Existing files are replaced. Each file is replaced in one step: an upload

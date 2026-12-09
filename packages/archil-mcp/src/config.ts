@@ -2,14 +2,26 @@
  * Startup configuration: CLI options and environment variables resolved into
  * one validated, immutable configuration (configuration.md).
  *
- * Precedence is CLI option, then environment variable, then default. The two
- * image selectors form one selection: any CLI selector discards both
- * environment selectors. Every failure is a `ConfigError`, which the entry
- * point turns into exit status 2.
+ * Precedence is CLI option, then environment variable, then the project
+ * config file, then the user config file (config-file.ts), then default. The
+ * two image selectors form one selection: a selector at any level discards
+ * both selectors from every lower level. Every failure is a `ConfigError`,
+ * which the entry point turns into exit status 2.
  */
 
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { ConfigError, HelpRequested, VersionRequested } from "./config-error.js";
+import {
+  CONFIG_ENV,
+  CONFIG_FILE_KEYS,
+  type ConfigLayer,
+  type ConfigOrigin,
+  type ConsultedFile,
+  configKey,
+  type LoadedConfigFiles,
+  loadConfigFiles,
+} from "./config-file.js";
 
 /**
  * Archil's public regions with both serverless execution and persistent
@@ -51,8 +63,8 @@ export const DEFAULT_IMAGE_CAPABILITIES: Readonly<Record<ToolName, CapabilitySta
 });
 
 export type ImageSelection =
-  | { kind: "baseImage"; ref: string; source: "default" | "cli" | "env" }
-  | { kind: "imageId"; id: string; source: "cli" | "env" };
+  | { kind: "baseImage"; ref: string; source: "default" | "cli" | "env" | "file" }
+  | { kind: "imageId"; id: string; source: "cli" | "env" | "file" };
 
 export interface Limits {
   /** Completed records retained beyond pinned active ones. */
@@ -135,29 +147,22 @@ export interface ServerConfig extends ArchilConnection {
   limits: Limits;
 }
 
-export class ConfigError extends Error {
-  override readonly name = "ConfigError";
-}
-export class HelpRequested extends Error {
-  override readonly name = "HelpRequested";
-}
-export class VersionRequested extends Error {
-  override readonly name = "VersionRequested";
-}
+export { ConfigError, HelpRequested, VersionRequested } from "./config-error.js";
 
 export const USAGE = `Usage
   archil-mcp [options]
   archil-mcp shell [options]
   archil-mcp cp [options] SOURCE... DEST
+  archil-mcp config [options]
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
-\`archil-mcp shell\` opens a command shell on the same disk instead, and
-\`archil-mcp cp\` copies files to and from it; run either with --help for
-its options.
+\`archil-mcp shell\` opens a command shell on the same disk instead,
+\`archil-mcp cp\` copies files to and from it, and \`archil-mcp config\` shows
+the settings in effect; run any of them with --help for its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -217,11 +222,19 @@ Execution and local storage
                                 Environment ARCHIL_MCP_SPOOL_DIR.
   --log=<path>                  Append private JSONL diagnostics (default off).
                                 Environment ARCHIL_MCP_LOG.
+  --config=<path>               Read settings from this archil-mcp.json file
+                                only. Environment ARCHIL_MCP_CONFIG. Without
+                                it, ./archil-mcp.json is merged over
+                                ~/.config/archil-mcp.json. Files hold
+                                non-secret settings only; run
+                                \`archil-mcp config --help\` for details.
   -h, --help                    Print this help and exit.
   --version                     Print the package version and exit.
 
-  A CLI value overrides its environment setting. Relative local paths resolve
-  from the original working directory. <state-base> uses absolute XDG_STATE_HOME
+  A CLI value overrides its environment variable, which overrides the project
+  config file, which overrides the user config file. Relative local paths
+  resolve from the original working directory, or in a config file from that
+  file's directory. <state-base> uses absolute XDG_STATE_HOME
   or the OS user's home directory plus /.local/state. Retain up to 64 safely
   completed operation records plus all active and unresolved records. Shutdown
   cleanup grace is 30 seconds.
@@ -249,8 +262,9 @@ command line per input line and exits with the last status.
 Shell options
   --command=<command-line>      Run one command line, then exit with its status.
 
-  Every MCP server option and environment variable also applies; run
-  \`archil-mcp --help\` for the full list. ARCHIL_API_KEY is required.
+  Every MCP server option, environment variable and archil-mcp.json setting
+  also applies, including --config; run \`archil-mcp --help\` for the full
+  list. ARCHIL_API_KEY is required.
   The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
   shell can run beside an MCP server for the same disk.
 
@@ -318,9 +332,11 @@ Copy options
   -v, --verbose                 Print each file as it is copied.
 
 Archil connection
-  --disk-id, --region, --base-url and --s3-base-url work as for the MCP
-  server, with the same environment variables; ARCHIL_API_KEY is required.
-  Run \`archil-mcp --help\` for details.
+  --disk-id, --region, --base-url, --s3-base-url and --config (or
+  --config <path>) work as for the MCP server, with the same environment
+  variables and archil-mcp.json files; ARCHIL_API_KEY is required. A file's
+  "cp" section sets the --parallel default and exclude patterns, which apply
+  before any --exclude options. Run \`archil-mcp config --help\` for details.
 
 Behavior
   Existing files are replaced. Each file is replaced in one step: an upload
@@ -342,35 +358,64 @@ Examples
   archil-mcp cp -r --exclude=node_modules archil:project ./backup
   tar czf - ./data | archil-mcp cp - archil:data.tgz`;
 
-interface OptionSpec {
-  env?: string;
-}
+export const CONFIG_USAGE = `Usage
+  archil-mcp config [options]
+  archil-mcp config --help
 
-const OPTIONS: Readonly<Record<string, OptionSpec>> = Object.freeze({
-  "--disk-id": { env: "ARCHIL_DISK_ID" },
-  "--region": { env: "ARCHIL_REGION" },
-  "--base-url": { env: "ARCHIL_BASE_URL" },
-  "--s3-base-url": { env: "ARCHIL_S3_BASE_URL" },
-  "--base-image": { env: "ARCHIL_BASE_IMAGE" },
-  "--image-id": { env: "ARCHIL_IMAGE_ID" },
-  "--workdir": { env: "ARCHIL_MCP_WORKDIR" },
-  "--tools-dir": { env: "ARCHIL_MCP_TOOLS_DIR" },
-  "--vcpu-count": { env: "ARCHIL_MCP_VCPU_COUNT" },
-  "--mem-size-mib": { env: "ARCHIL_MCP_MEM_SIZE_MIB" },
-  "--timeout-seconds": { env: "ARCHIL_MCP_TIMEOUT_SECONDS" },
-  "--max-concurrent-executions": { env: "ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS" },
-  "--max-wait-seconds": { env: "ARCHIL_MCP_MAX_WAIT_SECONDS" },
-  "--state-dir": { env: "ARCHIL_MCP_STATE_DIR" },
-  "--spool-dir": { env: "ARCHIL_MCP_SPOOL_DIR" },
-  "--log": { env: "ARCHIL_MCP_LOG" },
+Show the settings archil-mcp would use, where each one comes from, and which
+config files were read. Nothing is contacted and the API key is never
+printed. Exits 2 when a config file or setting is invalid, or when a required
+setting (ARCHIL_API_KEY, the disk ID) is missing.
+
+Config files
+  archil-mcp.json holds non-secret settings as one JSON object: the camelCase
+  names of the server options (diskId, region, baseImage, vcpuCount,
+  stateDir, ...) and a "cp" section with parallel and exclude for
+  archil-mcp cp. With --config=<path> or ARCHIL_MCP_CONFIG only that file is
+  read. Otherwise ./archil-mcp.json (the working directory only) is merged
+  key by key over the user file, $XDG_CONFIG_HOME/archil-mcp.json or
+  ~/.config/archil-mcp.json; a missing file is skipped.
+
+  A CLI option overrides its environment variable, which overrides the project
+  file, which overrides the user file. A file that sets baseImage or imageId
+  replaces the selection of every file below it. Relative stateDir, spoolDir
+  and log paths resolve from the file's own directory.
+
+  Files never hold credentials: unknown keys, credential-like keys and values
+  that look like an Archil API key are refused. A project file cannot set
+  baseUrl or s3BaseUrl, because they decide where the API key is sent; put
+  them in the user file or in a file named with --config.
+
+Options
+  --config=<path>               Read only this config file.
+                                Environment ARCHIL_MCP_CONFIG.
+
+  Every MCP server option also applies, so the output shows its effect; run
+  \`archil-mcp --help\` for the list.
+
+Example
+  {
+    "diskId": "dsk-abc123",
+    "region": "aws-us-west-2",
+    "vcpuCount": 4,
+    "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
+  }`;
+
+/** Every option the server and shell accept, with its environment variable. */
+const OPTIONS: Readonly<Record<string, string>> = Object.freeze({
+  ...Object.fromEntries(
+    CONFIG_FILE_KEYS.flatMap((spec) => (spec.env === undefined ? [] : [[spec.flag, spec.env] as const])),
+  ),
+  "--config": CONFIG_ENV,
 });
 
 /** Environment the parser reads; injectable for tests. */
 export type Environment = Readonly<Record<string, string | undefined>>;
 
 /**
- * Parse argv and the environment. Throws `HelpRequested` / `VersionRequested`
- * for the informational commands before any credential or option check.
+ * Parse argv, the environment and the config files. Throws `HelpRequested` /
+ * `VersionRequested` for the informational commands before any credential or
+ * option check.
  */
 export function parseConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ServerConfig {
   return parseOptions(argv, env, cwd, "server").config;
@@ -388,7 +433,99 @@ export interface ShellConfig {
  * gets a `-shell` suffix so a shell can run beside a server for the same disk.
  */
 export function parseShellConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ShellConfig {
-  return parseOptions(argv, env, cwd, "shell");
+  const { config, command } = parseOptions(argv, env, cwd, "shell");
+  return command === undefined ? { config } : { config, command };
+}
+
+/** Where a resolved setting came from. */
+export type SettingSource =
+  | { kind: "flag"; flag: string }
+  | { kind: "env"; variable: string }
+  | { kind: "file"; path: string; origin: ConfigOrigin }
+  | { kind: "default" };
+
+interface Setting {
+  value: string;
+  /** How errors name the setting: the flag, or `key (from <file>)`. */
+  label: string;
+  source: SettingSource;
+  /** Directory a relative local path resolves from. */
+  base: string;
+}
+
+/** Looks settings up by config key across CLI, environment and file layers, recording each one's source. */
+class Settings {
+  readonly sources = new Map<string, SettingSource>();
+
+  constructor(
+    private readonly cli: ReadonlyMap<string, string>,
+    private readonly env: Environment,
+    readonly layers: readonly ConfigLayer[],
+    private readonly cwd: string,
+  ) {}
+
+  get(key: string): Setting | undefined {
+    const spec = configKey(key);
+    const fromCli = this.cli.get(spec.flag);
+    if (fromCli !== undefined)
+      return this.found(key, {
+        value: fromCli,
+        label: spec.flag,
+        source: { kind: "flag", flag: spec.flag },
+        base: this.cwd,
+      });
+    const fromEnv = spec.env === undefined ? undefined : nonEmpty(this.env[spec.env]);
+    if (fromEnv !== undefined && spec.env !== undefined)
+      return this.found(key, {
+        value: fromEnv,
+        label: spec.flag,
+        source: { kind: "env", variable: spec.env },
+        base: this.cwd,
+      });
+    for (const layer of this.layers) {
+      const value = layer.values.get(key);
+      if (typeof value === "string" || typeof value === "number")
+        return this.found(key, {
+          value: String(value),
+          label: `${key} (from ${layer.path})`,
+          source: { kind: "file", path: layer.path, origin: layer.origin },
+          base: dirname(layer.path),
+        });
+    }
+    this.sources.set(key, { kind: "default" });
+    return undefined;
+  }
+
+  /** The raw command-line value of `flag`, without recording a source. */
+  cliValue(flag: string): string | undefined {
+    return this.cli.get(flag);
+  }
+
+  /** A list setting from the highest file layer that sets it. */
+  list(key: string): readonly string[] {
+    for (const layer of this.layers) {
+      const value = layer.values.get(key);
+      if (Array.isArray(value)) {
+        this.sources.set(key, { kind: "file", path: layer.path, origin: layer.origin });
+        return value.filter((item): item is string => typeof item === "string");
+      }
+    }
+    this.sources.set(key, { kind: "default" });
+    return [];
+  }
+
+  /** An integer setting validated against the key table's bounds; the default when unset. */
+  integer(key: string): number {
+    const spec = configKey(key);
+    const setting = this.get(key);
+    const fallback = typeof spec.default === "number" ? spec.default : 0;
+    return integer(setting?.label ?? spec.flag, setting?.value, fallback, spec.minimum ?? 0, spec.maximum ?? 0);
+  }
+
+  private found(key: string, setting: Setting): Setting {
+    this.sources.set(key, setting.source);
+    return setting;
+  }
 }
 
 export interface CopyOptions {
@@ -438,7 +575,7 @@ const COPY_SHORT_FLAGS: Readonly<Record<string, keyof CopyOptions>> = Object.fre
  * `--name=value` or `--name value`, `--` ending options, and a lone `-` as an
  * operand. Throws `HelpRequested` / `VersionRequested` before anything else.
  */
-export function parseCopyConfig(argv: readonly string[], env: Environment): CopyConfig {
+export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): CopyConfig {
   const endOfOptions = argv.indexOf("--");
   for (const argument of endOfOptions === -1 ? argv : argv.slice(0, endOfOptions)) {
     if (argument === "-h" || argument === "--help") throw new HelpRequested();
@@ -483,7 +620,7 @@ export function parseCopyConfig(argv: readonly string[], env: Environment): Copy
         flags.add(flag);
         continue;
       }
-      if (name !== "--exclude" && name !== "--parallel" && !CONNECTION_OPTIONS.has(name))
+      if (name !== "--exclude" && name !== "--parallel" && name !== "--config" && !CONNECTION_OPTIONS.has(name))
         throw new ConfigError(`unknown option ${name}.`);
       if (separator !== -1) {
         setValue(name, argument.slice(separator + 1));
@@ -514,14 +651,15 @@ export function parseCopyConfig(argv: readonly string[], env: Environment): Copy
   if (operands.length < 2)
     throw new ConfigError("give at least one SOURCE and a DEST, for example: archil-mcp cp ./file archil:dir/");
   if (flags.has("quiet") && flags.has("verbose")) throw new ConfigError("choose one of --quiet and --verbose.");
-  const value = (name: string): string | undefined => {
-    const fromCli = cli.get(name);
-    if (fromCli !== undefined) return fromCli;
-    const variable = OPTIONS[name]?.env;
-    return variable === undefined ? undefined : nonEmpty(env[variable]);
-  };
+  const files = loadFiles(cli, env, cwd);
+  const settings = new Settings(cli, env, files.layers, cwd);
+  const parallelSpec = configKey("cp.parallel");
+  const parallel =
+    parallelRaw === undefined
+      ? settings.integer("cp.parallel")
+      : integer("--parallel", parallelRaw, 0, parallelSpec.minimum ?? 1, parallelSpec.maximum ?? 1);
   return {
-    connection: resolveConnection(value, env),
+    connection: resolveConnection(settings, env, false),
     options: {
       recursive: flags.has("recursive"),
       preserve: flags.has("preserve"),
@@ -530,19 +668,125 @@ export function parseCopyConfig(argv: readonly string[], env: Environment): Copy
       dryRun: flags.has("dryRun"),
       quiet: flags.has("quiet"),
       verbose: flags.has("verbose"),
-      parallel: integer("--parallel", parallelRaw, 8, 1, 64),
-      excludes,
+      parallel,
+      // File patterns first, then the command line's; all of them apply.
+      excludes: [...settings.list("cp.exclude"), ...excludes],
     },
     operands,
   };
+}
+
+export interface ConfigRow {
+  /** Config key (`diskId`, `cp.parallel`) or `ARCHIL_API_KEY`. */
+  key: string;
+  value: string;
+  /** `--flag`, `environment NAME`, a config file path, or `default`. */
+  source: string;
+}
+
+export interface ConfigExplanation {
+  files: ConsultedFile[];
+  rows: ConfigRow[];
+  /** Required settings that are absent: `ARCHIL_API_KEY`, `diskId`. */
+  missing: string[];
+}
+
+/**
+ * Resolve the settings `archil-mcp config` reports: every key with its
+ * effective value and source. Contacts nothing. Invalid settings throw
+ * ConfigError; a missing API key or disk ID is reported in `missing`.
+ */
+export function explainConfig(
+  argv: readonly string[],
+  env: Environment,
+  cwd: string = process.cwd(),
+): ConfigExplanation {
+  const { config, files, settings, missing } = parseOptions(argv, env, cwd, "config");
+  const parallel = settings.integer("cp.parallel");
+  const excludes = settings.list("cp.exclude");
+  const values: Record<string, string> = {
+    diskId: config.diskId === "" ? "not set (required)" : config.diskId,
+    region: config.region,
+    baseUrl: config.controlBaseUrl,
+    s3BaseUrl: config.s3BaseUrl,
+    baseImage: config.image.kind === "baseImage" ? config.image.ref : "not set",
+    imageId: config.image.kind === "imageId" ? config.image.id : "not set",
+    workdir: config.workdir,
+    toolsDir: config.toolsDir,
+    vcpuCount: String(config.vcpuCount),
+    memSizeMib: String(config.memSizeMib),
+    timeoutSeconds: String(config.timeoutSeconds),
+    maxConcurrentExecutions: String(config.maxConcurrentExecutions),
+    maxWaitSeconds: String(config.maxWaitSeconds),
+    stateDir: config.stateDir,
+    spoolDir: config.spoolDir ?? "not set (a fresh directory under the system temp directory)",
+    log: config.logFile ?? "not set (off)",
+    "cp.parallel": String(parallel),
+    "cp.exclude": excludes.length === 0 ? "none" : excludes.join(", "),
+  };
+  const apiKeySet = !missing.includes("ARCHIL_API_KEY");
+  const rows: ConfigRow[] = [
+    {
+      key: "ARCHIL_API_KEY",
+      value: apiKeySet ? "set" : "not set (required)",
+      source: apiKeySet ? "environment ARCHIL_API_KEY" : "-",
+    },
+  ];
+  for (const spec of CONFIG_FILE_KEYS) {
+    const source = settings.sources.get(spec.key) ?? { kind: "default" };
+    const unselectedImage =
+      (spec.key === "baseImage" && config.image.kind !== "baseImage") ||
+      (spec.key === "imageId" && config.image.kind !== "imageId");
+    rows.push({
+      key: spec.key,
+      value: values[spec.key] ?? "",
+      source: unselectedImage ? "-" : describeSource(spec.key, source),
+    });
+  }
+  return { files: files.consulted, rows, missing };
+}
+
+function describeSource(key: string, source: SettingSource): string {
+  switch (source.kind) {
+    case "flag":
+      return source.flag;
+    case "env":
+      return `environment ${source.variable}`;
+    case "file":
+      return source.path;
+    case "default":
+      return key === "baseUrl" || key === "s3BaseUrl" ? "default (regional)" : "default";
+  }
+}
+
+interface ParsedOptions {
+  config: ServerConfig;
+  command?: string;
+  files: LoadedConfigFiles;
+  settings: Settings;
+  /** Required settings that are absent (lenient mode only). */
+  missing: string[];
+}
+
+/** Read the explicit config file, or the project and user files. */
+function loadFiles(cli: ReadonlyMap<string, string>, env: Environment, cwd: string): LoadedConfigFiles {
+  const fromCli = cli.get("--config");
+  const fromEnv = nonEmpty(env[CONFIG_ENV]);
+  const explicit =
+    fromCli !== undefined
+      ? { path: fromCli, namedBy: "--config" }
+      : fromEnv !== undefined
+        ? { path: fromEnv, namedBy: CONFIG_ENV }
+        : undefined;
+  return loadConfigFiles({ env, cwd, ...(explicit === undefined ? {} : { explicit }) });
 }
 
 function parseOptions(
   argv: readonly string[],
   env: Environment,
   cwd: string,
-  mode: "server" | "shell",
-): { config: ServerConfig; command?: string } {
+  mode: "server" | "shell" | "config",
+): ParsedOptions {
   const cli = new Map<string, string>();
   for (const argument of argv) {
     if (argument === "-h" || argument === "--help") throw new HelpRequested();
@@ -561,45 +805,41 @@ function parseOptions(
     cli.set(name, value);
   }
 
-  const value = (name: string): string | undefined => {
-    const fromCli = cli.get(name);
-    if (fromCli !== undefined) return fromCli;
-    const variable = OPTIONS[name]?.env;
-    const fromEnv = variable === undefined ? undefined : env[variable];
-    return fromEnv === undefined || fromEnv === "" ? undefined : fromEnv;
-  };
-
-  const connection = resolveConnection(value, env);
+  const lenient = mode === "config";
+  const files = loadFiles(cli, env, cwd);
+  const settings = new Settings(cli, env, files.layers, cwd);
+  const connection = resolveConnection(settings, env, lenient);
   const { diskId } = connection;
+  const missing: string[] = [];
+  if (connection.apiKey === "") missing.push("ARCHIL_API_KEY");
+  if (diskId === "") missing.push("diskId");
 
-  const image = resolveImage(cli, env);
+  const image = resolveImage(settings, env);
 
-  const workdir = guestPath("--workdir", value("--workdir") ?? WORKSPACE_ROOT);
-  const toolsDir = guestPath("--tools-dir", value("--tools-dir") ?? `${WORKSPACE_ROOT}/.tools`);
+  const workdirSetting = settings.get("workdir");
+  const workdir = guestPath(workdirSetting?.label ?? "--workdir", workdirSetting?.value ?? WORKSPACE_ROOT);
+  const toolsSetting = settings.get("toolsDir");
+  const toolsLabel = toolsSetting?.label ?? "--tools-dir";
+  const toolsDir = guestPath(toolsLabel, toolsSetting?.value ?? `${WORKSPACE_ROOT}/.tools`);
   if (!isWithinWorkspace(toolsDir) || toolsDir === WORKSPACE_ROOT)
-    throw new ConfigError("--tools-dir must be a directory inside /mnt/archil.");
+    throw new ConfigError(`${toolsLabel} must be a directory inside /mnt/archil.`);
   if (toolsDir === `${WORKSPACE_ROOT}/.archil` || toolsDir.startsWith(`${WORKSPACE_ROOT}/.archil/`))
-    throw new ConfigError("--tools-dir must not use the reserved /mnt/archil/.archil namespace.");
+    throw new ConfigError(`${toolsLabel} must not use the reserved /mnt/archil/.archil namespace.`);
 
-  const vcpuCount = integer("--vcpu-count", value("--vcpu-count"), 2, 1, 32);
-  const memSizeMib = integer("--mem-size-mib", value("--mem-size-mib"), 4096, 256, 65_536);
-  const timeoutSeconds = integer("--timeout-seconds", value("--timeout-seconds"), 300, 1, 86_400);
-  const maxConcurrentExecutions = integer(
-    "--max-concurrent-executions",
-    value("--max-concurrent-executions"),
-    16,
-    1,
-    256,
-  );
-  const maxWaitSeconds = integer("--max-wait-seconds", value("--max-wait-seconds"), 20, 0, 20);
+  const vcpuCount = settings.integer("vcpuCount");
+  const memSizeMib = settings.integer("memSizeMib");
+  const timeoutSeconds = settings.integer("timeoutSeconds");
+  const maxConcurrentExecutions = settings.integer("maxConcurrentExecutions");
+  const maxWaitSeconds = settings.integer("maxWaitSeconds");
 
-  const stateDirValue = value("--state-dir");
+  const stateSetting = settings.get("stateDir");
+  const stateName = diskId === "" ? "<disk-id>" : diskId;
   const stateDir =
-    stateDirValue === undefined
-      ? join(stateBase(env), "archil-mcp", mode === "shell" ? `${diskId}-shell` : diskId)
-      : resolve(cwd, stateDirValue);
-  const spoolValue = value("--spool-dir");
-  const logValue = cli.get("--log") ?? (env.ARCHIL_MCP_LOG === "" ? undefined : env.ARCHIL_MCP_LOG);
+    stateSetting === undefined
+      ? join(stateBase(env), "archil-mcp", mode === "shell" ? `${stateName}-shell` : stateName)
+      : resolve(stateSetting.base, stateSetting.value);
+  const spoolSetting = settings.get("spoolDir");
+  const logSetting = settings.get("log");
 
   const config: ServerConfig = {
     ...connection,
@@ -612,32 +852,50 @@ function parseOptions(
     maxConcurrentExecutions,
     maxWaitSeconds,
     stateDir,
-    ...(spoolValue === undefined ? {} : { spoolDir: resolve(cwd, spoolValue) }),
-    ...(logValue === undefined ? {} : { logFile: resolve(cwd, logValue) }),
+    ...(spoolSetting === undefined ? {} : { spoolDir: resolve(spoolSetting.base, spoolSetting.value) }),
+    ...(logSetting === undefined ? {} : { logFile: resolve(logSetting.base, logSetting.value) }),
     limits: { ...DEFAULT_LIMITS },
   };
   const command = cli.get("--command");
-  return command === undefined ? { config } : { config, command };
+  return {
+    config,
+    ...(command === undefined ? {} : { command }),
+    files,
+    settings,
+    missing,
+  };
 }
 
-/** Credentials, disk and endpoints, from the CLI value lookup and the environment. */
-function resolveConnection(value: (name: string) => string | undefined, env: Environment): ArchilConnection {
+/**
+ * Credentials, disk and endpoints. The API key comes only from the
+ * environment. In lenient mode (the `config` command) a missing key or disk
+ * ID resolves to an empty string instead of failing.
+ */
+function resolveConnection(settings: Settings, env: Environment, lenient: boolean): ArchilConnection {
   const apiKey = env.ARCHIL_API_KEY;
-  if (apiKey === undefined || apiKey.trim() === "")
-    throw new ConfigError("ARCHIL_API_KEY is required in the server process environment.");
+  const hasKey = apiKey !== undefined && apiKey.trim() !== "";
+  if (!hasKey && !lenient) throw new ConfigError("ARCHIL_API_KEY is required in the server process environment.");
 
-  const diskId = value("--disk-id");
-  if (diskId === undefined) throw new ConfigError("specify an existing disk with --disk-id or ARCHIL_DISK_ID.");
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(diskId))
-    throw new ConfigError("--disk-id must be a single identifier of letters, digits, '-' or '_'.");
+  const diskSetting = settings.get("diskId");
+  if (diskSetting === undefined && !lenient)
+    throw new ConfigError(
+      `specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file.`,
+    );
+  const diskId = diskSetting?.value ?? "";
+  if (diskSetting !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(diskId))
+    throw new ConfigError(`${diskSetting.label} must be a single identifier of letters, digits, '-' or '_'.`);
 
-  const region = value("--region") ?? "aws-us-east-1";
-  const baseUrlOverride = value("--base-url");
-  const s3Override = value("--s3-base-url");
-  if (baseUrlOverride !== undefined) validateServiceUrl("--base-url", baseUrlOverride);
-  if (s3Override !== undefined) validateServiceUrl("--s3-base-url", s3Override);
+  const regionSetting = settings.get("region");
+  const region = regionSetting?.value ?? "aws-us-east-1";
+  const regionLabel = regionSetting?.label ?? "--region";
+  const baseSetting = settings.get("baseUrl");
+  const s3Setting = settings.get("s3BaseUrl");
+  const baseUrlOverride = baseSetting?.value;
+  const s3Override = s3Setting?.value;
+  if (baseSetting !== undefined) validateServiceUrl(baseSetting.label, baseSetting.value);
+  if (s3Setting !== undefined) validateServiceUrl(s3Setting.label, s3Setting.value);
   if (baseUrlOverride !== undefined && s3Override === undefined)
-    throw new ConfigError("a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.");
+    throw new ConfigError("a custom control endpoint requires --s3-base-url, ARCHIL_S3_BASE_URL or s3BaseUrl.");
   if (baseUrlOverride === undefined && STORAGE_ONLY_REGIONS.has(region))
     throw new ConfigError(
       `public ${region} supports disk storage only. Select a disk in a public compute region or a compute-enabled BYOC deployment.`,
@@ -645,13 +903,13 @@ function resolveConnection(value: (name: string) => string | undefined, env: Env
   const regional = REGION_CONTROL_URLS[region];
   if (baseUrlOverride === undefined && regional === undefined)
     throw new ConfigError(
-      `--region must be one of ${Object.keys(REGION_CONTROL_URLS).join(", ")}, or supply --base-url and --s3-base-url.`,
+      `${regionLabel} must be one of ${Object.keys(REGION_CONTROL_URLS).join(", ")}, or supply --base-url and --s3-base-url.`,
     );
   const controlBaseUrl = stripTrailingSlash(baseUrlOverride ?? regional ?? "");
   const s3BaseUrl = stripTrailingSlash(s3Override ?? controlBaseUrl.replace(/^https:\/\/control\./u, "https://s3."));
 
   return {
-    apiKey,
+    apiKey: hasKey ? apiKey : "",
     diskId,
     region,
     controlBaseUrl,
@@ -660,18 +918,55 @@ function resolveConnection(value: (name: string) => string | undefined, env: Env
   };
 }
 
-function resolveImage(cli: ReadonlyMap<string, string>, env: Environment): ImageSelection {
-  const cliBase = cli.get("--base-image");
-  const cliId = cli.get("--image-id");
+/**
+ * The image selection: the CLI pair, then the environment pair, then each
+ * config file from highest precedence, then the default. The first level
+ * that sets either selector decides; setting both at one level is an error.
+ */
+function resolveImage(settings: Settings, env: Environment): ImageSelection {
+  const record = (source: SettingSource, chosen: "baseImage" | "imageId"): void => {
+    settings.sources.set(chosen, source);
+    settings.sources.set(chosen === "baseImage" ? "imageId" : "baseImage", { kind: "default" });
+  };
+  const cli = (flag: string): string | undefined => settings.cliValue(flag);
+  const cliBase = cli("--base-image");
+  const cliId = cli("--image-id");
   if (cliBase !== undefined && cliId !== undefined) throw new ConfigError("select one of --base-image and --image-id.");
-  if (cliBase !== undefined) return { kind: "baseImage", ref: imageRef("--base-image", cliBase), source: "cli" };
-  if (cliId !== undefined) return { kind: "imageId", id: imageRef("--image-id", cliId), source: "cli" };
+  if (cliBase !== undefined) {
+    record({ kind: "flag", flag: "--base-image" }, "baseImage");
+    return { kind: "baseImage", ref: imageRef("--base-image", cliBase), source: "cli" };
+  }
+  if (cliId !== undefined) {
+    record({ kind: "flag", flag: "--image-id" }, "imageId");
+    return { kind: "imageId", id: imageRef("--image-id", cliId), source: "cli" };
+  }
   const envBase = nonEmpty(env.ARCHIL_BASE_IMAGE);
   const envId = nonEmpty(env.ARCHIL_IMAGE_ID);
   if (envBase !== undefined && envId !== undefined)
     throw new ConfigError("select one of ARCHIL_BASE_IMAGE and ARCHIL_IMAGE_ID.");
-  if (envBase !== undefined) return { kind: "baseImage", ref: imageRef("ARCHIL_BASE_IMAGE", envBase), source: "env" };
-  if (envId !== undefined) return { kind: "imageId", id: imageRef("ARCHIL_IMAGE_ID", envId), source: "env" };
+  if (envBase !== undefined) {
+    record({ kind: "env", variable: "ARCHIL_BASE_IMAGE" }, "baseImage");
+    return { kind: "baseImage", ref: imageRef("ARCHIL_BASE_IMAGE", envBase), source: "env" };
+  }
+  if (envId !== undefined) {
+    record({ kind: "env", variable: "ARCHIL_IMAGE_ID" }, "imageId");
+    return { kind: "imageId", id: imageRef("ARCHIL_IMAGE_ID", envId), source: "env" };
+  }
+  for (const layer of settings.layers) {
+    const source: SettingSource = { kind: "file", path: layer.path, origin: layer.origin };
+    const base = layer.values.get("baseImage");
+    const id = layer.values.get("imageId");
+    // parseConfigFile already refused a file that sets both.
+    if (typeof base === "string") {
+      record(source, "baseImage");
+      return { kind: "baseImage", ref: imageRef(`baseImage (from ${layer.path})`, base), source: "file" };
+    }
+    if (typeof id === "string") {
+      record(source, "imageId");
+      return { kind: "imageId", id: imageRef(`imageId (from ${layer.path})`, id), source: "file" };
+    }
+  }
+  record({ kind: "default" }, "baseImage");
   return { kind: "baseImage", ref: DEFAULT_BASE_IMAGE, source: "default" };
 }
 

@@ -1,0 +1,403 @@
+/**
+ * `archil-mcp.json`: non-secret settings read from files.
+ *
+ * An explicit file (`--config` or ARCHIL_MCP_CONFIG) is the only file read
+ * when given. Otherwise the project file `<cwd>/archil-mcp.json` is merged
+ * key by key over the user file (`$XDG_CONFIG_HOME/archil-mcp.json`, or
+ * `~/.config/archil-mcp.json`). Files never hold credentials: unknown keys,
+ * credential-like keys and values that look like an Archil API key are
+ * refused, and a project file may not set the endpoints that receive the key.
+ *
+ * `CONFIG_FILE_KEYS` is the single description of every setting a file may
+ * carry, with its flag, environment variable, type, bounds and default; the
+ * option parser, the `config` command and the generated schema all read it.
+ */
+
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { ConfigError } from "./config-error.js";
+
+/** File name for both the project and the user file. */
+export const CONFIG_FILE_NAME = "archil-mcp.json";
+/** Environment variable naming an explicit config file. */
+export const CONFIG_ENV = "ARCHIL_MCP_CONFIG";
+const MAX_FILE_BYTES = 1024 * 1024;
+
+export interface ConfigKeySpec {
+  /** Key path in the file: a top-level name, or `cp.<name>` inside the `cp` section. */
+  key: string;
+  /** The command-line option that sets the same value. */
+  flag: string;
+  /** The environment variable that sets the same value, if any. */
+  env?: string;
+  type: "string" | "integer" | "string[]";
+  description: string;
+  minimum?: number;
+  maximum?: number;
+  /** A literal default; omitted when the default is computed or the value is required. */
+  default?: string | number;
+  /** A local path, resolved from the directory of the file that sets it. */
+  localPath?: boolean;
+  /** False for settings a project file must not set (the endpoints that receive the API key). */
+  projectFile: boolean;
+}
+
+/** Every setting a config file may carry, in display order. */
+export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
+  {
+    key: "diskId",
+    flag: "--disk-id",
+    env: "ARCHIL_DISK_ID",
+    type: "string",
+    description: "Existing writable disk ID.",
+    projectFile: true,
+  },
+  {
+    key: "region",
+    flag: "--region",
+    env: "ARCHIL_REGION",
+    type: "string",
+    description: "Disk and compute region.",
+    default: "aws-us-east-1",
+    projectFile: true,
+  },
+  {
+    key: "baseUrl",
+    flag: "--base-url",
+    env: "ARCHIL_BASE_URL",
+    type: "string",
+    description: "Control API URL (default regional). Not allowed in a project file.",
+    projectFile: false,
+  },
+  {
+    key: "s3BaseUrl",
+    flag: "--s3-base-url",
+    env: "ARCHIL_S3_BASE_URL",
+    type: "string",
+    description: "Object API URL (default regional). Not allowed in a project file.",
+    projectFile: false,
+  },
+  {
+    key: "baseImage",
+    flag: "--base-image",
+    env: "ARCHIL_BASE_IMAGE",
+    type: "string",
+    description: "Public Linux/amd64 OCI image, tag or digest. Set at most one of baseImage and imageId.",
+    projectFile: true,
+  },
+  {
+    key: "imageId",
+    flag: "--image-id",
+    env: "ARCHIL_IMAGE_ID",
+    type: "string",
+    description: "Existing Archil image with a successful build.",
+    projectFile: true,
+  },
+  {
+    key: "workdir",
+    flag: "--workdir",
+    env: "ARCHIL_MCP_WORKDIR",
+    type: "string",
+    description: "Default starting directory (absolute guest path).",
+    default: "/mnt/archil",
+    projectFile: true,
+  },
+  {
+    key: "toolsDir",
+    flag: "--tools-dir",
+    env: "ARCHIL_MCP_TOOLS_DIR",
+    type: "string",
+    description: "Directory on the disk for installed tools and caches (absolute guest path).",
+    default: "/mnt/archil/.tools",
+    projectFile: true,
+  },
+  {
+    key: "vcpuCount",
+    flag: "--vcpu-count",
+    env: "ARCHIL_MCP_VCPU_COUNT",
+    type: "integer",
+    description: "Virtual CPUs per execution.",
+    minimum: 1,
+    maximum: 32,
+    default: 2,
+    projectFile: true,
+  },
+  {
+    key: "memSizeMib",
+    flag: "--mem-size-mib",
+    env: "ARCHIL_MCP_MEM_SIZE_MIB",
+    type: "integer",
+    description: "Memory per execution in MiB.",
+    minimum: 256,
+    maximum: 65_536,
+    default: 4096,
+    projectFile: true,
+  },
+  {
+    key: "timeoutSeconds",
+    flag: "--timeout-seconds",
+    env: "ARCHIL_MCP_TIMEOUT_SECONDS",
+    type: "integer",
+    description: "Default execution deadline in seconds.",
+    minimum: 1,
+    maximum: 86_400,
+    default: 300,
+    projectFile: true,
+  },
+  {
+    key: "maxConcurrentExecutions",
+    flag: "--max-concurrent-executions",
+    env: "ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS",
+    type: "integer",
+    description: "Active executions at once.",
+    minimum: 1,
+    maximum: 256,
+    default: 16,
+    projectFile: true,
+  },
+  {
+    key: "maxWaitSeconds",
+    flag: "--max-wait-seconds",
+    env: "ARCHIL_MCP_MAX_WAIT_SECONDS",
+    type: "integer",
+    description: "Longest wait for an observation in seconds.",
+    minimum: 0,
+    maximum: 20,
+    default: 20,
+    projectFile: true,
+  },
+  {
+    key: "stateDir",
+    flag: "--state-dir",
+    env: "ARCHIL_MCP_STATE_DIR",
+    type: "string",
+    description: "Local directory for the cleanup owner and orphan ledger.",
+    localPath: true,
+    projectFile: true,
+  },
+  {
+    key: "spoolDir",
+    flag: "--spool-dir",
+    env: "ARCHIL_MCP_SPOOL_DIR",
+    type: "string",
+    description: "Local directory for execution output.",
+    localPath: true,
+    projectFile: true,
+  },
+  {
+    key: "log",
+    flag: "--log",
+    env: "ARCHIL_MCP_LOG",
+    type: "string",
+    description: "Append private JSONL diagnostics to this local file.",
+    localPath: true,
+    projectFile: true,
+  },
+  {
+    key: "cp.parallel",
+    flag: "--parallel",
+    type: "integer",
+    description: "archil-mcp cp: requests in flight at once.",
+    minimum: 1,
+    maximum: 64,
+    default: 8,
+    projectFile: true,
+  },
+  {
+    key: "cp.exclude",
+    flag: "--exclude",
+    type: "string[]",
+    description: "archil-mcp cp: globs to skip, applied before any --exclude options.",
+    projectFile: true,
+  },
+] satisfies ConfigKeySpec[]);
+
+/** The table entry for `key`; throws for a key the table does not have. */
+export function configKey(key: string): ConfigKeySpec {
+  const spec = CONFIG_FILE_KEYS.find((entry) => entry.key === key);
+  if (spec === undefined) throw new Error(`no config key ${key}`);
+  return spec;
+}
+
+export type ConfigOrigin = "explicit" | "project" | "user";
+export type ConfigValue = string | number | readonly string[];
+
+/** One file's validated values, keyed by key path (`diskId`, `cp.parallel`). */
+export interface ConfigLayer {
+  path: string;
+  origin: ConfigOrigin;
+  values: ReadonlyMap<string, ConfigValue>;
+}
+
+export interface ConsultedFile {
+  path: string;
+  origin: ConfigOrigin;
+  found: boolean;
+  /** For an explicit file: where it was named. */
+  namedBy?: string;
+}
+
+export interface LoadedConfigFiles {
+  consulted: ConsultedFile[];
+  /** Highest precedence first. */
+  layers: ConfigLayer[];
+}
+
+export interface ConfigFileLocations {
+  project: string;
+  user: string;
+}
+
+/** Where the project and user files are looked for. HOME in `env` takes precedence over the OS home directory. */
+export function configFileLocations(
+  env: Readonly<Record<string, string | undefined>>,
+  cwd: string,
+): ConfigFileLocations {
+  const xdg = env.XDG_CONFIG_HOME;
+  const home = env.HOME !== undefined && isAbsolute(env.HOME) ? env.HOME : homedir();
+  const userDirectory = xdg !== undefined && xdg !== "" && isAbsolute(xdg) ? xdg : join(home, ".config");
+  return { project: join(cwd, CONFIG_FILE_NAME), user: join(userDirectory, CONFIG_FILE_NAME) };
+}
+
+/**
+ * Read the config files that apply. With `explicit`, only that file is read
+ * and it must exist; otherwise the project and user files are read when
+ * present. Any unreadable or invalid file is a ConfigError.
+ */
+export function loadConfigFiles(options: {
+  env: Readonly<Record<string, string | undefined>>;
+  cwd: string;
+  explicit?: { path: string; namedBy: string };
+}): LoadedConfigFiles {
+  if (options.explicit !== undefined) {
+    const path = resolve(options.cwd, options.explicit.path);
+    const text = readConfigText(path);
+    if (text === null) throw new ConfigError(`config file ${path} does not exist.`);
+    return {
+      consulted: [{ path, origin: "explicit", found: true, namedBy: options.explicit.namedBy }],
+      layers: [parseConfigFile(text, path, "explicit")],
+    };
+  }
+  const locations = configFileLocations(options.env, options.cwd);
+  const consulted: ConsultedFile[] = [];
+  const layers: ConfigLayer[] = [];
+  const candidates: [string, ConfigOrigin][] = [[locations.project, "project"]];
+  if (locations.user !== locations.project) candidates.push([locations.user, "user"]);
+  for (const [path, origin] of candidates) {
+    const text = readConfigText(path);
+    consulted.push({ path, origin, found: text !== null });
+    if (text !== null) layers.push(parseConfigFile(text, path, origin, locations.user));
+  }
+  return { consulted, layers };
+}
+
+function readConfigText(path: string): string | null {
+  try {
+    const info = statSync(path);
+    if (info.isDirectory()) throw new ConfigError(`config file ${path} is a directory.`);
+    if (info.size > MAX_FILE_BYTES) throw new ConfigError(`config file ${path} is larger than 1 MiB.`);
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    // A missing discovered file is skipped; the caller reports a missing explicit one.
+    if (code === "ENOENT") return null;
+    throw new ConfigError(`config file ${path} could not be read (${typeof code === "string" ? code : "error"}).`);
+  }
+}
+
+const CREDENTIAL_KEY = /key|token|secret|password|credential/iu;
+
+/**
+ * Validate one file's text. Values are checked for type here; ranges and
+ * formats are checked by the option parser with the same validators as the
+ * matching flags, so every limit has one source.
+ */
+export function parseConfigFile(text: string, path: string, origin: ConfigOrigin, userPath?: string): ConfigLayer {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new ConfigError(
+      `config file ${path} is not valid JSON: ${error instanceof Error ? error.message : "parse error"}.`,
+    );
+  }
+  if (!isObject(parsed)) throw new ConfigError(`config file ${path} must contain a JSON object.`);
+  if (containsApiKey(parsed))
+    throw new ConfigError(`${path} must not hold credentials; set ARCHIL_API_KEY in the environment.`);
+
+  const values = new Map<string, ConfigValue>();
+  const visit = (object: Record<string, unknown>, prefix: string): void => {
+    for (const [name, value] of Object.entries(object)) {
+      const keyPath = prefix === "" ? name : `${prefix}.${name}`;
+      if (prefix === "" && name === "$schema") {
+        if (typeof value !== "string") throw new ConfigError(`$schema (from ${path}) must be a string.`);
+        continue;
+      }
+      if (prefix === "" && name === "cp") {
+        if (!isObject(value)) throw new ConfigError(`cp (from ${path}) must be an object.`);
+        visit(value, "cp");
+        continue;
+      }
+      const spec = CONFIG_FILE_KEYS.find((entry) => entry.key === keyPath);
+      if (spec === undefined) {
+        if (CREDENTIAL_KEY.test(name))
+          throw new ConfigError(`${path} must not hold credentials; set ARCHIL_API_KEY in the environment.`);
+        throw new ConfigError(`unknown key ${JSON.stringify(keyPath)} in ${path}.`);
+      }
+      if (origin === "project" && !spec.projectFile)
+        throw new ConfigError(
+          `${keyPath} (from ${path}) is not allowed in a project config file: endpoints decide where your API key is sent, so a file in the working directory cannot set them. Put ${keyPath} in ${userPath ?? "your user config file"} or pass --config.`,
+        );
+      values.set(keyPath, typed(spec, value, path));
+    }
+  };
+  visit(parsed, "");
+  if (values.has("baseImage") && values.has("imageId"))
+    throw new ConfigError(`${path} sets both baseImage and imageId; select one.`);
+  return { path, origin, values };
+}
+
+function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
+  const label = `${spec.key} (from ${path})`;
+  switch (spec.type) {
+    case "string":
+      if (typeof value !== "string" || value === "") throw new ConfigError(`${label} must be a nonempty string.`);
+      return value;
+    case "integer":
+      if (typeof value !== "number" || !Number.isSafeInteger(value))
+        throw new ConfigError(
+          `${label} must be an integer${spec.minimum === undefined ? "" : ` from ${spec.minimum} to ${spec.maximum}`}.`,
+        );
+      return value;
+    case "string[]": {
+      if (!Array.isArray(value)) throw new ConfigError(`${label} must be an array of nonempty strings.`);
+      const items: string[] = [];
+      for (const item of value) {
+        if (typeof item !== "string" || item === "")
+          throw new ConfigError(`${label} must be an array of nonempty strings.`);
+        items.push(item);
+      }
+      return Object.freeze(items);
+    }
+  }
+}
+
+/** Whether any string anywhere in the value looks like an Archil API key. */
+function containsApiKey(value: unknown): boolean {
+  if (typeof value === "string") return value.startsWith("key-");
+  if (Array.isArray(value)) return value.some(containsApiKey);
+  if (isObject(value))
+    return Object.entries(value).some(([name, item]) => name.startsWith("key-") || containsApiKey(item));
+  return false;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The directory a file-relative local path resolves from. */
+export function layerDirectory(layer: ConfigLayer): string {
+  return dirname(layer.path);
+}

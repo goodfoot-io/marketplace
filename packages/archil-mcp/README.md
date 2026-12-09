@@ -31,7 +31,7 @@ npx -y @goodfoot/archil-mcp --help       # every option; needs no credentials
 
 ## Credentials and settings
 
-The server reads its settings from command-line options and environment variables. A command-line option wins over the matching environment variable.
+The server reads its settings from command-line options, environment variables and an optional [config file](#config-file). A command-line option wins over the matching environment variable, which wins over the config file.
 
 | Setting | How to set it | Default |
 |---|---|---|
@@ -45,9 +45,32 @@ The API key is deliberately not accepted as a command-line option, because argum
 
 The key never reaches the commands the assistant runs, and it is removed from error messages and logs. The full list of options, local state and exit codes is in [docs/configuration.md](docs/configuration.md).
 
+### Config file
+
+Everything except the API key can also go in `archil-mcp.json`, using the camelCase option names:
+
+```json
+{
+  "$schema": "https://unpkg.com/@goodfoot/archil-mcp/archil-mcp.schema.json",
+  "diskId": "dsk-0123456789abcdef",
+  "region": "aws-us-west-2",
+  "vcpuCount": 4,
+  "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
+}
+```
+
+- **Where:** `./archil-mcp.json` in the directory the process starts in, merged key by key over your user file, `~/.config/archil-mcp.json` (or `$XDG_CONFIG_HOME/archil-mcp.json`). `--config=<path>` or `ARCHIL_MCP_CONFIG` reads one named file instead.
+- **Precedence:** command-line option, then environment variable, then the project file, then the user file, then the default.
+- **No secrets:** a file holding an API key, a credential-like key or an unknown key is refused. A project file also cannot set `baseUrl` or `s3BaseUrl`, since those decide where your key is sent; put them in the user file.
+- **Check it:** `npx -y @goodfoot/archil-mcp config` prints every effective setting and where it came from, without contacting Archil or printing the key.
+
+The `$schema` line gives your editor completion. Details are in [docs/configuration.md](docs/configuration.md#config-file).
+
 ## Add it to your client
 
 Replace `dsk-0123456789abcdef` with your disk ID in each example. On first use, `npx` downloads the package, which can take longer than later starts.
+
+With a [config file](#config-file) holding `diskId`, you can drop `--disk-id` from these examples. A client that starts the server from your project directory, such as Claude Code, reads that project's `./archil-mcp.json`. Clients that start it elsewhere, such as Claude Desktop, see only your user file, so put the disk there or pass `--config=<path>`. For ChatGPT, the tunnel client starts the server for you, so use the user file or `--config` there too.
 
 ### Claude Code
 
@@ -461,9 +484,10 @@ Finds paths on the shared disk that match a glob pattern, without starting any c
 
 | Document | Read it to |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, local state, logging and exit codes, and the full `shell` and `cp` help |
+| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, the config file and its keys, local state, logging and exit codes, and the full `shell`, `cp` and `config` help |
 | [docs/results.md](docs/results.md) | Interpret result fields, output paging, retries and error codes |
 | [docs/tools.json](docs/tools.json) | Get the tool definitions in the form `tools/list` returns them |
+| [archil-mcp.schema.json](archil-mcp.schema.json) | Validate an `archil-mcp.json` config file, or point your editor at it |
 | [CHANGELOG.md](CHANGELOG.md) | See what changed in each release |
 | [AGENTS.md](AGENTS.md) | Work on this package's source |
 

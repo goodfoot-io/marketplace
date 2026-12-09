@@ -66,7 +66,7 @@ describe("parseConfig", () => {
 
   it.each([
     [[], {}, "ARCHIL_API_KEY is required in the server process environment."],
-    [[], env, "specify an existing disk with --disk-id or ARCHIL_DISK_ID."],
+    [[], env, "specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file."],
     [["--disk-id=d", "--max-wait-seconds=21"], env, "--max-wait-seconds must be an integer from 0 to 20."],
     [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],
     [["--disk-id=d", "--timeout-seconds=1.5"], env, "--timeout-seconds must be an integer from 1 to 86400."],
@@ -114,7 +114,7 @@ describe("parseConfig", () => {
   describe("endpoints", () => {
     it("requires an object URL with a custom control URL", () => {
       expect(() => parseConfig(["--disk-id=d", "--base-url=https://control.example.test"], env)).toThrow(
-        "a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.",
+        "a custom control endpoint requires --s3-base-url, ARCHIL_S3_BASE_URL or s3BaseUrl.",
       );
       const config = parseConfig(
         ["--disk-id=d", "--base-url=https://control.example.test/", "--s3-base-url=https://s3.example.test"],

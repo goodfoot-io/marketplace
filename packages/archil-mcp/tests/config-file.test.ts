@@ -1,0 +1,358 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Writable } from "node:stream";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  ConfigError,
+  DEFAULT_BASE_IMAGE,
+  explainConfig,
+  parseConfig,
+  parseCopyConfig,
+  parseShellConfig,
+} from "../src/config.js";
+import { runConfigCommand } from "../src/config-cli.js";
+import {
+  CONFIG_FILE_KEYS,
+  CONFIG_FILE_NAME,
+  configFileLocations,
+  loadConfigFiles,
+  parseConfigFile,
+} from "../src/config-file.js";
+
+let root: string;
+let home: string;
+let project: string;
+let env: Record<string, string>;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "archil-config-"));
+  home = join(root, "home");
+  project = join(root, "project");
+  mkdirSync(join(home, ".config"), { recursive: true });
+  mkdirSync(project, { recursive: true });
+  env = { ARCHIL_API_KEY: "key-test", HOME: home };
+});
+
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+});
+
+function writeJson(path: string, value: unknown): string {
+  writeFileSync(path, JSON.stringify(value));
+  return path;
+}
+
+const userFile = (): string => join(home, ".config", CONFIG_FILE_NAME);
+const projectFile = (): string => join(project, CONFIG_FILE_NAME);
+
+describe("config file discovery", () => {
+  it("finds the project file in cwd and the user file under ~/.config or XDG_CONFIG_HOME", () => {
+    expect(configFileLocations(env, project)).toEqual({ project: projectFile(), user: userFile() });
+    expect(configFileLocations({ ...env, XDG_CONFIG_HOME: "/xdg" }, project).user).toBe("/xdg/archil-mcp.json");
+    expect(configFileLocations({ ...env, XDG_CONFIG_HOME: "relative" }, project).user).toBe(userFile());
+  });
+
+  it("skips absent files and reports what was consulted", () => {
+    const loaded = loadConfigFiles({ env, cwd: project });
+    expect(loaded.layers).toEqual([]);
+    expect(loaded.consulted).toEqual([
+      { path: projectFile(), origin: "project", found: false },
+      { path: userFile(), origin: "user", found: false },
+    ]);
+  });
+
+  it("does not search parent directories", () => {
+    writeJson(join(root, CONFIG_FILE_NAME), { diskId: "dsk-parent" });
+    expect(() => parseConfig([], env, project)).toThrow("specify an existing disk");
+  });
+
+  it("merges the project file over the user file key by key", () => {
+    writeJson(userFile(), { diskId: "dsk-user", region: "aws-us-west-2", vcpuCount: 4 });
+    writeJson(projectFile(), { diskId: "dsk-project", memSizeMib: 8192 });
+    const config = parseConfig([], env, project);
+    expect(config).toMatchObject({ diskId: "dsk-project", region: "aws-us-west-2", vcpuCount: 4, memSizeMib: 8192 });
+  });
+
+  it("applies CLI over environment over project over user", () => {
+    writeJson(userFile(), { diskId: "dsk-user", vcpuCount: 3, memSizeMib: 512, timeoutSeconds: 30 });
+    writeJson(projectFile(), { vcpuCount: 5, memSizeMib: 1024 });
+    const config = parseConfig(["--vcpu-count=8"], { ...env, ARCHIL_MCP_MEM_SIZE_MIB: "2048" }, project);
+    expect(config).toMatchObject({ diskId: "dsk-user", vcpuCount: 8, memSizeMib: 2048, timeoutSeconds: 30 });
+  });
+
+  it("reads only the explicit file from --config or ARCHIL_MCP_CONFIG, the flag winning", () => {
+    writeJson(projectFile(), { diskId: "dsk-project" });
+    writeJson(userFile(), { region: "aws-eu-west-1" });
+    const a = writeJson(join(root, "a.json"), { diskId: "dsk-a" });
+    const b = writeJson(join(root, "b.json"), { diskId: "dsk-b" });
+    const flagged = parseConfig([`--config=${a}`], { ...env, ARCHIL_MCP_CONFIG: b }, project);
+    expect(flagged).toMatchObject({ diskId: "dsk-a", region: "aws-us-east-1" });
+    expect(parseConfig([], { ...env, ARCHIL_MCP_CONFIG: b }, project).diskId).toBe("dsk-b");
+    expect(parseConfig(["--config=../b.json"], env, project).diskId).toBe("dsk-b");
+  });
+
+  it("refuses a missing or invalid explicit file", () => {
+    expect(() => parseConfig(["--config=missing.json"], env, project)).toThrow(
+      `config file ${join(project, "missing.json")} does not exist.`,
+    );
+    writeFileSync(join(root, "bad.json"), "{ nope");
+    expect(() => parseConfig([`--config=${join(root, "bad.json")}`], env, project)).toThrow(/is not valid JSON/u);
+    writeJson(join(root, "array.json"), ["diskId"]);
+    expect(() => parseConfig([`--config=${join(root, "array.json")}`], env, project)).toThrow(
+      /must contain a JSON object/u,
+    );
+    expect(() => parseConfig([`--config=${root}`], env, project)).toThrow(/is a directory/u);
+  });
+
+  it("refuses an invalid discovered file instead of skipping it", () => {
+    writeFileSync(projectFile(), "not json");
+    expect(() => parseConfig(["--disk-id=dsk-1"], env, project)).toThrow(ConfigError);
+  });
+});
+
+describe("config file contents", () => {
+  it("resolves relative local paths from the file's directory", () => {
+    const directory = join(root, "settings");
+    mkdirSync(directory);
+    const file = writeJson(join(directory, "c.json"), {
+      diskId: "dsk-1",
+      stateDir: "state",
+      spoolDir: "./spool",
+      log: "../diag.jsonl",
+    });
+    const config = parseConfig([`--config=${file}`], env, project);
+    expect(config.stateDir).toBe(join(directory, "state"));
+    expect(config.spoolDir).toBe(join(directory, "spool"));
+    expect(config.logFile).toBe(join(root, "diag.jsonl"));
+    expect(parseConfig([`--config=${file}`, "--state-dir=here"], env, project).stateDir).toBe(join(project, "here"));
+  });
+
+  it("uses a file's stateDir verbatim for the shell", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", stateDir: "/var/state" });
+    expect(parseShellConfig([], env, project).config.stateDir).toBe("/var/state");
+  });
+
+  it("validates ranges and formats with the flags' validators, naming the key and file", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", vcpuCount: 33 });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `vcpuCount (from ${projectFile()}) must be an integer from 1 to 32.`,
+    );
+    writeJson(projectFile(), { diskId: "dsk-1", vcpuCount: 2.5 });
+    expect(() => parseConfig([], env, project)).toThrow(`vcpuCount (from ${projectFile()}) must be an integer`);
+    writeJson(projectFile(), { diskId: "dsk-1", workdir: "relative" });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `workdir (from ${projectFile()}) must be an absolute POSIX guest path.`,
+    );
+    writeJson(projectFile(), { diskId: "bad id" });
+    expect(() => parseConfig([], env, project)).toThrow(`diskId (from ${projectFile()}) must be a single identifier`);
+    writeJson(projectFile(), { diskId: "dsk-1", region: "mars-1" });
+    expect(() => parseConfig([], env, project)).toThrow(`region (from ${projectFile()}) must be one of`);
+    writeJson(projectFile(), { diskId: "" });
+    expect(() => parseConfig([], env, project)).toThrow(`diskId (from ${projectFile()}) must be a nonempty string.`);
+    writeJson(projectFile(), { diskId: 7 });
+    expect(() => parseConfig([], env, project)).toThrow(`diskId (from ${projectFile()}) must be a nonempty string.`);
+  });
+
+  it("refuses unknown keys and accepts $schema", () => {
+    writeJson(projectFile(), { $schema: "https://example.test/schema.json", diskId: "dsk-1" });
+    expect(parseConfig([], env, project).diskId).toBe("dsk-1");
+    writeJson(projectFile(), { diskId: "dsk-1", vcpus: 2 });
+    expect(() => parseConfig([], env, project)).toThrow(`unknown key "vcpus" in ${projectFile()}.`);
+    writeJson(projectFile(), { diskId: "dsk-1", cp: { jobs: 2 } });
+    expect(() => parseConfig([], env, project)).toThrow(`unknown key "cp.jobs" in ${projectFile()}.`);
+  });
+
+  it("refuses credentials: credential-like keys and values that look like an API key", () => {
+    const message = `${projectFile()} must not hold credentials; set ARCHIL_API_KEY in the environment.`;
+    for (const contents of [
+      { apiKey: "abc" },
+      { diskId: "dsk-1", token: "abc" },
+      { diskId: "dsk-1", cp: { password: "x" } },
+      { diskId: "key-abcdef" },
+      { diskId: "dsk-1", cp: { exclude: ["key-0123"] } },
+      { $schema: "key-0123" },
+    ]) {
+      writeJson(projectFile(), contents);
+      const attempt = (): unknown => parseConfig([], env, project);
+      expect(attempt).toThrow(message);
+      try {
+        attempt();
+      } catch (error) {
+        expect(String(error)).not.toMatch(/key-0123|key-abcdef/u);
+      }
+    }
+  });
+
+  it("refuses endpoints in a project file but accepts them in the user file and an explicit file", () => {
+    const endpoints = { baseUrl: "https://control.example.test", s3BaseUrl: "https://s3.example.test" };
+    writeJson(projectFile(), { diskId: "dsk-1", ...endpoints });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `baseUrl (from ${projectFile()}) is not allowed in a project config file: endpoints decide where your API key is sent`,
+    );
+    expect(() => parseConfig([], env, project)).toThrow(`Put baseUrl in ${userFile()} or pass --config.`);
+    rmSync(projectFile());
+    writeJson(userFile(), { diskId: "dsk-1", ...endpoints });
+    expect(parseConfig([], env, project)).toMatchObject({
+      baseUrlOverride: "https://control.example.test",
+      s3BaseUrl: "https://s3.example.test",
+    });
+    const explicit = writeJson(join(project, "explicit.json"), { diskId: "dsk-1", ...endpoints });
+    expect(parseConfig([`--config=${explicit}`], env, project).controlBaseUrl).toBe("https://control.example.test");
+  });
+
+  it("layers the image selection: one level decides, both at one level is an error", () => {
+    writeJson(userFile(), { diskId: "dsk-1", imageId: "img-user" });
+    expect(parseConfig([], env, project).image).toEqual({ kind: "imageId", id: "img-user", source: "file" });
+    writeJson(projectFile(), { baseImage: "python:3.13" });
+    expect(parseConfig([], env, project).image).toEqual({ kind: "baseImage", ref: "python:3.13", source: "file" });
+    expect(parseConfig([], { ...env, ARCHIL_IMAGE_ID: "img-env" }, project).image).toEqual({
+      kind: "imageId",
+      id: "img-env",
+      source: "env",
+    });
+    expect(parseConfig(["--base-image=alpine"], { ...env, ARCHIL_IMAGE_ID: "img-env" }, project).image).toEqual({
+      kind: "baseImage",
+      ref: "alpine",
+      source: "cli",
+    });
+    writeJson(projectFile(), { baseImage: "python:3.13", imageId: "img-1" });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `${projectFile()} sets both baseImage and imageId; select one.`,
+    );
+    rmSync(projectFile());
+    rmSync(userFile());
+    expect(parseConfig(["--disk-id=d"], env, project).image).toEqual({
+      kind: "baseImage",
+      ref: DEFAULT_BASE_IMAGE,
+      source: "default",
+    });
+  });
+
+  it("validates file contents directly", () => {
+    expect(parseConfigFile('{"vcpuCount": 4}', "/f.json", "user").values.get("vcpuCount")).toBe(4);
+    expect(() => parseConfigFile('{"cp": []}', "/f.json", "user")).toThrow("cp (from /f.json) must be an object.");
+    expect(() => parseConfigFile('{"cp": {"exclude": "x"}}', "/f.json", "user")).toThrow(
+      "cp.exclude (from /f.json) must be an array of nonempty strings.",
+    );
+    expect(() => parseConfigFile('{"$schema": 1}', "/f.json", "user")).toThrow(
+      "$schema (from /f.json) must be a string.",
+    );
+  });
+
+  it("describes every flag that has a config key with matching bounds and defaults", () => {
+    const keys = CONFIG_FILE_KEYS.map((spec) => spec.key);
+    expect(keys).toContain("diskId");
+    expect(keys).toContain("cp.parallel");
+    expect(keys).not.toContain("apiKey");
+    for (const spec of CONFIG_FILE_KEYS.filter((entry) => entry.type === "integer" && entry.default !== undefined)) {
+      if (spec.key.startsWith("cp.")) continue;
+      const config = parseConfig(["--disk-id=d"], env, project);
+      const field = spec.key as "vcpuCount";
+      expect(config[field]).toBe(spec.default);
+      expect(() => parseConfig(["--disk-id=d", `${spec.flag}=${(spec.maximum ?? 0) + 1}`], env, project)).toThrow(
+        `${spec.flag} must be an integer from ${spec.minimum} to ${spec.maximum}.`,
+      );
+    }
+  });
+});
+
+describe("cp settings from config files", () => {
+  it("reads connection settings, the parallel default and exclude patterns", () => {
+    writeJson(userFile(), { diskId: "dsk-user", cp: { parallel: 16, exclude: ["*.log"] } });
+    writeJson(projectFile(), { cp: { exclude: ["node_modules/"] } });
+    const parsed = parseCopyConfig(["--exclude=dist", "a", "archil:b"], env, project);
+    expect(parsed.connection.diskId).toBe("dsk-user");
+    expect(parsed.options.parallel).toBe(16);
+    // The project file's list replaces the user file's; command-line patterns come after.
+    expect(parsed.options.excludes).toEqual(["node_modules/", "dist"]);
+    expect(parseCopyConfig(["-j", "4", "a", "archil:b"], env, project).options.parallel).toBe(4);
+  });
+
+  it("accepts --config with a separate value and validates cp.parallel against the flag's bounds", () => {
+    const file = writeJson(join(root, "c.json"), { diskId: "dsk-c", cp: { parallel: 65 } });
+    expect(() => parseCopyConfig(["--config", file, "a", "archil:b"], env, project)).toThrow(
+      `cp.parallel (from ${file}) must be an integer from 1 to 64.`,
+    );
+    writeJson(file, { diskId: "dsk-c" });
+    const parsed = parseCopyConfig(["--config", file, "a", "archil:b"], env, project);
+    expect(parsed.connection.diskId).toBe("dsk-c");
+    expect(parsed.options.parallel).toBe(8);
+  });
+
+  it("is ignored by the server", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", cp: { parallel: 2 } });
+    expect(parseConfig([], env, project).diskId).toBe("dsk-1");
+  });
+});
+
+describe("archil-mcp config", () => {
+  function collector(): { stream: Writable; text: () => string } {
+    const chunks: string[] = [];
+    const stream = new Writable({
+      write(chunk: Buffer | string, _encoding, callback) {
+        chunks.push(chunk.toString());
+        callback();
+      },
+    });
+    return { stream, text: () => chunks.join("") };
+  }
+
+  function run(argv: string[], environment: Record<string, string> = env) {
+    const out = collector();
+    const err = collector();
+    const code = runConfigCommand(argv, { stdout: out.stream, stderr: err.stream, env: environment, cwd: project });
+    return { code, stdout: out.text(), stderr: err.text() };
+  }
+
+  it("prints the files consulted and every setting with its source", () => {
+    writeJson(userFile(), { region: "aws-us-west-2" });
+    writeJson(projectFile(), { diskId: "dsk-1", cp: { exclude: ["*.log"] } });
+    const { code, stdout, stderr } = run(["--vcpu-count=4"], { ...env, ARCHIL_MCP_MEM_SIZE_MIB: "1024" });
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toContain(`${projectFile()}  project, read`);
+    expect(stdout).toContain(`${userFile()}  user, read`);
+    const line = (key: string): string => stdout.split("\n").find((entry) => entry.trim().startsWith(`${key} `)) ?? "";
+    expect(line("ARCHIL_API_KEY")).toMatch(/set\s+environment ARCHIL_API_KEY$/u);
+    expect(line("diskId")).toMatch(new RegExp(`dsk-1\\s+${projectFile()}$`, "u"));
+    expect(line("region")).toMatch(new RegExp(`aws-us-west-2\\s+${userFile()}$`, "u"));
+    expect(line("vcpuCount")).toMatch(/4\s+--vcpu-count$/u);
+    expect(line("memSizeMib")).toMatch(/1024\s+environment ARCHIL_MCP_MEM_SIZE_MIB$/u);
+    expect(line("timeoutSeconds")).toMatch(/300\s+default$/u);
+    expect(line("baseUrl")).toMatch(/default \(regional\)$/u);
+    expect(line("imageId")).toMatch(/not set\s+-$/u);
+    expect(line("cp.exclude")).toMatch(new RegExp(`\\*\\.log\\s+${projectFile()}$`, "u"));
+    expect(stdout).not.toContain("key-test");
+  });
+
+  it("shows an explicit file and reports missing required settings with exit 2", () => {
+    const file = writeJson(join(root, "c.json"), { region: "aws-eu-west-1" });
+    const { code, stdout, stderr } = run([`--config=${file}`], { HOME: home });
+    expect(code).toBe(2);
+    expect(stdout).toContain(`${file}  explicit (named by --config)`);
+    expect(stdout).toMatch(/ARCHIL_API_KEY\s+not set \(required\)/u);
+    expect(stdout).toMatch(/diskId\s+not set \(required\)/u);
+    expect(stderr).toBe("archil-mcp config: missing required settings: ARCHIL_API_KEY, diskId.\n");
+  });
+
+  it("exits 2 with the error for an invalid config", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", vcpuCount: 0 });
+    const { code, stdout, stderr } = run([]);
+    expect(code).toBe(2);
+    expect(stdout).toBe("");
+    expect(stderr).toContain(`vcpuCount (from ${projectFile()}) must be an integer from 1 to 32.`);
+  });
+
+  it("prints help", () => {
+    const { code, stdout } = run(["--help"]);
+    expect(code).toBe(0);
+    expect(stdout).toContain("archil-mcp config [options]");
+  });
+
+  it("explains without contacting anything or requiring the key", () => {
+    const explanation = explainConfig(["--disk-id=dsk-1"], { HOME: home }, project);
+    expect(explanation.missing).toEqual(["ARCHIL_API_KEY"]);
+    expect(explanation.rows.find((row) => row.key === "stateDir")?.value).toMatch(/archil-mcp\/dsk-1$/u);
+  });
+});

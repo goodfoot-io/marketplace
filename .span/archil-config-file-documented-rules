@@ -1,0 +1,9 @@
+packages/archil-mcp/README.md#L48-L66 rk64:c899416858bd088f
+packages/archil-mcp/docs/configuration.md#L35-L68 rk64:6b0c5367e2a8924a
+packages/archil-mcp/src/config-file.ts#L65-L80 rk64:3809fa24d47e8c22
+packages/archil-mcp/src/config-file.ts#L253-L261 rk64:76bfb45087864571
+packages/archil-mcp/src/config-file.ts#L310-L360 rk64:30039fe39a9bfd68
+packages/archil-mcp/src/config-file.ts#L388-L393 rk64:ec97e0d2e6f2e9e3
+packages/archil-mcp/src/config.ts#L466-L496 rk64:0448333061769335
+
+The README's Config file subsection and the Config file prose in docs/configuration.md restate by hand the rules config-file.ts and the Settings lookup enforce: the explicit-file, project and XDG/~/.config user lookup order, project-over-user merging, precedence of option over environment over project file over user file over default, file-relative stateDir/spoolDir/log paths, refusal of unknown and credential-like keys and of key- values, and the project-file ban on baseUrl and s3BaseUrl. The code is authoritative; the generated key table, config help and schema are checked by the docs freshness test and are not part of this coupling.

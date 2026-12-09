@@ -1,0 +1,215 @@
+/**
+ * Live gate for `archil-mcp.json`: a project file alone names the disk for
+ * `cp`, `shell` and the MCP server; a user file under $HOME/.config supplies
+ * region and machine size beneath the project file; an explicit --config
+ * file replaces discovery; and a file's cp section applies its excludes.
+ *
+ * Every child gets a throwaway HOME and working directory, no ARCHIL_DISK_ID
+ * and (where a file supplies it) no ARCHIL_REGION, so only the files under
+ * test can provide those settings.
+ */
+
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import type { Archil, Disk } from "disk";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  archilClient,
+  type Credentials,
+  createDisk,
+  loadCredentials,
+  MAIN,
+  ownerIdOf,
+  type Result,
+  sleep,
+  teardown,
+  tempDir,
+  textOf,
+} from "./harness.js";
+
+let credentials: Credentials;
+let archil: Archil;
+let disk: Disk;
+const homes: string[] = [];
+
+beforeAll(async () => {
+  credentials = loadCredentials();
+  archil = archilClient(credentials);
+  disk = await createDisk(archil, "config");
+});
+
+afterAll(async () => {
+  // Default state directories live under each throwaway HOME.
+  const owners: string[] = [];
+  for (const home of homes)
+    for (const suffix of ["", "-shell"]) {
+      const dir = join(home, ".local", "state", "archil-mcp", `${disk.id}${suffix}`);
+      if (existsSync(join(dir, "owner.json"))) owners.push(ownerIdOf(dir));
+    }
+  await teardown(archil, owners, disk);
+});
+
+/** A fresh HOME and project directory; the user file goes in HOME/.config. */
+function workspace(label: string): { home: string; project: string } {
+  const home = tempDir(`${label}-home`);
+  const project = tempDir(`${label}-project`);
+  homes.push(home);
+  return { home, project };
+}
+
+function writeJson(path: string, value: unknown): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** Child environment: the API key, an isolated HOME, and the region only when asked for. */
+function childEnv(home: string, withRegion: boolean): Record<string, string> {
+  const env: Record<string, string> = {
+    ARCHIL_API_KEY: credentials.apiKey,
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: home,
+  };
+  if (withRegion) env.ARCHIL_REGION = credentials.region;
+  return env;
+}
+
+interface Run {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+function run(args: string[], cwd: string, env: Record<string, string>, stdin = ""): Promise<Run> {
+  const child = spawn(process.execPath, [MAIN, ...args], { cwd, env, stdio: "pipe" });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  child.stdin.end(stdin);
+  return new Promise((resolve) => child.once("close", (code) => resolve({ code, stdout, stderr })));
+}
+
+describe("archil-mcp.json drives real runs", () => {
+  it("a project file naming only the disk serves cp and shell", async () => {
+    const { home, project } = workspace("project");
+    writeJson(join(project, "archil-mcp.json"), { diskId: disk.id });
+    writeFileSync(join(project, "hello.txt"), "from the project file\n");
+    const env = childEnv(home, true);
+
+    const upload = await run(["cp", "hello.txt", "archil:cfg/hello.txt"], project, env);
+    expect(upload.stderr).toContain("copied 1 file");
+    expect(upload.code).toBe(0);
+
+    const shell = await run(["shell", "--command=cat cfg/hello.txt"], project, env);
+    expect(shell.stdout).toBe("from the project file\n");
+    expect(shell.code).toBe(0);
+  });
+
+  it("a user file supplies region and vcpuCount beneath the project's disk", async () => {
+    const { home, project } = workspace("layers");
+    writeJson(join(home, ".config", "archil-mcp.json"), { region: credentials.region, vcpuCount: 4 });
+    writeJson(join(project, "archil-mcp.json"), { diskId: disk.id });
+    const env = childEnv(home, false);
+
+    const explained = await run(["config"], project, env);
+    expect(explained.code).toBe(0);
+    expect(explained.stdout).toMatch(/vcpuCount\s+4\s+\S*\.config\/archil-mcp\.json/u);
+
+    const shell = await run(["shell", "--command=nproc"], project, env);
+    expect(shell.code).toBe(0);
+    expect(shell.stdout.trim()).toBe("4");
+  });
+
+  it("the MCP server started in a directory with a project file needs no disk flag", async () => {
+    const { home, project } = workspace("server");
+    writeJson(join(project, "archil-mcp.json"), { diskId: disk.id });
+    let stderr = "";
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [MAIN],
+      cwd: project,
+      env: childEnv(home, true),
+      stderr: "pipe",
+    });
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const client = new Client({ name: "archil-mcp-live-config", version: "0.0.0" });
+    try {
+      await client.connect(transport);
+      const response = await client.callTool(
+        { name: "exec_command", arguments: { command: "cat cfg/hello.txt" } },
+        { timeout: 120_000 },
+      );
+      let result = { ...(response.structuredContent ?? {}), isError: response.isError === true } as Result;
+      let output = textOf(result);
+      const deadline = Date.now() + 120_000;
+      while (result.observationComplete !== true) {
+        if (Date.now() > deadline) throw new Error(`exec_command did not finish: ${JSON.stringify(result)}`);
+        const next = await client.callTool(
+          {
+            name: "read_process",
+            arguments: { executionId: result.executionId, cursor: result.nextCursor, waitSeconds: 20 },
+          },
+          { timeout: 120_000 },
+        );
+        result = { ...(next.structuredContent ?? {}), isError: next.isError === true } as Result;
+        output += textOf(result);
+      }
+      expect(result.isError, stderr).toBe(false);
+      expect(output).toBe("from the project file\n");
+    } finally {
+      await client.close();
+      await sleep(500);
+    }
+  });
+
+  it("--config uses that file and ignores the discovered ones", async () => {
+    const { home, project } = workspace("explicit");
+    // Discovered files point at a disk that does not exist; using either would fail.
+    writeJson(join(project, "archil-mcp.json"), { diskId: "dsk-doesnotexist" });
+    writeJson(join(home, ".config", "archil-mcp.json"), { diskId: "dsk-doesnotexist" });
+    const elsewhere = tempDir("explicit-file");
+    writeJson(join(elsewhere, "settings.json"), { diskId: disk.id, region: credentials.region });
+    const env = childEnv(home, false);
+
+    const shell = await run(
+      ["shell", `--config=${join(elsewhere, "settings.json")}`, "--command=cat cfg/hello.txt"],
+      project,
+      env,
+    );
+    expect(shell.stdout).toBe("from the project file\n");
+    expect(shell.code).toBe(0);
+
+    const upload = await run(
+      ["cp", "--config", join(elsewhere, "settings.json"), "-", "archil:cfg/explicit.txt"],
+      project,
+      env,
+      "x\n",
+    );
+    expect(upload.code).toBe(0);
+  });
+
+  it("the cp section's exclude patterns apply", async () => {
+    const { home, project } = workspace("exclude");
+    writeJson(join(project, "archil-mcp.json"), { diskId: disk.id, cp: { exclude: ["*.log"] } });
+    mkdirSync(join(project, "tree"));
+    writeFileSync(join(project, "tree", "keep.txt"), "keep\n");
+    writeFileSync(join(project, "tree", "drop.log"), "drop\n");
+    const env = childEnv(home, true);
+
+    const upload = await run(["cp", "-r", "tree", "archil:cfg/"], project, env);
+    expect(upload.code).toBe(0);
+    expect(upload.stderr).toContain("copied 1 file");
+
+    const shell = await run(["shell", "--command=ls cfg/tree"], project, env);
+    expect(shell.stdout).toBe("keep.txt\n");
+  });
+});

@@ -5,7 +5,8 @@
  * the target files outside the generated blocks and in ./guide.ts.
  */
 import { z } from "zod";
-import { COPY_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
+import { CONFIG_USAGE, COPY_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
+import { CONFIG_FILE_KEYS, CONFIG_FILE_NAME, type ConfigKeySpec } from "../../src/config-file.js";
 import {
   buildInputSchemas,
   type StartupDefaults,
@@ -159,6 +160,68 @@ export function renderCopyHelp(): string {
   return ["```text", COPY_USAGE.trimEnd(), "```"].join("\n");
 }
 
+/** The `archil-mcp config --help` output, verbatim. */
+export function renderConfigHelp(): string {
+  return ["```text", CONFIG_USAGE.trimEnd(), "```"].join("\n");
+}
+
+/** One row per config file key: its type, matching option and environment variable, default and description. */
+export function renderConfigKeys(): string {
+  return [
+    "| Key | Type | Option | Environment | Default | Project file | Description |",
+    "|---|---|---|---|---|---|---|",
+    ...CONFIG_FILE_KEYS.map((spec) => {
+      const bounds =
+        spec.minimum !== undefined && spec.maximum !== undefined ? ` (${spec.minimum}–${spec.maximum})` : "";
+      return `| \`${spec.key}\` | ${spec.type}${bounds} | \`${spec.flag}\` | ${
+        spec.env === undefined ? "—" : `\`${spec.env}\``
+      } | ${spec.default === undefined ? "—" : `\`${spec.default}\``} | ${spec.projectFile ? "yes" : "no"} | ${cell(
+        spec.description,
+      )} |`;
+    }),
+  ].join("\n");
+}
+
+/** JSON Schema for archil-mcp.json, derived from CONFIG_FILE_KEYS. */
+export function renderConfigSchema(): string {
+  const property = (spec: ConfigKeySpec): Record<string, unknown> => {
+    const description = `${spec.description} Same as ${spec.flag}${spec.env === undefined ? "" : ` or ${spec.env}`}.`;
+    const base: Record<string, unknown> =
+      spec.type === "integer"
+        ? { type: "integer", minimum: spec.minimum, maximum: spec.maximum }
+        : spec.type === "string[]"
+          ? { type: "array", items: { type: "string", minLength: 1 } }
+          : { type: "string", minLength: 1 };
+    return { description, ...base, ...(spec.default === undefined ? {} : { default: spec.default }) };
+  };
+  const top: Record<string, unknown> = {
+    $schema: { description: "The JSON Schema for this file, for editor completion.", type: "string" },
+  };
+  const cp: Record<string, unknown> = {};
+  for (const spec of CONFIG_FILE_KEYS) {
+    if (spec.key.startsWith("cp.")) cp[spec.key.slice(3)] = property(spec);
+    else top[spec.key] = property(spec);
+  }
+  top.cp = {
+    description: "Settings for archil-mcp cp.",
+    type: "object",
+    additionalProperties: false,
+    properties: cp,
+  };
+  const schema = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: `https://unpkg.com/@goodfoot/archil-mcp/${CONFIG_FILE_NAME.replace(/\.json$/u, ".schema.json")}`,
+    title: CONFIG_FILE_NAME,
+    description:
+      "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
+    type: "object",
+    additionalProperties: false,
+    properties: top,
+    not: { required: ["baseImage", "imageId"] },
+  };
+  return `${JSON.stringify(schema, null, 2)}\n`;
+}
+
 /** Every error code, when it is returned, and the default recovery advice sent with it. */
 export function renderErrors(): string {
   return [
@@ -196,6 +259,8 @@ const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
   help: renderHelp,
   "shell-help": renderShellHelp,
   "copy-help": renderCopyHelp,
+  "config-help": renderConfigHelp,
+  "config-keys": renderConfigKeys,
   errors: renderErrors,
 });
 
@@ -204,6 +269,7 @@ export const BLOCK_FILES: readonly string[] = ["README.md", "docs/configuration.
 /** Files generated in full, relative to the package root. */
 export const WHOLE_FILES: Readonly<Record<string, () => string>> = Object.freeze({
   "docs/tools.json": renderToolsJson,
+  "archil-mcp.schema.json": renderConfigSchema,
 });
 
 const BLOCK_PATTERN = /(<!-- BEGIN GENERATED: ([\w-]+) \(yarn run docs\) -->\n)[\s\S]*?(<!-- END GENERATED: \2 -->)/gu;
