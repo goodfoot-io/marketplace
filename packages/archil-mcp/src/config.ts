@@ -164,6 +164,8 @@ export interface ServerConfig extends ArchilConnection {
   image: ImageSelection;
   workdir: string;
   toolsDir: string;
+  /** Configured PATH entries for commands; undefined keeps the default PATH. See {@link PATH_PLACEHOLDER}. */
+  path?: readonly string[];
   vcpuCount: number;
   memSizeMib: number;
   timeoutSeconds: number;
@@ -218,6 +220,13 @@ Guest runtime
   --tools-dir=<guest-path>      Directory on the shared disk for installed
                                 tools and caches (default /mnt/archil/.tools).
                                 Environment ARCHIL_MCP_TOOLS_DIR.
+  --path=<guest-dir>            PATH for commands, one directory per option
+                                (repeatable), in search order. An entry of
+                                "$PATH" stands for the default PATH: the
+                                shared tool directories, then the image's
+                                PATH. Without it the list replaces PATH.
+                                Environment ARCHIL_MCP_PATH, with entries
+                                separated by ":".
   --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
                                 Environment ARCHIL_MCP_VCPU_COUNT.
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
@@ -230,7 +239,10 @@ Guest runtime
   settings. With neither selector, use the pinned default image
   ${DEFAULT_BASE_IMAGE}
   (Node.js and npm; no uv or Cargo).
-  Supply absolute POSIX guest paths for --workdir and --tools-dir.
+  Supply absolute POSIX guest paths for --workdir, --tools-dir and --path.
+  The configured PATH applies only to the command itself, which can still
+  set its own PATH. In archil-mcp.json write it as an array, for example
+  "path": ["$PATH", "/mnt/archil/bin"].
 
 Execution and local storage
   --max-concurrent-executions=<n>
@@ -285,7 +297,7 @@ export const SHELL_USAGE = `Usage
 Open a shell on one existing Archil disk. Each command line runs once in a
 fresh Archil serverless environment with the disk mounted at /mnt/archil,
 exactly as the MCP server's exec_command runs it: Bash, the shared tools
-directory on PATH, and the disk's writes committed before the next prompt.
+directory and any configured path entries on PATH, and the disk's writes committed before the next prompt.
 Nothing but the disk persists between commands, so the shell itself tracks
 the working directory and exported variables.
 
@@ -314,6 +326,9 @@ Built-in commands
 
   A line that combines a built-in with other shell syntax, such as
   "cd dir && make", runs remotely as one command and changes nothing locally.
+  Built-ins do not expand "$", so "export PATH=$PATH:/mnt/archil/bin" is
+  refused; add directories to PATH with the path setting (--path or "path"
+  in archil-mcp.json) instead.
 
 Exit status
   A command's own exit code; 124 when it reached its deadline; 125 when it
@@ -886,6 +901,7 @@ export function explainConfig(
     imageId: config.image.kind === "imageId" ? config.image.id : "not set",
     workdir: config.workdir,
     toolsDir: config.toolsDir,
+    path: config.path === undefined ? "default ($PATH)" : config.path.join(", "),
     vcpuCount: String(config.vcpuCount),
     memSizeMib: String(config.memSizeMib),
     timeoutSeconds: String(config.timeoutSeconds),
@@ -1006,6 +1022,7 @@ function parseOptions(
   mode: "server" | "shell" | "config",
 ): ParsedOptions {
   const cli = new Map<string, string>();
+  const cliPath: string[] = [];
   for (const argument of argv) {
     if (argument === "-h" || argument === "--help") throw new HelpRequested();
     if (argument === "--version") throw new VersionRequested();
@@ -1023,9 +1040,13 @@ function parseOptions(
     if (!(name in OPTIONS) && name !== "--env-file" && !(mode === "shell" && name === "--command"))
       throw new ConfigError(`unknown option ${name}.`);
     if (separator === -1) throw new ConfigError(`${name} requires a value, written as ${name}=<value>.`);
-    if (cli.has(name)) throw new ConfigError(`${name} was given more than once.`);
     const value = argument.slice(separator + 1);
     if (value.length === 0) throw new ConfigError(`${name} requires a nonempty value.`);
+    if (name === PATH_FLAG) {
+      cliPath.push(value);
+      continue;
+    }
+    if (cli.has(name)) throw new ConfigError(`${name} was given more than once.`);
     cli.set(name, value);
   }
 
@@ -1053,6 +1074,8 @@ function parseOptions(
   if (toolsDir === `${WORKSPACE_ROOT}/.archil` || toolsDir.startsWith(`${WORKSPACE_ROOT}/.archil/`))
     throw new ConfigError(`${toolsLabel} must not use the reserved /mnt/archil/.archil namespace.`);
 
+  const path = resolvePath(settings, cliPath);
+
   const vcpuCount = settings.integer("vcpuCount");
   const memSizeMib = settings.integer("memSizeMib");
   const timeoutSeconds = settings.integer("timeoutSeconds");
@@ -1073,6 +1096,7 @@ function parseOptions(
     image,
     workdir,
     toolsDir,
+    ...(path === undefined ? {} : { path }),
     vcpuCount,
     memSizeMib,
     timeoutSeconds,
@@ -1092,6 +1116,69 @@ function parseOptions(
     settings,
     missing,
   };
+}
+
+/** The `path` entry that stands for the default PATH. */
+export const PATH_PLACEHOLDER = "$PATH";
+const PATH_FLAG = "--path";
+
+/**
+ * The `path` setting: every `--path` option in order, else `ARCHIL_MCP_PATH`
+ * (from the environment or an env file, split on ":"), else the array from the
+ * highest config file that sets it. Levels replace each other; they never merge.
+ *
+ * @param settings - Settings accessor; records the source of `path`
+ * @param cliPath - Values of every `--path` option, in the order given
+ * @returns The validated entries, or undefined when nothing sets `path`
+ * @throws {ConfigError} When an entry is not an absolute directory or "$PATH", or "$PATH" repeats
+ */
+function resolvePath(settings: Settings, cliPath: readonly string[]): readonly string[] | undefined {
+  const spec = configKey("path");
+  if (cliPath.length > 0) {
+    settings.sources.set(spec.key, { kind: "flag", flag: PATH_FLAG });
+    return validatePath(PATH_FLAG, cliPath);
+  }
+  const variable = settings.variable(spec.env ?? "");
+  if (variable !== undefined) {
+    settings.sources.set(spec.key, variable.source);
+    return validatePath(variable.label, variable.value.split(":"));
+  }
+  const fromFile = settings.list(spec.key);
+  const source = settings.sources.get(spec.key);
+  if (source?.kind !== "file") return undefined;
+  return validatePath(`${spec.key} (from ${source.path})`, fromFile);
+}
+
+/**
+ * Check PATH entries: each an absolute guest directory without ":" or "$", or
+ * the exact placeholder "$PATH", which may appear once.
+ *
+ * @param label - How errors name the setting
+ * @param entries - Entries in search order
+ * @returns The entries, frozen
+ * @throws {ConfigError} When the list is empty or an entry is invalid
+ */
+export function validatePath(label: string, entries: readonly string[]): readonly string[] {
+  if (entries.length === 0) throw new ConfigError(`${label} must list at least one directory.`);
+  let placeholders = 0;
+  for (const entry of entries) {
+    if (entry === PATH_PLACEHOLDER) {
+      placeholders++;
+      if (placeholders > 1) throw new ConfigError(`${label} may contain "${PATH_PLACEHOLDER}" only once.`);
+      continue;
+    }
+    if (entry === "") throw new ConfigError(`${label} contains an empty entry.`);
+    if (entry.includes("$"))
+      throw new ConfigError(
+        `${label} entry ${quote(entry)} uses "$": only the exact entry "${PATH_PLACEHOLDER}" is expanded.`,
+      );
+    if (entry.includes(":"))
+      throw new ConfigError(`${label} entry ${quote(entry)} contains ":"; give each directory as its own entry.`);
+    if (!entry.startsWith("/")) throw new ConfigError(`${label} entry ${quote(entry)} must be an absolute guest path.`);
+    if ([...entry].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f))
+      throw new ConfigError(`${label} entry ${quote(entry)} contains a control character.`);
+  }
+  return Object.freeze([...entries]);
 }
 
 /**

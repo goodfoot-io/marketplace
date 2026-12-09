@@ -60,6 +60,8 @@ export const SHELL_HELP = `Built-in commands
   unset NAME ...           Remove exported variables.
   exit [n], quit           Leave the shell.
   help                     Print this help.
+Built-ins do not expand "$"; add directories to PATH with the path setting
+(--path or "path" in archil-mcp.json).
 Every other line runs as Bash in a fresh serverless environment with the disk
 at /mnt/archil. Only files on the disk persist between commands.
 `;
@@ -173,7 +175,13 @@ export class Shell {
     const name = split.kind === "words" ? split.words[0] : undefined;
     if (split.kind === "words" && name !== undefined && BUILTINS.has(name)) {
       if (split.expands) {
-        this.fail(`${name}: variables and command substitution are not expanded here; write the value literally.`);
+        const hint =
+          name === "export" && split.words.some((word) => word.startsWith("PATH="))
+            ? ' To add directories to PATH, use the path setting (--path or "path" in archil-mcp.json).'
+            : "";
+        this.fail(
+          `${name}: variables and command substitution are not expanded here; write the value literally.${hint}`,
+        );
         return { kind: "continue" };
       }
       return await this.builtin(name, split.words.slice(1), detach);

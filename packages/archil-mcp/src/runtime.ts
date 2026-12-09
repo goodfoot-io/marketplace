@@ -12,7 +12,9 @@
  * 3. enters the working directory;
  * 4. runs the caller's Bash source once, in a fresh non-login Bash, with
  *    standard input closed unless input was requested. Only that shell
- *    receives the caller's environment overrides;
+ *    receives the configured PATH (the `path` setting, with "$PATH" expanded
+ *    to the default PATH of step 2) and then the caller's environment
+ *    overrides, so a caller's PATH still wins;
  * 5. flushes the shared mount and writes a barrier marker recording the
  *    flush result and observed package managers, then exits with the
  *    command's status.
@@ -49,6 +51,12 @@ export interface BootstrapInput {
   /** Keep the command's standard input open (input requested or terminal). */
   stdinOpen: boolean;
   toolsDir: string;
+  /**
+   * The configured `path` entries, in search order. `"$PATH"` stands for the
+   * default PATH: the shared tool directories, then the image's PATH. Undefined
+   * keeps the default.
+   */
+  path?: readonly string[];
   /** Guest mount of the shared disk; overridable only to exercise the wrapper outside a guest. */
   mountRoot?: string;
 }
@@ -128,6 +136,12 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     .map((relative) => shellQuote(`${tools}/${relative}`))
     .join(" ");
   const redirect = input.stdinOpen ? "" : " </dev/null";
+  // The bootstrap shell keeps the default PATH for its own utilities; only the user's shell gets the configured one.
+  const userPath =
+    input.path === undefined
+      ? []
+      : [`__amcp_path=${input.path.map((entry) => (entry === "$PATH" ? '"$PATH"' : shellQuote(entry))).join(":")}`];
+  const pathArgument = input.path === undefined ? "" : ' PATH="$__amcp_path"';
 
   const body = [
     `__amcp_fail() { printf '%s %s\\n' ${shellQuote(sentinel)} "$1" >&2; exit 125; }`,
@@ -139,6 +153,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `case "$__amcp_real/" in ${caseLiteral(mount)}/?*) ;; *) __amcp_fail ${shellQuote(`the tools directory ${tools} resolves outside ${mount}`)};; esac`,
     `mkdir -p -- ${directories} 2>/dev/null || __amcp_fail "cannot create the shared tool directories under $__amcp_tools"`,
     ...exports,
+    ...userPath,
     `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
     `__amcp_source=$(cat <<'${source}'`,
     input.command,
@@ -153,7 +168,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `      unset "$__amcp_name";;`,
     `    esac`,
     `  done`,
-    `  exec "$__amcp_envbin" "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
+    `  exec "$__amcp_envbin"${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
     `)${redirect}`,
     `__amcp_status=$?`,
     `sync -f ${shellQuote(mount)} >/dev/null 2>&1`,

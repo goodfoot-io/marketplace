@@ -53,6 +53,14 @@
       "minLength": 1,
       "default": "/mnt/archil/.tools"
     },
+    "path": {
+      "description": "PATH for commands: absolute guest directories in search order, with \"$PATH\" (at most once) standing for the default PATH, the shared tool directories then the image's PATH. Without \"$PATH\" the list replaces PATH. The option may be repeated; the variable separates entries with \":\". Same as --path or ARCHIL_MCP_PATH.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
     "vcpuCount": {
       "description": "Virtual CPUs per execution. Same as --vcpu-count or ARCHIL_MCP_VCPU_COUNT.",
       "type": "integer",

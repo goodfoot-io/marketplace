@@ -82,6 +82,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `imageId` | string | `--image-id` | `ARCHIL_IMAGE_ID` | — | yes | Existing Archil image with a successful build. |
 | `workdir` | string | `--workdir` | `ARCHIL_MCP_WORKDIR` | `/mnt/archil` | yes | Default starting directory (absolute guest path). |
 | `toolsDir` | string | `--tools-dir` | `ARCHIL_MCP_TOOLS_DIR` | `/mnt/archil/.tools` | yes | Directory on the disk for installed tools and caches (absolute guest path). |
+| `path` | string[] | `--path` | `ARCHIL_MCP_PATH` | — | yes | PATH for commands: absolute guest directories in search order, with "$PATH" (at most once) standing for the default PATH, the shared tool directories then the image's PATH. Without "$PATH" the list replaces PATH. The option may be repeated; the variable separates entries with ":". |
 | `vcpuCount` | integer (1–32) | `--vcpu-count` | `ARCHIL_MCP_VCPU_COUNT` | `2` | yes | Virtual CPUs per execution. |
 | `memSizeMib` | integer (256–65536) | `--mem-size-mib` | `ARCHIL_MCP_MEM_SIZE_MIB` | `4096` | yes | Memory per execution in MiB. |
 | `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `300` | yes | Default execution deadline in seconds. |
@@ -207,6 +208,7 @@ project/
 | `ARCHIL_IMAGE_ID` | `--image-id` (`imageId`) |
 | `ARCHIL_MCP_WORKDIR` | `--workdir` (`workdir`) |
 | `ARCHIL_MCP_TOOLS_DIR` | `--tools-dir` (`toolsDir`) |
+| `ARCHIL_MCP_PATH` | `--path` (`path`) |
 | `ARCHIL_MCP_VCPU_COUNT` | `--vcpu-count` (`vcpuCount`) |
 | `ARCHIL_MCP_MEM_SIZE_MIB` | `--mem-size-mib` (`memSizeMib`) |
 | `ARCHIL_MCP_TIMEOUT_SECONDS` | `--timeout-seconds` (`timeoutSeconds`) |
@@ -310,7 +312,15 @@ Both must be absolute guest paths without `..`.
 
 `PATH` is prefixed with `npm/bin`, `uv/bin`, `uv/python-bin` and `cargo/bin` under the tools directory. So `npm install --global <pkg>` in one execution puts `<pkg>` on `PATH` for the next.
 
-**Overriding these variables.** A variable set in a call's `env` replaces the default, and a caller-supplied `PATH` replaces the prefixed one. Caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
+**Your own directories on `PATH`.** The `path` setting (`--path`, `ARCHIL_MCP_PATH` or `"path"` in `archil-mcp.json`) gives the command's `PATH` as a list of absolute guest directories in search order. The entry `"$PATH"` stands for the default `PATH` above: the tool directories, then the image's own `PATH`. It may appear once, and no other `$` is expanded. Without it the list replaces `PATH` entirely, tool directories included.
+
+```json
+{ "path": ["$PATH", "/mnt/archil/bin", "/mnt/archil/other-bin"] }
+```
+
+`--path` may be repeated, one directory each. `ARCHIL_MCP_PATH` separates entries with `:`, so an entry cannot contain `:`. The highest level that sets `path` supplies the whole list; levels do not merge. The configured `PATH` reaches only the user's command: the launcher finds Bash and runs its own checks with the default `PATH`. It applies to `exec_command`, `archil-mcp shell` and `shell --command` alike.
+
+**Overriding these variables.** A variable set in a call's `env` replaces the default, and a caller-supplied `PATH` replaces the prefixed or configured one. Caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
 
 ## Concurrency and waits
 
@@ -454,6 +464,13 @@ Guest runtime
   --tools-dir=<guest-path>      Directory on the shared disk for installed
                                 tools and caches (default /mnt/archil/.tools).
                                 Environment ARCHIL_MCP_TOOLS_DIR.
+  --path=<guest-dir>            PATH for commands, one directory per option
+                                (repeatable), in search order. An entry of
+                                "$PATH" stands for the default PATH: the
+                                shared tool directories, then the image's
+                                PATH. Without it the list replaces PATH.
+                                Environment ARCHIL_MCP_PATH, with entries
+                                separated by ":".
   --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
                                 Environment ARCHIL_MCP_VCPU_COUNT.
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
@@ -466,7 +483,10 @@ Guest runtime
   settings. With neither selector, use the pinned default image
   node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc
   (Node.js and npm; no uv or Cargo).
-  Supply absolute POSIX guest paths for --workdir and --tools-dir.
+  Supply absolute POSIX guest paths for --workdir, --tools-dir and --path.
+  The configured PATH applies only to the command itself, which can still
+  set its own PATH. In archil-mcp.json write it as an array, for example
+  "path": ["$PATH", "/mnt/archil/bin"].
 
 Execution and local storage
   --max-concurrent-executions=<n>
@@ -531,7 +551,7 @@ Usage
 Open a shell on one existing Archil disk. Each command line runs once in a
 fresh Archil serverless environment with the disk mounted at /mnt/archil,
 exactly as the MCP server's exec_command runs it: Bash, the shared tools
-directory on PATH, and the disk's writes committed before the next prompt.
+directory and any configured path entries on PATH, and the disk's writes committed before the next prompt.
 Nothing but the disk persists between commands, so the shell itself tracks
 the working directory and exported variables.
 
@@ -560,6 +580,9 @@ Built-in commands
 
   A line that combines a built-in with other shell syntax, such as
   "cd dir && make", runs remotely as one command and changes nothing locally.
+  Built-ins do not expand "$", so "export PATH=$PATH:/mnt/archil/bin" is
+  refused; add directories to PATH with the path setting (--path or "path"
+  in archil-mcp.json) instead.
 
 Exit status
   A command's own exit code; 124 when it reached its deadline; 125 when it

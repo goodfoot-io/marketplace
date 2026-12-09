@@ -264,6 +264,32 @@ describe("config file contents", () => {
   });
 });
 
+describe("path from config files", () => {
+  it("takes the array from the highest file that sets it, below the environment and env files", () => {
+    writeJson(userFile(), { diskId: "dsk-1", path: ["/user"] });
+    writeJson(projectFile(), { path: ["$PATH", "/mnt/archil/bin"] });
+    expect(parseConfig([], env, project).path).toEqual(["$PATH", "/mnt/archil/bin"]);
+    writeFileSync(join(project, ".env.archil"), "ARCHIL_MCP_PATH=/from/env-file:$PATH\n", { mode: 0o600 });
+    expect(parseConfig([], env, project).path).toEqual(["/from/env-file", "$PATH"]);
+    expect(parseConfig([], { ...env, ARCHIL_MCP_PATH: "/from/env" }, project).path).toEqual(["/from/env"]);
+  });
+
+  it("validates entries from a file and refuses an empty array or a string", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", path: ["relative"] });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `path (from ${projectFile()}) entry "relative" must be an absolute guest path.`,
+    );
+    writeJson(projectFile(), { diskId: "dsk-1", path: [] });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `path (from ${projectFile()}) must list at least one directory.`,
+    );
+    writeJson(projectFile(), { diskId: "dsk-1", path: "$PATH:/mnt/archil/bin" });
+    expect(() => parseConfig([], env, project)).toThrow(
+      `path (from ${projectFile()}) must be an array of nonempty strings.`,
+    );
+  });
+});
+
 describe("cp settings from config files", () => {
   it("reads connection settings, the parallel default and exclude patterns", () => {
     writeJson(userFile(), { diskId: "dsk-user", cp: { parallel: 16, exclude: ["*.log"] } });
@@ -330,6 +356,7 @@ describe("archil-mcp config", () => {
     expect(line("baseUrl")).toMatch(/default \(regional\)$/u);
     expect(line("imageId")).toMatch(/not set\s+-$/u);
     expect(line("cp.exclude")).toMatch(new RegExp(`\\*\\.log\\s+${projectFile()}$`, "u"));
+    expect(line("path")).toMatch(/default \(\$PATH\)\s+default$/u);
     expect(stdout).not.toContain("key-test");
   });
 

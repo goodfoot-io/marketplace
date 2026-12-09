@@ -137,6 +137,8 @@ export interface ManagerConfig {
   diskId: string;
   workdir: string;
   toolsDir: string;
+  /** Configured PATH entries for commands; undefined keeps the default PATH. */
+  path?: readonly string[];
   image: ImageSelection;
   vcpuCount: number;
   memSizeMib: number;
@@ -288,6 +290,7 @@ export class ExecutionManager {
       envOverrides: input.env,
       stdinOpen: stdinRequested,
       toolsDir: config.toolsDir,
+      ...(config.path === undefined ? {} : { path: config.path }),
     });
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
     if (scriptBytes > PROVIDER_COMMAND_BYTES)
