@@ -1,0 +1,7 @@
+packages/archil-mcp/README.md#L24-L32 rk64:186b2e282a93d674
+packages/archil-mcp/docs/configuration.md#L25-L38 rk64:3864c66f444f0e41
+packages/archil-mcp/src/config.ts#L457-L481 rk64:c3a43b05f6abdfe5
+packages/archil-mcp/src/init.ts rk64:dd86ce2699ae0b8b
+
+
+INIT_USAGE, the README Quick setup section and the Setup wizard prose in docs/configuration.md restate init.ts by hand: the question order, the disk prompt where blank means create after a confirmed name defaulting to archil-mcp-<directory>, the two files written only in the working directory with .env.archil holding only the key at mode 600, in-place updates confirmed before writing, the .gitignore offer, the post-write startup check, and exit statuses 0, 1, 2 and 130. The code is authoritative; the generated init-help block is checked by the docs freshness test.
