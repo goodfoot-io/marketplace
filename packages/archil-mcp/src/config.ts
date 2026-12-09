@@ -2,8 +2,9 @@
  * Startup configuration: CLI options and environment variables resolved into
  * one validated, immutable configuration (configuration.md).
  *
- * Precedence is CLI option, then environment variable, then the project
- * config file, then the user config file (config-file.ts), then default. The
+ * Precedence is CLI option, then environment variable, then `.env.archil`
+ * and `.env` (env-file.ts), then the project config file, then the user
+ * config file (config-file.ts), then default. The
  * two image selectors form one selection: a selector at any level discards
  * both selectors from every lower level. Every failure is a `ConfigError`,
  * which the entry point turns into exit status 2.
@@ -22,6 +23,13 @@ import {
   type LoadedConfigFiles,
   loadConfigFiles,
 } from "./config-file.js";
+import {
+  API_KEY_ENV,
+  type ConsultedEnvFile,
+  type EnvFileLayer,
+  type LoadedEnvFiles,
+  loadEnvFiles,
+} from "./env-file.js";
 
 /**
  * Archil's public regions with both serverless execution and persistent
@@ -130,6 +138,21 @@ export interface ArchilConnection {
   /** Explicit control URL override; undefined uses the SDK's regional default. */
   baseUrlOverride?: string;
   s3BaseUrl: string;
+  /** The env file ARCHIL_API_KEY came from, when not the environment. */
+  apiKeyFile?: string;
+  /** Warnings about env files other users can read; printed once at startup. */
+  envFileWarnings?: readonly string[];
+}
+
+/**
+ * Lines to print on stderr at startup: env-file permission warnings, then
+ * which env file supplied the API key (never the key itself).
+ */
+export function startupNotices(connection: ArchilConnection): string[] {
+  const notices = [...(connection.envFileWarnings ?? [])];
+  if (connection.apiKeyFile !== undefined)
+    notices.push(`archil-mcp: using ${API_KEY_ENV} from ${connection.apiKeyFile}`);
+  return notices;
 }
 
 export interface ServerConfig extends ArchilConnection {
@@ -177,8 +200,8 @@ Archil connection
                                 with a custom control URL.
                                 Environment ARCHIL_S3_BASE_URL.
 
-  ARCHIL_API_KEY                Required in the server process environment.
-                                Supply an Archil account API key.
+  ARCHIL_API_KEY                Required: an Archil account API key, from the
+                                environment or a .env.archil or .env file.
 
 Guest runtime
   --base-image=<ref>            Public Linux/amd64 OCI image, tag or digest.
@@ -228,13 +251,18 @@ Execution and local storage
                                 ~/.config/archil-mcp.json. Files hold
                                 non-secret settings only; run
                                 \`archil-mcp config --help\` for details.
+  --env-file=<path>             Read ARCHIL_ variables from this file only.
+                                Without it, .env.archil and .env are read
+                                from the --config file's directory, or else
+                                the working directory.
+  --no-env-file                 Read no env files.
   -h, --help                    Print this help and exit.
   --version                     Print the package version and exit.
 
-  A CLI value overrides its environment variable, which overrides the project
-  config file, which overrides the user config file. Relative local paths
-  resolve from the original working directory, or in a config file from that
-  file's directory. <state-base> uses absolute XDG_STATE_HOME
+  A CLI value overrides its environment variable, which overrides .env.archil,
+  then .env, then the project config file, then the user config file.
+  Relative local paths resolve from the original working directory, or in a
+  file from that file's directory. <state-base> uses absolute XDG_STATE_HOME
   or the OS user's home directory plus /.local/state. Retain up to 64 safely
   completed operation records plus all active and unresolved records. Shutdown
   cleanup grace is 30 seconds.
@@ -262,9 +290,10 @@ command line per input line and exits with the last status.
 Shell options
   --command=<command-line>      Run one command line, then exit with its status.
 
-  Every MCP server option, environment variable and archil-mcp.json setting
-  also applies, including --config; run \`archil-mcp --help\` for the full
-  list. ARCHIL_API_KEY is required.
+  Every MCP server option, environment variable, env file and
+  archil-mcp.json setting also applies, including --config, --env-file and
+  --no-env-file; run \`archil-mcp --help\` for the full list.
+  ARCHIL_API_KEY is required.
   The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
   shell can run beside an MCP server for the same disk.
 
@@ -332,9 +361,10 @@ Copy options
   -v, --verbose                 Print each file as it is copied.
 
 Archil connection
-  --disk-id, --region, --base-url, --s3-base-url and --config (or
-  --config <path>) work as for the MCP server, with the same environment
-  variables and archil-mcp.json files; ARCHIL_API_KEY is required. A file's
+  --disk-id, --region, --base-url, --s3-base-url, --config, --env-file and
+  --no-env-file work as for the MCP server (values may also follow as the
+  next argument), with the same environment variables, env files and
+  archil-mcp.json files; ARCHIL_API_KEY is required. A file's
   "cp" section sets the --parallel default and exclude patterns, which apply
   before any --exclude options. Run \`archil-mcp config --help\` for details.
 
@@ -363,7 +393,7 @@ export const CONFIG_USAGE = `Usage
   archil-mcp config --help
 
 Show the settings archil-mcp would use, where each one comes from, and which
-config files were read. Nothing is contacted and the API key is never
+config and env files were read. Nothing is contacted and the API key is never
 printed. Exits 2 when a config file or setting is invalid, or when a required
 setting (ARCHIL_API_KEY, the disk ID) is missing.
 
@@ -376,19 +406,35 @@ Config files
   key by key over the user file, $XDG_CONFIG_HOME/archil-mcp.json or
   ~/.config/archil-mcp.json; a missing file is skipped.
 
-  A CLI option overrides its environment variable, which overrides the project
-  file, which overrides the user file. A file that sets baseImage or imageId
-  replaces the selection of every file below it. Relative stateDir, spoolDir
-  and log paths resolve from the file's own directory.
+  A CLI option overrides its environment variable, which overrides
+  .env.archil, then .env, then the project file, then the user file. A file
+  that sets baseImage or imageId replaces the selection of every file below
+  it. Relative stateDir, spoolDir and log paths resolve from the file's own
+  directory.
 
   Files never hold credentials: unknown keys, credential-like keys and values
   that look like an Archil API key are refused. A project file cannot set
   baseUrl or s3BaseUrl, because they decide where the API key is sent; put
   them in the user file or in a file named with --config.
 
+Env files
+  .env.archil and .env hold ARCHIL_API_KEY and any other ARCHIL_ variable
+  from \`archil-mcp --help\`, as NAME=value lines (optional "export", #
+  comments, single or double quotes; no $ expansion). They are read from the
+  directory of the --config file, or else the working directory; .env.archil
+  wins over .env, and the real environment wins over both. .env may hold
+  other programs' variables: only ARCHIL_ names are read, and an unknown
+  ARCHIL_MCP_ name is an error. .env.archil must contain only known names.
+  Neither may set ARCHIL_MCP_CONFIG, and one in the working directory may
+  not set ARCHIL_BASE_URL or ARCHIL_S3_BASE_URL. A world-writable env file is
+  refused, and one other users can read draws a warning: run chmod 600.
+  When the API key comes from an env file, startup says which one.
+
 Options
   --config=<path>               Read only this config file.
                                 Environment ARCHIL_MCP_CONFIG.
+  --env-file=<path>             Read only this env file.
+  --no-env-file                 Read no env files.
 
   Every MCP server option also applies, so the output shows its effect; run
   \`archil-mcp --help\` for the list.
@@ -441,6 +487,7 @@ export function parseShellConfig(argv: readonly string[], env: Environment, cwd:
 export type SettingSource =
   | { kind: "flag"; flag: string }
   | { kind: "env"; variable: string }
+  | { kind: "envFile"; variable: string; path: string }
   | { kind: "file"; path: string; origin: ConfigOrigin }
   | { kind: "default" };
 
@@ -462,7 +509,26 @@ class Settings {
     private readonly env: Environment,
     readonly layers: readonly ConfigLayer[],
     private readonly cwd: string,
+    readonly envFiles: readonly EnvFileLayer[] = [],
   ) {}
+
+  /** An environment variable: the real environment first, then each env file. Records no source. */
+  variable(name: string): Setting | undefined {
+    const fromEnv = nonEmpty(this.env[name]);
+    if (fromEnv !== undefined)
+      return { value: fromEnv, label: name, source: { kind: "env", variable: name }, base: this.cwd };
+    for (const layer of this.envFiles) {
+      const entry = layer.values.get(name);
+      if (entry === undefined || entry.value === "") continue;
+      return {
+        value: entry.value,
+        label: `${name} (from ${layer.path}:${entry.line})`,
+        source: { kind: "envFile", variable: name, path: layer.path },
+        base: dirname(layer.path),
+      };
+    }
+    return undefined;
+  }
 
   get(key: string): Setting | undefined {
     const spec = configKey(key);
@@ -474,14 +540,9 @@ class Settings {
         source: { kind: "flag", flag: spec.flag },
         base: this.cwd,
       });
-    const fromEnv = spec.env === undefined ? undefined : nonEmpty(this.env[spec.env]);
-    if (fromEnv !== undefined && spec.env !== undefined)
-      return this.found(key, {
-        value: fromEnv,
-        label: spec.flag,
-        source: { kind: "env", variable: spec.env },
-        base: this.cwd,
-      });
+    const fromEnv = spec.env === undefined ? undefined : this.variable(spec.env);
+    if (fromEnv !== undefined)
+      return this.found(key, fromEnv.source.kind === "env" ? { ...fromEnv, label: spec.flag } : fromEnv);
     for (const layer of this.layers) {
       const value = layer.values.get(key);
       if (typeof value === "string" || typeof value === "number")
@@ -494,6 +555,36 @@ class Settings {
     }
     this.sources.set(key, { kind: "default" });
     return undefined;
+  }
+
+  /** The real environment, then each env file, as separate lookup levels for the image selection. */
+  environmentLevels(): { path?: string; get(name: string): Setting | undefined }[] {
+    const levels: { path?: string; get(name: string): Setting | undefined }[] = [
+      {
+        get: (name) => {
+          const value = nonEmpty(this.env[name]);
+          return value === undefined
+            ? undefined
+            : { value, label: name, source: { kind: "env", variable: name }, base: this.cwd };
+        },
+      },
+    ];
+    for (const layer of this.envFiles)
+      levels.push({
+        path: layer.path,
+        get: (name) => {
+          const entry = layer.values.get(name);
+          return entry === undefined || entry.value === ""
+            ? undefined
+            : {
+                value: entry.value,
+                label: `${name} (from ${layer.path}:${entry.line})`,
+                source: { kind: "envFile", variable: name, path: layer.path },
+                base: dirname(layer.path),
+              };
+        },
+      });
+    return levels;
   }
 
   /** The raw command-line value of `flag`, without recording a source. */
@@ -585,6 +676,7 @@ export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: 
   const cli = new Map<string, string>();
   const excludes: string[] = [];
   let parallelRaw: string | undefined;
+  let noEnvFile = false;
   const operands: string[] = [];
 
   const setValue = (name: string, raw: string): void => {
@@ -620,7 +712,18 @@ export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: 
         flags.add(flag);
         continue;
       }
-      if (name !== "--exclude" && name !== "--parallel" && name !== "--config" && !CONNECTION_OPTIONS.has(name))
+      if (name === "--no-env-file") {
+        if (separator !== -1) throw new ConfigError(`${name} takes no value.`);
+        noEnvFile = true;
+        continue;
+      }
+      if (
+        name !== "--exclude" &&
+        name !== "--parallel" &&
+        name !== "--config" &&
+        name !== "--env-file" &&
+        !CONNECTION_OPTIONS.has(name)
+      )
         throw new ConfigError(`unknown option ${name}.`);
       if (separator !== -1) {
         setValue(name, argument.slice(separator + 1));
@@ -651,15 +754,18 @@ export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: 
   if (operands.length < 2)
     throw new ConfigError("give at least one SOURCE and a DEST, for example: archil-mcp cp ./file archil:dir/");
   if (flags.has("quiet") && flags.has("verbose")) throw new ConfigError("choose one of --quiet and --verbose.");
-  const files = loadFiles(cli, env, cwd);
-  const settings = new Settings(cli, env, files.layers, cwd);
+  const envFileFlag = cli.get("--env-file");
+  const { envFiles, settings } = loadSources(cli, env, cwd, {
+    disabled: noEnvFile,
+    ...(envFileFlag === undefined ? {} : { explicit: envFileFlag }),
+  });
   const parallelSpec = configKey("cp.parallel");
   const parallel =
     parallelRaw === undefined
       ? settings.integer("cp.parallel")
       : integer("--parallel", parallelRaw, 0, parallelSpec.minimum ?? 1, parallelSpec.maximum ?? 1);
   return {
-    connection: resolveConnection(settings, env, false),
+    connection: resolveConnection(settings, false, envFiles.warnings),
     options: {
       recursive: flags.has("recursive"),
       preserve: flags.has("preserve"),
@@ -686,6 +792,11 @@ export interface ConfigRow {
 
 export interface ConfigExplanation {
   files: ConsultedFile[];
+  envFiles: ConsultedEnvFile[];
+  /** --no-env-file was given. */
+  envFilesDisabled: boolean;
+  /** Env-file permission warnings. */
+  warnings: string[];
   rows: ConfigRow[];
   /** Required settings that are absent: `ARCHIL_API_KEY`, `diskId`. */
   missing: string[];
@@ -701,7 +812,7 @@ export function explainConfig(
   env: Environment,
   cwd: string = process.cwd(),
 ): ConfigExplanation {
-  const { config, files, settings, missing } = parseOptions(argv, env, cwd, "config");
+  const { config, files, envFiles, settings, missing } = parseOptions(argv, env, cwd, "config");
   const parallel = settings.integer("cp.parallel");
   const excludes = settings.list("cp.exclude");
   const values: Record<string, string> = {
@@ -725,11 +836,12 @@ export function explainConfig(
     "cp.exclude": excludes.length === 0 ? "none" : excludes.join(", "),
   };
   const apiKeySet = !missing.includes("ARCHIL_API_KEY");
+  const keySource = settings.sources.get(API_KEY_ENV);
   const rows: ConfigRow[] = [
     {
       key: "ARCHIL_API_KEY",
       value: apiKeySet ? "set" : "not set (required)",
-      source: apiKeySet ? "environment ARCHIL_API_KEY" : "-",
+      source: apiKeySet && keySource !== undefined ? describeSource(API_KEY_ENV, keySource) : "-",
     },
   ];
   for (const spec of CONFIG_FILE_KEYS) {
@@ -743,7 +855,14 @@ export function explainConfig(
       source: unselectedImage ? "-" : describeSource(spec.key, source),
     });
   }
-  return { files: files.consulted, rows, missing };
+  return {
+    files: files.consulted,
+    envFiles: envFiles.consulted,
+    envFilesDisabled: envFiles.disabled,
+    warnings: envFiles.warnings,
+    rows,
+    missing,
+  };
 }
 
 function describeSource(key: string, source: SettingSource): string {
@@ -752,6 +871,8 @@ function describeSource(key: string, source: SettingSource): string {
       return source.flag;
     case "env":
       return `environment ${source.variable}`;
+    case "envFile":
+      return source.path;
     case "file":
       return source.path;
     case "default":
@@ -763,13 +884,31 @@ interface ParsedOptions {
   config: ServerConfig;
   command?: string;
   files: LoadedConfigFiles;
+  envFiles: LoadedEnvFiles;
   settings: Settings;
   /** Required settings that are absent (lenient mode only). */
   missing: string[];
 }
 
-/** Read the explicit config file, or the project and user files. */
-function loadFiles(cli: ReadonlyMap<string, string>, env: Environment, cwd: string): LoadedConfigFiles {
+interface Sources {
+  files: LoadedConfigFiles;
+  envFiles: LoadedEnvFiles;
+  settings: Settings;
+}
+
+/**
+ * Read the config files (the explicit one, or the project and user files)
+ * and the env files: `--env-file` alone, none with `--no-env-file`, or else
+ * `.env.archil` and `.env` beside the explicit config file or in `cwd`.
+ */
+function loadSources(
+  cli: ReadonlyMap<string, string>,
+  env: Environment,
+  cwd: string,
+  envFileOptions: { explicit?: string; disabled: boolean },
+): Sources {
+  if (envFileOptions.explicit !== undefined && envFileOptions.disabled)
+    throw new ConfigError("choose one of --env-file and --no-env-file.");
   const fromCli = cli.get("--config");
   const fromEnv = nonEmpty(env[CONFIG_ENV]);
   const explicit =
@@ -778,7 +917,15 @@ function loadFiles(cli: ReadonlyMap<string, string>, env: Environment, cwd: stri
       : fromEnv !== undefined
         ? { path: fromEnv, namedBy: CONFIG_ENV }
         : undefined;
-  return loadConfigFiles({ env, cwd, ...(explicit === undefined ? {} : { explicit }) });
+  const files = loadConfigFiles({ env, cwd, ...(explicit === undefined ? {} : { explicit }) });
+  const envFiles = loadEnvFiles({
+    cwd,
+    directory: explicit === undefined ? cwd : dirname(resolve(cwd, explicit.path)),
+    origin: explicit === undefined ? "discovered" : "config",
+    disabled: envFileOptions.disabled,
+    ...(envFileOptions.explicit === undefined ? {} : { explicit: envFileOptions.explicit }),
+  });
+  return { files, envFiles, settings: new Settings(cli, env, files.layers, cwd, envFiles.layers) };
 }
 
 function parseOptions(
@@ -792,11 +939,17 @@ function parseOptions(
     if (argument === "-h" || argument === "--help") throw new HelpRequested();
     if (argument === "--version") throw new VersionRequested();
   }
+  let noEnvFile = false;
   for (const argument of argv) {
     if (!argument.startsWith("--")) throw new ConfigError(`unexpected argument ${quote(argument)}.`);
+    if (argument === "--no-env-file") {
+      noEnvFile = true;
+      continue;
+    }
     const separator = argument.indexOf("=");
     const name = separator === -1 ? argument : argument.slice(0, separator);
-    if (!(name in OPTIONS) && !(mode === "shell" && name === "--command"))
+    if (name === "--no-env-file") throw new ConfigError("--no-env-file takes no value.");
+    if (!(name in OPTIONS) && name !== "--env-file" && !(mode === "shell" && name === "--command"))
       throw new ConfigError(`unknown option ${name}.`);
     if (separator === -1) throw new ConfigError(`${name} requires a value, written as ${name}=<value>.`);
     if (cli.has(name)) throw new ConfigError(`${name} was given more than once.`);
@@ -806,15 +959,18 @@ function parseOptions(
   }
 
   const lenient = mode === "config";
-  const files = loadFiles(cli, env, cwd);
-  const settings = new Settings(cli, env, files.layers, cwd);
-  const connection = resolveConnection(settings, env, lenient);
+  const envFileFlag = cli.get("--env-file");
+  const { files, envFiles, settings } = loadSources(cli, env, cwd, {
+    disabled: noEnvFile,
+    ...(envFileFlag === undefined ? {} : { explicit: envFileFlag }),
+  });
+  const connection = resolveConnection(settings, lenient, envFiles.warnings);
   const { diskId } = connection;
   const missing: string[] = [];
   if (connection.apiKey === "") missing.push("ARCHIL_API_KEY");
   if (diskId === "") missing.push("diskId");
 
-  const image = resolveImage(settings, env);
+  const image = resolveImage(settings);
 
   const workdirSetting = settings.get("workdir");
   const workdir = guestPath(workdirSetting?.label ?? "--workdir", workdirSetting?.value ?? WORKSPACE_ROOT);
@@ -861,20 +1017,27 @@ function parseOptions(
     config,
     ...(command === undefined ? {} : { command }),
     files,
+    envFiles,
     settings,
     missing,
   };
 }
 
 /**
- * Credentials, disk and endpoints. The API key comes only from the
- * environment. In lenient mode (the `config` command) a missing key or disk
- * ID resolves to an empty string instead of failing.
+ * Credentials, disk and endpoints. The API key comes from the environment or
+ * an env file, never from a config file. In lenient mode (the `config`
+ * command) a missing key or disk ID resolves to an empty string instead of
+ * failing.
  */
-function resolveConnection(settings: Settings, env: Environment, lenient: boolean): ArchilConnection {
-  const apiKey = env.ARCHIL_API_KEY;
-  const hasKey = apiKey !== undefined && apiKey.trim() !== "";
-  if (!hasKey && !lenient) throw new ConfigError("ARCHIL_API_KEY is required in the server process environment.");
+function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings: readonly string[]): ArchilConnection {
+  const keySetting = settings.variable(API_KEY_ENV);
+  const apiKey = keySetting?.value.trim() === "" ? undefined : keySetting?.value;
+  settings.sources.set(
+    API_KEY_ENV,
+    apiKey === undefined || keySetting === undefined ? { kind: "default" } : keySetting.source,
+  );
+  if (apiKey === undefined && !lenient)
+    throw new ConfigError("ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.");
 
   const diskSetting = settings.get("diskId");
   if (diskSetting === undefined && !lenient)
@@ -909,7 +1072,9 @@ function resolveConnection(settings: Settings, env: Environment, lenient: boolea
   const s3BaseUrl = stripTrailingSlash(s3Override ?? controlBaseUrl.replace(/^https:\/\/control\./u, "https://s3."));
 
   return {
-    apiKey: hasKey ? apiKey : "",
+    apiKey: apiKey ?? "",
+    ...(keySetting?.source.kind === "envFile" && apiKey !== undefined ? { apiKeyFile: keySetting.source.path } : {}),
+    ...(envFileWarnings.length === 0 ? {} : { envFileWarnings }),
     diskId,
     region,
     controlBaseUrl,
@@ -923,7 +1088,7 @@ function resolveConnection(settings: Settings, env: Environment, lenient: boolea
  * config file from highest precedence, then the default. The first level
  * that sets either selector decides; setting both at one level is an error.
  */
-function resolveImage(settings: Settings, env: Environment): ImageSelection {
+function resolveImage(settings: Settings): ImageSelection {
   const record = (source: SettingSource, chosen: "baseImage" | "imageId"): void => {
     settings.sources.set(chosen, source);
     settings.sources.set(chosen === "baseImage" ? "imageId" : "baseImage", { kind: "default" });
@@ -940,17 +1105,22 @@ function resolveImage(settings: Settings, env: Environment): ImageSelection {
     record({ kind: "flag", flag: "--image-id" }, "imageId");
     return { kind: "imageId", id: imageRef("--image-id", cliId), source: "cli" };
   }
-  const envBase = nonEmpty(env.ARCHIL_BASE_IMAGE);
-  const envId = nonEmpty(env.ARCHIL_IMAGE_ID);
-  if (envBase !== undefined && envId !== undefined)
-    throw new ConfigError("select one of ARCHIL_BASE_IMAGE and ARCHIL_IMAGE_ID.");
-  if (envBase !== undefined) {
-    record({ kind: "env", variable: "ARCHIL_BASE_IMAGE" }, "baseImage");
-    return { kind: "baseImage", ref: imageRef("ARCHIL_BASE_IMAGE", envBase), source: "env" };
-  }
-  if (envId !== undefined) {
-    record({ kind: "env", variable: "ARCHIL_IMAGE_ID" }, "imageId");
-    return { kind: "imageId", id: imageRef("ARCHIL_IMAGE_ID", envId), source: "env" };
+  // The real environment, then each env file, is one level: setting both selectors there is an error.
+  for (const level of settings.environmentLevels()) {
+    const envBase = level.get("ARCHIL_BASE_IMAGE");
+    const envId = level.get("ARCHIL_IMAGE_ID");
+    if (envBase !== undefined && envId !== undefined)
+      throw new ConfigError(
+        `select one of ARCHIL_BASE_IMAGE and ARCHIL_IMAGE_ID${level.path === undefined ? "" : ` in ${level.path}`}.`,
+      );
+    if (envBase !== undefined) {
+      record(envBase.source, "baseImage");
+      return { kind: "baseImage", ref: imageRef(envBase.label, envBase.value), source: "env" };
+    }
+    if (envId !== undefined) {
+      record(envId.source, "imageId");
+      return { kind: "imageId", id: imageRef(envId.label, envId.value), source: "env" };
+    }
   }
   for (const layer of settings.layers) {
     const source: SettingSource = { kind: "file", path: layer.path, origin: layer.origin };

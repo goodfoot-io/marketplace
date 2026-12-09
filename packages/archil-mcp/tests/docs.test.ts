@@ -7,6 +7,7 @@ import {
   renderConfigKeys,
   renderConfigSchema,
   renderCopyHelp,
+  renderEnvNames,
   renderErrors,
   renderShellHelp,
   renderTools,
@@ -15,6 +16,7 @@ import {
 import { CONFIG_USAGE, COPY_USAGE, SHELL_USAGE } from "../src/config.js";
 import { CONFIG_FILE_KEYS } from "../src/config-file.js";
 import { TOOL_NAMES } from "../src/contracts.js";
+import { recognisedEnvNames } from "../src/env-file.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
 
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
@@ -56,6 +58,11 @@ describe("generated documentation", () => {
     expect(renderConfigHelp()).toBe(`\`\`\`text\n${CONFIG_USAGE}\n\`\`\``);
     const table = renderConfigKeys();
     for (const spec of CONFIG_FILE_KEYS) expect(table).toContain(`| \`${spec.key}\` |`);
+  });
+
+  it("lists every variable an env file may set", () => {
+    const table = renderEnvNames();
+    for (const name of recognisedEnvNames()) expect(table).toContain(`| \`${name}\` |`);
   });
 
   it("generates a closed config schema with every key, its bounds and the image exclusion", () => {

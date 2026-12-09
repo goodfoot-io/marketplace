@@ -1,8 +1,8 @@
-packages/archil-mcp/README.md#L274-L296 rk64:b88712516eda09a8
+packages/archil-mcp/README.md#L298-L320 rk64:b88712516eda09a8
 packages/archil-mcp/src/config-file.ts#L197-L206 rk64:8bf28bacdf2ea5ad
-packages/archil-mcp/src/config.ts#L295-L359 rk64:1fba56ab3e97984c
+packages/archil-mcp/src/config.ts#L324-L389 rk64:1765255771f456b1
 packages/archil-mcp/src/copy-cli.ts#L15-L16 rk64:70b61058197235f2
-packages/archil-mcp/src/copy-cli.ts#L88-L90 rk64:26161b913a1c8a41
+packages/archil-mcp/src/copy-cli.ts#L92-L94 rk64:26161b913a1c8a41
 packages/archil-mcp/src/copy.ts#L26-L28 rk64:37c3dfa5e2a951cd
 packages/archil-mcp/src/copy.ts#L441-L444 rk64:7c5fa5d461d2366a
 

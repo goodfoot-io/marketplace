@@ -31,17 +31,17 @@ npx -y @goodfoot/archil-mcp --help       # every option; needs no credentials
 
 ## Credentials and settings
 
-The server reads its settings from command-line options, environment variables and an optional [config file](#config-file). A command-line option wins over the matching environment variable, which wins over the config file.
+The server reads its settings from command-line options, environment variables, optional [env files](#env-files) and an optional [config file](#config-file). A command-line option wins over the matching environment variable, which wins over the env files, which win over the config file.
 
 | Setting | How to set it | Default |
 |---|---|---|
-| API key | `ARCHIL_API_KEY` environment variable **only** | Required |
+| API key | `ARCHIL_API_KEY`, in the environment or an env file **only** | Required |
 | Disk | `--disk-id=<id>` or `ARCHIL_DISK_ID` | Required |
 | Region | `--region=<region>` or `ARCHIL_REGION` | `aws-us-east-1` |
 | Image | `--base-image=<ref>` or `--image-id=<id>` (or `ARCHIL_BASE_IMAGE` / `ARCHIL_IMAGE_ID`) | `node:24-bookworm`, pinned by digest |
 | Command size and budget | `--vcpu-count`, `--mem-size-mib`, `--timeout-seconds` | 2 vCPU, 4096 MiB, 300 s |
 
-The API key is deliberately not accepted as a command-line option, because arguments are visible to other processes and are often saved in shared config files. Give it to the server through your client's `env` setting. Where the client can, reference a variable from your own environment rather than pasting the key into a config file; each client section below shows how.
+The API key is deliberately not accepted as a command-line option, because arguments are visible to other processes and are often saved in shared config files. Give it to the server through your client's `env` setting, or put it in the project's [`.env.archil`](#env-files). Where the client can, reference a variable from your own environment rather than pasting the key into a config file; each client section below shows how.
 
 The key never reaches the commands the assistant runs, and it is removed from error messages and logs. The full list of options, local state and exit codes is in [docs/configuration.md](docs/configuration.md).
 
@@ -60,21 +60,45 @@ Everything except the API key can also go in `archil-mcp.json`, using the camelC
 ```
 
 - **Where:** `./archil-mcp.json` in the directory the process starts in, merged key by key over your user file, `~/.config/archil-mcp.json` (or `$XDG_CONFIG_HOME/archil-mcp.json`). `--config=<path>` or `ARCHIL_MCP_CONFIG` reads one named file instead.
-- **Precedence:** command-line option, then environment variable, then the project file, then the user file, then the default.
+- **Precedence:** command-line option, then environment variable, then `.env.archil`, then `.env`, then the project file, then the user file, then the default.
 - **No secrets:** a file holding an API key, a credential-like key or an unknown key is refused. A project file also cannot set `baseUrl` or `s3BaseUrl`, since those decide where your key is sent; put them in the user file.
 - **Check it:** `npx -y @goodfoot/archil-mcp config` prints every effective setting and where it came from, without contacting Archil or printing the key.
 
 The `$schema` line gives your editor completion. Details are in [docs/configuration.md](docs/configuration.md#config-file).
 
+### Env files
+
+The API key, and any other `ARCHIL_` setting, can come from a `.env.archil` or `.env` file in the same directory. With both files in place, the server starts with no flags or environment variables:
+
+```text
+project/
+├── archil-mcp.json     {"diskId": "dsk-0123456789abcdef"}
+└── .env.archil         ARCHIL_API_KEY=key-…
+```
+
+- **Where:** the working directory, or the directory of a file named with `--config`. `.env.archil` wins over `.env`. `--env-file=<path>` reads one named file instead; `--no-env-file` reads none.
+- **Precedence:** your real environment always wins, so a file cannot replace a key you already export. Env files win over `archil-mcp.json`.
+- **What is read:** only Archil variables (`ARCHIL_API_KEY`, `ARCHIL_DISK_ID`, `ARCHIL_REGION`, `ARCHIL_MCP_*`, ...), as literal `NAME=value` lines with no `$VAR` expansion. Other names in a shared `.env` are ignored, and nothing is added to the process environment.
+- **Security:** an env file in the working directory cannot set `ARCHIL_BASE_URL` or `ARCHIL_S3_BASE_URL`. A world-writable file is refused, and one other users can read draws a warning: run `chmod 600 .env.archil`. When the key comes from a file, startup prints `archil-mcp: using ARCHIL_API_KEY from <path>` on stderr.
+- **Add `.env.archil` to `.gitignore`** so the key is never committed.
+
+Details are in [docs/configuration.md](docs/configuration.md#env-files).
+
 ## Add it to your client
 
 Replace `dsk-0123456789abcdef` with your disk ID in each example. On first use, `npx` downloads the package, which can take longer than later starts.
 
-With a [config file](#config-file) holding `diskId`, you can drop `--disk-id` from these examples. A client that starts the server from your project directory, such as Claude Code, reads that project's `./archil-mcp.json`. Clients that start it elsewhere, such as Claude Desktop, see only your user file, so put the disk there or pass `--config=<path>`. For ChatGPT, the tunnel client starts the server for you, so use the user file or `--config` there too.
+With a [config file](#config-file) holding `diskId`, you can drop `--disk-id` from these examples. A client that starts the server from your project directory, such as Claude Code, reads that project's `./archil-mcp.json`. Clients that start it elsewhere, such as Claude Desktop, see only your user file, so put the disk there or pass `--config=<path>`. For ChatGPT, the tunnel client starts the server for you, so use the user file or `--config` there too. A `.env.archil` beside the file named with `--config` is read as well, so `--config` alone can supply both the disk and the key.
 
 ### Claude Code
 
-Add the server for yourself, in every project:
+Claude Code starts the server in your project directory. If the project holds `archil-mcp.json` and `.env.archil` ([above](#env-files)), no flags or keys are needed:
+
+```bash
+claude mcp add archil -- npx -y @goodfoot/archil-mcp
+```
+
+Otherwise, add the server for yourself, in every project:
 
 ```bash
 claude mcp add archil --scope user \
@@ -484,7 +508,7 @@ Finds paths on the shared disk that match a glob pattern, without starting any c
 
 | Document | Read it to |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, the config file and its keys, local state, logging and exit codes, and the full `shell`, `cp` and `config` help |
+| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, the config file and its keys, env files, local state, logging and exit codes, and the full `shell`, `cp` and `config` help |
 | [docs/results.md](docs/results.md) | Interpret result fields, output paging, retries and error codes |
 | [docs/tools.json](docs/tools.json) | Get the tool definitions in the form `tools/list` returns them |
 | [archil-mcp.schema.json](archil-mcp.schema.json) | Validate an `archil-mcp.json` config file, or point your editor at it |

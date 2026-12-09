@@ -8,6 +8,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 
 - [Credentials](#credentials)
 - [Config file](#config-file)
+- [Env files](#env-files)
 - [Disk and region](#disk-and-region)
 - [Guest image](#guest-image)
 - [Resources and routing](#resources-and-routing)
@@ -22,12 +23,12 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 
 ## Credentials
 
-The server reads the API key only from the `ARCHIL_API_KEY` environment variable. There is no command-line flag for it, so the key never appears in a process listing or a client's argument list. Use an Archil account API key (`key-…`) that has access to the disk's region; a disk mount token is not enough.
+The server reads the API key only from `ARCHIL_API_KEY`: from the environment, or from a [`.env.archil` or `.env` file](#env-files) beside the project. There is no command-line flag for it, so the key never appears in a process listing or a client's argument list. Use an Archil account API key (`key-…`) that has access to the disk's region; a disk mount token is not enough.
 
-Set it in the MCP client's `env` block for the server, or make it available in the environment the client launches the server from. The README shows how each client does this. If `ARCHIL_API_KEY` is missing or blank, the server exits with status 2 before contacting anything:
+Set it in the MCP client's `env` block for the server, make it available in the environment the client launches the server from, or put it in the project's `.env.archil`. The README shows how each client does this. If no `ARCHIL_API_KEY` is found, the server exits with status 2 before contacting anything:
 
 ```text
-archil-mcp: ARCHIL_API_KEY is required in the server process environment.
+archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.
 ```
 
 The key is never passed to the guest and never written to tool results, transcripts, the diagnostic log or the local state directory. Error text that might contain `key-…` values, bearer headers or disk tokens is redacted before it is printed.
@@ -55,11 +56,11 @@ The `$schema` line gives editors completion and checking; the schema ships in th
 
 The project file is merged over the user file key by key, so the user file can hold your region and machine size and each project its disk ID. A list such as `cp.exclude` is replaced as a whole, not combined. A file that sets `baseImage` or `imageId` replaces the image selection of every source below it.
 
-**Precedence.** A command-line option beats its environment variable, which beats the project file, which beats the user file, which beats the built-in default. For `cp`, `--exclude` patterns are added after the file's `exclude` list, and `-j` overrides `cp.parallel`.
+**Precedence.** A command-line option beats its environment variable, which beats `.env.archil`, then `.env` (see [Env files](#env-files)), then the project file, then the user file, then the built-in default. For `cp`, `--exclude` patterns are added after the file's `exclude` list, and `-j` overrides `cp.parallel`.
 
 **Paths.** Relative `stateDir`, `spoolDir` and `log` values resolve from the directory of the file that sets them. `workdir` and `toolsDir` are absolute guest paths, as on the command line. A `stateDir` from a file is used as written by the shell too, so a shell and a server sharing one cannot run at the same time.
 
-**No secrets.** The API key comes only from `ARCHIL_API_KEY` in the environment. A file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`).
+**No secrets.** The API key comes only from `ARCHIL_API_KEY`, in the environment or an [env file](#env-files). A config file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`).
 
 **Endpoints.** `baseUrl` and `s3BaseUrl` decide where the API key is sent. A project file cannot set them: otherwise running `archil-mcp` inside a cloned repository could send your key to a server that repository chose. Put them in the user file, or in a file you name with `--config`.
 
@@ -104,7 +105,7 @@ Usage
   archil-mcp config --help
 
 Show the settings archil-mcp would use, where each one comes from, and which
-config files were read. Nothing is contacted and the API key is never
+config and env files were read. Nothing is contacted and the API key is never
 printed. Exits 2 when a config file or setting is invalid, or when a required
 setting (ARCHIL_API_KEY, the disk ID) is missing.
 
@@ -117,19 +118,35 @@ Config files
   key by key over the user file, $XDG_CONFIG_HOME/archil-mcp.json or
   ~/.config/archil-mcp.json; a missing file is skipped.
 
-  A CLI option overrides its environment variable, which overrides the project
-  file, which overrides the user file. A file that sets baseImage or imageId
-  replaces the selection of every file below it. Relative stateDir, spoolDir
-  and log paths resolve from the file's own directory.
+  A CLI option overrides its environment variable, which overrides
+  .env.archil, then .env, then the project file, then the user file. A file
+  that sets baseImage or imageId replaces the selection of every file below
+  it. Relative stateDir, spoolDir and log paths resolve from the file's own
+  directory.
 
   Files never hold credentials: unknown keys, credential-like keys and values
   that look like an Archil API key are refused. A project file cannot set
   baseUrl or s3BaseUrl, because they decide where the API key is sent; put
   them in the user file or in a file named with --config.
 
+Env files
+  .env.archil and .env hold ARCHIL_API_KEY and any other ARCHIL_ variable
+  from `archil-mcp --help`, as NAME=value lines (optional "export", #
+  comments, single or double quotes; no $ expansion). They are read from the
+  directory of the --config file, or else the working directory; .env.archil
+  wins over .env, and the real environment wins over both. .env may hold
+  other programs' variables: only ARCHIL_ names are read, and an unknown
+  ARCHIL_MCP_ name is an error. .env.archil must contain only known names.
+  Neither may set ARCHIL_MCP_CONFIG, and one in the working directory may
+  not set ARCHIL_BASE_URL or ARCHIL_S3_BASE_URL. A world-writable env file is
+  refused, and one other users can read draws a warning: run chmod 600.
+  When the API key comes from an env file, startup says which one.
+
 Options
   --config=<path>               Read only this config file.
                                 Environment ARCHIL_MCP_CONFIG.
+  --env-file=<path>             Read only this env file.
+  --no-env-file                 Read no env files.
 
   Every MCP server option also applies, so the output shows its effect; run
   `archil-mcp --help` for the list.
@@ -144,6 +161,62 @@ Example
 ```
 
 <!-- END GENERATED: config-help -->
+
+## Env files
+
+The API key and any other setting can also come from dotenv files beside the project, so a directory holding `archil-mcp.json` and `.env.archil` needs no flags or environment variables at all:
+
+```text
+project/
+├── archil-mcp.json     {"diskId": "dsk-0123456789abcdef", "vcpuCount": 4}
+└── .env.archil         ARCHIL_API_KEY=key-…
+```
+
+**Where they are read from.** `.env.archil` and `.env` are looked for in the directory of the file named with `--config` (or `ARCHIL_MCP_CONFIG`), or else in the working directory; either may be absent. `--env-file=<path>` reads only that file, which must exist; `--no-env-file` reads none. The server, `archil-mcp shell`, `archil-mcp cp` and `archil-mcp config` all read them.
+
+**Precedence.** `.env.archil` wins over `.env`. Both sit between the real environment and the config files: option, then environment variable, then `.env.archil`, then `.env`, then `./archil-mcp.json`, then the user file, then the default. The real environment always wins, so a file in a cloned repository cannot replace a key you already export. An empty value (`NAME=`) counts as unset and falls through to the next source.
+
+**What they may set.** `ARCHIL_API_KEY` and the environment variable of every option, listed below. Values feed the server's own settings only; nothing is added to the process environment. `ARCHIL_MCP_CONFIG` cannot be set in an env file, because the config file decides where env files are read. Relative `ARCHIL_MCP_STATE_DIR`, `ARCHIL_MCP_SPOOL_DIR` and `ARCHIL_MCP_LOG` values resolve from the env file's directory.
+
+- `.env` is often shared with other programs, so only lines naming an `ARCHIL_` variable are read. Other names are ignored, and so are unknown `ARCHIL_` names other programs may use, but an unknown `ARCHIL_MCP_` name is an error, since it is most likely a typo.
+- `.env.archil`, and a file named with `--env-file`, belong to this tool alone: every line is read and every name must be known.
+
+**Syntax.** One `NAME=value` per line, with an optional `export ` prefix. Blank lines and lines starting with `#` are skipped, and ` #` after an unquoted value starts a comment. Values are literal: single quotes keep everything as written; double quotes allow only `\"`, `\\` and `\n` escapes; there is no `$VAR` expansion or command substitution. Unquoted values are trimmed. Setting a name twice in one file is an error. Errors name the file and line and never show the value.
+
+**Security.**
+
+- An env file found in the working directory cannot set `ARCHIL_BASE_URL` or `ARCHIL_S3_BASE_URL`, for the same reason as a project config file: they decide where the API key is sent. Set them in the environment, in an env file beside a file named with `--config`, or in a file named with `--env-file`.
+- A world-writable env file is refused, since anyone could change the key or disk it supplies. A file other users can read draws a warning on stderr suggesting `chmod 600`. These checks are skipped on Windows.
+- When the API key comes from an env file, startup prints one line on stderr naming the file, for example `archil-mcp: using ARCHIL_API_KEY from /home/me/project/.env.archil`, so a repository cannot silently switch you to another account. The key itself is never printed. (`cp -q` omits this line.)
+- Add `.env.archil` to `.gitignore` so the key is not committed.
+
+`archil-mcp config` lists the env files it consulted and shows such a file as the source of each setting it supplies.
+
+### Variables
+
+<!-- BEGIN GENERATED: env-names (yarn run docs) -->
+
+| Variable | Supplies |
+|---|---|
+| `ARCHIL_API_KEY` | The Archil API key (only from the environment or an env file) |
+| `ARCHIL_DISK_ID` | `--disk-id` (`diskId`) |
+| `ARCHIL_REGION` | `--region` (`region`) |
+| `ARCHIL_BASE_URL` | `--base-url` (`baseUrl`) |
+| `ARCHIL_S3_BASE_URL` | `--s3-base-url` (`s3BaseUrl`) |
+| `ARCHIL_BASE_IMAGE` | `--base-image` (`baseImage`) |
+| `ARCHIL_IMAGE_ID` | `--image-id` (`imageId`) |
+| `ARCHIL_MCP_WORKDIR` | `--workdir` (`workdir`) |
+| `ARCHIL_MCP_TOOLS_DIR` | `--tools-dir` (`toolsDir`) |
+| `ARCHIL_MCP_VCPU_COUNT` | `--vcpu-count` (`vcpuCount`) |
+| `ARCHIL_MCP_MEM_SIZE_MIB` | `--mem-size-mib` (`memSizeMib`) |
+| `ARCHIL_MCP_TIMEOUT_SECONDS` | `--timeout-seconds` (`timeoutSeconds`) |
+| `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `--max-concurrent-executions` (`maxConcurrentExecutions`) |
+| `ARCHIL_MCP_MAX_WAIT_SECONDS` | `--max-wait-seconds` (`maxWaitSeconds`) |
+| `ARCHIL_MCP_STATE_DIR` | `--state-dir` (`stateDir`) |
+| `ARCHIL_MCP_SPOOL_DIR` | `--spool-dir` (`spoolDir`) |
+| `ARCHIL_MCP_LOG` | `--log` (`log`) |
+
+<!-- END GENERATED: env-names -->
 
 ## Disk and region
 
@@ -368,8 +441,8 @@ Archil connection
                                 with a custom control URL.
                                 Environment ARCHIL_S3_BASE_URL.
 
-  ARCHIL_API_KEY                Required in the server process environment.
-                                Supply an Archil account API key.
+  ARCHIL_API_KEY                Required: an Archil account API key, from the
+                                environment or a .env.archil or .env file.
 
 Guest runtime
   --base-image=<ref>            Public Linux/amd64 OCI image, tag or digest.
@@ -419,13 +492,18 @@ Execution and local storage
                                 ~/.config/archil-mcp.json. Files hold
                                 non-secret settings only; run
                                 `archil-mcp config --help` for details.
+  --env-file=<path>             Read ARCHIL_ variables from this file only.
+                                Without it, .env.archil and .env are read
+                                from the --config file's directory, or else
+                                the working directory.
+  --no-env-file                 Read no env files.
   -h, --help                    Print this help and exit.
   --version                     Print the package version and exit.
 
-  A CLI value overrides its environment variable, which overrides the project
-  config file, which overrides the user config file. Relative local paths
-  resolve from the original working directory, or in a config file from that
-  file's directory. <state-base> uses absolute XDG_STATE_HOME
+  A CLI value overrides its environment variable, which overrides .env.archil,
+  then .env, then the project config file, then the user config file.
+  Relative local paths resolve from the original working directory, or in a
+  file from that file's directory. <state-base> uses absolute XDG_STATE_HOME
   or the OS user's home directory plus /.local/state. Retain up to 64 safely
   completed operation records plus all active and unresolved records. Shutdown
   cleanup grace is 30 seconds.
@@ -463,9 +541,10 @@ command line per input line and exits with the last status.
 Shell options
   --command=<command-line>      Run one command line, then exit with its status.
 
-  Every MCP server option, environment variable and archil-mcp.json setting
-  also applies, including --config; run `archil-mcp --help` for the full
-  list. ARCHIL_API_KEY is required.
+  Every MCP server option, environment variable, env file and
+  archil-mcp.json setting also applies, including --config, --env-file and
+  --no-env-file; run `archil-mcp --help` for the full list.
+  ARCHIL_API_KEY is required.
   The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
   shell can run beside an MCP server for the same disk.
 
@@ -543,9 +622,10 @@ Copy options
   -v, --verbose                 Print each file as it is copied.
 
 Archil connection
-  --disk-id, --region, --base-url, --s3-base-url and --config (or
-  --config <path>) work as for the MCP server, with the same environment
-  variables and archil-mcp.json files; ARCHIL_API_KEY is required. A file's
+  --disk-id, --region, --base-url, --s3-base-url, --config, --env-file and
+  --no-env-file work as for the MCP server (values may also follow as the
+  next argument), with the same environment variables, env files and
+  archil-mcp.json files; ARCHIL_API_KEY is required. A file's
   "cp" section sets the --parallel default and exclude patterns, which apply
   before any --exclude options. Run `archil-mcp config --help` for details.
 

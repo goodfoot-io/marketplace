@@ -325,7 +325,9 @@ export function parseConfigFile(text: string, path: string, origin: ConfigOrigin
   }
   if (!isObject(parsed)) throw new ConfigError(`config file ${path} must contain a JSON object.`);
   if (containsApiKey(parsed))
-    throw new ConfigError(`${path} must not hold credentials; set ARCHIL_API_KEY in the environment.`);
+    throw new ConfigError(
+      `${path} must not hold credentials; set ARCHIL_API_KEY in the environment or in a .env.archil file.`,
+    );
 
   const values = new Map<string, ConfigValue>();
   const visit = (object: Record<string, unknown>, prefix: string): void => {
@@ -343,7 +345,9 @@ export function parseConfigFile(text: string, path: string, origin: ConfigOrigin
       const spec = CONFIG_FILE_KEYS.find((entry) => entry.key === keyPath);
       if (spec === undefined) {
         if (CREDENTIAL_KEY.test(name))
-          throw new ConfigError(`${path} must not hold credentials; set ARCHIL_API_KEY in the environment.`);
+          throw new ConfigError(
+            `${path} must not hold credentials; set ARCHIL_API_KEY in the environment or in a .env.archil file.`,
+          );
         throw new ConfigError(`unknown key ${JSON.stringify(keyPath)} in ${path}.`);
       }
       if (origin === "project" && !spec.projectFile)

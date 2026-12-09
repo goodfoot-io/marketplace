@@ -10,7 +10,7 @@
  * exits 0, or 1 when owned cleanup could not be confirmed.
  */
 
-import { ConfigError, HelpRequested, parseConfig, USAGE, VersionRequested } from "./config.js";
+import { ConfigError, HelpRequested, parseConfig, startupNotices, USAGE, VersionRequested } from "./config.js";
 import { runConfigCommand } from "./config-cli.js";
 import { runCopyCommand } from "./copy-cli.js";
 import { errorMessage, sanitize } from "./errors.js";
@@ -61,6 +61,7 @@ async function main(argv: readonly string[]): Promise<number> {
     throw error;
   }
 
+  for (const notice of startupNotices(config)) process.stderr.write(`${sanitize(notice)}\n`);
   let running: Awaited<ReturnType<typeof startServer>>;
   try {
     running = await startServer(config);

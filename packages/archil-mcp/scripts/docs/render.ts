@@ -14,6 +14,7 @@ import {
   TOOL_NAMES,
   type ToolName,
 } from "../../src/contracts.js";
+import { API_KEY_ENV } from "../../src/env-file.js";
 import { DEFAULT_RECOVERY, type ErrorCode } from "../../src/errors.js";
 import { ANNOTATIONS } from "../../src/server.js";
 import { ERROR_MEANINGS, TOOL_EXPLANATIONS } from "./guide.js";
@@ -23,7 +24,7 @@ type JsonObject = Record<string, unknown>;
 /** The CLI's own defaults for startup-configurable parameters, read by parsing a minimal configuration. */
 const STARTUP_DEFAULTS: StartupDefaults = (() => {
   const { vcpuCount, memSizeMib, timeoutSeconds } = parseConfig(
-    ["--disk-id=documentation"],
+    ["--disk-id=documentation", "--no-env-file"],
     { ARCHIL_API_KEY: "key-documentation", HOME: "/" },
     "/",
   );
@@ -166,6 +167,18 @@ export function renderConfigHelp(): string {
 }
 
 /** One row per config file key: its type, matching option and environment variable, default and description. */
+/** The variables an env file may set, with the option each one supplies. */
+export function renderEnvNames(): string {
+  const rows = [
+    "| Variable | Supplies |",
+    "|---|---|",
+    `| \`${API_KEY_ENV}\` | The Archil API key (only from the environment or an env file) |`,
+  ];
+  for (const spec of CONFIG_FILE_KEYS)
+    if (spec.env !== undefined) rows.push(`| \`${spec.env}\` | \`${spec.flag}\` (\`${spec.key}\`) |`);
+  return rows.join("\n");
+}
+
 export function renderConfigKeys(): string {
   return [
     "| Key | Type | Option | Environment | Default | Project file | Description |",
@@ -213,7 +226,7 @@ export function renderConfigSchema(): string {
     $id: `https://unpkg.com/@goodfoot/archil-mcp/${CONFIG_FILE_NAME.replace(/\.json$/u, ".schema.json")}`,
     title: CONFIG_FILE_NAME,
     description:
-      "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
+      "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment or in a .env.archil or .env file. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
     type: "object",
     additionalProperties: false,
     properties: top,
@@ -261,6 +274,7 @@ const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
   "copy-help": renderCopyHelp,
   "config-help": renderConfigHelp,
   "config-keys": renderConfigKeys,
+  "env-names": renderEnvNames,
   errors: renderErrors,
 });
 

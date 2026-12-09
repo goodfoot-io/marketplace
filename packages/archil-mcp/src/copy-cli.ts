@@ -51,6 +51,10 @@ export async function runCopyCommand(argv: readonly string[], io: CopyProcess): 
     throw error;
   }
   const { options } = parsed;
+  // Permission warnings always print; the API-key source line is informational.
+  for (const warning of parsed.connection.envFileWarnings ?? []) io.stderr.write(`${sanitize(warning)}\n`);
+  if (!options.quiet && parsed.connection.apiKeyFile !== undefined)
+    io.stderr.write(`archil-mcp: using ARCHIL_API_KEY from ${sanitize(parsed.connection.apiKeyFile)}\n`);
 
   let objects: ObjectClient;
   try {

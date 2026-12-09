@@ -5,7 +5,14 @@
  */
 
 import { createInterface, type Interface } from "node:readline";
-import { ConfigError, HelpRequested, parseShellConfig, SHELL_USAGE, VersionRequested } from "./config.js";
+import {
+  ConfigError,
+  HelpRequested,
+  parseShellConfig,
+  SHELL_USAGE,
+  startupNotices,
+  VersionRequested,
+} from "./config.js";
 import { errorMessage, sanitize } from "./errors.js";
 import { SERVER_VERSION } from "./server.js";
 import { DETACHED_STATUS, type LineOutcome, Shell } from "./shell.js";
@@ -43,6 +50,7 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
     throw error;
   }
   const { config, command } = parsed;
+  for (const notice of startupNotices(config)) io.stderr.write(`${sanitize(notice)}\n`);
 
   let runtime: Runtime;
   try {

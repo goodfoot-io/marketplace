@@ -1,14 +1,30 @@
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ConfigError,
   DEFAULT_BASE_IMAGE,
+  type Environment,
   HelpRequested,
-  parseConfig,
-  parseCopyConfig,
-  parseShellConfig,
+  parseConfig as parseConfigIn,
+  parseCopyConfig as parseCopyConfigIn,
+  parseShellConfig as parseShellConfigIn,
   USAGE,
   VersionRequested,
 } from "../src/config.js";
+
+/**
+ * An empty working directory, so no test reads a real archil-mcp.json,
+ * .env.archil or .env (the package directory holds live credentials).
+ */
+const EMPTY_CWD = mkdtempSync(join(tmpdir(), "archil-mcp-config-"));
+const parseConfig = (argv: readonly string[], environment: Environment, cwd = EMPTY_CWD) =>
+  parseConfigIn(argv, environment, cwd);
+const parseShellConfig = (argv: readonly string[], environment: Environment, cwd = EMPTY_CWD) =>
+  parseShellConfigIn(argv, environment, cwd);
+const parseCopyConfig = (argv: readonly string[], environment: Environment, cwd = EMPTY_CWD) =>
+  parseCopyConfigIn(argv, environment, cwd);
 
 const env = { ARCHIL_API_KEY: "key-test", HOME: "/home/test" } as const;
 
@@ -65,7 +81,7 @@ describe("parseConfig", () => {
   });
 
   it.each([
-    [[], {}, "ARCHIL_API_KEY is required in the server process environment."],
+    [[], {}, "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file."],
     [[], env, "specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file."],
     [["--disk-id=d", "--max-wait-seconds=21"], env, "--max-wait-seconds must be an integer from 0 to 20."],
     [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],

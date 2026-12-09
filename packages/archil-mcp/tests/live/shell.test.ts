@@ -17,6 +17,7 @@ import {
   liveSandboxes,
   loadCredentials,
   MAIN,
+  NEUTRAL_CWD,
   OWNER_LABEL,
   ownerIdOf,
   serverEnv,
@@ -56,6 +57,7 @@ function spawnShell(
   if (stateDir !== "") stateDirs.push(stateDir);
   const stateArgs = options.stateDir === null ? [] : [`--state-dir=${stateDir}`];
   const child = spawn(process.execPath, [MAIN, "shell", `--disk-id=${disk.id}`, ...stateArgs, ...args], {
+    cwd: NEUTRAL_CWD,
     env: options.env ?? serverEnv(credentials),
     stdio: "pipe",
   });
@@ -187,7 +189,7 @@ describe("archil-mcp shell", () => {
   it("uses its own default state directory and refuses a locked one (case 5)", async () => {
     const xdg = tempDir("xdg");
     const env = { ...serverEnv(credentials), XDG_STATE_HOME: xdg };
-    const server = spawn(process.execPath, [MAIN, `--disk-id=${disk.id}`], { env, stdio: "pipe" });
+    const server = spawn(process.execPath, [MAIN, `--disk-id=${disk.id}`], { cwd: NEUTRAL_CWD, env, stdio: "pipe" });
     let serverOut = "";
     let serverErr = "";
     server.stderr.on("data", (chunk: Buffer) => {
@@ -250,7 +252,7 @@ describe("archil-mcp shell", () => {
     const bad = spawn(
       process.execPath,
       [MAIN, "shell", "--disk-id=dsk-00000000000000ff", `--state-dir=${state}`, "--command=pwd"],
-      { env: serverEnv(credentials), stdio: "pipe" },
+      { cwd: NEUTRAL_CWD, env: serverEnv(credentials), stdio: "pipe" },
     );
     let stdout = "";
     let stderr = "";
@@ -270,6 +272,7 @@ describe("archil-mcp shell", () => {
 
   it("prints help without credentials (case 7)", async () => {
     const help = spawn(process.execPath, [MAIN, "shell", "--help"], {
+      cwd: NEUTRAL_CWD,
       env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tempDir("home") },
       stdio: "pipe",
     });

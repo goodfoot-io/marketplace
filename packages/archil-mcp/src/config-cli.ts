@@ -1,5 +1,5 @@
 /**
- * `archil-mcp config`: print the config files consulted and every resolved
+ * `archil-mcp config`: print the config and env files consulted and every resolved
  * setting with its source. Contacts nothing and never prints the API key.
  */
 
@@ -41,6 +41,7 @@ export function runConfigCommand(argv: readonly string[], io: ConfigProcess): nu
     }
     throw error;
   }
+  for (const warning of explanation.warnings) io.stderr.write(`${sanitize(warning)}\n`);
   io.stdout.write(formatExplanation(explanation));
   if (explanation.missing.length > 0) {
     io.stderr.write(`archil-mcp config: missing required settings: ${explanation.missing.join(", ")}.\n`);
@@ -58,6 +59,10 @@ export function formatExplanation(explanation: ConfigExplanation): string {
         : `${file.origin}, ${file.found ? "read" : "not found"}`;
     lines.push(`  ${file.path}  ${status}`);
   }
+  lines.push("", "Env files");
+  if (explanation.envFilesDisabled) lines.push("  none (--no-env-file)");
+  for (const file of explanation.envFiles)
+    lines.push(`  ${file.path}  ${file.status === "explicit" ? "explicit (named by --env-file)" : file.status}`);
   lines.push("", "Settings");
   const keyWidth = Math.max(...explanation.rows.map((row) => row.key.length));
   const valueWidth = Math.min(48, Math.max(...explanation.rows.map((row) => row.value.length)));

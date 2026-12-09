@@ -29,6 +29,7 @@ import {
   LiveServer,
   loadCredentials,
   MAIN,
+  NEUTRAL_CWD,
   ownerIdOf,
   serverEnv,
   sleep,
@@ -97,7 +98,7 @@ function onDisk(command: string): Promise<{ code: number | null; stdout: string;
   const child = spawn(
     process.execPath,
     [MAIN, "shell", `--disk-id=${disk.id}`, `--state-dir=${stateDir}`, `--command=${command}`],
-    { env: serverEnv(credentials), stdio: "pipe" },
+    { cwd: NEUTRAL_CWD, env: serverEnv(credentials), stdio: "pipe" },
   );
   child.stdin.end();
   let stdout = "";

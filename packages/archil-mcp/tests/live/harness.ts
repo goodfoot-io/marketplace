@@ -63,6 +63,13 @@ export function tempDir(label: string): string {
   return mkdtempSync(join(tmpdir(), `${PREFIX}-${label}-`));
 }
 
+/**
+ * An empty working directory for spawned CLIs. The package directory holds the
+ * live `.env`, which the CLI would otherwise discover and load (or refuse, when
+ * its permissions are loose); children must see only the settings a test gives.
+ */
+export const NEUTRAL_CWD = tempDir("cwd");
+
 export function serverEnv(credentials: Credentials): Record<string, string> {
   return {
     ARCHIL_API_KEY: credentials.apiKey,
@@ -109,6 +116,7 @@ export class LiveServer {
         `--log=${join(stateDir, "diag.jsonl")}`,
         ...extraArgs,
       ],
+      cwd: NEUTRAL_CWD,
       env: serverEnv(credentials),
       stderr: "pipe",
     });
@@ -214,7 +222,9 @@ export class RawServer {
   }
 
   static spawn(credentials: Credentials, args: string[]): RawServer {
-    return new RawServer(spawn(process.execPath, [MAIN, ...args], { env: serverEnv(credentials), stdio: "pipe" }));
+    return new RawServer(
+      spawn(process.execPath, [MAIN, ...args], { cwd: NEUTRAL_CWD, env: serverEnv(credentials), stdio: "pipe" }),
+    );
   }
 
   request(method: string, params: Record<string, unknown>, timeoutMs = 120_000): Promise<Record<string, unknown>> {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://unpkg.com/@goodfoot/archil-mcp/archil-mcp.schema.json",
   "title": "archil-mcp.json",
-  "description": "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
+  "description": "Non-secret archil-mcp settings. Credentials are refused: set ARCHIL_API_KEY in the environment or in a .env.archil or .env file. A project file (./archil-mcp.json) cannot set baseUrl or s3BaseUrl.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

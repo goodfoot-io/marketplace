@@ -164,7 +164,7 @@ describe("config file contents", () => {
   });
 
   it("refuses credentials: credential-like keys and values that look like an API key", () => {
-    const message = `${projectFile()} must not hold credentials; set ARCHIL_API_KEY in the environment.`;
+    const message = `${projectFile()} must not hold credentials; set ARCHIL_API_KEY in the environment or in a .env.archil file.`;
     for (const contents of [
       { apiKey: "abc" },
       { diskId: "dsk-1", token: "abc" },

@@ -1,5 +1,10 @@
 # @goodfoot/archil-mcp npm package changelog
 
+## 0.5.0
+- Added `.env.archil` and `.env` files: `ARCHIL_API_KEY` and any other option's `ARCHIL_` variable are read from them in the working directory, or beside a file named with `--config`, so a directory holding `archil-mcp.json` and `.env.archil` starts with no flags or environment variables. `.env.archil` wins over `.env`; both rank below the real environment and above `archil-mcp.json`. `--env-file=<path>` reads one named file and `--no-env-file` reads none
+- Kept env files safe: values are literal and never added to the process environment, a working-directory env file cannot set `ARCHIL_BASE_URL` or `ARCHIL_S3_BASE_URL`, a world-writable file is refused, a file other users can read draws a warning, and startup names the file the API key came from
+- Showed env files and the settings they supply in `archil-mcp config`, and listed the recognised variables in docs/configuration.md
+
 ## 0.4.0
 - Added the `archil-mcp.json` config file for settings other than credentials, using the camelCase option names plus a `cp` section (`parallel`, `exclude`). `./archil-mcp.json` is merged key by key over `~/.config/archil-mcp.json` (or `$XDG_CONFIG_HOME/archil-mcp.json`); `--config=<path>` or `ARCHIL_MCP_CONFIG` reads one named file instead. Options and environment variables still take precedence
 - Refused credentials in config files: unknown keys, credential-like keys and values that look like an API key are errors, and a project file cannot set `baseUrl` or `s3BaseUrl`

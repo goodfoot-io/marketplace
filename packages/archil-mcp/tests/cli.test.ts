@@ -29,11 +29,16 @@ function scratch(): string {
 /** Run the CLI from source with a controlled environment and closed stdin. */
 function run(args: string[], env: Record<string, string> = {}): Promise<Outcome> {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts", ...args], {
-      cwd: PACKAGE,
-      env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    // An empty working directory: the package directory holds a live .env that must not be read.
+    const child = spawn(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx/esm"), join(PACKAGE, "src/main.ts"), ...args],
+      {
+        cwd: scratch(),
+        env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => {
@@ -64,7 +69,7 @@ describe("configuration errors exit 2", () => {
     [
       [],
       { ARCHIL_DISK_ID: "dsk-abc123" },
-      "archil-mcp: ARCHIL_API_KEY is required in the server process environment.\n",
+      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
     ],
     [
       [],
@@ -176,7 +181,7 @@ describe("archil-mcp shell", () => {
     [
       ["shell", "--disk-id=dsk-abc123"],
       {},
-      "archil-mcp: ARCHIL_API_KEY is required in the server process environment.\n",
+      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
     ],
   ])("%j is a usage error (exit 2)", async (args, env, stderr) => {
     expect(await run(args, env)).toEqual({ code: 2, stdout: "", stderr });
@@ -233,7 +238,8 @@ describe("archil-mcp cp", () => {
     expect(await run(["cp", "a", "archil:b"], { ARCHIL_DISK_ID: "dsk-abc123" })).toEqual({
       code: 2,
       stdout: "",
-      stderr: "archil-mcp cp: ARCHIL_API_KEY is required in the server process environment.\n",
+      stderr:
+        "archil-mcp cp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
     });
   });
 });
