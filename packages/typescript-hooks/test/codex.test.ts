@@ -171,6 +171,31 @@ describe("Codex validation", () => {
     });
     expect(JSON.stringify(result)).toContain("empty-catch");
   });
+  it("preserves swallowed-error detection and source positions in TSX", async () => {
+    const prefix = "const view = <span>🍊</span>; ";
+    fs.writeFileSync(
+      path.join(cwd, "view.tsx"),
+      [
+        `${prefix}try { work(); } catch {}`,
+        "try { work(); } catch { /* deliberately ignored */ }",
+        "try { work(); } catch (err) { recover(); }",
+        "work().catch(() => {});",
+        "try { work(); } catch (err) { report(err); }",
+        "try { work(); } catch (err) { throw err; }",
+        "try { work(); } catch (_err) { recover(); }",
+      ].join("\n"),
+    );
+    const result = await run("*** Add File: view.tsx\n+const view = <span />;");
+    const specific = result?.stdout?.hookSpecificOutput;
+    const output = specific?.hookEventName === "PostToolUse" ? (specific.additionalContext ?? "") : "";
+    expect(output.match(/^ {4}pattern: .*$/gm)).toEqual([
+      "    pattern: empty-catch",
+      "    pattern: comment-only-catch",
+      "    pattern: error-param-unused",
+      "    pattern: empty-promise-catch",
+    ]);
+    expect(output).toContain(`line: 1\n    column: ${prefix.length + "try { work(); } ".length + 1}`);
+  });
   it("skips deletions, missing files, and non-TS files", async () => {
     expect(
       await run("*** Delete File: a.ts\n*** Add File: missing.ts\n+x\n*** Add File: notes.md\n+ok"),

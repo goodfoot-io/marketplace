@@ -8,6 +8,8 @@ build/
 
 # Generated files
 hooks.json
+/src/shared/typescript-parser.wasm.br
+/src/shared/typescript-parser.third-party.txt
 
 # IDE
 .idea/

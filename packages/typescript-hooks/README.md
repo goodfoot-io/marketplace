@@ -34,7 +34,7 @@ Validates TypeScript type checking and ESLint rules after file changes.
 **When it runs:** After Claude Code Write/Edit/MultiEdit operations or Codex `apply_patch` operations on TypeScript files
 
 **Features:**
-- Runs project-wide TypeScript type checking using `tsc --noEmit`, backed by TypeScript 7's native Go compiler for speed
+- Runs project-wide type checking using the edited project's local `tsc --noEmit`
 - Runs ESLint validation using `yarn eslint:files`
 - Checks up to 5 dependent files, filtering their diagnostics to missing exports/properties, argument and assignment mismatches, missing arguments, and missing required properties
 - Provides detailed error output in YAML format including:
@@ -46,11 +46,11 @@ Validates TypeScript type checking and ESLint rules after file changes.
 
 The edited project must provide its own `tsconfig.json`, local `tsc`, and `yarn eslint:files` script. Missing tools and unparsed command failures do not currently produce validation diagnostics.
 
-`tsc` (`typescript@^7`) runs as the native Go compiler for the project-wide type check the PostToolUse hook shells out to — this is the hot path run on every file edit, so its speed matters most.
+This workspace pins the native compiler to `typescript@7.1.1-rc` for its own typecheck and compiled-hook tests. Installed hooks still use the compiler supplied by the edited project.
 
-TypeScript 7's package no longer ships the JS compiler API (`ts.createSourceFile`, `ts.forEachChild`, etc.), so the shared swallowed-error AST scan in `src/shared/validation.ts` imports that API from `@typescript/typescript6` instead, Microsoft's compatibility shim re-exporting the old TypeScript 6 API. `typescript` and `@typescript/typescript6` are independent dependencies here — one for the CLI, one for the in-process API — not an alias of one to the other.
+The swallowed-error scan parses files through the TypeScript 7.1 API and the matching `@typescript/typescript-wasip1-wasm@7.1.1-rc` reactor. Each plugin build ships the compressed reactor and its third-party notices alongside the compiled hook. Parsing does not depend on the edited project's compiler version.
 
-Yarn's builtin `compat/typescript` patch (meant for PnP) hard-errors against both the native compiler's package layout and the `@typescript/typescript6` shim, so the repo carries a local plugin (`.yarn/plugins/@yarnpkg/plugin-disable-typescript-compat.cjs`) that strips it — safe since the repo uses `nodeLinker: node-modules`, not PnP. See [yarnpkg/berry#7191](https://github.com/yarnpkg/berry/issues/7191).
+Yarn's built-in `compat/typescript` patch targets PnP and does not apply to the native compiler's package layout. The repo uses `nodeLinker: node-modules` and disables the patch with `.yarn/plugins/@yarnpkg/plugin-disable-typescript-compat.cjs`. See [yarnpkg/berry#7191](https://github.com/yarnpkg/berry/issues/7191).
 
 TypeScript 6+ no longer auto-includes every installed `@types/*` package; `tsconfig.json` explicitly lists `"types": ["node"]` to keep Node globals (`process`, `Buffer`, `node:fs`, etc.) available.
 

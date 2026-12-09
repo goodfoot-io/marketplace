@@ -1,0 +1,9 @@
+packages/typescript-hooks/README.md#L14-L28 rk64:a846630cfdd12746
+packages/typescript-hooks/src/codex/eslint-typescript-bypass.ts#L5-L19 rk64:9b6ce1e31582b104
+packages/typescript-hooks/src/eslint-typescript-bypass.ts#L19-L39 rk64:94ac1fd2899df205
+packages/typescript-hooks/src/shared/bypass.ts#L17-L70 rk64:6587dbc4e4f6a043
+packages/typescript-hooks/src/shared/bypass.ts#L81-L102 rk64:3269540ba379ae8f
+packages/typescript-hooks/test/codex.test.ts#L66-L100 rk64:9a0fac8dd06613b1
+packages/typescript-hooks/test/eslint-typescript-bypass.test.ts#L73-L119 rk64:55c24732da6ea8bd
+
+The shared PreToolUse matcher owns suppression policy for both JavaScript/TypeScript adapters. Claude supplies the proposed Write text against empty old text or each Edit/MultiEdit replacement pair. Codex supplies each nondeleted apply_patch file hunk independently. A retained occurrence offsets only one match of the same comment kind, directive, and normalized rule selector in that pair. Reason-only changes and removals are not additions, but duplicates and selector changes are. Do not aggregate across edits or hunks or replace occurrence counts with a set. Text matching examines host-supplied excerpts, not whole files, so a Claude Edit that supplies only a changed selector without the directive is outside detection even if Codex would supply the whole changed line. The hook does not run lint or format validation and the hosts retain their own no-violation envelopes.

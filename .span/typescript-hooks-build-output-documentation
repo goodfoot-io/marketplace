@@ -1,7 +1,10 @@
 packages/typescript-hooks/CLAUDE.md#L1-L3 rk64:b7b85959a5a98db4
 packages/typescript-hooks/README.md#L65-L71 rk64:b6fbc4e1e732a970
 packages/typescript-hooks/README.md#L102-L104 rk64:c26364ecd41530be
-packages/typescript-hooks/package.json#L5-L7 rk64:9a820c6c1feaf4a6
+packages/typescript-hooks/package.json#L5-L7 rk64:acea3dc4e153673e
+packages/typescript-hooks/package.json#L10-L12 rk64:e4c8e7a46b8ba6aa
 plugins-claude/typescript-hooks/README.md#L111-L119 rk64:8cbe8efae8e617e9
+plugins-codex/typescript-hooks/README.md#L25-L25 rk64:4fc505101d31dbbf
+plugins-codex/typescript-hooks/README.md#L40-L40 rk64:1b2c08bc10e979eb
 
-The package build script is authoritative for the committed TypeScript Hooks manifest location, and the package guidance plus plugin README independently publish that output path; no documentation check derives these paths from the script.
+The package build targets are authoritative for both distributed hook manifests and their bundle layouts. Claude Code commands load hooks/bin; Codex commands load hooks directly via PLUGIN_ROOT, and test:artifacts rebuilds those Codex bundles before exercising them. The package guidance and both plugin READMEs restate these decisions independently, and the direct artifact fixture does not validate host registration.

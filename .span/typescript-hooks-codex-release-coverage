@@ -1,0 +1,8 @@
+.agents/plugins/marketplace.json#L93-L96 rk64:95d0cfe1dcfdb4a5
+.githooks/pre-commit.plugin-version-bump.sh#L155-L155 rk64:d0c8af99f6f8b233
+.githooks/pre-commit.plugin-version-bump.sh#L217-L224 rk64:3ca634735b66eef5
+.githooks/pre-commit.plugin-version-bump.sh#L287-L304 rk64:8892e0f88382ac0d
+packages/typescript-hooks/package.json#L10-L11 rk64:5a9140fd7f2139f0
+plugins-codex/typescript-hooks/.codex-plugin/plugin.json#L2-L6 rk64:1530b1216fba6fe4
+
+TypeScript Hooks has a built and listed Codex plugin but no skills-src template directory. The version hook routes non-template plugins through a Claude-only bump and advances the Codex catalog only for listed full plugins. Updating both bundles can advance the Claude plugin and catalog without changing the Codex plugin or catalog versions. A Claude bump is not evidence of a versioned Codex update; maintainers changing release ownership must account for the separately advertised Codex surface.

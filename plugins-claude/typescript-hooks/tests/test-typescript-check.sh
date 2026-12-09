@@ -21,16 +21,19 @@ CHECK_TS="$SCRIPT_DIR/../hooks/bin/typescript-check.mjs"
 node --input-type=module - "$CHECK_TS" "$SCRIPT_DIR/../../../.." <<'NODE'
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
+import { cpSync, mkdtempSync, writeFileSync, mkdirSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 const [hook, workspace] = process.argv.slice(2);
-const project = mkdtempSync(join(tmpdir(), 'typescript-hook-smoke-'));
+const sandbox = mkdtempSync(join(tmpdir(), 'typescript-hook-smoke-'));
+const project = join(sandbox, 'project');
+const installedBin = join(sandbox, 'plugin/hooks/bin');
+const installedHook = join(installedBin, basename(hook));
 const file = join(project, 'src/example.ts');
 let passed = 0;
 function invoke(input) {
-  return JSON.parse(execFileSync(hook, { input: JSON.stringify(input), encoding: 'utf8' }));
+  return JSON.parse(execFileSync(installedHook, { input: JSON.stringify(input), encoding: 'utf8' }));
 }
 function check(name, verify) {
   verify();
@@ -41,16 +44,17 @@ function input(filePath) {
   return { hook_event_name: 'PostToolUse', tool_name: 'Write', tool_input: { file_path: filePath }, tool_result: 'success' };
 }
 try {
-  mkdirSync(join(project, 'src'));
+  cpSync(dirname(hook), installedBin, { recursive: true });
+  mkdirSync(join(project, 'src'), { recursive: true });
   mkdirSync(join(project, 'build'));
-  symlinkSync(join(workspace, 'node_modules'), join(project, 'node_modules'), 'dir');
+  symlinkSync(join(workspace, 'packages/typescript-hooks/node_modules'), join(project, 'node_modules'), 'dir');
   writeFileSync(join(project, 'package.json'), JSON.stringify({ name: 'hook-smoke', private: true }));
   writeFileSync(join(project, 'yarn.lock'), '');
   writeFileSync(join(project, 'tsconfig.json'), JSON.stringify({ compilerOptions: { strict: true, skipLibCheck: true, types: [] }, include: ['src/**/*.ts'] }));
   check('Skip non-TypeScript file', () => assert.deepEqual(invoke(input(join(project, 'README.md'))), {}));
   check('Skip missing file', () => assert.deepEqual(invoke(input(join(project, 'missing.ts'))), {}));
   check('Skip missing file path', () => assert.deepEqual(invoke(input(undefined)), {}));
-  check('Malformed JSON returns valid empty object', () => assert.deepEqual(JSON.parse(execFileSync(hook, { input: 'invalid json', encoding: 'utf8' })), {}));
+  check('Malformed JSON returns valid empty object', () => assert.deepEqual(JSON.parse(execFileSync(installedHook, { input: 'invalid json', encoding: 'utf8' })), {}));
   writeFileSync(file, 'export const value: number = 42;\n');
   check('Clean TypeScript produces empty output', () => assert.deepEqual(invoke(input(file)), {}));
   writeFileSync(file, 'export const value: number = "wrong";\n');
@@ -67,6 +71,6 @@ try {
   });
   console.log(`${passed} emitted TypeScript hook checks passed`);
 } finally {
-  rmSync(project, { recursive: true, force: true });
+  rmSync(sandbox, { recursive: true, force: true });
 }
 NODE

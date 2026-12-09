@@ -4,17 +4,17 @@
   "type": "module",
   "scripts": {
     "build": "yarn build:claude && yarn build:codex",
-    "test": "vitest run",
+    "test": "node scripts/stage-typescript-parser.js src/shared && vitest run",
     "lint": "biome check --write --unsafe --max-diagnostics 500 .",
     "typecheck": "tsc --noEmit",
-    "build:claude": "agent-hooks --agent claude-code -i \"src/*.ts\" -o \"../../plugins-claude/typescript-hooks/hooks/hooks.json\"",
-    "build:codex": "agent-hooks --agent codex -i \"src/codex/*.ts\" -o \"../../plugins-codex/typescript-hooks/hooks/hooks.json\" --plugin-root",
+    "build:claude": "agent-hooks --agent claude-code -i \"src/*.ts\" -o \"../../plugins-claude/typescript-hooks/hooks/hooks.json\" && node scripts/stage-typescript-parser.js ../../plugins-claude/typescript-hooks/hooks/bin",
+    "build:codex": "agent-hooks --agent codex -i \"src/codex/*.ts\" -o \"../../plugins-codex/typescript-hooks/hooks/hooks.json\" --plugin-root && node scripts/stage-typescript-parser.js ../../plugins-codex/typescript-hooks/hooks",
     "test:artifacts": "yarn build:codex && node test/codex-artifacts.js"
   },
   "dependencies": {
     "@goodfoot/agent-hooks": "workspace:*",
-    "@typescript/typescript6": "^6.0.2",
-    "typescript": "^7.0.0"
+    "@typescript/typescript-wasip1-wasm": "7.1.1-rc",
+    "typescript": "7.1.1-rc"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.0",

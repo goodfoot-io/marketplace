@@ -6,9 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const workspace = fileURLToPath(new URL("../../../", import.meta.url));
-const plugin = path.join(workspace, "plugins-codex/typescript-hooks");
-const manifest = JSON.parse(fs.readFileSync(path.join(plugin, "hooks/hooks.json"), "utf8"));
-const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "typescript-hooks-artifacts-"));
+const artifacts = path.join(workspace, "plugins-codex/typescript-hooks/hooks");
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "typescript-hooks-artifacts-"));
+const fixture = path.join(sandbox, "project");
+const installedHooks = path.join(sandbox, "plugin/hooks");
 const base = {
   cwd: fixture,
   model: "fixture",
@@ -20,13 +21,13 @@ const base = {
   tool_name: "apply_patch",
 };
 const patch = (body) => `*** Begin Patch\n${body}\n*** End Patch`;
-function invoke(event, body) {
+function invoke(manifest, event, body) {
   const entry = manifest.hooks[event][0];
   assert.equal(entry.matcher, "^apply_patch$");
   assert.equal(entry.hooks[0].timeout, event === "PreToolUse" ? 10 : 60);
   assert.match(entry.hooks[0].command, /\$\{PLUGIN_ROOT\}/);
   const script = event === "PreToolUse" ? "eslint-typescript-bypass.mjs" : "typescript-check.mjs";
-  const result = spawnSync(process.execPath, [path.join(plugin, "hooks", script)], {
+  const result = spawnSync(process.execPath, [path.join(installedHooks, script)], {
     cwd: fixture,
     encoding: "utf8",
     timeout: 60000,
@@ -41,15 +42,22 @@ function invoke(event, body) {
   return JSON.parse(result.stdout);
 }
 try {
-  const denied = invoke("PreToolUse", "*** Add File: blocked.ts\n+// @ts-ignore\n+const blocked = 1;");
+  fs.mkdirSync(fixture);
+  fs.cpSync(artifacts, installedHooks, { recursive: true });
+  const manifest = JSON.parse(fs.readFileSync(path.join(installedHooks, "hooks.json"), "utf8"));
+  const denied = invoke(manifest, "PreToolUse", "*** Add File: blocked.ts\n+// @ts-ignore\n+const blocked = 1;");
   assert.equal(denied.hookSpecificOutput.permissionDecision, "deny");
   assert.equal(denied.hookSpecificOutput.hookEventName, "PreToolUse");
-  const oxcDenied = invoke("PreToolUse", "*** Add File: blocked.ts\n+/* oxlint-disable no-debugger */\n+debugger;");
+  const oxcDenied = invoke(
+    manifest,
+    "PreToolUse",
+    "*** Add File: blocked.ts\n+/* oxlint-disable no-debugger */\n+debugger;",
+  );
   assert.equal(oxcDenied.hookSpecificOutput.permissionDecision, "deny");
   assert.match(oxcDenied.hookSpecificOutput.permissionDecisionReason, /Oxlint/);
-  const allowed = invoke("PreToolUse", "*** Add File: clean.ts\n+const clean = 1;");
+  const allowed = invoke(manifest, "PreToolUse", "*** Add File: clean.ts\n+const clean = 1;");
   assert.equal(allowed.hookSpecificOutput?.permissionDecision, undefined);
-  const removed = invoke("PreToolUse", "*** Update File: old.ts\n@@\n-// @ts-ignore\n+const clean = 1;");
+  const removed = invoke(manifest, "PreToolUse", "*** Update File: old.ts\n@@\n-// @ts-ignore\n+const clean = 1;");
   assert.equal(removed.hookSpecificOutput?.permissionDecision, undefined);
 
   fs.writeFileSync(path.join(fixture, "package.json"), JSON.stringify({ name: "fixture", private: true }));
@@ -66,7 +74,7 @@ try {
     path.join(fixture, "broken.ts"),
     'const broken: number = "wrong";\ntry { throw new Error("fixture"); } catch {}\n',
   );
-  const report = invoke("PostToolUse", '*** Add File: broken.ts\n+const broken: number = "wrong";');
+  const report = invoke(manifest, "PostToolUse", '*** Add File: broken.ts\n+const broken: number = "wrong";');
   assert.equal(report.hookSpecificOutput.hookEventName, "PostToolUse");
   assert.match(report.hookSpecificOutput.additionalContext, /TS2322/);
   assert.match(report.hookSpecificOutput.additionalContext, /empty-catch/);
@@ -74,5 +82,5 @@ try {
     "Codex compiled artifacts: denial, pass-through, removal, real compiler diagnostics, and swallowed-error diagnostics verified.\n",
   );
 } finally {
-  fs.rmSync(fixture, { recursive: true, force: true });
+  fs.rmSync(sandbox, { recursive: true, force: true });
 }

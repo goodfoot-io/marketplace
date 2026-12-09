@@ -5,12 +5,14 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { Logger } from "@goodfoot/agent-hooks";
+import type { Block, Node, SourceFile } from "typescript/ast";
+import * as is from "typescript/ast/is";
+import { getLeadingCommentRanges } from "typescript/ast/scanner";
+import { withTypeScriptSourceFile } from "./typescript-parser.js";
 
 function isTsFile(filePath: string): boolean {
   return /\.(?:ts|tsx|mts|cts)$/.test(filePath);
 }
-import "./node-require.js";
-import ts from "@typescript/typescript6";
 
 // ============================================================================
 // Types
@@ -264,39 +266,39 @@ function findDependentFiles(filePath: string, packageDir: string): string[] {
 // Swallowed Error Detection
 // ============================================================================
 
-function hasBlockCommentTrivia(block: ts.Block, sourceFile: ts.SourceFile): boolean {
-  const fullText = sourceFile.getFullText();
-  const leadingComments = ts.getLeadingCommentRanges(fullText, block.statements.pos);
+function hasBlockCommentTrivia(block: Block, sourceFile: SourceFile): boolean {
+  const fullText = sourceFile.text;
+  const leadingComments = getLeadingCommentRanges(fullText, block.statements.pos);
   if (leadingComments && leadingComments.length > 0) return true;
   const blockText = fullText.slice(block.getStart(sourceFile), block.getEnd());
   return /\/\/|\/\*/.test(blockText);
 }
 
-function hasBlockRethrow(block: ts.Block): boolean {
+function hasBlockRethrow(block: Block): boolean {
   let found = false;
-  const visit = (node: ts.Node): void => {
+  const visit = (node: Node): void => {
     if (found) return;
-    if (ts.isThrowStatement(node)) {
+    if (is.isThrowStatement(node)) {
       found = true;
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(block);
   return found;
 }
 
-function isIdentifierUsedInBlock(name: string, block: ts.Block): boolean {
+function isIdentifierUsedInBlock(name: string, block: Block): boolean {
   let found = false;
-  const visit = (node: ts.Node): void => {
+  const visit = (node: Node): void => {
     if (found) return;
-    if (ts.isIdentifier(node) && node.text === name) {
-      if (!ts.isVariableDeclaration(node.parent) && !ts.isParameter(node.parent)) {
+    if (is.isIdentifier(node) && node.text === name) {
+      if (!is.isVariableDeclaration(node.parent) && !is.isParameterDeclaration(node.parent)) {
         found = true;
         return;
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(block);
   return found;
@@ -304,12 +306,15 @@ function isIdentifierUsedInBlock(name: string, block: ts.Block): boolean {
 
 function detectSwallowedErrors(filePath: string): SwallowedError[] {
   const content = fs.readFileSync(filePath, "utf-8");
-  const sourceFile = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  return withTypeScriptSourceFile(filePath, content, (source) => findSwallowedErrors(filePath, source));
+}
+
+function findSwallowedErrors(filePath: string, sourceFile: SourceFile): SwallowedError[] {
   const fileLines = getFileLines(filePath);
   const findings: SwallowedError[] = [];
 
-  const visit = (node: ts.Node): void => {
-    if (ts.isCatchClause(node)) {
+  const visit = (node: Node): void => {
+    if (is.isCatchClause(node)) {
       const block = node.block;
       const pos = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
       const line = pos.line + 1;
@@ -337,7 +342,7 @@ function detectSwallowedErrors(filePath: string): SwallowedError[] {
             context: getContextLines(fileLines, line),
           });
         }
-      } else if (node.variableDeclaration && ts.isIdentifier(node.variableDeclaration.name)) {
+      } else if (node.variableDeclaration && is.isIdentifier(node.variableDeclaration.name)) {
         const paramName = node.variableDeclaration.name.text;
         if (!paramName.startsWith("_") && !hasBlockRethrow(block) && !isIdentifierUsedInBlock(paramName, block)) {
           findings.push({
@@ -354,15 +359,15 @@ function detectSwallowedErrors(filePath: string): SwallowedError[] {
     }
 
     if (
-      ts.isCallExpression(node) &&
-      ts.isPropertyAccessExpression(node.expression) &&
+      is.isCallExpression(node) &&
+      is.isPropertyAccessExpression(node.expression) &&
       node.expression.name.text === "catch" &&
       node.arguments.length === 1
     ) {
       const handler = node.arguments[0];
       if (
-        (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler)) &&
-        ts.isBlock(handler.body) &&
+        (is.isArrowFunction(handler) || is.isFunctionExpression(handler)) &&
+        is.isBlock(handler.body) &&
         handler.body.statements.length === 0 &&
         !hasBlockCommentTrivia(handler.body, sourceFile)
       ) {
@@ -380,7 +385,7 @@ function detectSwallowedErrors(filePath: string): SwallowedError[] {
       }
     }
 
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
 
   visit(sourceFile);
