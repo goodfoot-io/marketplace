@@ -278,6 +278,15 @@ npx -y @goodfoot/archil-mcp shell --disk-id=dsk-0123456789abcdef --command='ls -
 printf 'cd project\nnpm test\n' | npx -y @goodfoot/archil-mcp shell --disk-id=dsk-0123456789abcdef
 ```
 
+Each `npx` launch checks the registry and its cache before the shell starts, which adds about a second. If you use the shell or `cp` often, install the package once and run `archil-mcp` directly:
+
+```bash
+npm install --global @goodfoot/archil-mcp
+archil-mcp shell --disk-id=dsk-0123456789abcdef
+```
+
+Update it with the same `npm install --global` command. MCP clients can keep using `npx`, which picks up new releases on its own.
+
 With a terminal on stdin you get a prompt such as `archil:/mnt/archil$ `, which also shows the last nonzero status (`archil:/mnt/archil [1]$ `). Piped input runs one command per line and exits with the last status; `--command` runs a single line. Output streams as the command produces it.
 
 - **Built-in commands:** `cd [dir]` (checked on the disk; `cd -` returns to the previous directory), `pwd`, `export NAME=value` (with no arguments, lists your variables), `unset NAME`, `help`, and `exit [n]` or `quit`. Built-ins take values literally, so write `export P=/opt/bin` rather than `export P=$PATH`. A line that combines a built-in with other shell syntax, such as `cd dir && make`, runs remotely as one command and changes nothing locally.
@@ -526,6 +535,7 @@ yarn workspace @goodfoot/archil-mcp run test
 yarn workspace @goodfoot/archil-mcp run build
 yarn workspace @goodfoot/archil-mcp run docs        # regenerate the generated docs
 yarn workspace @goodfoot/archil-mcp run test:live   # creates and deletes real Archil resources
+yarn workspace @goodfoot/archil-mcp run smoke:pack  # pack and run the tarball through npx (before a release)
 ```
 
 From a checkout, point a client at `node /path/to/packages/archil-mcp/build/dist/src/main.js` instead of `npx`.

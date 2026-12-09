@@ -36,6 +36,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `tests/*.test.ts` | Unit tests. They use fakes and need no network. |
 | `tests/live/` | Live suites that create and delete real Archil resources (`shell.test.ts` covers the shell, `copy.test.ts` the copy command). Run them only through `test:live`. |
 | `scripts/docs/` | The documentation generator (`render.ts`, `generate.ts`) and its hand-written prose (`guide.ts`) |
+| `scripts/smoke-pack.ts` | The `smoke:pack` check: packs the package and runs the tarball through `npx` in an isolated environment |
 | `docs/` | Usage documentation: configuration, results and errors, and the generated `tools.json` |
 
 ## Validate
@@ -51,6 +52,12 @@ yarn workspace @goodfoot/archil-mcp run docs
 ```
 
 `test:live` creates paid Archil resources. It needs `ARCHIL_API_KEY` and `ARCHIL_REGION`; the suite loads `packages/archil-mcp/.env`. Never print or read that file's contents directly. Load it with `set -a; . ./.env; set +a`. Run the live suite when you change adapters, the bootstrap, the object client, retirement or durability.
+
+`smoke:pack` packs the package as a release would and runs the tarball through `npx -y` with its own empty npm cache, home and working directory. It checks the packed file list (the entry point and its shebang, schema, docs and changelog; no sources, tests, scripts or env files), the packed manifest, and that `--version` and each command's `--help` exit 0 with the text from the source. The first `npx` run installs dependencies from the registry, so it needs network access; it publishes nothing. Run it before every release, and whenever you change `package.json` (`bin`, `files`, `dependencies`, `engines`), the entry point or the build. Add `--keep` to keep its temporary directory.
+
+```bash
+yarn workspace @goodfoot/archil-mcp run smoke:pack
+```
 
 ## Load-bearing conventions
 
