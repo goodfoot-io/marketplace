@@ -9,11 +9,12 @@ import {
   renderCopyHelp,
   renderEnvNames,
   renderErrors,
+  renderInitHelp,
   renderShellHelp,
   renderTools,
   WHOLE_FILES,
 } from "../scripts/docs/render.js";
-import { CONFIG_USAGE, COPY_USAGE, SHELL_USAGE } from "../src/config.js";
+import { CONFIG_USAGE, COPY_USAGE, INIT_USAGE, SHELL_USAGE } from "../src/config.js";
 import { CONFIG_FILE_KEYS } from "../src/config-file.js";
 import { TOOL_NAMES } from "../src/contracts.js";
 import { recognisedEnvNames } from "../src/env-file.js";
@@ -66,6 +67,10 @@ describe("generated documentation", () => {
     expect(renderConfigHelp()).toBe(`\`\`\`text\n${CONFIG_USAGE}\n\`\`\``);
     const table = renderConfigKeys();
     for (const spec of CONFIG_FILE_KEYS) expect(table).toContain(`| \`${spec.key}\` |`);
+  });
+
+  it("renders the init help verbatim for an init-help block", () => {
+    expect(renderInitHelp()).toBe(`\`\`\`text\n${INIT_USAGE}\n\`\`\``);
   });
 
   it("lists every variable an env file may set", () => {

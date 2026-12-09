@@ -88,7 +88,11 @@ describe("parseConfig", () => {
   });
 
   it.each([
-    [[], {}, "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file."],
+    [
+      [],
+      {},
+      "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.",
+    ],
     [[], env, "specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file."],
     [["--disk-id=d", "--max-wait-seconds=21"], env, "--max-wait-seconds must be an integer from 0 to 20."],
     [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],
