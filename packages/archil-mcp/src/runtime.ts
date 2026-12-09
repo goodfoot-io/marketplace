@@ -78,6 +78,16 @@ export const TOOL_ENVIRONMENT: ReadonlyArray<readonly [string, string]> = Object
 const PATH_ENTRIES = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"] as const;
 
 /**
+ * The shared tool directories the bootstrap puts on PATH, as guest paths.
+ *
+ * @param toolsDir - Guest path of the tools directory
+ * @returns One guest directory per PATH entry, in PATH order
+ */
+export function toolPathDirectories(toolsDir: string): string[] {
+  return PATH_ENTRIES.map((entry) => `${toolsDir}/${entry}`);
+}
+
+/**
  * Object key of an execution's barrier marker, relative to the disk root.
  *
  * @param toolsDir - Guest path of the tools directory, under the mount root

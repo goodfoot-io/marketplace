@@ -538,6 +538,13 @@ the working directory and exported variables.
 With a terminal on stdin the shell is interactive. Otherwise it reads one
 command line per input line and exits with the last status.
 
+In the interactive shell, Tab completes command names (the built-ins, common
+commands and programs in the shared tool directories) and file and directory
+names on the disk; after cd it offers directories only. Completion reads the
+disk listing and never starts a command, and offers nothing when a listing
+takes longer than 300 ms. Programs installed only in the image are not listed
+unless they are among the common commands.
+
 Shell options
   --command=<command-line>      Run one command line, then exit with its status.
 
