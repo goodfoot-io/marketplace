@@ -1,7 +1,7 @@
 /**
  * Live gate for `archil-mcp shell`: script mode, one-shot commands, builtins,
  * fresh environments, shared files with the MCP server, state-directory
- * isolation and locking, startup failures, help and timeouts.
+ * isolation and locking, Archil check failures, help and timeouts.
  *
  * @summary Live end-to-end tests of the archil-mcp shell against real Archil resources
  */
@@ -262,11 +262,12 @@ describe("archil-mcp shell", () => {
     expect((await holder.done).code).toBe(0);
   });
 
-  it("fails startup on a wrong disk without leaking the key (case 6)", async () => {
+  it("fails the first remote command on a wrong disk without leaking the key (case 6)", async () => {
     const state = tempDir("shell-bad");
     const bad = spawn(
       process.execPath,
-      [MAIN, "shell", "--disk-id=dsk-00000000000000ff", `--state-dir=${state}`, "--command=pwd"],
+      // `pwd` is a built-in that needs no Archil access; `ls` runs remotely, so it awaits the checks.
+      [MAIN, "shell", "--disk-id=dsk-00000000000000ff", `--state-dir=${state}`, "--command=ls"],
       { cwd: NEUTRAL_CWD, env: serverEnv(credentials), stdio: "pipe" },
     );
     let stdout = "";
@@ -280,7 +281,7 @@ describe("archil-mcp shell", () => {
     bad.stdin.end();
     const code = await new Promise<number | null>((resolve) => bad.once("close", resolve));
     expect(code).toBe(1);
-    expect(stderr).toMatch(/^archil-mcp: /u);
+    expect(stderr).toMatch(/^archil-mcp: disk dsk-00000000000000ff was not found in /u);
     expect(stdout).toBe("");
     expect(stdout + stderr).not.toContain(credentials.apiKey);
   });

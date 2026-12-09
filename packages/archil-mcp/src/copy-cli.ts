@@ -10,8 +10,8 @@ import { COPY_USAGE, ConfigError, HelpRequested, parseCopyConfig, VersionRequest
 import { Copier, type CopyReporter, type CopyStats, formatBytes, planCopy } from "./copy.js";
 import { errorMessage, sanitize } from "./errors.js";
 import type { ObjectClient } from "./object-client.js";
-import { SERVER_VERSION } from "./server.js";
-import { openObjectAccess, StartupError } from "./startup.js";
+import type { openObjectAccess } from "./startup.js";
+import { SERVER_VERSION } from "./version.js";
 
 /** Some files failed and others were copied (rsync's partial-transfer status). */
 export const PARTIAL_STATUS = 23;
@@ -66,11 +66,11 @@ export async function runCopyCommand(argv: readonly string[], io: CopyProcess): 
 
   let objects: ObjectClient;
   try {
-    objects = await (io.openObjects ?? openObjectAccess)(parsed.connection);
+    // Loaded on demand so `cp --help` and usage errors skip the disk SDK.
+    const open = io.openObjects ?? (await import("./startup.js")).openObjectAccess;
+    objects = await open(parsed.connection);
   } catch (error) {
-    io.stderr.write(
-      `archil-mcp cp: ${sanitize(error instanceof StartupError ? error.message : errorMessage(error))}\n`,
-    );
+    io.stderr.write(`archil-mcp cp: ${errorMessage(error)}\n`);
     return 1;
   }
 

@@ -77,8 +77,10 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   TERMINAL_EOF_UNSUPPORTED: "`closeStdin` was used on a terminal execution. Nothing from that write was sent.",
   CANCELLATION_UNSUPPORTED: "The active execution is serverless and cannot be stopped. It continues to its deadline.",
   CAPACITY_EXCEEDED: "The server is already running its maximum number of executions. Nothing was queued.",
-  RESOURCE_UNAVAILABLE: "Archil or the account cannot provide what was requested right now.",
-  PROVIDER_REJECTED: "Archil refused the request, for example because of permissions, region, image or size.",
+  RESOURCE_UNAVAILABLE:
+    "Archil or the account cannot provide what was requested right now. Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again.",
+  PROVIDER_REJECTED:
+    "Archil refused the request, for example because of permissions, region, image or size. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration.",
   DELEGATION_CONFLICT: "A mounted client holds the path, so the object API cannot change it now.",
   FILE_OPERATION_TIMEOUT: "A read-only file operation ran out of its 30-second budget. Nothing was changed.",
   OUTCOME_UNKNOWN: "A change was sent but its result could not be confirmed. It may or may not have happened.",

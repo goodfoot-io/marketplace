@@ -869,3 +869,52 @@ describe("reconcileLedger", () => {
     expect([...h.ledger.entries.keys()]).toEqual(["exe-c"]);
   });
 });
+
+describe("startup latency", () => {
+  it("polls a provisioning sandbox quickly at first, then backs off to the interval", async () => {
+    const h = harness({ pollIntervalMs: 1000 });
+    h.dedicated.onCreate = (created) => {
+      // Two pending refreshes: the first waits are 100 ms and 200 ms, not 1 s each.
+      created.pendingRefreshes = 2;
+      created.onRun = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    };
+    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    await settledRead(h, started.executionId);
+    const running = h.logger.events.find((event) => event.name === "execution.running");
+    expect(running?.fields.route).toBe("dedicated");
+    expect(running?.fields.elapsedMs).toBeGreaterThanOrEqual(250);
+    expect(running?.fields.elapsedMs).toBeLessThan(900);
+  });
+
+  it("logs each serverless phase with the time since acceptance", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "out\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = (await h.manager.execCommand(execInput())) as Execution;
+    const phases = h.logger.events.filter((event) => event.fields.executionId === result.executionId);
+    expect(phases.map((event) => event.name)).toEqual([
+      "execution.accepted",
+      "execution.running",
+      "execution.first_output",
+      "execution.exited",
+      "execution.finalized",
+    ]);
+    for (const event of phases.slice(1)) expect(typeof event.fields.elapsedMs).toBe("number");
+    expect(phases.at(-1)?.fields).toMatchObject({ status: "exited", durability: "confirmed" });
+  });
+
+  it("starts no execution until the inherited ledger is reconciled", async () => {
+    let reconciled: () => void = () => undefined;
+    const ready = new Promise<void>((resolve) => {
+      reconciled = resolve;
+    });
+    const h = harness({ ready });
+    h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const pending = h.manager.execCommand(execInput());
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(h.serverless.starts).toHaveLength(0);
+    reconciled();
+    await expect(pending).resolves.toMatchObject({ status: "exited" });
+    expect(h.serverless.starts).toHaveLength(1);
+  });
+});

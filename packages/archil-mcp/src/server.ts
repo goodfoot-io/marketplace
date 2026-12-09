@@ -8,7 +8,6 @@
 
 import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import type { z } from "zod";
-import manifest from "../package.json" with { type: "json" };
 import {
   buildInputSchemas,
   OUTPUT_SCHEMAS,
@@ -20,10 +19,9 @@ import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import type { Logger } from "./logging.js";
+import { SERVER_VERSION } from "./version.js";
 
 export const SERVER_NAME = "archil-mcp";
-/** The manifest is the single version surface; initialize cannot advertise another number. */
-export const SERVER_VERSION: string = manifest.version;
 
 export interface Annotation {
   title: string;
@@ -46,9 +44,18 @@ export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze
   glob: { title: "Find files", readOnly: true, destructive: false, idempotent: true },
 });
 
-export interface ServerDependencies {
+/** The services tool calls need; obtained per call, so the server can answer before Archil is checked. */
+export interface ToolBackend {
   manager: ExecutionManager;
   files: FileTools;
+}
+
+export interface ServerDependencies {
+  /**
+   * Resolves with the execution manager and file tools once the Archil checks
+   * pass; rejects with a `DomainError` that becomes the tool's error result.
+   */
+  backend: () => Promise<ToolBackend>;
   defaults: StartupDefaults;
   outgoingMessageBytes: number;
   logger: Logger;
@@ -57,9 +64,11 @@ export interface ServerDependencies {
 type Handler = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
 
 /**
- * Builds the MCP server and registers every tool against the execution manager and file tools.
+ * Builds the MCP server and registers every tool. Each call validates its
+ * arguments, then awaits the backend (execution manager and file tools); a
+ * failed Archil check becomes that call's error result.
  *
- * @param deps - Execution manager, file tools, startup defaults, outgoing size bound and logger used by the tool handlers
+ * @param deps - Backend accessor, startup defaults, outgoing size bound and logger used by the tool handlers
  * @returns A configured server, not yet connected to a transport
  */
 export function createServer(deps: ServerDependencies): McpServer {
@@ -71,19 +80,51 @@ export function createServer(deps: ServerDependencies): McpServer {
     },
   );
   const schemas = buildInputSchemas(deps.defaults);
-  const { manager, files } = deps;
+  // Arguments are validated before the backend is awaited, so a bad call fails without waiting on Archil.
+  const manager = async (): Promise<ExecutionManager> => (await deps.backend()).manager;
+  const files = async (): Promise<FileTools> => (await deps.backend()).files;
 
   const handlers: Record<ToolName, Handler> = {
-    exec_command: (input, signal) => manager.execCommand(schemas.exec_command.parse(input), signal),
-    read_process: (input, signal) => manager.readProcess(schemas.read_process.parse(input), signal),
-    write_stdin: (input) => manager.writeStdin(schemas.write_stdin.parse(input)),
-    terminate_process: (input, signal) => manager.terminateProcess(schemas.terminate_process.parse(input), signal),
-    list_processes: (input) => manager.listProcesses(schemas.list_processes.parse(input)),
-    read_file: (input) => files.readFile(schemas.read_file.parse(input)),
-    write_file: (input) => files.writeFile(schemas.write_file.parse(input)),
-    list_files: (input) => files.listFiles(schemas.list_files.parse(input)),
-    stat_file: (input) => files.statFile(schemas.stat_file.parse(input)),
-    glob: (input) => files.glob(schemas.glob.parse(input)),
+    exec_command: async (input, signal) => {
+      const parsed = schemas.exec_command.parse(input);
+      return (await manager()).execCommand(parsed, signal);
+    },
+    read_process: async (input, signal) => {
+      const parsed = schemas.read_process.parse(input);
+      return (await manager()).readProcess(parsed, signal);
+    },
+    write_stdin: async (input) => {
+      const parsed = schemas.write_stdin.parse(input);
+      return (await manager()).writeStdin(parsed);
+    },
+    terminate_process: async (input, signal) => {
+      const parsed = schemas.terminate_process.parse(input);
+      return (await manager()).terminateProcess(parsed, signal);
+    },
+    list_processes: async (input) => {
+      const parsed = schemas.list_processes.parse(input);
+      return (await manager()).listProcesses(parsed);
+    },
+    read_file: async (input) => {
+      const parsed = schemas.read_file.parse(input);
+      return (await files()).readFile(parsed);
+    },
+    write_file: async (input) => {
+      const parsed = schemas.write_file.parse(input);
+      return (await files()).writeFile(parsed);
+    },
+    list_files: async (input) => {
+      const parsed = schemas.list_files.parse(input);
+      return (await files()).listFiles(parsed);
+    },
+    stat_file: async (input) => {
+      const parsed = schemas.stat_file.parse(input);
+      return (await files()).statFile(parsed);
+    },
+    glob: async (input) => {
+      const parsed = schemas.glob.parse(input);
+      return (await files()).glob(parsed);
+    },
   };
 
   for (const name of Object.keys(handlers) as ToolName[]) {

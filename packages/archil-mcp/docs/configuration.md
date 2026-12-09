@@ -438,18 +438,27 @@ If writing the log fails, the server prints one notice to stderr and keeps runni
 
 ## Startup, shutdown and exit codes
 
-The server checks everything below before it answers the client's `initialize`. If any step fails, it prints one `archil-mcp: …` line to stderr, writes nothing to stdout and exits.
+The server does only local work before it answers the client's `initialize`, so `initialize` and `tools/list` return at once. If one of these steps fails, it prints one `archil-mcp: …` line to stderr, writes nothing to stdout and exits:
 
 1. **Parse options and environment.** A usage error exits 2.
 2. **Open the diagnostics log**, if one was requested.
 3. **Lock the state directory** and check that its ledger matches the requested target.
-4. **Check the disk through the control API.** The messages for this step:
+4. **Create the output spool**, then connect stdio.
+
+As soon as stdio is connected, the server prepares Archil access in the background without waiting for the client:
+
+5. **Load the Archil SDK and execution code.**
+6. **Check the disk through the control API and the object API at the same time.** The object check is a one-entry listing. The messages:
    - `the Archil control service rejected the API key in <region>. Check ARCHIL_API_KEY and the region.`
    - `disk <id> was not found in <region>. Check the disk ID and region.`
-5. **Check the object API** with a one-entry listing:
    - `the Archil object service denied access to <disk> in <region>. Check the disk ID, region and key permissions.`
-6. **Clean up leftover sandboxes** recorded in the ledger.
-7. **Create the output spool**, then connect stdio.
+7. **Clean up leftover sandboxes** recorded in the ledger.
+
+Every tool call waits for steps 5 and 6, which have usually finished by the time the first call arrives. No tool runs before both checks pass. `exec_command` also waits for step 7; the file tools do not.
+
+**When a check fails**, the server keeps running and prints the message on stderr. Each tool call returns it as an error result:
+- A rejected key, an unknown disk or denied object access is `PROVIDER_REJECTED`. The server remembers it, and every later call returns the same error until you fix the configuration and restart the server.
+- Any other failure, such as a timeout or an unreachable service, is `RESOURCE_UNAVAILABLE`. The next tool call runs the checks again.
 
 **Shutdown.** Closing stdin, `SIGINT` or `SIGTERM` starts a shutdown:
 - The server stops accepting new executions.
@@ -463,7 +472,7 @@ Within the same 30 seconds the server also waits for running serverless commands
 | Code | Meaning |
 |---|---|
 | 0 | `--help` or `--version`, or a clean shutdown with every owned cleanup confirmed |
-| 1 | A startup check failed, or shutdown could not confirm a cleanup. In the second case the ledger keeps the entry and the next start retries it. |
+| 1 | The diagnostics log, state lock or spool could not be set up, or shutdown could not confirm a cleanup. In the second case the ledger keeps the entry and the next start retries it. A failed Archil check does not exit; it is returned by each tool call. |
 | 2 | A usage error: unknown or repeated option, missing value, a value out of range, missing `ARCHIL_API_KEY` or disk ID, or a rejected region or endpoint |
 
 ## All options
@@ -590,7 +599,7 @@ Examples
 
 ## Shell
 
-`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same startup checks, and retires anything it owns when it exits. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`, so a shell and an MCP server for the same disk do not share a lock. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
+`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same checks, and retires anything it owns when it exits. The prompt appears as soon as the state directory is locked; the Archil checks start in the background, and the first command that needs Archil waits for them. If they fail, that command prints the message and exits with status 1. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`, so a shell and an MCP server for the same disk do not share a lock. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
 
 <!-- BEGIN GENERATED: shell-help (yarn run docs) -->
 

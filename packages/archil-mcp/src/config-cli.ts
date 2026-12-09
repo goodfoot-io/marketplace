@@ -14,7 +14,7 @@ import {
   VersionRequested,
 } from "./config.js";
 import { sanitize } from "./errors.js";
-import { SERVER_VERSION } from "./server.js";
+import { SERVER_VERSION } from "./version.js";
 
 export interface ConfigProcess {
   stdout: NodeJS.WritableStream;

@@ -248,7 +248,7 @@ In ChatGPT, add a custom MCP server and select the tunnel. Custom MCP servers ar
 
 ### OpenAI Agents SDK
 
-The Python Agents SDK starts stdio servers with `MCPServerStdio`. Its default session timeout is 5 seconds, which is too short for this server's startup checks, so raise it:
+The Python Agents SDK starts stdio servers with `MCPServerStdio`. Its default session timeout is 5 seconds. The server answers `initialize` without waiting for Archil, but a first tool call waits for the background checks and a command can take up to 20 seconds to return, so raise it:
 
 ```python
 from agents import Agent
@@ -266,7 +266,7 @@ Set `ARCHIL_API_KEY` and `ARCHIL_REGION` in the environment of the Python proces
 
 ### Other clients
 
-Any client that launches stdio MCP servers can use the same three parts: the command `npx -y @goodfoot/archil-mcp --disk-id=<id>`, `ARCHIL_API_KEY` in the server's environment, and optionally `ARCHIL_REGION`. Allow about 30 seconds for startup on first use. A tool call can wait up to 20 seconds before it returns.
+Any client that launches stdio MCP servers can use the same three parts: the command `npx -y @goodfoot/archil-mcp --disk-id=<id>`, `ARCHIL_API_KEY` in the server's environment, and optionally `ARCHIL_REGION`. Allow about 30 seconds for the first `npx` download. A tool call can wait up to 20 seconds before it returns.
 
 ## How commands run
 
@@ -305,7 +305,7 @@ With a terminal on stdin you get a prompt such as `archil:/mnt/archil$ `, which 
 - **Tab completion:** Tab completes command names and file and directory names on the disk, relative to your working directory; after `cd` it offers directories only. Command names come from the built-ins, a fixed list of common commands, and the programs in the shared tool directories (`npm/bin`, `uv/bin`, `uv/python-bin`, `cargo/bin`). Completion reads the disk's file listing and never starts a command; each listing is reused for 5 seconds, and a listing that takes longer than 300 ms offers nothing. Programs that exist only in the image are offered only when they are among the common commands.
 - **Ctrl-C:** serverless commands cannot be stopped. The first Ctrl-C explains this; the second returns you to the prompt while the command finishes on its own. Ctrl-D at the prompt leaves the shell.
 - **Exit status:** the command's own exit code; 124 when it reached its deadline; 125 when it could not start; 130 after you stopped following it with Ctrl-C; 1 for a shell or service error.
-- **Beside an MCP server:** the shell takes the same options and runs the same startup checks and cleanup as the server, but keeps its own default state directory (`<state-base>/archil-mcp/<disk-id>-shell`), so it can run alongside a server for the same disk.
+- **Beside an MCP server:** the shell takes the same options and runs the same Archil checks and cleanup as the server. The prompt appears without waiting for the checks; the first command that needs Archil waits for them. It keeps its own default state directory (`<state-base>/archil-mcp/<disk-id>-shell`), so it can run alongside a server for the same disk.
 
 Limitations:
 

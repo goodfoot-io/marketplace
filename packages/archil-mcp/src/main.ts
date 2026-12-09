@@ -6,24 +6,33 @@
  * to the settings report (config-cli.ts) and `archil-mcp init` to the setup
  * wizard (init.ts).
  * `--help` and `--version` need no credentials and contact
- * nothing. A missing or invalid launch configuration exits 2; a failed
- * prerequisite exits 1 before any initialize response; an orderly shutdown
- * exits 0, or 1 when owned cleanup could not be confirmed.
+ * nothing. A missing or invalid launch configuration exits 2; a failed local
+ * prerequisite (diagnostics log, state lock, spool) exits 1 before any
+ * initialize response. The Archil checks never end the process: they run in
+ * the background once stdio is connected, and a failure is returned by each
+ * tool call. An orderly shutdown exits 0, or 1 when owned cleanup could not
+ * be confirmed.
+ *
+ * Each command's module is imported only when that command runs, so
+ * `--help`, `--version` and `config` load neither the MCP server SDK nor the
+ * `disk` SDK, and `shell` and `cp` skip the MCP server SDK. Node's module
+ * compile cache is enabled first, so later starts reuse compiled code.
  *
  * @summary CLI entry point for the archil-mcp server, shell, cp, config and init commands with exit code handling
  */
 
+import { enableCompileCache } from "node:module";
 import { ConfigError, HelpRequested, parseConfig, startupNotices, USAGE, VersionRequested } from "./config.js";
-import { runConfigCommand } from "./config-cli.js";
-import { runCopyCommand } from "./copy-cli.js";
 import { errorMessage, sanitize } from "./errors.js";
-import { runInitCommand } from "./init.js";
-import { SERVER_VERSION } from "./server.js";
-import { runShellCommand } from "./shell-cli.js";
-import { StartupError, startServer } from "./startup.js";
+import type { RunningServer } from "./serve.js";
+import { SERVER_VERSION } from "./version.js";
+
+// Static imports above are small; the command modules below load after the cache is on.
+enableCompileCache();
 
 async function main(argv: readonly string[]): Promise<number> {
-  if (argv[0] === "shell")
+  if (argv[0] === "shell") {
+    const { runShellCommand } = await import("./shell-cli.js");
     return await runShellCommand(argv.slice(1), {
       stdin: process.stdin,
       stdout: process.stdout,
@@ -31,7 +40,9 @@ async function main(argv: readonly string[]): Promise<number> {
       env: process.env,
       cwd: process.cwd(),
     });
-  if (argv[0] === "cp")
+  }
+  if (argv[0] === "cp") {
+    const { runCopyCommand } = await import("./copy-cli.js");
     return await runCopyCommand(argv.slice(1), {
       stdin: process.stdin,
       stdout: process.stdout,
@@ -39,7 +50,9 @@ async function main(argv: readonly string[]): Promise<number> {
       env: process.env,
       cwd: process.cwd(),
     });
-  if (argv[0] === "init")
+  }
+  if (argv[0] === "init") {
+    const { runInitCommand } = await import("./init.js");
     return await runInitCommand(argv.slice(1), {
       stdin: process.stdin,
       stdout: process.stdout,
@@ -47,13 +60,16 @@ async function main(argv: readonly string[]): Promise<number> {
       env: process.env,
       cwd: process.cwd(),
     });
-  if (argv[0] === "config")
+  }
+  if (argv[0] === "config") {
+    const { runConfigCommand } = await import("./config-cli.js");
     return runConfigCommand(argv.slice(1), {
       stdout: process.stdout,
       stderr: process.stderr,
       env: process.env,
       cwd: process.cwd(),
     });
+  }
   let config: ReturnType<typeof parseConfig>;
   try {
     config = parseConfig(argv, process.env);
@@ -74,13 +90,12 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 
   for (const notice of startupNotices(config)) process.stderr.write(`${sanitize(notice)}\n`);
-  let running: Awaited<ReturnType<typeof startServer>>;
+  let running: RunningServer;
   try {
+    const { startServer } = await import("./serve.js");
     running = await startServer(config);
   } catch (error) {
-    process.stderr.write(
-      `archil-mcp: ${sanitize(error instanceof StartupError ? error.message : errorMessage(error))}\n`,
-    );
+    process.stderr.write(`archil-mcp: ${errorMessage(error)}\n`);
     return 1;
   }
   const onSignal = (signal: NodeJS.Signals): void => void running.shutdown(signal);
