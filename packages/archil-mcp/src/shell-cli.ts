@@ -14,10 +14,13 @@ import {
   SHELL_USAGE,
   startupNotices,
   VersionRequested,
+  WORKSPACE_ROOT,
 } from "./config.js";
 import { errorMessage, sanitize } from "./errors.js";
+import { toolPathDirectories } from "./runtime.js";
 import { SERVER_VERSION } from "./server.js";
-import { DETACHED_STATUS, type LineOutcome, Shell } from "./shell.js";
+import { DETACHED_STATUS, type LineOutcome, SHELL_BUILTINS, Shell } from "./shell.js";
+import { ShellCompleter } from "./shell-completion.js";
 import { openRuntime, type Runtime, StartupError } from "./startup.js";
 
 const DETACH_NOTICE =
@@ -102,7 +105,13 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
       const outcome = await shell.runLine(command);
       status = outcome.kind === "exit" ? outcome.status : shell.status;
     } else if (io.stdin.isTTY === true) {
-      status = await interactive(shell, io);
+      const completer = new ShellCompleter({
+        lister: runtime.objects,
+        mountRoot: WORKSPACE_ROOT,
+        builtins: SHELL_BUILTINS,
+        commandDirs: toolPathDirectories(config.toolsDir),
+      });
+      status = await interactive(shell, io, completer);
     } else {
       process.once("SIGINT", onTerminate);
       status = await script(shell, io);
@@ -141,13 +150,21 @@ async function script(shell: Shell, io: ShellProcess): Promise<number> {
  * The interactive loop. Lines typed while a command runs are queued. Ctrl-C at
  * the prompt clears the line; while a command runs, the first Ctrl-C explains
  * that serverless work cannot be stopped and the second stops following it.
+ * Tab completes command, file and directory names from the disk.
  *
  * @param shell - Shell that runs each queued line
  * @param io - Process streams for the terminal session
+ * @param completer - Tab completion over the disk listing
  * @returns Promise resolving with the exit status once the session ends
  */
-function interactive(shell: Shell, io: ShellProcess): Promise<number> {
-  const rl: Interface = createInterface({ input: io.stdin, output: io.stdout, terminal: true, historySize: 1000 });
+function interactive(shell: Shell, io: ShellProcess, completer: ShellCompleter): Promise<number> {
+  const rl: Interface = createInterface({
+    input: io.stdin,
+    output: io.stdout,
+    terminal: true,
+    historySize: 1000,
+    completer: completer.readlineCompleter(() => shell.cwd),
+  });
   const queue: string[] = [];
   let running: { detach: AbortController; interrupts: number } | null = null;
   let ended = false;

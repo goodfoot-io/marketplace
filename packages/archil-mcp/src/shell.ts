@@ -51,7 +51,17 @@ export const FAILED_TO_START_STATUS = 125;
 const READ_PAGE_BYTES = 65_536;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
-const BUILTINS = new Set(["cd", "pwd", "export", "unset", "exit", "quit", "help"]);
+/** Commands the shell runs itself instead of sending to the disk. */
+export const SHELL_BUILTINS: readonly string[] = Object.freeze([
+  "cd",
+  "pwd",
+  "export",
+  "unset",
+  "exit",
+  "quit",
+  "help",
+]);
+const BUILTINS = new Set(SHELL_BUILTINS);
 
 export const SHELL_HELP = `Built-in commands
   cd [dir]                 Change directory; "cd -" returns to the previous one.
@@ -64,6 +74,7 @@ Built-ins do not expand "$"; add directories to PATH with the path setting
 (--path or "path" in archil-mcp.json).
 Every other line runs as Bash in a fresh serverless environment with the disk
 at /mnt/archil. Only files on the disk persist between commands.
+Tab completes command names and file and directory names on the disk.
 `;
 
 /** The result of splitting one line into words. */

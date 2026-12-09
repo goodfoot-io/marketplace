@@ -43,6 +43,8 @@ export interface Runtime {
   logger: Logger;
   manager: ExecutionManager;
   files: FileTools;
+  /** Object access to the disk, used directly by the shell's tab completion. */
+  objects: ObjectClient;
   /**
    * Stop admitting work, retire owned environments within `graceMs`, dispose
    * the spool and release the state lock. Returns the number of environments
@@ -130,7 +132,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       })();
       return closing;
     };
-    return { instanceId, logger, manager, files, close };
+    return { instanceId, logger, manager, files, objects, close };
   } catch (error) {
     ownership.release();
     logger.close();
