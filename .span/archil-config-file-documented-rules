@@ -1,20 +1,11 @@
-packages/archil-mcp/README.md#L48-L85 rk64:4c40272e9d791a9c
 packages/archil-mcp/README.md#L60-L97 rk64:4c40272e9d791a9c
-packages/archil-mcp/docs/configuration.md#L36-L70 rk64:ca4b5beb2fd25f65
 packages/archil-mcp/docs/configuration.md#L86-L120 rk64:ca4b5beb2fd25f65
-packages/archil-mcp/docs/configuration.md#L165-L194 rk64:74e95afa6b5b099a
-packages/archil-mcp/docs/configuration.md#L166-L195 rk64:74e95afa6b5b099a
-packages/archil-mcp/docs/configuration.md#L215-L244 rk64:74e95afa6b5b099a
+packages/archil-mcp/docs/configuration.md#L216-L245 rk64:74e95afa6b5b099a
 packages/archil-mcp/src/config-file.ts#L67-L82 rk64:3809fa24d47e8c22
-packages/archil-mcp/src/config-file.ts#L267-L275 rk64:76bfb45087864571
 packages/archil-mcp/src/config-file.ts#L276-L284 rk64:76bfb45087864571
-packages/archil-mcp/src/config-file.ts#L333-L394 rk64:9007f1c10ff92563
 packages/archil-mcp/src/config-file.ts#L342-L403 rk64:9007f1c10ff92563
-packages/archil-mcp/src/config-file.ts#L427-L432 rk64:ec97e0d2e6f2e9e3
 packages/archil-mcp/src/config-file.ts#L436-L441 rk64:ec97e0d2e6f2e9e3
-packages/archil-mcp/src/config.ts#L531-L673 rk64:7e25f0c3a7324608
-packages/archil-mcp/src/config.ts#L539-L681 rk64:7e25f0c3a7324608
-packages/archil-mcp/src/config.ts#L552-L694 rk64:7e25f0c3a7324608
+packages/archil-mcp/src/config.ts#L574-L716 rk64:7e25f0c3a7324608
 packages/archil-mcp/src/env-file.ts#L33-L33 rk64:f94ab0fbe41efeb7
 packages/archil-mcp/src/env-file.ts#L96-L255 rk64:cb5e54709cc0a66d
 

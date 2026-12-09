@@ -1,6 +1,6 @@
 packages/archil-mcp/README.md#L24-L32 rk64:186b2e282a93d674
 packages/archil-mcp/docs/configuration.md#L25-L38 rk64:3864c66f444f0e41
-packages/archil-mcp/src/config.ts#L457-L481 rk64:c3a43b05f6abdfe5
+packages/archil-mcp/src/config.ts#L479-L503 rk64:c3a43b05f6abdfe5
 packages/archil-mcp/src/init.ts rk64:dd86ce2699ae0b8b
 
 
