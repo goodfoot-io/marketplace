@@ -138,6 +138,8 @@ This stores the key in your private `~/.claude.json`. To share the setup with a 
 
 Check it with `claude mcp list` (look for `✔ Connected`) or `/mcp` inside a session. Claude Code asks before using a project's `.mcp.json` servers for the first time. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
 
+While a call takes more than half a second, the server sends progress that Claude Code shows under its `Calling archil` line: the command's `label` when the model gives one, otherwise `$ ` and the command's first line, or the path or execution being worked on. Press Ctrl+O to see each call as `archil - Shell (MCP)(command: "…")` with its result. Claude Code displays, and gives the model, a tool's structured result, so results appear as JSON rather than plain command output.
+
 ### Claude Desktop
 
 Open **Settings → Developer → Edit Config** and add the server to `claude_desktop_config.json`. This file does not expand environment variables, so the key goes in as text:
@@ -355,13 +357,14 @@ The server chooses where the command runs. A command with a budget of at most 30
 
 Pass the same `operationId` when retrying after a lost reply: the server returns the original execution instead of running the command twice.
 
-**Description** sent to the model, with title "Run shell command" (changes state, destructive, not idempotent):
+**Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
 > Run a shell command in the shared workspace. Return its result or an execution handle for subsequent observation and input.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `command` | string, 1–65,536 chars | **required** | Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution. |
+| `label` | string, 1–128 chars | — | Optional short description of what the command does, such as "Run the test suite". Shown in execution listings and in the client's progress display while the command runs. |
 | `cwd` | string, 1–4,096 chars | — | Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem. |
 | `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved. |
 | `vcpuCount` | integer, 1–32 | server default, initially `2` | Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size. |
@@ -370,7 +373,6 @@ Pass the same `operationId` when retrying after a lost reply: the server returns
 | `stdin` | boolean | `false` | Keep standard input available for later writes. False closes nonterminal input before the command runs. |
 | `terminal` | boolean | `false` | Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input and combines output into a terminal channel. |
 | `cancellable` | boolean | `false` | Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation. |
-| `label` | string, 1–128 chars | — | Optional short human-readable name shown in execution listings. |
 | `operationId` | string, 1–128 chars | — | Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted. |
 | `maxOutputBytes` | integer, 4–65,536 | `32768` | Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor. |
 
@@ -380,7 +382,7 @@ Reports an execution's state and returns a page of its retained output. Reading 
 
 Use `waitSeconds` to wait for new output or a state change. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. `completionConfirmed` and `observationComplete` tell you when there is nothing more to wait for.
 
-**Description** sent to the model, with title "Read execution" (read-only, non-destructive, idempotent):
+**Description** sent to the model, with title "Read output" (read-only, non-destructive, idempotent):
 
 > Observe an execution and retrieve retained output without consuming it.
 
@@ -398,7 +400,7 @@ Sends text to an execution started with `stdin: true` or `terminal: true`. Inclu
 
 Input written before the environment is ready is queued and delivered in order. Pass a `writeId` to make a retried write safe: the server reports the original delivery instead of sending the text again.
 
-**Description** sent to the model, with title "Write execution input" (changes state, destructive, not idempotent):
+**Description** sent to the model, with title "Send input" (changes state, destructive, not idempotent):
 
 > Send text to an active execution or finish its standard input.
 
@@ -417,7 +419,7 @@ Stops a dedicated execution and its whole environment, then deletes the sandbox.
 
 Short serverless executions cannot be cancelled: for an active one this returns `CANCELLATION_UNSUPPORTED` and the command continues until it finishes or reaches its deadline. Start work with `cancellable: true` when you may need to stop it. Terminating an execution that has already finished changes nothing and returns its record.
 
-**Description** sent to the model, with title "Terminate execution" (changes state, destructive, idempotent):
+**Description** sent to the model, with title "Stop execution" (changes state, destructive, idempotent):
 
 > Request that an execution stop and report whether termination has been confirmed.
 
