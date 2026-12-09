@@ -16,6 +16,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 - [Diagnostics log](#diagnostics-log)
 - [Startup, shutdown and exit codes](#startup-shutdown-and-exit-codes)
 - [All options](#all-options)
+- [Shell](#shell)
 
 ## Credentials
 
@@ -226,12 +227,15 @@ Write options as `--name=value`. A command-line value overrides its environment 
 ```text
 Usage
   archil-mcp [options]
+  archil-mcp shell [options]
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
+`archil-mcp shell` opens a command shell on the same disk instead; run
+`archil-mcp shell --help` for its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -307,3 +311,60 @@ Examples
 ```
 
 <!-- END GENERATED: help -->
+
+## Shell
+
+`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same startup checks, and retires anything it owns when it exits. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`, so a shell and an MCP server for the same disk do not share a lock. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
+
+<!-- BEGIN GENERATED: shell-help (yarn run docs) -->
+
+```text
+Usage
+  archil-mcp shell [options]
+  archil-mcp shell --command=<command-line> [options]
+  archil-mcp shell --help
+
+Open a shell on one existing Archil disk. Each command line runs once in a
+fresh Archil serverless environment with the disk mounted at /mnt/archil,
+exactly as the MCP server's exec_command runs it: Bash, the shared tools
+directory on PATH, and the disk's writes committed before the next prompt.
+Nothing but the disk persists between commands, so the shell itself tracks
+the working directory and exported variables.
+
+With a terminal on stdin the shell is interactive. Otherwise it reads one
+command line per input line and exits with the last status.
+
+Shell options
+  --command=<command-line>      Run one command line, then exit with its status.
+
+  Every MCP server option and environment variable also applies; run
+  `archil-mcp --help` for the full list. ARCHIL_API_KEY is required.
+  The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
+  shell can run beside an MCP server for the same disk.
+
+Built-in commands
+  cd [dir]                      Change directory (checked on the disk); "cd -"
+                                returns to the previous one. No argument
+                                returns to the starting directory.
+  pwd                           Print the current directory.
+  export [NAME=value ...]       Set variables for later commands, or list them.
+  unset NAME ...                Remove exported variables.
+  help                          Print the built-in commands.
+  exit [n], quit                Leave the shell.
+
+  A line that combines a built-in with other shell syntax, such as
+  "cd dir && make", runs remotely as one command and changes nothing locally.
+
+Exit status
+  A command's own exit code; 124 when it reached its deadline; 125 when it
+  could not start; 130 when you stopped following it with Ctrl-C; 1 for a
+  shell or service error. Serverless commands cannot be stopped: Ctrl-C once
+  explains this, twice returns to the prompt while the command finishes.
+
+Examples
+  archil-mcp shell --disk-id=dsk-abc123
+  archil-mcp shell --disk-id=dsk-abc123 --command='ls -la'
+  printf 'cd project\nnpm test\n' | archil-mcp shell --disk-id=dsk-abc123
+```
+
+<!-- END GENERATED: shell-help -->

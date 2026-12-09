@@ -143,12 +143,15 @@ export class VersionRequested extends Error {
 
 export const USAGE = `Usage
   archil-mcp [options]
+  archil-mcp shell [options]
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
+\`archil-mcp shell\` opens a command shell on the same disk instead; run
+\`archil-mcp shell --help\` for its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -222,6 +225,53 @@ Examples
   archil-mcp --disk-id=dsk-abc123 --workdir=/mnt/archil/project
   archil-mcp --disk-id=dsk-abc123 --state-dir=./archil-state`;
 
+export const SHELL_USAGE = `Usage
+  archil-mcp shell [options]
+  archil-mcp shell --command=<command-line> [options]
+  archil-mcp shell --help
+
+Open a shell on one existing Archil disk. Each command line runs once in a
+fresh Archil serverless environment with the disk mounted at /mnt/archil,
+exactly as the MCP server's exec_command runs it: Bash, the shared tools
+directory on PATH, and the disk's writes committed before the next prompt.
+Nothing but the disk persists between commands, so the shell itself tracks
+the working directory and exported variables.
+
+With a terminal on stdin the shell is interactive. Otherwise it reads one
+command line per input line and exits with the last status.
+
+Shell options
+  --command=<command-line>      Run one command line, then exit with its status.
+
+  Every MCP server option and environment variable also applies; run
+  \`archil-mcp --help\` for the full list. ARCHIL_API_KEY is required.
+  The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
+  shell can run beside an MCP server for the same disk.
+
+Built-in commands
+  cd [dir]                      Change directory (checked on the disk); "cd -"
+                                returns to the previous one. No argument
+                                returns to the starting directory.
+  pwd                           Print the current directory.
+  export [NAME=value ...]       Set variables for later commands, or list them.
+  unset NAME ...                Remove exported variables.
+  help                          Print the built-in commands.
+  exit [n], quit                Leave the shell.
+
+  A line that combines a built-in with other shell syntax, such as
+  "cd dir && make", runs remotely as one command and changes nothing locally.
+
+Exit status
+  A command's own exit code; 124 when it reached its deadline; 125 when it
+  could not start; 130 when you stopped following it with Ctrl-C; 1 for a
+  shell or service error. Serverless commands cannot be stopped: Ctrl-C once
+  explains this, twice returns to the prompt while the command finishes.
+
+Examples
+  archil-mcp shell --disk-id=dsk-abc123
+  archil-mcp shell --disk-id=dsk-abc123 --command='ls -la'
+  printf 'cd project\\nnpm test\\n' | archil-mcp shell --disk-id=dsk-abc123`;
+
 interface OptionSpec {
   env?: string;
 }
@@ -253,6 +303,30 @@ export type Environment = Readonly<Record<string, string | undefined>>;
  * for the informational commands before any credential or option check.
  */
 export function parseConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ServerConfig {
+  return parseOptions(argv, env, cwd, "server").config;
+}
+
+export interface ShellConfig {
+  config: ServerConfig;
+  /** `--command`: one command line to run before exiting. */
+  command?: string;
+}
+
+/**
+ * Parse `archil-mcp shell` options (argv after the `shell` word). Every server
+ * option applies; `--command` is shell-only, and the default state directory
+ * gets a `-shell` suffix so a shell can run beside a server for the same disk.
+ */
+export function parseShellConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ShellConfig {
+  return parseOptions(argv, env, cwd, "shell");
+}
+
+function parseOptions(
+  argv: readonly string[],
+  env: Environment,
+  cwd: string,
+  mode: "server" | "shell",
+): { config: ServerConfig; command?: string } {
   const cli = new Map<string, string>();
   for (const argument of argv) {
     if (argument === "-h" || argument === "--help") throw new HelpRequested();
@@ -262,7 +336,8 @@ export function parseConfig(argv: readonly string[], env: Environment, cwd: stri
     if (!argument.startsWith("--")) throw new ConfigError(`unexpected argument ${quote(argument)}.`);
     const separator = argument.indexOf("=");
     const name = separator === -1 ? argument : argument.slice(0, separator);
-    if (!(name in OPTIONS)) throw new ConfigError(`unknown option ${name}.`);
+    if (!(name in OPTIONS) && !(mode === "shell" && name === "--command"))
+      throw new ConfigError(`unknown option ${name}.`);
     if (separator === -1) throw new ConfigError(`${name} requires a value, written as ${name}=<value>.`);
     if (cli.has(name)) throw new ConfigError(`${name} was given more than once.`);
     const value = argument.slice(separator + 1);
@@ -329,11 +404,13 @@ export function parseConfig(argv: readonly string[], env: Environment, cwd: stri
 
   const stateDirValue = value("--state-dir");
   const stateDir =
-    stateDirValue === undefined ? join(stateBase(env), "archil-mcp", diskId) : resolve(cwd, stateDirValue);
+    stateDirValue === undefined
+      ? join(stateBase(env), "archil-mcp", mode === "shell" ? `${diskId}-shell` : diskId)
+      : resolve(cwd, stateDirValue);
   const spoolValue = value("--spool-dir");
   const logValue = cli.get("--log") ?? (env.ARCHIL_MCP_LOG === "" ? undefined : env.ARCHIL_MCP_LOG);
 
-  return {
+  const config: ServerConfig = {
     apiKey,
     diskId,
     region,
@@ -353,6 +430,8 @@ export function parseConfig(argv: readonly string[], env: Environment, cwd: stri
     ...(logValue === undefined ? {} : { logFile: resolve(cwd, logValue) }),
     limits: { ...DEFAULT_LIMITS },
   };
+  const command = cli.get("--command");
+  return command === undefined ? { config } : { config, command };
 }
 
 function resolveImage(cli: ReadonlyMap<string, string>, env: Environment): ImageSelection {

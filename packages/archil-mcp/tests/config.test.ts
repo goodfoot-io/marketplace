@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { ConfigError, DEFAULT_BASE_IMAGE, HelpRequested, parseConfig, USAGE, VersionRequested } from "../src/config.js";
+import {
+  ConfigError,
+  DEFAULT_BASE_IMAGE,
+  HelpRequested,
+  parseConfig,
+  parseShellConfig,
+  USAGE,
+  VersionRequested,
+} from "../src/config.js";
 
 const env = { ARCHIL_API_KEY: "key-test", HOME: "/home/test" } as const;
 
@@ -188,5 +196,34 @@ describe("USAGE", () => {
       "--log",
     ])
       expect(USAGE).toContain(`${option}=`);
+  });
+});
+
+describe("parseShellConfig", () => {
+  it("adds --command and gives the shell its own default state directory", () => {
+    const parsed = parseShellConfig(["--disk-id=dsk-1", "--command=ls -la"], { ...env, XDG_STATE_HOME: "/xdg" });
+    expect(parsed.command).toBe("ls -la");
+    expect(parsed.config.stateDir).toBe("/xdg/archil-mcp/dsk-1-shell");
+    expect(parseConfig(["--disk-id=dsk-1"], { ...env, XDG_STATE_HOME: "/xdg" }).stateDir).toBe("/xdg/archil-mcp/dsk-1");
+  });
+
+  it("uses an explicit state directory as given and applies every server option", () => {
+    const parsed = parseShellConfig(["--disk-id=dsk-1", "--state-dir=./s", "--vcpu-count=4"], env, "/work");
+    expect(parsed.command).toBeUndefined();
+    expect(parsed.config.stateDir).toBe("/work/s");
+    expect(parsed.config.vcpuCount).toBe(4);
+    expect(parseShellConfig(["--disk-id=dsk-1"], { ...env, ARCHIL_MCP_STATE_DIR: "/st" }).config.stateDir).toBe("/st");
+  });
+
+  it("rejects --command for the server and a repeated or empty --command", () => {
+    expect(() => parseConfig(["--disk-id=d", "--command=ls"], env)).toThrow("unknown option --command.");
+    expect(() => parseShellConfig(["--disk-id=d", "--command=a", "--command=b"], env)).toThrow(
+      "--command was given more than once.",
+    );
+    expect(() => parseShellConfig(["--disk-id=d", "--command="], env)).toThrow("--command requires a nonempty value.");
+  });
+
+  it("returns help before checking credentials", () => {
+    expect(() => parseShellConfig(["--help"], {})).toThrow(HelpRequested);
   });
 });

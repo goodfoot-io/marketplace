@@ -126,6 +126,8 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 - A page holds up to `maxOutputBytes` bytes: 32 KiB by default, at most 64 KiB, and at most 256 events.
 - Pages never split a multi-byte UTF-8 character.
 
+**Order between stdout and stderr.** Archil buffers each stream and delivers it in separate chunks, so output written to stdout and stderr in quick succession can arrive out of order: `echo out1; echo err1 >&2; echo out2` may show `err1` first. Output spaced out in time keeps its order, and no bytes are lost either way; `sequence` records the order the server received the chunks, not the order the command wrote them. When the exact interleaving matters, merge the streams inside the command with `2>&1`. A terminal execution has a single `terminal` stream, so this does not apply to it.
+
 **Waiting.** `read_process` waits up to `waitSeconds` (default 10, capped by the server's `--max-wait-seconds`) and returns early when any of these happens:
 - new output arrives
 - the state changes past `knownStateVersion`, or past the version at the call's start if you omit it

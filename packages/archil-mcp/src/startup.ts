@@ -35,13 +35,27 @@ export interface RunningServer {
   shutdown(reason: string): Promise<number>;
 }
 
-export async function startServer(
-  config: ServerConfig,
-  io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = {
-    stdin: process.stdin,
-    stdout: process.stdout,
-  },
-): Promise<RunningServer> {
+/** Everything the MCP server and the shell share once prerequisites hold. */
+export interface Runtime {
+  instanceId: string;
+  logger: Logger;
+  manager: ExecutionManager;
+  files: FileTools;
+  /**
+   * Stop admitting work, retire owned environments within `graceMs`, dispose
+   * the spool and release the state lock. Returns the number of environments
+   * whose cleanup could not be confirmed; the ledger keeps them for next start.
+   */
+  close(graceMs: number): Promise<number>;
+}
+
+/**
+ * Check every prerequisite in order (logger, state lock, control access,
+ * object access, ledger reconciliation, spool) and build the execution
+ * manager and file tools. Any failure releases what was acquired and throws
+ * `StartupError` with a sanitized-ready message.
+ */
+export async function openRuntime(config: ServerConfig, role: "server" | "shell" = "server"): Promise<Runtime> {
   let logger: DiagnosticLogger;
   try {
     logger = new DiagnosticLogger(config.logFile);
@@ -49,7 +63,7 @@ export async function startServer(
     throw new StartupError(errorMessage(error));
   }
   const instanceId = `srv-${randomBytes(8).toString("hex")}`;
-  logger.event("server.starting", { instanceId, diskId: config.diskId, region: config.region });
+  logger.event(`${role}.starting`, { instanceId, diskId: config.diskId, region: config.region });
 
   let ownership: OwnershipStore;
   try {
@@ -76,7 +90,7 @@ export async function startServer(
 
     const dedicated = new ArchilDedicated(client, config.diskId);
     const reconciled = await reconcileLedger(ownership.entries(), ownership, dedicated, logger);
-    logger.event("server.reconciled", { retired: reconciled.retired, unresolved: reconciled.unresolved });
+    logger.event(`${role}.reconciled`, { retired: reconciled.retired, unresolved: reconciled.unresolved });
     if (reconciled.unresolved > 0)
       logger.notice(
         `archil-mcp: ${reconciled.unresolved} previously owned execution environment(s) could not be retired yet; their records are kept and retried on the next start.`,
@@ -99,6 +113,35 @@ export async function startServer(
       instanceId,
     });
     const files = new FileTools(objects, config.limits, codec);
+    let closing: Promise<number> | null = null;
+    const close = (graceMs: number): Promise<number> => {
+      closing ??= (async () => {
+        const { unresolved } = await manager.shutdown(graceMs);
+        spool.dispose();
+        ownership.release();
+        return unresolved;
+      })();
+      return closing;
+    };
+    return { instanceId, logger, manager, files, close };
+  } catch (error) {
+    ownership.release();
+    logger.close();
+    if (error instanceof StartupError) throw error;
+    throw new StartupError(errorMessage(error));
+  }
+}
+
+export async function startServer(
+  config: ServerConfig,
+  io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = {
+    stdin: process.stdin,
+    stdout: process.stdout,
+  },
+): Promise<RunningServer> {
+  const runtime = await openRuntime(config, "server");
+  const { instanceId, logger, manager, files } = runtime;
+  try {
     const server = createServer({
       manager,
       files,
@@ -115,12 +158,10 @@ export async function startServer(
     const shutdown = (reason: string): Promise<number> => {
       shuttingDown ??= (async () => {
         logger.event("server.shutdown", { reason });
-        const { unresolved } = await manager.shutdown(config.limits.shutdownGraceSeconds * 1000);
+        const unresolved = await runtime.close(config.limits.shutdownGraceSeconds * 1000);
         await server
           .close()
           .catch((error: unknown) => logger.event("server.close_failed", { reason: errorMessage(error) }));
-        spool.dispose();
-        ownership.release();
         if (unresolved > 0)
           logger.notice(
             `archil-mcp: cleanup is unconfirmed after ${config.limits.shutdownGraceSeconds} seconds. The ownership ledger was preserved for reconciliation.`,
@@ -142,7 +183,7 @@ export async function startServer(
     logger.event("server.ready", { instanceId });
     return { instanceId, logger, closed, shutdown };
   } catch (error) {
-    ownership.release();
+    await runtime.close(0);
     logger.close();
     if (error instanceof StartupError) throw error;
     throw new StartupError(errorMessage(error));

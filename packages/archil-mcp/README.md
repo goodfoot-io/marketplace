@@ -9,7 +9,7 @@ It provides ten tools:
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
-**Contents:** [Before you start](#before-you-start) · [Credentials and settings](#credentials-and-settings) · [Add it to your client](#add-it-to-your-client) · [How commands run](#how-commands-run) · [Tools](#tools) · [Limitations](#limitations) · [More documentation](#more-documentation)
+**Contents:** [Before you start](#before-you-start) · [Credentials and settings](#credentials-and-settings) · [Add it to your client](#add-it-to-your-client) · [How commands run](#how-commands-run) · [Interactive shell](#interactive-shell) · [Tools](#tools) · [Limitations](#limitations) · [More documentation](#more-documentation)
 
 ## Before you start
 
@@ -218,6 +218,34 @@ Any client that launches stdio MCP servers can use the same three parts: the com
 
 [docs/results.md](docs/results.md) explains every result field and error.
 
+## Interactive shell
+
+`archil-mcp shell` lets you work on the disk the same way the assistant does. Each line you type runs once as a fresh Archil serverless execution, exactly like `exec_command`: Bash, the disk at `/mnt/archil`, and the shared tools directory on `PATH`. The shell itself remembers your working directory and exported variables between lines.
+
+```bash
+export ARCHIL_API_KEY=key-...
+npx -y @goodfoot/archil-mcp shell --disk-id=dsk-0123456789abcdef            # interactive
+npx -y @goodfoot/archil-mcp shell --disk-id=dsk-0123456789abcdef --command='ls -la'
+printf 'cd project\nnpm test\n' | npx -y @goodfoot/archil-mcp shell --disk-id=dsk-0123456789abcdef
+```
+
+With a terminal on stdin you get a prompt such as `archil:/mnt/archil$ `, which also shows the last nonzero status (`archil:/mnt/archil [1]$ `). Piped input runs one command per line and exits with the last status; `--command` runs a single line. Output streams as the command produces it.
+
+- **Built-in commands:** `cd [dir]` (checked on the disk; `cd -` returns to the previous directory), `pwd`, `export NAME=value` (with no arguments, lists your variables), `unset NAME`, `help`, and `exit [n]` or `quit`. Built-ins take values literally, so write `export P=/opt/bin` rather than `export P=$PATH`. A line that combines a built-in with other shell syntax, such as `cd dir && make`, runs remotely as one command and changes nothing locally.
+- **Ctrl-C:** serverless commands cannot be stopped. The first Ctrl-C explains this; the second returns you to the prompt while the command finishes on its own. Ctrl-D at the prompt leaves the shell.
+- **Exit status:** the command's own exit code; 124 when it reached its deadline; 125 when it could not start; 130 after you stopped following it with Ctrl-C; 1 for a shell or service error.
+- **Beside an MCP server:** the shell takes the same options and runs the same startup checks and cleanup as the server, but keeps its own default state directory (`<state-base>/archil-mcp/<disk-id>-shell`), so it can run alongside a server for the same disk.
+
+Limitations:
+
+- **No interactive programs.** Commands get no terminal and their stdin is closed, so editors, pagers and programs that prompt for input do not work.
+- **stdout and stderr can arrive out of order.** Archil delivers each stream in separate chunks, so lines written to both in quick succession may print grouped by stream (for example `err1` before `out1`). Nothing is lost, and output spaced out in time keeps its order; add `2>&1` to a command when the exact interleaving matters.
+- **Only the disk persists.** `$?`, background jobs, `/tmp` and anything set inside a command (for example `cd` inside `cd a && ls`) are gone by the next line.
+- **Each line has a budget.** It is `--timeout-seconds`, 300 seconds by default. A budget over 300 seconds runs each line in a dedicated sandbox instead, which takes longer to start.
+- **Every line is a billed execution** with its own start-up time, usually around a second. The first command after the image changes can take much longer while Archil prepares it.
+
+The full help text, including every option, is in [docs/configuration.md](docs/configuration.md#shell).
+
 ## Tools
 
 This section is generated from the server's source with `yarn run docs`. Each tool lists what it is for, then the description and parameters exactly as your MCP client receives them. The same definitions are in machine-readable form in [docs/tools.json](docs/tools.json).
@@ -399,6 +427,7 @@ Finds paths on the shared disk that match a glob pattern, without starting any c
 - **The default image has no uv or Cargo.** It is `node:24-bookworm` with Bash, Node.js, npm, Python 3 and a C toolchain. Select another image with `--base-image` or `--image-id` if you need them; `list_processes` reports what the current image provides.
 - **Short serverless commands cannot be stopped.** Set `cancellable: true` on work you may need to stop.
 - **Sizes are not checked in advance.** A size your Archil plan does not allow is refused by Archil when the command starts.
+- **stdout and stderr can arrive grouped.** Archil buffers each stream, so lines a command writes to both in quick succession may not keep their interleaving. Nothing is lost; use `2>&1` inside the command when the order matters. This applies to the tools and the shell alike.
 - **One server per state directory.** Two servers for the same disk need different `--state-dir` values.
 - **Not yet verified live:** the exact response Archil gives when another client holds a file, and the ChatGPT tunnel route.
 

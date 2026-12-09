@@ -1,6 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { BLOCK_FILES, fillBlocks, renderErrors, renderTools, WHOLE_FILES } from "../scripts/docs/render.js";
+import {
+  BLOCK_FILES,
+  fillBlocks,
+  renderErrors,
+  renderShellHelp,
+  renderTools,
+  WHOLE_FILES,
+} from "../scripts/docs/render.js";
+import { SHELL_USAGE } from "../src/config.js";
 import { TOOL_NAMES } from "../src/contracts.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
 
@@ -23,6 +31,13 @@ describe("generated documentation", () => {
     for (const name of TOOL_NAMES) expect(tools).toContain(`### \`${name}\``);
     const errors = renderErrors();
     for (const code of Object.keys(DEFAULT_RECOVERY)) expect(errors).toContain(`| \`${code}\` |`);
+  });
+
+  it("renders the shell help verbatim for a shell-help block", () => {
+    expect(renderShellHelp()).toBe(`\`\`\`text\n${SHELL_USAGE}\n\`\`\``);
+    expect(
+      fillBlocks("<!-- BEGIN GENERATED: shell-help (yarn run docs) -->\n<!-- END GENERATED: shell-help -->", "x.md"),
+    ).toContain(SHELL_USAGE);
   });
 
   it("rejects an unknown generated block", () => {

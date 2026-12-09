@@ -5,7 +5,7 @@
  * the target files outside the generated blocks and in ./guide.ts.
  */
 import { z } from "zod";
-import { parseConfig, USAGE } from "../../src/config.js";
+import { parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
 import {
   buildInputSchemas,
   type StartupDefaults,
@@ -149,6 +149,11 @@ export function renderHelp(): string {
   return ["```text", USAGE.trimEnd(), "```"].join("\n");
 }
 
+/** The `archil-mcp shell --help` output, verbatim. */
+export function renderShellHelp(): string {
+  return ["```text", SHELL_USAGE.trimEnd(), "```"].join("\n");
+}
+
 /** Every error code, when it is returned, and the default recovery advice sent with it. */
 export function renderErrors(): string {
   return [
@@ -184,6 +189,7 @@ export function renderToolsJson(): string {
 const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
   tools: renderTools,
   help: renderHelp,
+  "shell-help": renderShellHelp,
   errors: renderErrors,
 });
 

@@ -15,7 +15,8 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 |---|---|
 | `src/main.ts` | CLI exit codes: help and version exit 0, a usage error exits 2, a startup failure or unconfirmed cleanup exits 1. Also wires SIGINT and SIGTERM. |
 | `src/config.ts` | Option and environment parsing, region endpoints, `DEFAULT_BASE_IMAGE`, `DEFAULT_LIMITS` and `USAGE` |
-| `src/startup.ts` | Ordered prerequisites before `initialize`: logger, state lock, control check, object check, ledger reconcile, spool, then stdio connect. Also shutdown. |
+| `src/startup.ts` | `openRuntime`, shared by the server and the shell: logger, state lock, control check, object check, ledger reconcile, spool, manager and file tools, plus `close`. `startServer` adds the stdio transport and shutdown. |
+| `src/shell.ts`, `src/shell-cli.ts` | `archil-mcp shell`: line parsing, built-in commands, output streaming and status mapping (`shell.ts`); modes, prompt, Ctrl-C and process wiring (`shell-cli.ts`). It runs every line through `ExecutionManager`, so a behavior change there affects the shell and the MCP tools alike. |
 | `src/server.ts` | Tool registration, annotations, structured and text results, the 16 MiB outgoing bound |
 | `src/contracts.ts` | Tool names, descriptions, input and output schemas |
 | `src/errors.ts` | `ErrorCode`, `DomainError`, credential redaction (`sanitize`) |
@@ -29,7 +30,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `src/ownership-store.ts` | State lock, owner ID, and the orphan ledger (atomic writes) |
 | `src/logging.ts` | Optional private JSONL diagnostics |
 | `tests/*.test.ts` | Unit tests. They use fakes and need no network. |
-| `tests/live/` | Live suites that create and delete real Archil resources. Run them only through `test:live`. |
+| `tests/live/` | Live suites that create and delete real Archil resources (`shell.test.ts` covers the shell). Run them only through `test:live`. |
 | `scripts/docs/` | The documentation generator (`render.ts`, `generate.ts`) and its hand-written prose (`guide.ts`) |
 | `docs/` | Usage documentation: configuration, results and errors, and the generated `tools.json` |
 

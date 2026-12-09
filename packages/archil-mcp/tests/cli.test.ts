@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
-import { USAGE } from "../src/config.js";
+import { SHELL_USAGE, USAGE } from "../src/config.js";
 
 const PACKAGE = new URL("..", import.meta.url).pathname;
 const SECRET = "key-cli-test-secret-0123456789";
@@ -152,5 +152,64 @@ describe("startup failures exit 1", () => {
     expect(outcome.code).toBe(1);
     expect(outcome.stdout).toBe("");
     expect(outcome.stderr).not.toContain(SECRET);
+  });
+});
+
+describe("archil-mcp shell", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it.each([["--help"], ["-h"]])("shell %s prints the shell usage and exits 0 without credentials", async (flag) => {
+    expect(await run(["shell", flag])).toEqual({ code: 0, stdout: `${SHELL_USAGE}\n`, stderr: "" });
+  });
+
+  it.each([
+    [["shell", "extra"], { ARCHIL_API_KEY: SECRET }, 'archil-mcp: unexpected argument "extra".\n'],
+    [
+      ["shell", "--disk-id=dsk-abc123", "--bogus=1"],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: unknown option --bogus.\n",
+    ],
+    [
+      ["shell", "--disk-id=dsk-abc123"],
+      {},
+      "archil-mcp: ARCHIL_API_KEY is required in the server process environment.\n",
+    ],
+  ])("%j is a usage error (exit 2)", async (args, env, stderr) => {
+    expect(await run(args, env)).toEqual({ code: 2, stdout: "", stderr });
+  });
+
+  it("accepts --command only after the shell word", async () => {
+    const outcome = await run(["--disk-id=dsk-abc123", "--command=ls"], { ARCHIL_API_KEY: SECRET });
+    expect(outcome).toEqual({ code: 2, stdout: "", stderr: "archil-mcp: unknown option --command.\n" });
+  });
+
+  it("exits 1 with a sanitized message when a prerequisite fails", async () => {
+    const state = scratch();
+    const outcome = await run(
+      ["shell", "--disk-id=dsk-abc123", `--state-dir=${state}`, "--command=ls", ...unreachable],
+      {
+        ARCHIL_API_KEY: SECRET,
+      },
+    );
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toBe("");
+    expect(outcome.stderr).toMatch(/^archil-mcp: the Archil control service could not verify disk dsk-abc123: .+\n$/u);
+    expect(outcome.stderr).not.toContain(SECRET);
+  });
+
+  it("refuses a state directory locked by another live shell", async () => {
+    const state = scratch();
+    writeFileSync(
+      join(state, "lock"),
+      JSON.stringify({ pid: process.pid, instanceId: "srv-other", lockedAt: new Date().toISOString() }),
+    );
+    const outcome = await run(["shell", "--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    expect(outcome).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
+    });
   });
 });
