@@ -5,7 +5,7 @@ packages/archil-mcp/src/config-file.ts#L67-L82 rk64:3809fa24d47e8c22
 packages/archil-mcp/src/config-file.ts#L276-L284 rk64:76bfb45087864571
 packages/archil-mcp/src/config-file.ts#L342-L403 rk64:9007f1c10ff92563
 packages/archil-mcp/src/config-file.ts#L436-L441 rk64:ec97e0d2e6f2e9e3
-packages/archil-mcp/src/config.ts#L574-L716 rk64:7e25f0c3a7324608
+packages/archil-mcp/src/config.ts#L575-L717 rk64:7e25f0c3a7324608
 packages/archil-mcp/src/env-file.ts#L33-L33 rk64:f94ab0fbe41efeb7
 packages/archil-mcp/src/env-file.ts#L96-L255 rk64:cb5e54709cc0a66d
 
