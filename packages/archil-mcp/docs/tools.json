@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "exec_command",
-      "title": "Run shell command",
+      "title": "Shell",
       "description": "Run a shell command in the shared workspace. Return its result or an execution handle for subsequent observation and input.",
       "annotations": {
         "readOnlyHint": false,
@@ -19,6 +19,12 @@
             "minLength": 1,
             "maxLength": 65536,
             "description": "Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution."
+          },
+          "label": {
+            "description": "Optional short description of what the command does, such as \"Run the test suite\". Shown in execution listings and in the client's progress display while the command runs.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
           },
           "cwd": {
             "description": "Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem.",
@@ -75,12 +81,6 @@
             "description": "Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation.",
             "type": "boolean"
           },
-          "label": {
-            "description": "Optional short human-readable name shown in execution listings.",
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
           "operationId": {
             "type": "string",
             "minLength": 1,
@@ -103,7 +103,7 @@
     },
     {
       "name": "read_process",
-      "title": "Read execution",
+      "title": "Read output",
       "description": "Observe an execution and retrieve retained output without consuming it.",
       "annotations": {
         "readOnlyHint": true,
@@ -156,7 +156,7 @@
     },
     {
       "name": "write_stdin",
-      "title": "Write execution input",
+      "title": "Send input",
       "description": "Send text to an active execution or finish its standard input.",
       "annotations": {
         "readOnlyHint": false,
@@ -226,7 +226,7 @@
     },
     {
       "name": "terminate_process",
-      "title": "Terminate execution",
+      "title": "Stop execution",
       "description": "Request that an execution stop and report whether termination has been confirmed.",
       "annotations": {
         "readOnlyHint": false,

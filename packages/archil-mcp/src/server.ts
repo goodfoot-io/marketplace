@@ -32,12 +32,15 @@ export interface Annotation {
   idempotent: boolean;
 }
 
-/** MCP tool annotations published in tools/list. */
+/**
+ * MCP tool annotations published in tools/list. Claude Code labels a call
+ * `<server> - <annotations.title> (MCP)(<arguments>)`, so titles stay short.
+ */
 export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze({
-  exec_command: { title: "Run shell command", readOnly: false, destructive: true, idempotent: false },
-  read_process: { title: "Read execution", readOnly: true, destructive: false, idempotent: true },
-  write_stdin: { title: "Write execution input", readOnly: false, destructive: true, idempotent: false },
-  terminate_process: { title: "Terminate execution", readOnly: false, destructive: true, idempotent: true },
+  exec_command: { title: "Shell", readOnly: false, destructive: true, idempotent: false },
+  read_process: { title: "Read output", readOnly: true, destructive: false, idempotent: true },
+  write_stdin: { title: "Send input", readOnly: false, destructive: true, idempotent: false },
+  terminate_process: { title: "Stop execution", readOnly: false, destructive: true, idempotent: true },
   list_processes: { title: "List executions", readOnly: true, destructive: false, idempotent: true },
   read_file: { title: "Read file", readOnly: true, destructive: false, idempotent: true },
   write_file: { title: "Write file", readOnly: false, destructive: true, idempotent: true },
@@ -108,6 +111,16 @@ export function createServer(deps: ServerDependencies): McpServer {
         const started = Date.now();
         let result: Record<string, unknown>;
         let isError = false;
+        const token = ctx.mcpReq._meta?.progressToken;
+        const stopProgress =
+          token === undefined
+            ? () => {}
+            : startProgress(
+                (params) =>
+                  ctx.mcpReq.notify({ method: "notifications/progress", params: { progressToken: token, ...params } }),
+                progressMessage(name, input),
+                deps.logger,
+              );
         try {
           const surrogate = unpairedSurrogatePath(input, []);
           if (surrogate !== null)
@@ -116,6 +129,8 @@ export function createServer(deps: ServerDependencies): McpServer {
         } catch (error) {
           isError = true;
           result = toErrorResult(error);
+        } finally {
+          stopProgress();
         }
         let text = JSON.stringify(result);
         // Structured and text forms carry the same JSON; bound the whole serialized response.
@@ -143,6 +158,109 @@ export function createServer(deps: ServerDependencies): McpServer {
     );
   }
   return server;
+}
+
+/** A call that finishes sooner than this sends no progress at all. */
+export const PROGRESS_DELAY_MS = 500;
+/** Interval between progress notifications once a call has outlasted the delay. */
+export const PROGRESS_INTERVAL_MS = 2000;
+const PROGRESS_SUBJECT_CHARS = 80;
+
+/** The fields of one progress notification other than its token. */
+export interface ProgressUpdate {
+  progress: number;
+  message: string;
+}
+
+/**
+ * Sends progress for a call that is still running: the first update after
+ * {@link PROGRESS_DELAY_MS}, then one every {@link PROGRESS_INTERVAL_MS}.
+ * Claude Code shows the latest message under its "Calling <server>" line;
+ * the count only ever increases, as the protocol requires.
+ *
+ * @param send - Sends one update tied to the request's progress token
+ * @param message - Text that says what the call is doing
+ * @param logger - Records an update that could not be sent; the call itself is unaffected
+ * @returns A function that stops further updates
+ */
+export function startProgress(
+  send: (update: ProgressUpdate) => Promise<void>,
+  message: string,
+  logger: Logger,
+): () => void {
+  let count = 0;
+  let interval: NodeJS.Timeout | undefined;
+  const tick = (): void => {
+    count++;
+    send({ progress: count, message }).catch((error: unknown) =>
+      logger.event("progress.failed", { reason: errorMessage(error) }),
+    );
+  };
+  const delay = setTimeout(() => {
+    tick();
+    interval = setInterval(tick, PROGRESS_INTERVAL_MS);
+    interval.unref();
+  }, PROGRESS_DELAY_MS);
+  delay.unref();
+  return () => {
+    clearTimeout(delay);
+    if (interval !== undefined) clearInterval(interval);
+  };
+}
+
+/**
+ * The progress text for a call, built from its raw arguments: the command or
+ * its label for exec_command, the execution or path for the others.
+ *
+ * @param name - Tool being called
+ * @param input - Raw, not yet validated, call arguments
+ * @returns One line of at most about 80 characters
+ */
+export function progressMessage(name: ToolName, input: unknown): string {
+  const args = typeof input === "object" && input !== null ? (input as Record<string, unknown>) : {};
+  const text = (key: string): string | null => {
+    const value = args[key];
+    return typeof value === "string" && value.length > 0 ? shorten(value) : null;
+  };
+  switch (name) {
+    case "exec_command": {
+      const label = text("label");
+      if (label !== null) return label;
+      const command = text("command");
+      return command === null ? "Running a command" : `$ ${command}`;
+    }
+    case "read_process":
+      return `Waiting for ${text("executionId") ?? "an execution"}`;
+    case "write_stdin":
+      return `Sending input to ${text("executionId") ?? "an execution"}`;
+    case "terminate_process":
+      return `Stopping ${text("executionId") ?? "an execution"}`;
+    case "list_processes":
+      return "Listing executions";
+    case "read_file":
+      return `Reading ${text("path") ?? "a file"}`;
+    case "write_file":
+      return `Writing ${text("path") ?? "a file"}`;
+    case "list_files":
+      return `Listing ${text("path") ?? "files"}`;
+    case "stat_file":
+      return `Inspecting ${text("path") ?? "a path"}`;
+    case "glob":
+      return `Matching ${text("pattern") ?? "a pattern"}`;
+  }
+}
+
+/**
+ * The first line of `value` with runs of whitespace collapsed, cut to a short width.
+ *
+ * @param value - Argument text, possibly several lines long
+ * @returns The shortened line, ending in "…" when anything was dropped
+ */
+function shorten(value: string): string {
+  const lines = value.split("\n");
+  const first = (lines.find((line) => line.trim().length > 0) ?? "").replace(/\s+/gu, " ").trim();
+  const cut = first.length > PROGRESS_SUBJECT_CHARS ? first.slice(0, PROGRESS_SUBJECT_CHARS - 1) : first;
+  return cut.length < first.length || lines.filter((line) => line.trim().length > 0).length > 1 ? `${cut}…` : cut;
 }
 
 /** Room for the JSON-RPC envelope around a tool result: jsonrpc, id and result keys. */

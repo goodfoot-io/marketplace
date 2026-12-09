@@ -11,7 +11,7 @@ import { DEFAULT_LIMITS } from "../src/config.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
-import { createServer, SERVER_NAME, SERVER_VERSION } from "../src/server.js";
+import { createServer, PROGRESS_DELAY_MS, progressMessage, SERVER_NAME, SERVER_VERSION } from "../src/server.js";
 import { TokenCodec } from "../src/tokens.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
 
@@ -119,7 +119,23 @@ describe("tools/list", () => {
       stat_file: [true, false, true],
       glob: [true, false, true],
     });
+    // Claude Code shows `<server> - <annotations.title> (MCP)`, so the titles are short.
+    expect(Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations?.title]))).toEqual({
+      exec_command: "Shell",
+      read_process: "Read output",
+      write_stdin: "Send input",
+      terminate_process: "Stop execution",
+      list_processes: "List executions",
+      read_file: "Read file",
+      write_file: "Write file",
+      list_files: "List files",
+      stat_file: "Inspect file",
+      glob: "Find files",
+    });
+    for (const tool of tools) expect(tool.title).toBe(tool.annotations?.title);
     const exec = tools.find((tool) => tool.name === "exec_command");
+    // The label sits next to the command, so clients that show arguments in order show it early.
+    expect(Object.keys(exec?.inputSchema.properties ?? {}).slice(0, 2)).toEqual(["command", "label"]);
     const properties = exec?.inputSchema.properties as Record<string, { default?: unknown }>;
     expect(properties.timeoutSeconds?.default).toBe(600);
     expect(exec?.inputSchema.additionalProperties).toBe(false);
@@ -214,5 +230,52 @@ describe("tools/call", () => {
     const result = await call(client, "read_file", { path: "notes.txt" });
     expect(result.isError).toBe(true);
     expect(result.content[0]?.text).not.toContain("key-secret-value");
+  });
+
+  it("reports progress with the command while a call outlasts the delay", async () => {
+    const { client, harness } = await connect();
+    harness.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", "done\n")
+        .finishLater({ status: "completed", exitCode: 0, reason: null }, PROGRESS_DELAY_MS + 400);
+    const updates: { progress: number; message?: string }[] = [];
+    const result = await client.callTool(
+      { name: "exec_command", arguments: { command: "sleep 1\necho done", timeoutSeconds: 60 } },
+      { onprogress: (update) => updates.push(update) },
+    );
+    expect(result.isError).toBeUndefined();
+    expect(updates.length).toBeGreaterThanOrEqual(1);
+    expect(updates[0]).toMatchObject({ progress: 1, message: "$ sleep 1…" });
+  });
+
+  it("sends no progress for a call that finishes quickly", async () => {
+    const { client } = await connect();
+    const updates: unknown[] = [];
+    await client.callTool(
+      { name: "stat_file", arguments: { path: "/mnt/archil" } },
+      { onprogress: (update) => updates.push(update) },
+    );
+    expect(updates).toEqual([]);
+  });
+});
+
+describe("progressMessage", () => {
+  it("prefers the label, then the command, for exec_command", () => {
+    expect(progressMessage("exec_command", { command: "npm test", label: "Run the tests" })).toBe("Run the tests");
+    expect(progressMessage("exec_command", { command: "  npm   test  " })).toBe("$ npm test");
+    expect(progressMessage("exec_command", { command: "\ncd app\nmake" })).toBe("$ cd app…");
+    expect(progressMessage("exec_command", {})).toBe("Running a command");
+  });
+
+  it("cuts long subjects to about 80 characters", () => {
+    const message = progressMessage("exec_command", { command: "x".repeat(200) });
+    expect(message).toBe(`$ ${"x".repeat(79)}…`);
+  });
+
+  it("names the execution or path for the other tools", () => {
+    expect(progressMessage("read_process", { executionId: "exe-1" })).toBe("Waiting for exe-1");
+    expect(progressMessage("read_file", { path: "notes.txt" })).toBe("Reading notes.txt");
+    expect(progressMessage("glob", { pattern: "**/*.ts" })).toBe("Matching **/*.ts");
+    expect(progressMessage("list_files", null)).toBe("Listing files");
   });
 });

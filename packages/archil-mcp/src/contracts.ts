@@ -98,6 +98,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .describe(
             "Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution.",
           ),
+        label: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            'Optional short description of what the command does, such as "Run the test suite". Shown in execution listings and in the client\'s progress display while the command runs.',
+          ),
         cwd: z
           .string()
           .min(1)
@@ -159,12 +167,6 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .describe(
             "Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation.",
           ),
-        label: z
-          .string()
-          .min(1)
-          .max(128)
-          .optional()
-          .describe("Optional short human-readable name shown in execution listings."),
         operationId: identity(
           "Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted.",
         ).optional(),
