@@ -2,13 +2,14 @@
  * Live gate for `archil-mcp.json`: a project file alone names the disk for
  * `cp`, `shell` and the MCP server; a user file under $HOME/.config supplies
  * region and machine size beneath the project file; an explicit --config
- * file replaces discovery; and a file's cp section applies its excludes.
+ * file replaces discovery; a file's cp section applies its excludes; and a
+ * file's path setting puts a disk directory on PATH.
  *
  * Every child gets a throwaway HOME and working directory, no ARCHIL_DISK_ID
  * and (where a file supplies it) no ARCHIL_REGION, so only the files under
  * test can provide those settings.
  *
- * @summary Live gate for archil-mcp.json discovery, precedence and the cp section
+ * @summary Live gate for archil-mcp.json discovery, precedence, the cp section and the path setting
  */
 
 import { spawn } from "node:child_process";
@@ -224,5 +225,20 @@ describe("archil-mcp.json drives real runs", () => {
 
     const shell = await run(["shell", "--command=ls cfg/tree"], project, env);
     expect(shell.stdout).toBe("keep.txt\n");
+  });
+  it("the path setting puts a disk directory on PATH so its programs run by name", async () => {
+    const { home, project } = workspace("path");
+    writeJson(join(project, "archil-mcp.json"), { diskId: disk.id, path: ["$PATH", "/mnt/archil/cfg/bin"] });
+    writeFileSync(join(project, "hello-archil"), "#!/bin/sh\necho hello from the disk bin\n", { mode: 0o755 });
+    const env = childEnv(home, true);
+
+    const upload = await run(["cp", "-p", "hello-archil", "archil:cfg/bin/"], project, env);
+    expect(upload.code).toBe(0);
+
+    const shell = await run(["shell", "--command=hello-archil && command -v npm"], project, env);
+    expect(shell.stderr).toBe("");
+    // The configured directory is searched, and "$PATH" kept the image's own programs.
+    expect(shell.stdout).toMatch(/^hello from the disk bin\n\/\S+\/npm\n$/u);
+    expect(shell.code).toBe(0);
   });
 });

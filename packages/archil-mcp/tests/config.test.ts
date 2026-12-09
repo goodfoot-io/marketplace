@@ -198,6 +198,50 @@ describe("parseConfig", () => {
   });
 });
 
+/** The braced form of $PATH, which the path setting does not expand. */
+const BRACED_PATH = "$" + "{PATH}";
+
+describe("path setting", () => {
+  it("is unset by default, so the default PATH applies", () => {
+    expect(parseConfig(["--disk-id=d"], env).path).toBeUndefined();
+  });
+
+  it("collects repeated --path options in order", () => {
+    const config = parseConfig(["--disk-id=d", "--path=/mnt/archil/bin", "--path=$PATH", "--path=/opt/x"], env);
+    expect(config.path).toEqual(["/mnt/archil/bin", "$PATH", "/opt/x"]);
+  });
+
+  it("splits ARCHIL_MCP_PATH on colons, below the option", () => {
+    expect(parseConfig(["--disk-id=d"], { ...env, ARCHIL_MCP_PATH: "$PATH:/mnt/archil/bin" }).path).toEqual([
+      "$PATH",
+      "/mnt/archil/bin",
+    ]);
+    expect(
+      parseConfig(["--disk-id=d", "--path=/only"], { ...env, ARCHIL_MCP_PATH: "$PATH:/mnt/archil/bin" }).path,
+    ).toEqual(["/only"]);
+  });
+
+  it("applies the path to the shell too", () => {
+    expect(parseShellConfig(["--disk-id=d", "--path=/a"], env).config.path).toEqual(["/a"]);
+  });
+
+  it.each([
+    [["--path=bin"], '--path entry "bin" must be an absolute guest path.'],
+    [["--path=/a:/b"], '--path entry "/a:/b" contains ":"; give each directory as its own entry.'],
+    [["--path=$HOME/bin"], '--path entry "$HOME/bin" uses "$": only the exact entry "$PATH" is expanded.'],
+    [[`--path=${BRACED_PATH}`], `--path entry "${BRACED_PATH}" uses "$": only the exact entry "$PATH" is expanded.`],
+    [["--path=$PATH", "--path=$PATH"], '--path may contain "$PATH" only once.'],
+  ])("rejects %j", (flags, message) => {
+    expect(() => parseConfig(["--disk-id=d", ...flags], env)).toThrow(new ConfigError(message));
+  });
+
+  it("rejects an empty entry in ARCHIL_MCP_PATH", () => {
+    expect(() => parseConfig(["--disk-id=d"], { ...env, ARCHIL_MCP_PATH: "/a::/b" })).toThrow(
+      new ConfigError("ARCHIL_MCP_PATH contains an empty entry."),
+    );
+  });
+});
+
 describe("USAGE", () => {
   it("names the pinned default image and documents every option the parser accepts", () => {
     expect(USAGE).toContain(DEFAULT_BASE_IMAGE);
@@ -210,6 +254,7 @@ describe("USAGE", () => {
       "--image-id",
       "--workdir",
       "--tools-dir",
+      "--path",
       "--vcpu-count",
       "--mem-size-mib",
       "--timeout-seconds",

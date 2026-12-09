@@ -260,7 +260,7 @@ Any client that launches stdio MCP servers can use the same three parts: the com
 
 - **Where:** a command with a budget of at most 300 seconds, and no `stdin`, `terminal` or `cancellable`, runs as an Archil serverless execution at the requested size. Any other command gets its own dedicated sandbox, which is stopped and deleted when the command ends. No idle compute is kept running.
 - **What is shared:** the disk, mounted at `/mnt/archil`, which is also the default working directory. `/tmp`, background processes and shell state do not survive between commands.
-- **Installed tools:** `npm install --global` installs under `/mnt/archil/.tools`, which is on `PATH` in every later command. uv and Cargo use the same directory when the image provides them; the default image does not.
+- **Installed tools:** `npm install --global` installs under `/mnt/archil/.tools`, which is on `PATH` in every later command. uv and Cargo use the same directory when the image provides them; the default image does not. To put your own disk directories on `PATH`, set `"path": ["$PATH", "/mnt/archil/bin"]` in `archil-mcp.json` (see [configuration](docs/configuration.md)).
 - **Long commands:** `exec_command` waits up to 10 seconds, then returns a handle. Use `read_process` to follow the output, and `terminate_process` to stop a dedicated execution.
 - **Finished means saved:** a result reports `durability: confirmed` once the command's writes to the disk are known to be committed, and `cleanup: confirmed` once its sandbox is deleted.
 - **Cleanup after a crash:** the server records each sandbox it creates and, on its next start, deletes any it left behind. It only ever deletes sandboxes that it labelled itself.

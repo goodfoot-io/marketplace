@@ -106,6 +106,43 @@ describe("buildBootstrap", () => {
     expect(result.stdout).toBe(`/custom|/only/here:/usr/bin:/bin|${mount}/.tools/cache/uv\n`);
   });
 
+  it("expands the $PATH entry of a configured path to the default PATH", () => {
+    const tools = `${mount}/.tools`;
+    const result = run('printf "%s\\n" "$PATH"', { path: ["/first dir", "$PATH", "/last"] });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(
+      `/first dir:${tools}/npm/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}:/last\n`,
+    );
+  });
+
+  it("runs a program from a configured directory by name", () => {
+    const bin = join(mount, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "hello-archil"), "#!/bin/sh\necho hello from bin\n", { mode: 0o755 });
+    const result = run("hello-archil", { path: ["$PATH", bin] });
+    expect(result.stdout).toBe("hello from bin\n");
+    expect(result.status).toBe(0);
+  });
+
+  it("replaces PATH without $PATH but keeps the bootstrap's own utilities working", () => {
+    const result = run('printf "%s\\n" "$PATH"', { path: ["/only", "/here"] });
+    expect(result.stdout).toBe("/only:/here\n");
+    expect(result.status).toBe(0);
+    // The barrier still ran: mkdir, sync and the marker use the default PATH.
+    expect(readFileSync(join(mount, ".tools/.archil-mcp/barriers/exe-test"), "utf8")).toMatch(/^sync=0 /u);
+  });
+
+  it("lets a caller's PATH override replace the configured path", () => {
+    const result = run('printf "%s\\n" "$PATH"', { path: ["/configured", "$PATH"], envOverrides: { PATH: "/mine" } });
+    expect(result.stdout).toBe("/mine\n");
+  });
+
+  it("does not let a configured path inject shell syntax", () => {
+    const result = run('printf "%s\\n" "$PATH"', { path: ["/a'b$(touch x)", "$PATH"] });
+    expect(result.stdout.startsWith("/a'b$(touch x):")).toBe(true);
+    expect(existsSync(join(mount, "x"))).toBe(false);
+  });
+
   it("transports overrides inertly so they cannot alter bootstrap checks", () => {
     const hook = join(outside, "hook.sh");
     writeFileSync(hook, `touch ${shellQuote(join(outside, "hooked"))}\n`);

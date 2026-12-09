@@ -115,6 +115,15 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     projectFile: true,
   },
   {
+    key: "path",
+    flag: "--path",
+    env: "ARCHIL_MCP_PATH",
+    type: "string[]",
+    description:
+      'PATH for commands: absolute guest directories in search order, with "$PATH" (at most once) standing for the default PATH, the shared tool directories then the image\'s PATH. Without "$PATH" the list replaces PATH. The option may be repeated; the variable separates entries with ":".',
+    projectFile: true,
+  },
+  {
     key: "vcpuCount",
     flag: "--vcpu-count",
     env: "ARCHIL_MCP_VCPU_COUNT",

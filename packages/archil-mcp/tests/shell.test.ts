@@ -365,6 +365,15 @@ describe("local built-ins", () => {
     expect(h.shell.exports.size).toBe(0);
   });
 
+  it("points a PATH export that uses $ to the path setting", async () => {
+    const h = harness();
+    await h.shell.runLine("export PATH=$PATH:/mnt/archil/bin");
+    expect(h.stderr()).toBe(
+      'archil-mcp: export: variables and command substitution are not expanded here; write the value literally. To add directories to PATH, use the path setting (--path or "path" in archil-mcp.json).\n',
+    );
+    expect(h.shell.exports.size).toBe(0);
+  });
+
   it("exits with the given status or the last one", async () => {
     const h = harness(() => ({ pages: [[]], final: { exitCode: 4 } }));
     expect(await h.shell.runLine("exit 3")).toEqual({ kind: "exit", status: 3 });
