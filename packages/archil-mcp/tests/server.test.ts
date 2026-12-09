@@ -9,10 +9,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
+import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
-import { createServer, SERVER_NAME, SERVER_VERSION } from "../src/server.js";
+import { createServer, SERVER_NAME } from "../src/server.js";
 import { TokenCodec } from "../src/tokens.js";
+import { SERVER_VERSION } from "../src/version.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
 
 interface Connected {
@@ -30,7 +32,17 @@ afterEach(async () => {
   }
 });
 
-async function connect(options: { outgoingMessageBytes?: number } = {}): Promise<Connected> {
+/**
+ * Build the server over fakes and connect an in-memory client.
+ *
+ * @param options - Outgoing size bound and an optional backend failure
+ * @param options.outgoingMessageBytes - Bound on one serialized response
+ * @param options.backendFailure - When set, every backend request rejects with this error
+ * @returns The connected client, the fakes and the recorded object requests
+ */
+async function connect(
+  options: { outgoingMessageBytes?: number; backendFailure?: DomainError } = {},
+): Promise<Connected & { backendCalls: () => number }> {
   const harness = createHarness();
   const requests: string[] = [];
   // No file tool in these tests should need the object service; record any attempt.
@@ -43,9 +55,14 @@ async function connect(options: { outgoingMessageBytes?: number } = {}): Promise
       return new Response(null, { status: 503 });
     },
   });
+  const backend = { manager: harness.manager, files: new FileTools(objects, DEFAULT_LIMITS, new TokenCodec()) };
+  let backendCalls = 0;
   const server = createServer({
-    manager: harness.manager,
-    files: new FileTools(objects, DEFAULT_LIMITS, new TokenCodec()),
+    backend: async () => {
+      backendCalls++;
+      if (options.backendFailure !== undefined) throw options.backendFailure;
+      return backend;
+    },
     defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
     outgoingMessageBytes: options.outgoingMessageBytes ?? 16 * 1024 * 1024,
     logger: harness.logger,
@@ -54,7 +71,7 @@ async function connect(options: { outgoingMessageBytes?: number } = {}): Promise
   await server.connect(serverTransport);
   const client = new Client({ name: "test-client", version: "1.0.0" });
   await client.connect(clientTransport);
-  const connection = { client, harness, requests };
+  const connection = { client, harness, requests, backendCalls: () => backendCalls };
   open.push(connection);
   return connection;
 }
@@ -88,6 +105,42 @@ describe("initialize", () => {
     expect(client.getServerVersion()).toMatchObject({ name: SERVER_NAME, version: manifest.version });
     expect(SERVER_NAME).toBe("archil-mcp");
     expect(SERVER_VERSION).toBe(manifest.version);
+  });
+});
+
+describe("preparation gate", () => {
+  it("answers initialize and tools/list without awaiting the backend", async () => {
+    const { client, backendCalls } = await connect();
+    await client.listTools();
+    expect(backendCalls()).toBe(0);
+  });
+
+  it("returns a failed Archil check as each tool's error result", async () => {
+    const failure = new DomainError(
+      "PROVIDER_REJECTED",
+      "the Archil control service rejected the API key in aws-us-east-1. Check ARCHIL_API_KEY and the region.",
+      { recovery: "Correct the configuration, then restart the server." },
+    );
+    const { client, backendCalls } = await connect({ backendFailure: failure });
+    for (const [name, args] of [
+      ["list_files", { path: "/mnt/archil" }],
+      ["exec_command", { command: "true" }],
+    ] as const) {
+      const result = await call(client, name, args);
+      expect(result.isError).toBe(true);
+      expect(expectMirrored(result)).toMatchObject({
+        resultKind: "error",
+        error: { code: "PROVIDER_REJECTED", message: failure.message, recovery: failure.recovery },
+      });
+    }
+    expect(backendCalls()).toBe(2);
+  });
+
+  it("rejects invalid arguments without awaiting the backend", async () => {
+    const { client, backendCalls } = await connect();
+    const result = await call(client, "read_file", {});
+    expect(result.isError).toBe(true);
+    expect(backendCalls()).toBe(0);
   });
 });
 

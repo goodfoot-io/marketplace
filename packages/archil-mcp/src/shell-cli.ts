@@ -16,9 +16,9 @@ import {
   VersionRequested,
 } from "./config.js";
 import { errorMessage, sanitize } from "./errors.js";
-import { SERVER_VERSION } from "./server.js";
 import { DETACHED_STATUS, type LineOutcome, Shell } from "./shell.js";
-import { openRuntime, type Runtime, StartupError } from "./startup.js";
+import type { Runtime } from "./startup.js";
+import { SERVER_VERSION } from "./version.js";
 
 const DETACH_NOTICE =
   "archil-mcp: serverless commands cannot be stopped; it continues until it finishes or reaches its deadline. Press Ctrl-C again to return to the prompt.\n";
@@ -62,14 +62,21 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
 
   let runtime: Runtime;
   try {
+    // Loaded on demand so `shell --help` and usage errors skip the disk SDK.
+    const { openRuntime } = await import("./startup.js");
     runtime = await openRuntime(config, "shell");
   } catch (error) {
-    io.stderr.write(`archil-mcp: ${sanitize(error instanceof StartupError ? error.message : errorMessage(error))}\n`);
+    io.stderr.write(`archil-mcp: ${errorMessage(error)}\n`);
     return 1;
   }
 
+  // Start the Archil checks before the prompt appears; the first command awaits them.
+  runtime.prepare();
   const shell = new Shell({
-    executor: runtime.manager,
+    executor: {
+      execCommand: async (input, signal) => (await runtime.backend()).manager.execCommand(input, signal),
+      readProcess: async (input, signal) => (await runtime.backend()).manager.readProcess(input, signal),
+    },
     stdout: io.stdout,
     stderr: io.stderr,
     workdir: config.workdir,

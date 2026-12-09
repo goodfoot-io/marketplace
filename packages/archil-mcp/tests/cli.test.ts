@@ -115,6 +115,100 @@ describe("configuration errors exit 2", () => {
   });
 });
 
+/**
+ * Run the MCP server from source, send initialize and one tools/call over
+ * stdio, then close stdin and collect the result.
+ *
+ * @param args - Command-line arguments passed after the entry point
+ * @param env - Environment variables added to a minimal base of `PATH` and a scratch `HOME`
+ * @param tool - Tool name and arguments for the single call
+ * @param tool.name - Tool to call after initialization
+ * @param tool.arguments - Arguments for that tool
+ * @returns The initialize and tool-call responses, plus the exit code and streams after stdin closes
+ */
+function session(
+  args: string[],
+  env: Record<string, string>,
+  tool: { name: string; arguments: Record<string, unknown> },
+): Promise<Outcome & { initialize: unknown; call: { result?: { isError?: boolean; structuredContent?: unknown } } }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx/esm"), join(PACKAGE, "src/main.ts"), ...args],
+      {
+        cwd: scratch(),
+        env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    const responses = new Map<number, unknown>();
+    let pending = "";
+    let stdout = "";
+    let stderr = "";
+    const send = (message: Record<string, unknown>): void => {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      pending += chunk.toString("utf8");
+      for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+        const message = JSON.parse(pending.slice(0, end)) as { id?: number };
+        pending = pending.slice(end + 1);
+        if (typeof message.id !== "number") continue;
+        responses.set(message.id, message);
+        if (message.id === 1) {
+          send({ method: "notifications/initialized" });
+          send({ id: 2, method: "tools/call", params: tool });
+        } else if (message.id === 2) child.stdin.end();
+      }
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("close", (code) =>
+      resolve({
+        code,
+        stdout,
+        stderr,
+        initialize: responses.get(1),
+        call: responses.get(2) as { result?: { isError?: boolean; structuredContent?: unknown } },
+      }),
+    );
+    send({
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cli-test", version: "0" } },
+    });
+  });
+}
+
+describe("Archil check failures are tool errors", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("initializes, then reports an unreachable control service as the tool's error without the key", async () => {
+    const state = scratch();
+    const outcome = await session(
+      ["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable],
+      { ARCHIL_API_KEY: SECRET },
+      { name: "list_files", arguments: { path: "/mnt/archil" } },
+    );
+    expect(outcome.initialize).toMatchObject({ result: { serverInfo: { name: "archil-mcp" } } });
+    expect(outcome.call.result?.isError).toBe(true);
+    expect(outcome.call.result?.structuredContent).toMatchObject({
+      resultKind: "error",
+      error: {
+        code: "RESOURCE_UNAVAILABLE",
+        message: expect.stringMatching(/^the Archil control service could not verify disk dsk-abc123: .+/u),
+      },
+    });
+    // The operator also sees the failure on stderr; stdin closing ends the server normally.
+    expect(outcome.stderr).toMatch(/archil-mcp: the Archil control service could not verify disk dsk-abc123: /u);
+    expect(outcome.code).toBe(0);
+    expect(`${outcome.stdout}${outcome.stderr}`).not.toContain(SECRET);
+  });
+});
+
 describe("startup failures exit 1", () => {
   const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
 
@@ -136,11 +230,11 @@ describe("startup failures exit 1", () => {
 
   it("refuses a ledger bound to another disk and leaves it untouched", async () => {
     const state = scratch();
-    // Bind the directory to dsk-first by letting a start acquire it; the unreachable endpoint then fails startup.
+    // Bind the directory to dsk-first by letting a start acquire it; closed stdin then ends that server.
     const first = await run(["--disk-id=dsk-first", `--state-dir=${state}`, ...unreachable], {
       ARCHIL_API_KEY: SECRET,
     });
-    expect(first.code).toBe(1);
+    expect(first.code).toBe(0);
     const ledger = readFileSync(join(state, "ledger.json"), "utf8");
     const outcome = await run(["--disk-id=dsk-other", `--state-dir=${state}`, ...unreachable], {
       ARCHIL_API_KEY: SECRET,
@@ -152,17 +246,6 @@ describe("startup failures exit 1", () => {
         "archil-mcp: the requested disk differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this disk.\n",
     });
     expect(readFileSync(join(state, "ledger.json"), "utf8")).toBe(ledger);
-  });
-
-  it("reports an unreachable control service without stdout output or the key", async () => {
-    const state = scratch();
-    const outcome = await run(["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
-      ARCHIL_API_KEY: SECRET,
-    });
-    expect(outcome.code).toBe(1);
-    expect(outcome.stdout).toBe("");
-    expect(outcome.stderr).toMatch(/^archil-mcp: the Archil control service could not verify disk dsk-abc123: .+\n$/u);
-    expect(outcome.stderr).not.toContain(SECRET);
   });
 
   it("fails on an unsafe diagnostics destination before contacting Archil", async () => {

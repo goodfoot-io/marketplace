@@ -173,11 +173,21 @@ export interface ManagerDependencies {
   codec: TokenCodec;
   logger: Logger;
   instanceId: string;
-  /** Milliseconds between sandbox state polls while provisioning. */
+  /**
+   * Longest wait between sandbox state polls while provisioning or deleting.
+   * Polls start at {@link INITIAL_POLL_MS} and double up to this ceiling.
+   */
   pollIntervalMs?: number;
+  /**
+   * Settles when the ledger left by earlier runs has been reconciled. New
+   * executions and shutdown cleanup wait for it; it must never reject.
+   */
+  ready?: Promise<void>;
 }
 
 export const OWNER_LABEL = "goodfoot-archil-mcp-owner";
+/** First wait between sandbox state polls; later waits double up to the poll interval. */
+export const INITIAL_POLL_MS = 100;
 export const EXECUTION_LABEL = "goodfoot-archil-mcp-execution";
 
 export class ExecutionManager {
@@ -213,6 +223,8 @@ export class ExecutionManager {
   // ── exec_command ─────────────────────────────────────────────────────────
 
   async execCommand(input: ExecInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    // Earlier runs' environments are retired before this instance starts new ones.
+    await this.deps.ready;
     const { config } = this.deps;
     const limits = config.limits;
     if (!this.admitting)
@@ -389,6 +401,17 @@ export class ExecutionManager {
     });
   }
 
+  /**
+   * Wait before the next sandbox state poll: short at first, so a quick
+   * provider is noticed quickly, then doubling up to the poll interval.
+   *
+   * @param poll - Zero-based count of polls already made in this wait
+   * @returns Milliseconds to wait, between `min(INITIAL_POLL_MS, pollIntervalMs)` and `pollIntervalMs`
+   */
+  private pollDelay(poll: number): number {
+    return Math.min(this.pollIntervalMs, INITIAL_POLL_MS * 2 ** Math.min(poll, 16));
+  }
+
   private initialWindowSeconds(): number {
     return Math.min(this.deps.config.limits.initialObservationSeconds, this.deps.config.maxWaitSeconds);
   }
@@ -496,7 +519,7 @@ export class ExecutionManager {
     this.touch(record);
 
     // Wait for the sandbox to run, without launching after the deadline or a stop request.
-    for (;;) {
+    for (let poll = 0; ; poll++) {
       if (record.stopRequested !== null) {
         this.failStart(
           record,
@@ -527,7 +550,7 @@ export class ExecutionManager {
           executionId: record.executionId,
           reason: errorMessage(error),
         });
-        await sleep(this.pollIntervalMs);
+        await sleep(this.pollDelay(poll));
         continue;
       }
       if (state.status === "running") {
@@ -562,7 +585,7 @@ export class ExecutionManager {
         await this.retire(record);
         return;
       }
-      await sleep(this.pollIntervalMs);
+      await sleep(this.pollDelay(poll));
     }
 
     const left = this.remainingSeconds(record);
@@ -733,12 +756,12 @@ export class ExecutionManager {
    */
   private async awaitDeletion(sandbox: DedicatedSandbox): Promise<void> {
     const deadline = Date.now() + DELETION_CONFIRMATION_MS;
-    for (;;) {
+    for (let poll = 0; ; poll++) {
       const state = await sandbox.refresh();
       if (state.status === "absent" || state.status === "deleted") return;
       if (state.status !== "deleting") throw new Error(`the environment is still ${state.status} after deletion`);
       if (Date.now() >= deadline) throw new Error("the environment was still deleting when confirmation stopped");
-      await sleep(this.pollIntervalMs);
+      await sleep(this.pollDelay(poll));
     }
   }
 
@@ -779,8 +802,16 @@ export class ExecutionManager {
    * @returns True when the stream ended normally; false when it failed part-way
    */
   private async consume(record: ExecutionRecord, process: RemoteProcess): Promise<boolean> {
+    let first = true;
     try {
       for await (const chunk of process.output()) {
+        if (first) {
+          first = false;
+          this.deps.logger.event("execution.first_output", {
+            executionId: record.executionId,
+            elapsedMs: Date.now() - record.createdAt,
+          });
+        }
         const expected = this.providerOffset(record);
         if (chunk.offset + chunk.data.byteLength <= expected) continue;
         const data = chunk.offset < expected ? chunk.data.subarray(expected - chunk.offset) : chunk.data;
@@ -860,6 +891,11 @@ export class ExecutionManager {
   private recordExit(record: ExecutionRecord, exit: RemoteExit): void {
     if (record.headState !== "bootstrap") this.releaseHeldOutput(record);
     record.exitedAt = Date.now();
+    this.deps.logger.event("execution.exited", {
+      executionId: record.executionId,
+      status: exit.status,
+      elapsedMs: record.exitedAt - record.createdAt,
+    });
     record.stdinClosed = true;
     const head = Buffer.from(record.head).toString("utf8");
     if (head.startsWith(record.sentinel)) {
@@ -933,6 +969,11 @@ export class ExecutionManager {
   private markRunning(record: ExecutionRecord): void {
     record.status = "running";
     record.startedAt = Date.now();
+    this.deps.logger.event("execution.running", {
+      executionId: record.executionId,
+      route: record.route,
+      elapsedMs: record.startedAt - record.createdAt,
+    });
     if (record.route === "dedicated")
       record.cleanup = { status: "notRequested", detail: "The execution environment is active." };
     this.touch(record);
@@ -979,6 +1020,12 @@ export class ExecutionManager {
     }
     if (record.durability.status === "pending")
       record.durability = { status: "unverified", detail: "Shared-disk finalization was not observed." };
+    this.deps.logger.event("execution.finalized", {
+      executionId: record.executionId,
+      status: record.status,
+      durability: record.durability.status,
+      elapsedMs: Date.now() - record.createdAt,
+    });
     if (this.completionConfirmed(record) && record.slotHeld) {
       record.slotHeld = false;
       record.completedAt = Date.now();
@@ -1605,6 +1652,16 @@ export class ExecutionManager {
     this.admitting = false;
     if (this.reconcileTimer !== null) clearInterval(this.reconcileTimer);
     const deadline = Date.now() + graceMs;
+    if (this.deps.ready !== undefined) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        this.deps.ready,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, graceMs);
+        }),
+      ]);
+      clearTimeout(timer);
+    }
     const pending: Promise<void>[] = [];
     for (const record of this.records.values()) {
       if (this.completionConfirmed(record)) continue;

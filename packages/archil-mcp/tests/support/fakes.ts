@@ -357,10 +357,18 @@ export interface Harness {
  * @param options.config - Partial manager configuration
  * @param options.limits - Partial limits, merged over the defaults
  * @param options.globalSpoolBytes - Spool byte budget shared by all executions
+ * @param options.pollIntervalMs - Ceiling on sandbox poll waits (default 5)
+ * @param options.ready - Ledger-reconciliation promise new work waits for
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
 export function createHarness(
-  options: { config?: Partial<ManagerConfig>; limits?: Partial<Limits>; globalSpoolBytes?: number } = {},
+  options: {
+    config?: Partial<ManagerConfig>;
+    limits?: Partial<Limits>;
+    globalSpoolBytes?: number;
+    pollIntervalMs?: number;
+    ready?: Promise<void>;
+  } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
   const limits: Limits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -394,7 +402,8 @@ export function createHarness(
     codec: new TokenCodec(),
     logger,
     instanceId,
-    pollIntervalMs: 5,
+    pollIntervalMs: options.pollIntervalMs ?? 5,
+    ...(options.ready === undefined ? {} : { ready: options.ready }),
   });
   return {
     manager,

@@ -215,7 +215,12 @@ describe("gate 10: faults and ownership", () => {
     const restarted = await LiveServer.start(credentials, disk.id, [], stateDir);
     try {
       expect(restarted.ownerId).toBe(owner);
-      expect(restarted.stderrText()).toContain("1 previously owned execution environment(s) could not be retired yet");
+      // Reconciliation runs in the background after initialize; wait for its notice.
+      const notice = "1 previously owned execution environment(s) could not be retired yet";
+      const deadline = Date.now() + 120_000;
+      while (!restarted.stderrText().includes(notice) && Date.now() < deadline)
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      expect(restarted.stderrText()).toContain(notice);
       expect(await sandboxesFor(owner, executionId)).toEqual([]);
       expect((await sandboxesFor(owner, "exe-unledgered-0")).map((sandbox) => sandbox.id)).toEqual([unledgered.id]);
       expect(
@@ -278,8 +283,6 @@ describe("gate 11: package release over stdio and account checks", () => {
   it.for<[string, string[], Partial<Credentials>, number, string]>([
     ["help", ["--help"], {}, 0, ""],
     ["an unknown option", ["--bogus"], {}, 2, "archil-mcp:"],
-    ["a missing disk", ["--disk-id=dsk-0000000000000000"], {}, 1, "was not found in"],
-    ["a rejected key", [], { apiKey: "key-invalidinvalidinvalidinvalid" }, 1, "key"],
   ])("exits with the documented status for %s", async ([, args, override, status, message], { expect }) => {
     const raw = RawServer.spawn({ ...credentials, ...override }, [
       ...(args.some((arg) => arg.startsWith("--disk-id") || arg === "--help") ? [] : [`--disk-id=${disk.id}`]),
@@ -289,6 +292,34 @@ describe("gate 11: package release over stdio and account checks", () => {
     expect(await raw.exited).toBe(status);
     if (message !== "") expect(raw.stderr).toContain(message);
     else expect(raw.stdoutText).toContain("Usage");
+    expect(raw.stderr.includes(credentials.apiKey)).toBe(false);
+    if (override.apiKey !== undefined) expect(raw.stderr.includes(override.apiKey)).toBe(false);
+  });
+  it.for<[string, string[], Partial<Credentials>, RegExp]>([
+    ["a missing disk", ["--disk-id=dsk-0000000000000000"], {}, /was not found in/u],
+    ["a rejected key", [], { apiKey: "key-invalidinvalidinvalidinvalid" }, /rejected the API key/u],
+  ])("initializes despite %s and returns it as every tool's error", async ([, args, override, message], { expect }) => {
+    const raw = RawServer.spawn({ ...credentials, ...override }, [
+      ...(args.some((arg) => arg.startsWith("--disk-id")) ? [] : [`--disk-id=${disk.id}`]),
+      `--state-dir=${tempDir("gate")}`,
+      ...args,
+    ]);
+    const started = Date.now();
+    const initialized = await raw.initialize();
+    expect(initialized).toMatchObject({ result: { serverInfo: { name: "archil-mcp" } } });
+    // Initialize does not wait for the Archil checks.
+    expect(Date.now() - started).toBeLessThan(5000);
+    for (const [name, toolArgs] of [
+      ["list_files", { path: "/mnt/archil" }],
+      ["exec_command", { command: "true" }],
+    ] as const) {
+      const result = await raw.callTool(name, toolArgs);
+      expect(result).toMatchObject({ resultKind: "error", error: { code: "PROVIDER_REJECTED" } });
+      expect(String((result.error as { message: unknown }).message)).toMatch(message);
+    }
+    raw.endInput();
+    expect(await raw.exited).toBe(0);
+    expect(raw.stderr).toMatch(message);
     expect(raw.stderr.includes(credentials.apiKey)).toBe(false);
     if (override.apiKey !== undefined) expect(raw.stderr.includes(override.apiKey)).toBe(false);
   });
