@@ -5,6 +5,8 @@
  * or the process environment. Missing credentials fail the suite: a skipped
  * live gate is never a pass. Every suite drives the built server
  * (build/dist/src/main.js) over real stdio against a throwaway disk.
+ *
+ * @summary Shared credentials, server drivers and teardown helpers for live Archil test suites
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
@@ -26,6 +28,12 @@ export interface Credentials {
   region: string;
 }
 
+/**
+ * Reads the live-suite credentials from `.env` in the package root, with the process environment as fallback.
+ *
+ * @returns The API key and region used to create real Archil resources
+ * @throws {Error} When either value is missing or the built server entry point does not exist
+ */
 export function loadCredentials(): Credentials {
   const file = join(PACKAGE_ROOT, ".env");
   const values: Record<string, string> = {};
@@ -50,15 +58,34 @@ export function loadCredentials(): Credentials {
   return { apiKey, region };
 }
 
+/**
+ * Creates an SDK client for the live account.
+ *
+ * @param credentials - API key and region from {@link loadCredentials}
+ * @returns A client bound to that region
+ */
 export function archilClient(credentials: Credentials): Archil {
   return new Archil({ apiKey: credentials.apiKey, region: credentials.region });
 }
 
+/**
+ * Creates a uniquely named disk that the suite later removes with {@link teardown}.
+ *
+ * @param archil - SDK client for the live account
+ * @param label - Short suite label embedded in the disk name for manual cleanup
+ * @returns The newly created disk
+ */
 export async function createDisk(archil: Archil, label: string): Promise<Disk> {
   const { disk } = await archil.disks.create({ name: `${PREFIX}-${label}-${Date.now()}` });
   return disk;
 }
 
+/**
+ * Creates a fresh prefixed directory under the operating system temporary directory.
+ *
+ * @param label - Short label embedded in the directory name
+ * @returns Absolute path of the created directory
+ */
 export function tempDir(label: string): string {
   return mkdtempSync(join(tmpdir(), `${PREFIX}-${label}-`));
 }
@@ -70,6 +97,12 @@ export function tempDir(label: string): string {
  */
 export const NEUTRAL_CWD = tempDir("cwd");
 
+/**
+ * Minimal environment for a spawned server: credentials plus PATH and HOME, so no other host settings leak in.
+ *
+ * @param credentials - API key and region exported as `ARCHIL_API_KEY` and `ARCHIL_REGION`
+ * @returns Environment variables for the child process
+ */
 export function serverEnv(credentials: Credentials): Record<string, string> {
   return {
     ARCHIL_API_KEY: credentials.apiKey,
@@ -79,6 +112,13 @@ export function serverEnv(credentials: Credentials): Record<string, string> {
   };
 }
 
+/**
+ * Reads the owner ID a server recorded in its state directory.
+ *
+ * @param stateDir - State directory containing `owner.json`
+ * @returns The owner ID used to label sandboxes created by that server
+ * @throws {Error} When `owner.json` lacks a string `ownerId`
+ */
 export function ownerIdOf(stateDir: string): string {
   const parsed: unknown = JSON.parse(readFileSync(join(stateDir, "owner.json"), "utf8"));
   if (typeof parsed !== "object" || parsed === null || !("ownerId" in parsed) || typeof parsed.ownerId !== "string")
@@ -145,7 +185,15 @@ export class LiveServer {
     return { ...structured, isError: response.isError === true };
   }
 
-  /** Poll an execution until `done` holds, following cursors and collecting output. */
+  /**
+   * Poll an execution until `done` holds, following cursors and collecting output.
+   *
+   * @param start - Result of the call that started the execution
+   * @param done - Predicate that ends polling when it returns true for the latest result
+   * @param limitMs - Wall-clock budget in milliseconds before giving up
+   * @returns The final result and all output text accumulated across polls
+   * @throws {Error} When `limitMs` elapses before `done` holds
+   */
   async until(
     start: Result,
     done: (result: Result) => boolean,
@@ -178,12 +226,24 @@ export class LiveServer {
   }
 }
 
+/**
+ * Joins the text of every output event in a tool result.
+ *
+ * @param result - Tool result that may carry an `output` event array
+ * @returns Concatenated event data, empty when the result has no output
+ */
 export function textOf(result: Result): string {
   const output = result.output;
   if (!Array.isArray(output)) return "";
   return output.map((event: { data?: unknown }) => (typeof event.data === "string" ? event.data : "")).join("");
 }
 
+/**
+ * Extracts the domain error code from a tool result.
+ *
+ * @param result - Tool result that may carry an `error` object
+ * @returns The `error.code` string, or undefined when absent
+ */
 export function errorCode(result: Result): string | undefined {
   const error = result.error as { code?: unknown } | undefined;
   return typeof error?.code === "string" ? error.code : undefined;
@@ -267,13 +327,26 @@ export class RawServer {
   }
 }
 
-/** Sandboxes still alive (not deleted) with the given labels. */
+/**
+ * Sandboxes still alive (not deleted) with the given labels.
+ *
+ * @param archil - SDK client for the live account
+ * @param labels - Label key/values a sandbox must carry to be listed
+ * @returns Matching sandboxes whose status is neither `deleted` nor `deleting`
+ */
 export async function liveSandboxes(archil: Archil, labels: Record<string, string>): Promise<Sandbox[]> {
   const sandboxes = await archil.sandboxes.list({ labels });
   return sandboxes.filter((sandbox) => sandbox.status !== "deleted" && sandbox.status !== "deleting");
 }
 
-/** Best-effort teardown: retire every sandbox labelled with any of the owners, then delete the disk. */
+/**
+ * Best-effort teardown: retire every sandbox labelled with any of the owners, then delete the disk.
+ *
+ * @param archil - SDK client for the live account
+ * @param owners - Owner IDs whose labelled sandboxes are stopped and deleted
+ * @param disk - Disk to delete after retries, or undefined when none was created
+ * @throws {Error} When the disk still cannot be deleted after five attempts
+ */
 export async function teardown(archil: Archil, owners: readonly string[], disk: Disk | undefined): Promise<void> {
   for (const owner of owners) {
     for (const sandbox of await liveSandboxes(archil, { [OWNER_LABEL]: owner }).catch(() => [])) {
@@ -294,6 +367,12 @@ export async function teardown(archil: Archil, owners: readonly string[], disk: 
   }
 }
 
+/**
+ * Waits without blocking the event loop.
+ *
+ * @param ms - Delay in milliseconds
+ * @returns A promise that resolves after the delay
+ */
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

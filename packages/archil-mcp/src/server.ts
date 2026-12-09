@@ -1,4 +1,10 @@
-/** MCP registration for the ten-tool Archil surface. */
+/**
+ * Registers the ten tools on an MCP server, attaching annotations, structured
+ * and text results, and the bound on outgoing result size. Domain failures are
+ * returned as error results rather than thrown to the protocol layer.
+ *
+ * @summary MCP registration for the ten-tool Archil surface
+ */
 
 import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import type { z } from "zod";
@@ -50,6 +56,12 @@ export interface ServerDependencies {
 
 type Handler = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
 
+/**
+ * Builds the MCP server and registers every tool against the execution manager and file tools.
+ *
+ * @param deps - Execution manager, file tools, startup defaults, outgoing size bound and logger used by the tool handlers
+ * @returns A configured server, not yet connected to a transport
+ */
 export function createServer(deps: ServerDependencies): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -136,13 +148,25 @@ export function createServer(deps: ServerDependencies): McpServer {
 /** Room for the JSON-RPC envelope around a tool result: jsonrpc, id and result keys. */
 const ENVELOPE_BYTES = 1024;
 
-/** Bytes of the JSON-RPC response that will carry this result, including both of its forms. */
+/**
+ * Bytes of the JSON-RPC response that will carry this result, including both of its forms.
+ *
+ * @param text - Text content form of the result
+ * @param result - Structured content form of the result
+ * @returns UTF-8 size of both forms plus a fixed allowance for the JSON-RPC envelope
+ */
 function serializedBytes(text: string, result: Record<string, unknown>): number {
   const body = JSON.stringify({ content: [{ type: "text", text }], structuredContent: result });
   return Buffer.byteLength(body, "utf8") + ENVELOPE_BYTES;
 }
 
-/** The argument path of the first string holding an unpaired UTF-16 surrogate, or null. */
+/**
+ * The argument path of the first string holding an unpaired UTF-16 surrogate, or null.
+ *
+ * @param value - Argument value to scan recursively through arrays and objects, including property names
+ * @param path - Property path of `value` within the arguments, empty at the root
+ * @returns Dotted path of the offending value, or null when every string is well formed
+ */
 function unpairedSurrogatePath(value: unknown, path: readonly string[]): string | null {
   const here = () => (path.length === 0 ? "the arguments" : path.join("."));
   if (typeof value === "string") return hasUnpairedSurrogate(value) ? here() : null;
@@ -180,6 +204,9 @@ function hasUnpairedSurrogate(text: string): boolean {
  * through unvalidated. The handler parses them itself, so a validation
  * failure becomes an INVALID_ARGUMENT result under the error contract rather
  * than the SDK's unstructured protocol text.
+ *
+ * @param schema - Zod schema whose JSON Schema is published to clients
+ * @returns A standard schema that advertises that JSON Schema and accepts any value
  */
 function publishOnly(schema: z.ZodType): StandardSchemaWithJSON {
   const standard = schema["~standard"];

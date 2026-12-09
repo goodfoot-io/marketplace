@@ -9,6 +9,8 @@
  * no ARCHIL_* variables, so only the files under test supply settings. The API
  * key is written into those files with mode 0600 and must never appear in any
  * output.
+ *
+ * @summary Live gate for .env.archil and .env loading by the server, shell and cp commands
  */
 
 import { spawn } from "node:child_process";
@@ -63,7 +65,12 @@ function workspace(label: string): { home: string; project: string } {
   return { home, project };
 }
 
-/** Write a private file (0600) so the permission checks stay quiet. */
+/**
+ * Write a private file (0600) so the permission checks stay quiet.
+ *
+ * @param path - File to create; missing parent directories are created
+ * @param text - Complete file content
+ */
 function writePrivate(path: string, text: string): void {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, text, { mode: 0o600 });
@@ -74,7 +81,12 @@ function writeJson(path: string, value: unknown): void {
   writePrivate(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** No ARCHIL_* at all: only PATH and an isolated HOME. */
+/**
+ * No ARCHIL_* at all: only PATH and an isolated HOME.
+ *
+ * @param home - Directory used as HOME so no real user files are discovered
+ * @returns Minimal environment for a child process
+ */
 function bareEnv(home: string): Record<string, string> {
   return { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home };
 }

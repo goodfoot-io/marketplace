@@ -1,6 +1,8 @@
 /**
  * Live gates: shared mount and cross-route visibility (2), native file
  * behaviour (7) and output pressure (8).
+ *
+ * @summary Live suite for shared-mount visibility, file tools and output pressure
  */
 
 import { createHash, randomBytes } from "node:crypto";

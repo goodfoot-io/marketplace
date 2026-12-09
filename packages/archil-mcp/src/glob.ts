@@ -7,6 +7,8 @@
  * entries match like any other. Leading negation and extglob are rejected. No
  * shell or regular expression supplied by the caller is ever evaluated: the
  * pattern is translated into an anchored, escaped expression here.
+ *
+ * @summary Compile native glob patterns into anchored matchers with a literal key prefix
  */
 
 import { DomainError } from "./errors.js";
@@ -24,6 +26,15 @@ export interface GlobLimits {
   alternatives: number;
 }
 
+/**
+ * Validate a glob pattern and compile it into a matcher plus the literal key
+ * prefix shared by every possible match.
+ *
+ * @param pattern - Caller glob, relative to the search directory
+ * @param limits - Bounds on pattern size in UTF-8 bytes and on brace-expanded alternatives
+ * @returns Matcher and prefix; alternatives are combined so a key matches if any alternative matches
+ * @throws {DomainError} INVALID_PATTERN for oversized, NUL-containing, negated, extglob, empty or malformed patterns; UNSUPPORTED_PATH when a `..` segment would climb above the search directory
+ */
 export function compileGlob(pattern: string, limits: GlobLimits): CompiledGlob {
   if (Buffer.byteLength(pattern, "utf8") > limits.patternBytes)
     throw invalid(`Patterns are limited to ${limits.patternBytes} UTF-8 bytes.`);
@@ -125,7 +136,14 @@ function translateSegment(segment: string): TranslatedSegment {
   return wildcard ? { source } : { source, literal };
 }
 
-/** Index of the `]` closing the class opened at `start`. */
+/**
+ * Index of the `]` closing the class opened at `start`.
+ *
+ * @param segment - Single glob path segment containing the class
+ * @param start - Index of the opening `[`
+ * @returns Index of the matching `]`; a `]` immediately after the opening (or after `!`/`^`) is a member, not the end
+ * @throws {DomainError} INVALID_PATTERN for POSIX classes such as `[:alpha:]` or an unterminated class
+ */
 function classEnd(segment: string, start: number): number {
   let index = start + 1;
   if (segment.charAt(index) === "!" || segment.charAt(index) === "^") index++;
@@ -180,6 +198,11 @@ function translateClass(body: string): string {
 /**
  * Expand brace alternatives. A group without a top-level comma is literal, as
  * in Bash, so `{1..3}` is not a numeric sequence.
+ *
+ * @param pattern - Glob that may contain nested brace groups
+ * @param maximum - Highest permitted number of expanded alternatives
+ * @returns Every alternative, with nested groups expanded left to right
+ * @throws {DomainError} INVALID_PATTERN when expansion would exceed `maximum` alternatives
  */
 export function expandBraces(pattern: string, maximum: number): string[] {
   const results: string[] = [];

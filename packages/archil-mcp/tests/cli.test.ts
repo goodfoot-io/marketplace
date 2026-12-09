@@ -6,6 +6,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { COPY_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
 
+/**
+ * Spawns the real entry point from source with a controlled environment and an empty working directory, so exit
+ * codes (0 for help and version, 2 for usage errors, 1 for startup failures), stdout and stderr are observed as a
+ * user would see them.
+ *
+ * @summary End-to-end tests of the CLI process: exit codes and output streams
+ */
+
 const PACKAGE = new URL("..", import.meta.url).pathname;
 const SECRET = "key-cli-test-secret-0123456789";
 
@@ -26,7 +34,13 @@ function scratch(): string {
   return directory;
 }
 
-/** Run the CLI from source with a controlled environment and closed stdin. */
+/**
+ * Run the CLI from source with a controlled environment and closed stdin.
+ *
+ * @param args - Command-line arguments passed after the entry point
+ * @param env - Environment variables added to a minimal base of `PATH` and a scratch `HOME`
+ * @returns The exit code (null if killed by a signal) with the collected stdout and stderr
+ */
 function run(args: string[], env: Record<string, string> = {}): Promise<Outcome> {
   return new Promise((resolve, reject) => {
     // An empty working directory: the package directory holds a live .env that must not be read.

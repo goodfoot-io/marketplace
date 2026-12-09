@@ -1,6 +1,8 @@
 /**
  * `archil-mcp config`: print the config and env files consulted and every resolved
  * setting with its source. Contacts nothing and never prints the API key.
+ *
+ * @summary The `archil-mcp config` command that reports resolved settings and the files they came from
  */
 
 import {
@@ -21,7 +23,16 @@ export interface ConfigProcess {
   cwd: string;
 }
 
-/** Run `archil-mcp config` with `argv` after the `config` word; resolves with the exit status. */
+/**
+ * Run `archil-mcp config` with `argv` after the `config` word. Help and
+ * version requests print to stdout and succeed; configuration errors and
+ * missing required settings are reported on stderr.
+ *
+ * @param argv - Arguments following the `config` word
+ * @param io - Output streams, environment and working directory to resolve against
+ * @returns Exit status: 0 on success, help or version; 2 for a configuration error or missing required settings
+ * @throws {Error} Any unexpected error from resolving the configuration is rethrown unchanged
+ */
 export function runConfigCommand(argv: readonly string[], io: ConfigProcess): number {
   let explanation: ConfigExplanation;
   try {
@@ -50,6 +61,12 @@ export function runConfigCommand(argv: readonly string[], io: ConfigProcess): nu
   return 0;
 }
 
+/**
+ * Render an explanation as three sections (config files, env files and settings) with aligned columns.
+ *
+ * @param explanation - Resolved settings with the files that were consulted
+ * @returns Multi-line report ending in a newline; the value column is padded to at most 48 characters
+ */
 export function formatExplanation(explanation: ConfigExplanation): string {
   const lines = ["Config files"];
   for (const file of explanation.files) {

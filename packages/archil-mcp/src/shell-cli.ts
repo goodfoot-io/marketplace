@@ -2,6 +2,8 @@
  * Process wiring for `archil-mcp shell`: option parsing, the shared startup
  * prerequisites, the interactive, script and `--command` modes, and an orderly
  * close that retires anything the shell started.
+ *
+ * @summary Process wiring for the `archil-mcp shell` command: modes, prompt, interrupts and orderly close
  */
 
 import { createInterface, type Interface } from "node:readline";
@@ -29,7 +31,13 @@ export interface ShellProcess {
   cwd: string;
 }
 
-/** Run `archil-mcp shell` with `argv` after the `shell` word; resolves with the exit status. */
+/**
+ * Run `archil-mcp shell` with `argv` after the `shell` word; resolves with the exit status.
+ *
+ * @param argv - Arguments following the `shell` word
+ * @param io - Streams, environment and working directory the command uses instead of the process globals
+ * @returns Exit status: 0 for help, version or a clean session, 2 for a usage error, 1 for a startup failure or unconfirmed cleanup, otherwise the last command's status
+ */
 export async function runShellCommand(argv: readonly string[], io: ShellProcess): Promise<number> {
   let parsed: ReturnType<typeof parseShellConfig>;
   try {
@@ -109,7 +117,13 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
   }
 }
 
-/** Read command lines from a non-terminal stdin, in order, until EOF or `exit`. */
+/**
+ * Read command lines from a non-terminal stdin, in order, until EOF or `exit`.
+ *
+ * @param shell - Shell that runs each line
+ * @param io - Process streams; only stdin is read here
+ * @returns Status of the `exit` command, or the shell's last status at end of input
+ */
 async function script(shell: Shell, io: ShellProcess): Promise<number> {
   const lines = createInterface({ input: io.stdin, crlfDelay: Number.POSITIVE_INFINITY, terminal: false });
   try {
@@ -127,6 +141,10 @@ async function script(shell: Shell, io: ShellProcess): Promise<number> {
  * The interactive loop. Lines typed while a command runs are queued. Ctrl-C at
  * the prompt clears the line; while a command runs, the first Ctrl-C explains
  * that serverless work cannot be stopped and the second stops following it.
+ *
+ * @param shell - Shell that runs each queued line
+ * @param io - Process streams for the terminal session
+ * @returns Promise resolving with the exit status once the session ends
  */
 function interactive(shell: Shell, io: ShellProcess): Promise<number> {
   const rl: Interface = createInterface({ input: io.stdin, output: io.stdout, terminal: true, historySize: 1000 });

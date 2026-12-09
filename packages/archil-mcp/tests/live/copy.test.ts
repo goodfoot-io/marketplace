@@ -4,6 +4,8 @@
  * stdout streaming, no-clobber and replacement, remote symlinks, partial
  * failure status, files written by the MCP server and commands, and clean
  * interruption of uploads and downloads.
+ *
+ * @summary Live end-to-end gate for the archil-mcp cp command against a real disk
  */
 
 import { spawn } from "node:child_process";
@@ -60,7 +62,16 @@ interface CopyRun {
   stderr: string;
 }
 
-/** Run `archil-mcp cp` in `cwd`; `interruptAfterMs` sends SIGINT once that long has passed. */
+/**
+ * Run `archil-mcp cp` in `cwd`; `interruptAfterMs` sends SIGINT once that long has passed.
+ *
+ * @param args - Operands and flags placed after `cp --disk-id=<id>`
+ * @param cwd - Working directory of the child, which resolves relative local operands
+ * @param options - Optional child input and interruption
+ * @param options.stdin - Bytes written to the child's standard input before it is closed; closed empty when omitted
+ * @param options.interruptAfterMs - Milliseconds after spawn at which SIGINT is sent; never interrupted when omitted
+ * @returns Exit code (null when killed by a signal), raw stdout bytes and decoded stderr
+ */
 function runCp(
   args: string[],
   cwd: string,
@@ -91,7 +102,12 @@ function runCp(
   );
 }
 
-/** Run one command line on the disk through `archil-mcp shell --command`. */
+/**
+ * Run one command line on the disk through `archil-mcp shell --command`.
+ *
+ * @param command - Shell line executed remotely, with the disk mounted at /mnt/archil
+ * @returns Exit code (null when killed by a signal) with decoded stdout and stderr
+ */
 function onDisk(command: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
   const stateDir = tempDir("copy-shell");
   stateDirs.push(stateDir);

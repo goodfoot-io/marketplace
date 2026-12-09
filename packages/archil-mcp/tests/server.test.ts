@@ -1,3 +1,9 @@
+/**
+ * Connects an in-memory MCP client to the server built over fake providers and checks initialization, tools/list annotations and schemas, and tools/call results.
+ *
+ * @summary Server tests over an in-memory MCP transport
+ */
+
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
@@ -63,7 +69,12 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
   return (await client.callTool({ name, arguments: args })) as ToolResult;
 }
 
-/** The text block must carry exactly the structured result. */
+/**
+ * The text block must carry exactly the structured result.
+ *
+ * @param result - Tool call result expected to hold one text block that mirrors its structured content
+ * @returns The structured content, or an empty object when absent
+ */
 function expectMirrored(result: ToolResult): Record<string, unknown> {
   expect(result.content).toHaveLength(1);
   expect(result.content[0]?.type).toBe("text");

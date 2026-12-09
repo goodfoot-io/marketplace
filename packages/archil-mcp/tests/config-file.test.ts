@@ -20,6 +20,13 @@ import {
   parseConfigFile,
 } from "../src/config-file.js";
 
+/**
+ * Exercises `archil-mcp.json` discovery across user and project locations, key validation, merging, the secret
+ * and endpoint refusals, `cp` settings and the output of the `config` command.
+ *
+ * @summary Tests for config-file discovery, validation, merging and the config command
+ */
+
 let root: string;
 let home: string;
 let project: string;

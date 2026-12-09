@@ -9,6 +9,8 @@
  * into place. Requests that fail transiently are retried; a retried upload
  * sends the same bytes again, and a retried download resumes from the bytes
  * it already has while the object's ETag is unchanged.
+ *
+ * @summary Object-API file and directory copy between the local machine and the disk
  */
 
 import { randomBytes } from "node:crypto";
@@ -80,7 +82,15 @@ export interface CopyIo {
   stdout: NodeJS.WritableStream;
 }
 
-/** Classify operands, failing with ConfigError (exit 2) on anything the command line itself gets wrong. */
+/**
+ * Classify operands, failing with ConfigError (exit 2) on anything the command line itself gets wrong.
+ *
+ * @param operands - Raw command-line operands: one or more SOURCEs followed by the DEST; `-` is standard input or output and `archil:PATH` names a disk path
+ * @param options - Parsed copy options; its exclude patterns are validated here so a bad pattern fails before any transfer
+ * @param cwd - Directory against which relative local operands are resolved
+ * @returns The transfer direction with the classified sources and destination
+ * @throws {ConfigError} When there is no SOURCE or DEST, `-` appears more than once or with several sources, both or neither side is on the disk, an exclude pattern is invalid, or `--preserve` is used for a download
+ */
 export function planCopy(operands: readonly string[], options: CopyOptions, cwd: string): CopyPlan {
   const parsed = operands.map((raw) => parseOperand(raw, cwd));
   const dest = parsed[parsed.length - 1];
@@ -112,6 +122,14 @@ export function planCopy(operands: readonly string[], options: CopyOptions, cwd:
   return { direction: "download", sources: remoteSources, dest };
 }
 
+/**
+ * Classify one operand as standard input or output, a disk path or a local path.
+ *
+ * @param raw - Operand exactly as written on the command line
+ * @param cwd - Directory against which a relative local path is resolved
+ * @returns The classified operand, keeping the written form for messages
+ * @throws {ConfigError} When the operand is empty or names an invalid or reserved `.archil` disk path
+ */
 export function parseOperand(raw: string, cwd: string): Operand {
   if (raw === "-") return { kind: "stdio", written: "-" };
   if (raw === "") throw new ConfigError("an operand is empty.");
@@ -169,7 +187,13 @@ class Excluder {
   constructor(patterns: readonly string[]) {
     this.rules = patterns.map(compileExclude);
   }
-  /** Whether `relative` (below the SOURCE) is excluded. Callers prune excluded directories. */
+  /**
+   * Whether `relative` (below the SOURCE) is excluded. Callers prune excluded directories.
+   *
+   * @param relative - Slash-separated path below the SOURCE, matched by base name for name-only rules
+   * @param isDirectory - Whether the entry is a directory, since rules ending in a slash match only directories
+   * @returns True when any exclude rule matches the entry
+   */
   excludes(relative: string, isDirectory: boolean): boolean {
     const name = relative.slice(relative.lastIndexOf("/") + 1);
     return this.rules.some(
@@ -292,7 +316,11 @@ export class Copier {
     return { ...this.stats };
   }
 
-  /** Count and report an item-level outcome. */
+  /**
+   * Count and report an item-level outcome.
+   *
+   * @param error - Skipped items count as skipped; failures count as failed unless the run was interrupted, which suppresses them
+   */
   private record(error: ItemError | ItemSkipped): void {
     if (error instanceof ItemSkipped) {
       this.stats.skipped++;
@@ -549,7 +577,12 @@ export class Copier {
     } while (token !== null);
   }
 
-  /** Implicit parent directories have no marker of their own, so check each ancestor too. */
+  /**
+   * Implicit parent directories have no marker of their own, so check each ancestor too.
+   *
+   * @param segments - Path segments of an object key below the SOURCE
+   * @returns True when any proper ancestor directory of the final segment is excluded
+   */
   private excludedAncestor(segments: readonly string[]): boolean {
     for (let depth = 1; depth < segments.length; depth++)
       if (this.excluder.excludes(segments.slice(0, depth).join("/"), true)) return true;
@@ -723,7 +756,15 @@ export class Copier {
     this.completed("-", task.to, total);
   }
 
-  /** Upload a file of known size in parts read on demand. */
+  /**
+   * Upload a file of known size in parts read on demand.
+   *
+   * @param key - Destination object key
+   * @param shown - Destination as written, used in reports
+   * @param mode - POSIX permission bits recorded on the object
+   * @param size - Total file size in bytes; part size grows beyond the configured size when needed to stay within the part-count limit
+   * @param read - Reads `length` bytes at byte `offset` of the source, failing if the file has become shorter
+   */
   private async uploadMultipart(
     key: string,
     shown: string,
@@ -742,6 +783,11 @@ export class Copier {
   /**
    * The multipart protocol: create, upload parts (each holding a request slot
    * while its bytes are in memory), complete, and abort on any failure.
+   *
+   * @param key - Destination object key
+   * @param shown - Destination as written, used in reports
+   * @param mode - POSIX permission bits recorded on the object
+   * @param parts - Sequential part payloads; each is uploaded once and numbered from 1
    */
   private async uploadParts(key: string, shown: string, mode: number, parts: AsyncIterator<Uint8Array>): Promise<void> {
     if (this.options.noClobber && (await this.remoteKind(key)) !== "absent")
@@ -909,6 +955,13 @@ export class Copier {
   /**
    * Stream one object into `sink`, resuming with a ranged read pinned to the
    * first response's ETag after a transient failure.
+   *
+   * @param key - Object key to download
+   * @param shown - Source as written, used in reports
+   * @param sink - Receives bytes in order; `restart` is called when a retry must start over because the object changed, and may throw to refuse
+   * @param sink.write - Consumes one chunk and resolves when it can accept more
+   * @param sink.restart - Discards partial output before a full re-download begins
+   * @returns Total bytes delivered to the sink
    */
   private async receive(
     key: string,
@@ -961,7 +1014,14 @@ export class Copier {
     }
   }
 
-  /** Run `send` until it succeeds, retrying failures marked retryable (and unknown outcomes when `repeatable`). */
+  /**
+   * Run `send` until it succeeds, retrying failures marked retryable (and unknown outcomes when `repeatable`).
+   *
+   * @param shown - Item name used in failure reports
+   * @param repeatable - Whether replaying the request is safe, which also allows retrying an `OUTCOME_UNKNOWN` result
+   * @param send - Performs one attempt with the run-wide abort signal
+   * @returns The result of the first successful attempt
+   */
   private async retry<T>(shown: string, repeatable: boolean, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
@@ -991,7 +1051,13 @@ export class Copier {
   }
 }
 
-/** Any failure as an item outcome: item errors pass through, others are described for `subject`. */
+/**
+ * Any failure as an item outcome: item errors pass through, others are described for `subject`.
+ *
+ * @param subject - Item name used when the failure has to be wrapped
+ * @param error - Caught value of any type
+ * @returns The original item outcome, or a new item error carrying a sanitized reason
+ */
 function asItem(subject: string, error: unknown): ItemError | ItemSkipped {
   if (error instanceof ItemError || error instanceof ItemSkipped) return error;
   return new ItemError(subject, error instanceof DomainError ? error.message : localReason(error));
@@ -1022,7 +1088,14 @@ async function localKind(path: string): Promise<LocalKind> {
   }
 }
 
-/** A missing named SOURCE fails; a broken symlink found inside a directory is skipped. */
+/**
+ * A missing named SOURCE fails; a broken symlink found inside a directory is skipped.
+ *
+ * @param shown - Path as written, used in reports
+ * @param run - Performs the stat call
+ * @param missing - Whether a missing entry fails the item (named SOURCE) or skips it (found during traversal)
+ * @returns The file status returned by `run`
+ */
 async function statOrFail(shown: string, run: () => Promise<Stats>, missing: "fail" | "skip"): Promise<Stats> {
   try {
     return await run();
@@ -1033,7 +1106,15 @@ async function statOrFail(shown: string, run: () => Promise<Stats>, missing: "fa
   }
 }
 
-/** Read exactly `length` bytes at `offset`; a shorter file means it changed. */
+/**
+ * Read exactly `length` bytes at `offset`; a shorter file means it changed.
+ *
+ * @param handle - Open local file
+ * @param offset - Byte position to read from
+ * @param length - Number of bytes required
+ * @param shown - Path as written, used in the failure report
+ * @returns A buffer of exactly `length` bytes
+ */
 async function readExactly(
   handle: Awaited<ReturnType<typeof open>>,
   offset: number,
@@ -1050,7 +1131,15 @@ async function readExactly(
   return buffer;
 }
 
-/** A stream of exactly `length` bytes of `path`; shorter means the file changed. */
+/**
+ * A stream of exactly `length` bytes of `path`; shorter means the file changed.
+ *
+ * @param path - Local file to read, opened lazily on the first pull and closed on completion or cancel
+ * @param length - Byte count promised to the consumer, taken from the earlier stat
+ * @param shown - Path as written, used in the failure report
+ * @param onChunk - Called with the size of each chunk read, for progress reporting
+ * @returns A byte stream that errors if the file ends before `length` bytes
+ */
 function fileStream(
   path: string,
   length: number,
@@ -1084,7 +1173,13 @@ function fileStream(
   });
 }
 
-/** Regroup a byte stream into chunks of exactly `size` bytes (the last may be shorter). */
+/**
+ * Regroup a byte stream into chunks of exactly `size` bytes (the last may be shorter).
+ *
+ * @param input - Source stream; string chunks are encoded as UTF-8
+ * @param size - Chunk size in bytes, the multipart part size
+ * @returns Chunks of `size` bytes, with a shorter final chunk when the input does not divide evenly
+ */
 async function* partChunks(input: NodeJS.ReadableStream, size: number): AsyncGenerator<Uint8Array> {
   let buffer = new Uint8Array(size);
   let filled = 0;
@@ -1172,6 +1267,12 @@ function localReason(error: unknown): string {
   return sanitize(errorMessage(error));
 }
 
+/**
+ * Format a byte count for human-readable reports.
+ *
+ * @param bytes - Size in bytes
+ * @returns The count in bytes below 1 KiB, otherwise scaled to KiB, MiB, GiB or TiB
+ */
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const units = ["KiB", "MiB", "GiB", "TiB"];

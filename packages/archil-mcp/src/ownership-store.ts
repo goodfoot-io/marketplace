@@ -12,6 +12,8 @@
  * region and disk ID. A server started against a different target fails before
  * anything in the directory changes, because a 404 from another endpoint is
  * not evidence that a recorded sandbox was deleted.
+ *
+ * @summary Exclusive state directory with owner ID and atomic orphan-sandbox ledger
  */
 
 import { randomBytes } from "node:crypto";
@@ -84,6 +86,13 @@ export class OwnershipStore {
    * Create or open the state directory, lock it for this process and check that
    * its ledger belongs to `target`. On a mismatch the lock is released, nothing
    * is written and `LedgerTargetMismatchError` is thrown.
+   *
+   * @param directory - State directory, created with owner-only permissions when absent
+   * @param instanceId - Identifier written into the lock file to name the holding process
+   * @param target - Control endpoint, region and disk the ledger must be bound to
+   * @returns A locked store with the owner ID and any persisted ledger entries loaded
+   * @throws {LedgerTargetMismatchError} When the stored ledger belongs to a different cleanup target
+   * @throws {Error} When the path is not a directory, the lock is held, or owner or ledger files are unreadable or invalid
    */
   static open(directory: string, instanceId: string, target: CleanupTarget): OwnershipStore {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -238,7 +247,13 @@ function loadOwner(directory: string): string {
   return ownerId;
 }
 
-/** The stored ledger, or undefined when the directory has none yet. */
+/**
+ * The stored ledger, or undefined when the directory has none yet.
+ *
+ * @param directory - State directory containing the ledger file
+ * @returns The bound cleanup target and ledger entries, or undefined when no ledger file exists
+ * @throws {Error} When the file cannot be read or parsed, or is not a valid ledger or contains an invalid entry
+ */
 function loadLedger(directory: string): { target: CleanupTarget; entries: LedgerEntry[] } | undefined {
   const file = join(directory, LEDGER_FILE);
   let text: string;

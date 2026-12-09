@@ -6,6 +6,8 @@
  * a forged one is rejected rather than interpreted. `ContinuationStore` keeps
  * bounded server-side state for paginated queries and binds each token to the
  * exact query that produced it.
+ *
+ * @summary Authenticated opaque tokens and a bounded store for query continuations
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -21,7 +23,13 @@ export class TokenCodec {
     return `${body}.${this.mac(body)}`;
   }
 
-  /** The payload of a token this codec sealed for `kind`, or undefined. */
+  /**
+   * The payload of a token this codec sealed for `kind`, or undefined.
+   *
+   * @param kind - Token kind the token must have been sealed for
+   * @param token - Opaque token string presented by the client
+   * @returns The sealed payload, or undefined when the token is malformed, forged, from another instance or of another kind
+   */
   open(kind: string, token: string): Record<string, unknown> | undefined {
     const separator = token.lastIndexOf(".");
     if (separator <= 0) return undefined;
@@ -92,7 +100,11 @@ export class ContinuationStore<T> {
     };
   }
 
-  /** Number of retained tokens and their total state size. */
+  /**
+   * Number of retained tokens and their total state size.
+   *
+   * @returns The count of retained tokens and the summed state size in bytes
+   */
   get usage(): { tokens: number; bytes: number } {
     return { tokens: this.entries.size, bytes: this.retainedBytes };
   }
@@ -112,7 +124,16 @@ export class ContinuationStore<T> {
     return this.codec.seal("continuation", { i: id });
   }
 
-  /** The state for `token`, which must have been issued for this tool and query. */
+  /**
+   * The state for `token`, which must have been issued for this tool and query.
+   * A successful lookup refreshes the token's recency for eviction.
+   *
+   * @param tool - Tool name the token was issued for
+   * @param query - Canonical query text the token was issued for; it must match exactly
+   * @param token - Opaque continuation token presented by the client
+   * @returns The state stored when the token was issued
+   * @throws {DomainError} `CURSOR_INVALID` when the token was not issued by this instance or belongs to a different tool or query; `CURSOR_EXPIRED` when it was idle too long or evicted
+   */
   resolve(tool: string, query: string, token: string): T {
     const payload = this.codec.open("continuation", token);
     const id = payload?.i;

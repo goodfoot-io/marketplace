@@ -17,6 +17,8 @@
  * A file found in the working directory cannot set the endpoints that
  * receive the API key. A world-writable file is refused; one other users can
  * read draws a warning.
+ *
+ * @summary Discover, permission-check and parse `.env.archil` and `.env` files into option layers
  */
 
 import { readFileSync, statSync } from "node:fs";
@@ -65,7 +67,11 @@ export interface LoadedEnvFiles {
   disabled: boolean;
 }
 
-/** Every variable an env file may set: the API key and each option's environment variable. */
+/**
+ * Every variable an env file may set: the API key and each option's environment variable.
+ *
+ * @returns Set of accepted variable names derived from the config key table
+ */
 export function recognisedEnvNames(): ReadonlySet<string> {
   const names = new Set<string>([API_KEY_ENV]);
   for (const spec of CONFIG_FILE_KEYS) if (spec.env !== undefined) names.add(spec.env);
@@ -76,6 +82,16 @@ export function recognisedEnvNames(): ReadonlySet<string> {
  * Read the env files that apply. `explicit` (from `--env-file`) is the only
  * file read and must exist; otherwise `.env.archil` and `.env` in
  * `directory` are read when present.
+ *
+ * @param options - Discovery inputs and switches for the env file lookup
+ * @param options.cwd - Working directory against which an explicit path is resolved
+ * @param options.directory - Directory searched for `.env.archil` and `.env`
+ * @param options.origin - Trust level of discovered files; "discovered" files may not set endpoints
+ * @param options.explicit - Path from `--env-file`; when set, it is the only file read
+ * @param options.disabled - When true (`--no-env-file`), no file is consulted
+ * @param options.platform - Platform used to decide whether POSIX permission checks apply; defaults to the host
+ * @returns Layers in precedence order, the files consulted, and permission warnings
+ * @throws {ConfigError} When an explicit file is missing, or any file is unreadable, oversized, a directory, world-writable, or invalid
  */
 export function loadEnvFiles(options: {
   cwd: string;
@@ -114,7 +130,15 @@ export function loadEnvFiles(options: {
   return { consulted, layers, warnings, disabled: false };
 }
 
-/** The file's text, or null when it does not exist. Applies the permission rules first. */
+/**
+ * The file's text, or null when it does not exist. Applies the permission rules first.
+ *
+ * @param path - Absolute path of the candidate env file
+ * @param platform - Platform deciding whether mode bits are checked (skipped on win32)
+ * @param warnings - Receives a warning when other users can read the file
+ * @returns File contents, or null when the file is absent (ENOENT)
+ * @throws {ConfigError} When the path is a directory, exceeds the size cap, is world-writable, or cannot be read
+ */
 function readEnvText(path: string, platform: NodeJS.Platform, warnings: string[]): string | null {
   try {
     const info = statSync(path);
@@ -142,6 +166,13 @@ function readEnvText(path: string, platform: NodeJS.Platform, warnings: string[]
  * be recognised; `shared` (a general-purpose `.env`) parses only lines that
  * name an ARCHIL_ variable, rejects unknown ARCHIL_MCP_ names and ignores
  * other unknown ones.
+ *
+ * @param text - Raw file contents
+ * @param path - File path used in error messages
+ * @param mode - "strict" for files owned by this tool, "shared" for a general-purpose `.env`
+ * @param origin - Trust level; "discovered" files may not set endpoint variables
+ * @returns Map from variable name to its value and 1-based source line
+ * @throws {ConfigError} On malformed lines, unknown names, duplicate names, forbidden names, or bad quoting; messages name the file and line but never a value
  */
 export function parseEnvFile(
   text: string,
@@ -183,7 +214,14 @@ export function parseEnvFile(
   return values;
 }
 
-/** One value: single-quoted literal, double-quoted with \" \\ \n escapes, or bare up to a " #" comment. */
+/**
+ * One value: single-quoted literal, double-quoted with \" \\ \n escapes, or bare up to a " #" comment.
+ *
+ * @param raw - Text after the equals sign
+ * @param where - `path:line` location used in error messages
+ * @returns The decoded, trimmed value
+ * @throws {ConfigError} When a quote is unterminated or text follows the closing quote
+ */
 function parseValue(raw: string, where: string): string {
   const quote = raw[0];
   if (quote === "'" || quote === '"') {
@@ -216,7 +254,12 @@ function parseValue(raw: string, where: string): string {
   return (comment === null ? raw : raw.slice(0, comment.index)).trim();
 }
 
-/** The directory a file-relative local path in `layer` resolves from. */
+/**
+ * The directory a file-relative local path in `layer` resolves from.
+ *
+ * @param layer - Env file layer whose containing directory is wanted
+ * @returns Directory containing the layer's file
+ */
 export function envLayerDirectory(layer: EnvFileLayer): string {
   return dirname(layer.path);
 }

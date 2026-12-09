@@ -8,6 +8,8 @@
  * nothing. A missing or invalid launch configuration exits 2; a failed
  * prerequisite exits 1 before any initialize response; an orderly shutdown
  * exits 0, or 1 when owned cleanup could not be confirmed.
+ *
+ * @summary CLI entry point for the archil-mcp server, shell, cp and config commands with exit code handling
  */
 
 import { ConfigError, HelpRequested, parseConfig, startupNotices, USAGE, VersionRequested } from "./config.js";

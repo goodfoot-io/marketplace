@@ -28,6 +28,8 @@
  * applied only to the user's shell, through `env NAME=value ...`. So a caller's
  * PATH, ENV, BASH_ENV or SHELLOPTS cannot run code in, or change, any
  * bootstrap check.
+ *
+ * @summary Build the POSIX-sh launcher and Bash body that run a command inside an Archil guest
  */
 
 import { randomBytes } from "node:crypto";
@@ -75,11 +77,29 @@ export const TOOL_ENVIRONMENT: ReadonlyArray<readonly [string, string]> = Object
 
 const PATH_ENTRIES = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"] as const;
 
+/**
+ * Object key of an execution's barrier marker, relative to the disk root.
+ *
+ * @param toolsDir - Guest path of the tools directory, under the mount root
+ * @param executionId - Execution whose marker is addressed
+ * @param mountRoot - Guest mount of the shared disk, stripped from the tools directory
+ * @returns Key beneath `.archil-mcp/barriers` for the execution
+ */
 export function markerKeyFor(toolsDir: string, executionId: string, mountRoot: string = WORKSPACE_ROOT): string {
   const relative = toolsDir.slice(mountRoot.length).replace(/^\/+/u, "");
   return `${relative}/.archil-mcp/barriers/${executionId}`;
 }
 
+/**
+ * Build the launcher script and launch environment for one execution. The
+ * launcher is plain `sh` until it execs Bash; the caller's command is embedded
+ * through nonce-delimited here-documents and never re-parsed by sh.
+ *
+ * @param input - Execution identity, command, working directory, environment overrides and tools directory
+ * @param nonce - Unguessable token in the here-document delimiters and sentinel; random by default, fixed in tests
+ * @returns The script, failure sentinel, barrier marker key and the full provider environment
+ * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name or uses the reserved prefix
+ */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
   const sentinel = `__ARCHIL_MCP_BOOTSTRAP_${nonce}__`;
   const outer = `__ARCHIL_MCP_OUTER_${nonce}`;
@@ -163,6 +183,12 @@ export interface BarrierMarker {
   cargo: boolean;
 }
 
+/**
+ * Parse the barrier marker the guest wrote after flushing the mount.
+ *
+ * @param text - Marker contents as `sync=N npm=0|1 uv=0|1 cargo=0|1`
+ * @returns Flush result and observed package managers, or undefined when the `sync` field is missing
+ */
 export function parseMarker(text: string): BarrierMarker | undefined {
   const fields = new Map<string, string>();
   for (const pair of text.trim().split(/\s+/u)) {
@@ -179,12 +205,22 @@ export function parseMarker(text: string): BarrierMarker | undefined {
   };
 }
 
-/** A path as a quoted `case` pattern prefix (glob characters matched literally). */
+/**
+ * A path as a quoted `case` pattern prefix (glob characters matched literally).
+ *
+ * @param path - Guest path to embed in a `case` pattern
+ * @returns The path as a single-quoted shell word
+ */
 function caseLiteral(path: string): string {
   return shellQuote(path);
 }
 
-/** Quote a string as one POSIX shell word. */
+/**
+ * Quote a string as one POSIX shell word.
+ *
+ * @param value - Arbitrary text, including quotes and whitespace
+ * @returns Single-quoted word that the shell expands back to `value` exactly
+ */
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }

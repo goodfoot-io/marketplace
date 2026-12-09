@@ -1,3 +1,10 @@
+/**
+ * Covers option, environment and config-file resolution for the server,
+ * `shell` and `cp` commands, and the usage text.
+ *
+ * @summary Unit tests for startup configuration parsing
+ */
+
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

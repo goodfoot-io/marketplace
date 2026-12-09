@@ -1,6 +1,8 @@
 /**
  * The narrow provider surface the execution manager drives. The Archil
  * implementations live in `archil.ts`; tests substitute in-process fakes.
+ *
+ * @summary Provider-neutral serverless and dedicated-sandbox interfaces with classified errors
  */
 
 import type { ImageSelection } from "../config.js";
@@ -117,7 +119,12 @@ export class ProviderError extends Error {
   }
 }
 
-/** Any failure as a classified provider error; unclassified failures have unknown effect. */
+/**
+ * Any failure as a classified provider error; unclassified failures have unknown effect.
+ *
+ * @param error - Caught value of any type
+ * @returns The same error when already a ProviderError, otherwise a `transport` error carrying the original message
+ */
 export function asProviderError(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
   return new ProviderError("transport", error instanceof Error ? error.message : String(error));

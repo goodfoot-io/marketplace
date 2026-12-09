@@ -11,6 +11,8 @@
  * Every tool call runs within one `OperationBudget` (30 seconds by default)
  * that covers all of its requests, retries, metadata checks and pagination.
  * A read that exhausts the budget fails with FILE_OPERATION_TIMEOUT.
+ *
+ * @summary Bounded, retrying S3-compatible object client for the disk with a shared per-operation time budget
  */
 
 import { DomainError, sanitize } from "./errors.js";
@@ -43,7 +45,12 @@ export class OperationBudget {
     return this.remainingMs() === 0;
   }
 
-  /** A signal that aborts when the budget runs out. */
+  /**
+   * Create a signal tied to the remaining budget. Always at least 1 ms so an
+   * exhausted budget still yields a signal that aborts promptly.
+   *
+   * @returns Signal that aborts with a TimeoutError when the remaining budget elapses
+   */
   signal(): AbortSignal {
     return AbortSignal.timeout(Math.max(1, this.remainingMs()));
   }
@@ -115,12 +122,23 @@ export class ObjectClient {
     this.budgetMs = options.operationBudgetMs ?? DEFAULT_BUDGET_MS;
   }
 
-  /** Start the budget for one file-tool operation; pass it to every request the operation makes. */
+  /**
+   * Start the budget for one file-tool operation; pass it to every request the operation makes.
+   *
+   * @returns Fresh budget whose deadline is the configured operation budget from now
+   */
   budget(): OperationBudget {
     return new OperationBudget(this.budgetMs);
   }
 
-  /** Read a whole object, aborting without partial content once it exceeds `maxBytes`. */
+  /**
+   * Read a whole object, aborting without partial content once it exceeds `maxBytes`.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param maxBytes - Largest body size accepted, checked against the declared length and the streamed total
+   * @param budget - Shared deadline covering every attempt and backoff of this read
+   * @returns The bytes and metadata, `tooLarge` (with the declared size when known), or `notFound`
+   */
   async getBounded(key: string, maxBytes: number, budget = this.budget()): Promise<BoundedRead> {
     return this.withReadRetries("GetObject", key, budget, async () => {
       const response = await this.request("GET", key, budget.signal());
@@ -160,7 +178,13 @@ export class ObjectClient {
     });
   }
 
-  /** Metadata for `key`, or null when absent. */
+  /**
+   * Fetch metadata for `key` with a HEAD request, retrying transient failures.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @returns Size, ETag, content type and modification time, or null when the object is absent
+   */
   async head(key: string, budget = this.budget()): Promise<ObjectMetadata | null> {
     return this.withReadRetries("HeadObject", key, budget, async () => {
       const response = await this.request("HEAD", key, budget.signal());
@@ -170,7 +194,15 @@ export class ObjectClient {
     });
   }
 
-  /** Replace `key` with `bytes`. Not retried: an ambiguous outcome is reported as unknown. */
+  /**
+   * Replace `key` with `bytes`. Not retried: an ambiguous outcome is reported as unknown.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param bytes - Complete new file content
+   * @param mode - POSIX permission bits for the file, sent in octal
+   * @param budget - Shared deadline; the write is not sent when it is already exhausted
+   * @returns The ETag of the written object, or null when the service sent none
+   */
   async put(key: string, bytes: Uint8Array, mode: number, budget = this.budget()): Promise<{ etag: string | null }> {
     if (budget.exhausted)
       throw new DomainError(
@@ -188,6 +220,14 @@ export class ObjectClient {
    * is left alone and reported as `exists`. Never retried here: a transport
    * failure or 5xx is OUTCOME_UNKNOWN, marked retryable for callers that can
    * safely send the same bytes again.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param body - Bytes to store, or a stream of exactly `length` bytes
+   * @param options - Request settings
+   * @param options.mode - POSIX permission bits for the file, sent in octal
+   * @param options.signal - Aborts the request, typically derived from the operation budget
+   * @param options.ifNoneMatch - When true, the write is refused if anything already exists at `key`
+   * @returns `written` with the new ETag, or `exists` when `ifNoneMatch` found an existing entry
    */
   async putObject(
     key: string,
@@ -212,7 +252,14 @@ export class ObjectClient {
     return { kind: "written", etag: unquote(response.headers.get("etag")) };
   }
 
-  /** Start a multipart upload whose parts will form `key` with permission bits `mode`. */
+  /**
+   * Start a multipart upload whose parts will form `key` with permission bits `mode`.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param mode - POSIX permission bits for the finished file, sent in octal
+   * @param signal - Aborts the request
+   * @returns Upload ID to pass to every later part, completion or abort
+   */
   async createMultipartUpload(key: string, mode: number, signal: AbortSignal): Promise<string> {
     const response = await this.transient("CreateMultipartUpload", key, () =>
       this.request("POST", key, signal, { query: "uploads", headers: { "x-archil-mode": mode.toString(8) } }),
@@ -224,7 +271,16 @@ export class ObjectClient {
     return uploadId;
   }
 
-  /** Upload one part; returns its ETag exactly as the service sent it. Safe to repeat. */
+  /**
+   * Upload one part; returns its ETag exactly as the service sent it. Safe to repeat.
+   *
+   * @param key - Object key of the upload's destination
+   * @param uploadId - Upload ID from {@link ObjectClient.createMultipartUpload}
+   * @param partNumber - One-based position of this part in the final object
+   * @param bytes - Content of this part
+   * @param signal - Aborts the request
+   * @returns The part's ETag, unmodified, for use in the completion request
+   */
   async uploadPart(
     key: string,
     uploadId: string,
@@ -251,6 +307,14 @@ export class ObjectClient {
    * Assemble the uploaded parts into `key`. A transport failure or 5xx is
    * OUTCOME_UNKNOWN (retryable); a repeat after an applied completion reports
    * `noSuchUpload`, which the caller resolves by inspecting the object.
+   *
+   * @param key - Object key of the upload's destination
+   * @param uploadId - Upload ID from {@link ObjectClient.createMultipartUpload}
+   * @param parts - Uploaded parts in ascending part-number order with their ETags
+   * @param options - Request settings
+   * @param options.signal - Aborts the request
+   * @param options.ifNoneMatch - When true, completion is refused if anything already exists at `key`
+   * @returns `written` with the final ETag, `exists` when `ifNoneMatch` refused, or `noSuchUpload` when the upload ID is unknown
    */
   async completeMultipartUpload(
     key: string,
@@ -291,7 +355,13 @@ export class ObjectClient {
     return { kind: "written", etag: unquote(xmlValue(text, "ETag") ?? response.headers.get("etag")) };
   }
 
-  /** Discard an unfinished multipart upload and its parts. */
+  /**
+   * Discard an unfinished multipart upload and its parts. An upload that is already gone is not an error.
+   *
+   * @param key - Object key of the upload's destination
+   * @param uploadId - Upload ID to abort
+   * @param signal - Aborts the request
+   */
   async abortMultipartUpload(key: string, uploadId: string, signal: AbortSignal): Promise<void> {
     const query = new URLSearchParams({ uploadId }).toString();
     const response = await this.request("DELETE", key, signal, { query });
@@ -303,6 +373,13 @@ export class ObjectClient {
    * Open `key` for streaming, optionally from byte `offset` and only while its
    * ETag still equals `ifMatch`. `changed` means the object no longer matches.
    * A symlink or special file fails with UNSUPPORTED_FILE_TYPE.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param options - Request settings
+   * @param options.signal - Aborts the request and the returned body stream
+   * @param options.offset - First byte to read; 0 or omitted reads from the start
+   * @param options.ifMatch - ETag the object must still have; null or omitted disables the check
+   * @returns The body with its starting offset, total size and ETag, `notFound`, or `changed` when the ETag no longer matches
    */
   async openRead(
     key: string,
@@ -341,7 +418,14 @@ export class ObjectClient {
     };
   }
 
-  /** Run a request that is safe to repeat; transport failures become retryable RESOURCE_UNAVAILABLE. */
+  /**
+   * Run a request that is safe to repeat; transport failures become retryable RESOURCE_UNAVAILABLE.
+   *
+   * @param operation - S3 operation name used in the error message
+   * @param key - Object key, shown to the user in the error message
+   * @param send - Issues the request
+   * @returns The response of `send`, whatever its status
+   */
   private async transient(operation: string, key: string, send: () => Promise<Response>): Promise<Response> {
     try {
       return await send();
@@ -355,7 +439,14 @@ export class ObjectClient {
     }
   }
 
-  /** Run a mutation; a transport failure leaves its outcome unknown. */
+  /**
+   * Run a mutation; a transport failure leaves its outcome unknown.
+   *
+   * @param _operation - S3 operation name, accepted for call-site symmetry with `transient` and not used
+   * @param key - Object key, shown to the user in the error message
+   * @param send - Issues the request exactly once
+   * @returns The response of `send`, whatever its status
+   */
   private async mutation(_operation: string, key: string, send: () => Promise<Response>): Promise<Response> {
     try {
       return await send();
@@ -393,7 +484,17 @@ export class ObjectClient {
     if (!response.ok && response.status !== 404) throw await this.failure("DeleteObject", key, response);
   }
 
-  /** One ListObjectsV2 page. */
+  /**
+   * Fetch one ListObjectsV2 page, retrying transient failures within the budget.
+   *
+   * @param options - Listing request
+   * @param options.prefix - Key prefix to list under; empty lists from the disk root
+   * @param options.delimiter - When true, groups keys at `/` into common prefixes instead of recursing
+   * @param options.continuationToken - Token from the previous page's `nextContinuationToken`
+   * @param options.maxKeys - Upper bound on entries in this page; the service default applies when omitted
+   * @param options.budget - Shared deadline; a new budget is started when omitted
+   * @returns The page's objects and common prefixes with the token for the next page when truncated
+   */
   async list(options: {
     prefix: string;
     delimiter: boolean;
@@ -528,6 +629,14 @@ function metadataFrom(headers: Headers, sizeBytes: number): ObjectMetadata {
   };
 }
 
+/**
+ * Parse a ListObjectsV2 XML response. Entries without a key are skipped, an
+ * unparseable modification time becomes null, and the continuation token is
+ * only reported when the page is marked truncated.
+ *
+ * @param xml - Raw response body from the object service
+ * @returns Objects, common prefixes and paging state extracted from the body
+ */
 export function parseListing(xml: string): ListPage {
   const objects: ListedObject[] = [];
   for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/gu)) {

@@ -1,6 +1,8 @@
 /**
  * Live gates: cancellation and timeout (6), faults and ownership (10), and
  * package release over stdio with the account startup checks (11).
+ *
+ * @summary Live gates for cancellation, timeouts, fault handling, ownership and release startup checks
  */
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -63,7 +65,14 @@ async function awaitSandbox(owner: string, executionId: string): Promise<Sandbox
   throw new Error(`no sandbox appeared for ${executionId}`);
 }
 
-/** Poll until the execution has printed `marker`. */
+/**
+ * Poll until the execution has printed `marker`.
+ *
+ * @param live - Server session driving the execution
+ * @param started - Result of the call that started the execution
+ * @param marker - Text that must appear in the accumulated output
+ * @returns The latest result, which may instead show the execution exited without the marker
+ */
 async function untilOutput(live: LiveServer, started: Result, marker: string): Promise<Result> {
   return (await live.until(started, (result) => textOf(result).includes(marker) || result.status === "exited")).last;
 }

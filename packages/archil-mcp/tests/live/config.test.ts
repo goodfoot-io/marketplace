@@ -7,6 +7,8 @@
  * Every child gets a throwaway HOME and working directory, no ARCHIL_DISK_ID
  * and (where a file supplies it) no ARCHIL_REGION, so only the files under
  * test can provide those settings.
+ *
+ * @summary Live gate for archil-mcp.json discovery, precedence and the cp section
  */
 
 import { spawn } from "node:child_process";
@@ -52,7 +54,12 @@ afterAll(async () => {
   await teardown(archil, owners, disk);
 });
 
-/** A fresh HOME and project directory; the user file goes in HOME/.config. */
+/**
+ * A fresh HOME and project directory; the user file goes in HOME/.config.
+ *
+ * @param label - Prefix that identifies the scenario in the temporary directory names
+ * @returns Paths of the throwaway home and project directories, which teardown removes
+ */
 function workspace(label: string): { home: string; project: string } {
   const home = tempDir(`${label}-home`);
   const project = tempDir(`${label}-project`);
@@ -65,7 +72,13 @@ function writeJson(path: string, value: unknown): void {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** Child environment: the API key, an isolated HOME, and the region only when asked for. */
+/**
+ * Child environment: the API key, an isolated HOME, and the region only when asked for.
+ *
+ * @param home - Throwaway HOME so no real user config file is found
+ * @param withRegion - Whether to set ARCHIL_REGION; false forces the region to come from a file
+ * @returns Minimal environment for a spawned archil-mcp process
+ */
 function childEnv(home: string, withRegion: boolean): Record<string, string> {
   const env: Record<string, string> = {
     ARCHIL_API_KEY: credentials.apiKey,

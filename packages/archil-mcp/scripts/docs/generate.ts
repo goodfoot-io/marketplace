@@ -3,6 +3,8 @@
  *
  *   yarn run docs           rewrite generated blocks and files
  *   yarn run docs --check   exit 1 if any of them are out of date
+ *
+ * @summary Command-line entry point that rewrites or verifies source-derived documentation
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { BLOCK_FILES, fillBlocks, WHOLE_FILES } from "./render.js";

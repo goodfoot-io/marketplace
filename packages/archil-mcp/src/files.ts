@@ -7,6 +7,8 @@
  * requests. List and glob pages stop at the entry limit or the serialized
  * response-byte bound, whichever comes first, and keep the first omitted entry
  * in bounded continuation state.
+ *
+ * @summary The five native file tools over the disk's object API with budgeted, paged results
  */
 
 import type { Limits } from "./config.js";
@@ -349,7 +351,13 @@ export class FileTools {
     return state;
   }
 
-  /** Throw NOT_FOUND or NOT_DIRECTORY unless the path is a directory with positive evidence. */
+  /**
+   * Throw NOT_FOUND or NOT_DIRECTORY unless the path is a directory with positive evidence.
+   *
+   * @param path - Validated workspace path expected to be a directory
+   * @param budget - Operation budget shared by the object requests made here
+   * @throws {DomainError} NOT_DIRECTORY when the path is an object, NOT_FOUND when nothing exists there
+   */
   private async requireDirectory(path: WorkspacePath, budget: OperationBudget): Promise<void> {
     const evidence = await this.directoryEvidence(path, budget);
     if (evidence === "object")
@@ -359,7 +367,13 @@ export class FileTools {
     if (evidence === "absent") throw notFound(path);
   }
 
-  /** What the native API positively shows at `path`. Provider failures propagate rather than read as absence. */
+  /**
+   * What the native API positively shows at `path`. Provider failures propagate rather than read as absence.
+   *
+   * @param path - Validated workspace path to probe
+   * @param budget - Operation budget shared by the head and list requests made here
+   * @returns "directory" for a marker or any child key, "object" for an exact key, otherwise "absent"
+   */
   private async directoryEvidence(
     path: WorkspacePath,
     budget: OperationBudget,
@@ -372,7 +386,14 @@ export class FileTools {
   }
 }
 
-/** Decode tool content strictly: well-formed UTF-16 text, or canonical padded base64. */
+/**
+ * Decode tool content strictly: well-formed UTF-16 text, or canonical padded base64.
+ *
+ * @param content - Text supplied by the caller in the declared encoding
+ * @param encoding - "utf8" treats `content` as text; "base64" as standard padded base64
+ * @returns The decoded bytes
+ * @throws {DomainError} INVALID_ENCODING when utf8 text has unpaired surrogates or base64 is malformed, unpadded or non-canonical
+ */
 export function decodeContent(content: string, encoding: "utf8" | "base64"): Uint8Array {
   if (encoding === "utf8") {
     if (hasUnpairedSurrogate(content))
@@ -393,7 +414,12 @@ export function decodeContent(content: string, encoding: "utf8" | "base64"): Uin
   return bytes;
 }
 
-/** Whether `text` has a lone UTF-16 surrogate (String#isWellFormed is outside the ES2022 target). */
+/**
+ * Whether `text` has a lone UTF-16 surrogate (String#isWellFormed is outside the ES2022 target).
+ *
+ * @param text - String scanned code unit by code unit
+ * @returns True when a high or low surrogate lacks its partner
+ */
 function hasUnpairedSurrogate(text: string): boolean {
   for (let index = 0; index < text.length; index++) {
     const unit = text.charCodeAt(index);
@@ -413,7 +439,12 @@ function isKind<K extends (PageState | GlobState)["kind"]>(
   return state.kind === kind;
 }
 
-/** Serialized bytes one listing entry adds to a page, including its separator. */
+/**
+ * Serialized bytes one listing entry adds to a page, including its separator.
+ *
+ * @param entry - Entry as it will be serialized into the response
+ * @returns UTF-8 length of the entry's JSON plus one byte for the separator
+ */
 function entryBytes(entry: FileEntry): number {
   return Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
 }
@@ -422,6 +453,9 @@ function entryBytes(entry: FileEntry): number {
  * Serialized bytes available to a page's entries. The server sends each result
  * as both structured content and text, so the JSON appears twice beside the
  * transport framing; the envelope reserve covers the path, pattern and token.
+ *
+ * @param outgoingMessageBytes - Bound on a whole outgoing message in bytes
+ * @returns Bytes available to entries, never negative
  */
 export function pageEntryBudget(outgoingMessageBytes: number): number {
   return Math.max(0, Math.floor((outgoingMessageBytes - FRAMING_BYTES) / 2) - ENVELOPE_RESERVE_BYTES);

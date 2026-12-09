@@ -2,6 +2,13 @@ import { describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath } from "../src/paths.js";
 
+/**
+ * Checks how user-supplied paths map to object keys under `/mnt/archil`, including normalisation,
+ * escapes from the workspace and the reserved provider namespace.
+ *
+ * @summary Tests for workspace path resolution and reserved-path detection
+ */
+
 function code(fn: () => unknown): string | undefined {
   try {
     fn();

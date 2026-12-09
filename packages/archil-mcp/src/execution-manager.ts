@@ -13,6 +13,8 @@
  * its output is closed, and whether its resources and shared-disk writes are
  * finalized (cleanup, durability). Nothing is reported confirmed without
  * provider evidence.
+ *
+ * @summary Execution lifecycle owner: routing, admission, deadlines, termination, retirement and durability
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -638,7 +640,12 @@ export class ExecutionManager {
     await this.retire(record);
   }
 
-  /** Clean stop, flush evidence, deletion and confirmation; idempotent. */
+  /**
+   * Clean stop, flush evidence, deletion and confirmation; idempotent.
+   *
+   * @param record - Dedicated or serverless execution to finalize
+   * @returns The shared retirement promise; concurrent callers await the same run
+   */
   private retire(record: ExecutionRecord): Promise<void> {
     record.retirement ??= this.performRetirement(record).finally(() => {
       record.retirement = null;
@@ -720,6 +727,9 @@ export class ExecutionManager {
   /**
    * Wait until the provider reports the sandbox gone. An accepted deletion
    * request, or a sandbox still deleting, does not confirm cleanup.
+   *
+   * @param sandbox - Dedicated sandbox whose deletion was requested
+   * @throws {Error} When the sandbox is in a state other than absent, deleted or deleting, or is still deleting after the confirmation window
    */
   private async awaitDeletion(sandbox: DedicatedSandbox): Promise<void> {
     const deadline = Date.now() + DELETION_CONFIRMATION_MS;
@@ -732,7 +742,13 @@ export class ExecutionManager {
     }
   }
 
-  /** Describe how a running sandbox differs from what was requested, or null when it matches. */
+  /**
+   * Describe how a running sandbox differs from what was requested, or null when it matches.
+   *
+   * @param record - Execution holding the requested vCPU count and memory
+   * @param state - Provider snapshot of the sandbox: labels, settings and mounts
+   * @returns Reason fragment for the first mismatch found (labels, size, timeout action, idle TTL or workspace mount), or null when the sandbox is as requested
+   */
   private configurationMismatch(record: ExecutionRecord, state: SandboxSnapshot): string | null {
     const expectedLabels = { [OWNER_LABEL]: this.deps.ownership.ownerId, [EXECUTION_LABEL]: record.executionId };
     if (!ownedBy(state.labels, expectedLabels)) return "its ownership labels differ";
@@ -755,7 +771,13 @@ export class ExecutionManager {
 
   // ── shared driver helpers ────────────────────────────────────────────────
 
-  /** Drain output into the transcript. Returns false when the stream failed. */
+  /**
+   * Drain output into the transcript. Returns false when the stream failed.
+   *
+   * @param record - Execution whose transcript receives the output
+   * @param process - Remote process whose output stream is read to its end
+   * @returns True when the stream ended normally; false when it failed part-way
+   */
   private async consume(record: ExecutionRecord, process: RemoteProcess): Promise<boolean> {
     try {
       for await (const chunk of process.output()) {
@@ -787,6 +809,10 @@ export class ExecutionManager {
   /**
    * Hold back output only until it cannot be the bootstrap sentinel, so a
    * bootstrap failure reaches `startError` without entering the transcript.
+   *
+   * @param record - Execution receiving the chunk; its head state decides whether the chunk is held or appended
+   * @param stream - Stream the chunk arrived on
+   * @param data - Chunk bytes not yet seen at the provider offset
    */
   private appendOutput(record: ExecutionRecord, stream: OutputStream, data: Uint8Array): void {
     if (record.headState === "output") {
@@ -805,7 +831,11 @@ export class ExecutionManager {
     }
   }
 
-  /** No more output can arrive: release anything held back, then close the transcript. */
+  /**
+   * No more output can arrive: release anything held back, then close the transcript.
+   *
+   * @param record - Execution whose output has ended
+   */
   private closeOutput(record: ExecutionRecord): void {
     this.releaseHeldOutput(record);
     record.transcript.close();
@@ -855,7 +885,12 @@ export class ExecutionManager {
     this.touch(record);
   }
 
-  /** Read and remove the barrier marker; for serverless completions it is the durability evidence. */
+  /**
+   * Read and remove the barrier marker; for serverless completions it is the durability evidence.
+   *
+   * @param record - Execution whose marker object is read; a failed start has none
+   * @param establishesDurability - True when a found marker confirms that shared-disk writes are committed
+   */
   private async readMarker(record: ExecutionRecord, establishesDurability: boolean): Promise<void> {
     // The guest writes the barrier only after the user's command, which a failed start never reached.
     if (record.status === "failedToStart") return;
@@ -932,7 +967,11 @@ export class ExecutionManager {
     this.touch(record);
   }
 
-  /** Release the slot when the record reaches a final state. */
+  /**
+   * Release the slot when the record reaches a final state.
+   *
+   * @param record - Execution to settle; a still-pending durability becomes unverified and the slot is freed only when completion is confirmed
+   */
   private finalize(record: ExecutionRecord): void {
     if (record.watchdog !== null) {
       clearTimeout(record.watchdog);
@@ -948,7 +987,11 @@ export class ExecutionManager {
     this.enforceRecordLimit();
   }
 
-  /** An unknown serverless outcome still ends at the provider's deadline; free the slot then. */
+  /**
+   * An unknown serverless outcome still ends at the provider's deadline; free the slot then.
+   *
+   * @param record - Execution whose outcome is unknown; its slot is freed 60 seconds after its deadline
+   */
   private releaseUnknownAtDeadline(record: ExecutionRecord): void {
     const timer = setTimeout(
       () => {
@@ -1394,6 +1437,9 @@ export class ExecutionManager {
    * Whole seconds left for the provider's integer timer, rounded up so a
    * positive remainder below one second still launches; zero means expired.
    * The host watchdog still acts at the exact deadline.
+   *
+   * @param record - Execution whose absolute deadline is measured
+   * @returns Whole seconds remaining, or 0 once the deadline has passed
    */
   private remainingSeconds(record: ExecutionRecord): number {
     const remainingMs = record.deadlineAt - Date.now();
@@ -1424,7 +1470,14 @@ export class ExecutionManager {
     for (const waiter of [...record.waiters]) waiter();
   }
 
-  /** Wait up to `ms` for `done`, re-checking on every change; request cancellation ends only the wait. */
+  /**
+   * Wait up to `ms` for `done`, re-checking on every change; request cancellation ends only the wait.
+   *
+   * @param record - Execution whose change notifications wake the wait
+   * @param ms - Longest time to wait in milliseconds
+   * @param signal - Request abort signal; aborting stops waiting but never the execution
+   * @param done - Predicate evaluated after every change; true ends the wait
+   */
   private async waitFor(
     record: ExecutionRecord,
     ms: number,
@@ -1485,7 +1538,11 @@ export class ExecutionManager {
     this.deps.logger.event("execution.evicted", { executionId: record.executionId });
   }
 
-  /** Free the oldest safe completed transcript under global spool pressure. */
+  /**
+   * Free the oldest safe completed transcript under global spool pressure.
+   *
+   * @returns True when a transcript was disposed; false when none was eligible
+   */
   private reclaimTranscript(): boolean {
     const candidate = [...this.records.values()]
       .filter((record) => this.safeCompleted(record) && record.transcript.retainedBytes > 0)
@@ -1538,7 +1595,12 @@ export class ExecutionManager {
     }
   }
 
-  /** Stop admitting work, retire dedicated executions and wait for serverless ones within the grace. */
+  /**
+   * Stop admitting work, retire dedicated executions and wait for serverless ones within the grace.
+   *
+   * @param graceMs - Time in milliseconds allowed for cleanup before remaining executions are reported unresolved
+   * @returns Count of dedicated executions whose sandbox cleanup is not confirmed
+   */
   async shutdown(graceMs: number): Promise<{ unresolved: number }> {
     this.admitting = false;
     if (this.reconcileTimer !== null) clearInterval(this.reconcileTimer);
@@ -1567,7 +1629,15 @@ export class ExecutionManager {
   }
 }
 
-/** Startup reconciliation: retire every sandbox the ledger still attributes to this owner. */
+/**
+ * Startup reconciliation: retire every sandbox the ledger still attributes to this owner.
+ *
+ * @param entries - Ledger entries left by an earlier run, each with its execution ID and recorded sandbox ID if any
+ * @param ownership - Ledger operations: the owner ID used for label matching, entry removal and failure recording
+ * @param dedicated - Backend used to find and delete sandboxes by ID or by ownership labels
+ * @param logger - Receives a diagnostic event for each failed reconciliation
+ * @returns Counts of entries retired and entries whose cleanup remained unresolved
+ */
 export async function reconcileLedger(
   entries: readonly { executionId: string; sandboxId: string | null }[],
   ownership: Pick<OwnershipLedger, "ownerId" | "remove" | "recordCleanupFailure">,
@@ -1610,12 +1680,23 @@ export async function reconcileLedger(
   return { retired, unresolved };
 }
 
-/** The start-failure code for a command that never launched because of `reason`. */
+/**
+ * The start-failure code for a command that never launched because of `reason`.
+ *
+ * @param reason - Why the execution was stopped before launch
+ * @returns DEADLINE_EXCEEDED for a timeout, CANCELLED for any other reason
+ */
 function unstartedCode(reason: StopReason): "DEADLINE_EXCEEDED" | "CANCELLED" {
   return reason === "timeout" ? "DEADLINE_EXCEEDED" : "CANCELLED";
 }
 
-/** True when `labels` carries every expected ownership label with its exact value. */
+/**
+ * True when `labels` carries every expected ownership label with its exact value.
+ *
+ * @param labels - Labels reported by the provider for a sandbox
+ * @param expected - Owner and execution labels required together; extra provider labels are ignored
+ * @returns True only when every expected key is present with an equal value
+ */
 function ownedBy(labels: Readonly<Record<string, string>>, expected: Record<string, string>): boolean {
   return Object.entries(expected).every(([key, value]) => labels[key] === value);
 }

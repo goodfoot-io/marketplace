@@ -1,3 +1,9 @@
+/**
+ * Runs the object API client against a local fake S3: streaming transfers, status-to-error mapping, read retries, the unretried PUT, the operation budget and listing parsing.
+ *
+ * @summary Unit tests for the bounded object API client
+ */
+
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
 import { ObjectClient, OperationBudget, parseListing } from "../src/object-client.js";

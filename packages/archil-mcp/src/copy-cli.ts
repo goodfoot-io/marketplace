@@ -2,6 +2,8 @@
  * Process wiring for `archil-mcp cp`: option parsing, the object-access
  * prerequisites, human-readable reporting (a progress line on a terminal,
  * per-file lines with --verbose, a summary) and the exit status.
+ *
+ * @summary Process wiring for the `archil-mcp cp` command: reporting, progress and exit status
  */
 
 import { COPY_USAGE, ConfigError, HelpRequested, parseCopyConfig, VersionRequested } from "./config.js";
@@ -28,7 +30,13 @@ export interface CopyProcess {
   openObjects?: typeof openObjectAccess;
 }
 
-/** Run `archil-mcp cp` with `argv` after the `cp` word; resolves with the exit status. */
+/**
+ * Run `archil-mcp cp` with `argv` after the `cp` word; resolves with the exit status.
+ *
+ * @param argv - Arguments following the `cp` word
+ * @param io - Streams, environment, working directory and test hooks used instead of the process globals
+ * @returns Exit status: 0 on success, 2 for a usage error, 1 for a startup or total failure, 23 for a partial transfer, 130 when interrupted
+ */
 export async function runCopyCommand(argv: readonly string[], io: CopyProcess): Promise<number> {
   let parsed: ReturnType<typeof parseCopyConfig>;
   let plan: ReturnType<typeof planCopy>;

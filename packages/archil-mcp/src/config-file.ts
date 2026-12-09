@@ -11,6 +11,8 @@
  * `CONFIG_FILE_KEYS` is the single description of every setting a file may
  * carry, with its flag, environment variable, type, bounds and default; the
  * option parser, the `config` command and the generated schema all read it.
+ *
+ * @summary Locate, validate and merge `archil-mcp.json` config files and define the config key table
  */
 
 import { readFileSync, statSync } from "node:fs";
@@ -213,7 +215,13 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
   },
 ] satisfies ConfigKeySpec[]);
 
-/** The table entry for `key`; throws for a key the table does not have. */
+/**
+ * The table entry for `key`; throws for a key the table does not have.
+ *
+ * @param key - Dotted key path such as `diskId` or `cp.parallel`
+ * @returns The matching specification from the key table
+ * @throws {Error} When the key is not in the table, which indicates a programming error
+ */
 export function configKey(key: string): ConfigKeySpec {
   const spec = CONFIG_FILE_KEYS.find((entry) => entry.key === key);
   if (spec === undefined) throw new Error(`no config key ${key}`);
@@ -249,7 +257,13 @@ export interface ConfigFileLocations {
   user: string;
 }
 
-/** Where the project and user files are looked for. HOME in `env` takes precedence over the OS home directory. */
+/**
+ * Where the project and user files are looked for. HOME in `env` takes precedence over the OS home directory.
+ *
+ * @param env - Environment consulted for XDG_CONFIG_HOME and HOME; only absolute values are honoured
+ * @param cwd - Working directory that holds the project file
+ * @returns Absolute paths of the project and user config files
+ */
 export function configFileLocations(
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
@@ -264,6 +278,15 @@ export function configFileLocations(
  * Read the config files that apply. With `explicit`, only that file is read
  * and it must exist; otherwise the project and user files are read when
  * present. Any unreadable or invalid file is a ConfigError.
+ *
+ * @param options - Lookup inputs
+ * @param options.env - Environment used to locate the user file
+ * @param options.cwd - Working directory for the project file and for resolving an explicit path
+ * @param options.explicit - A file named by the user; when set, no other file is read
+ * @param options.explicit.path - Path of the explicit file, relative to `cwd` or absolute
+ * @param options.explicit.namedBy - Flag or variable that named the file, reported by the `config` command
+ * @returns Validated layers, highest precedence first, and the files consulted
+ * @throws {ConfigError} When an explicit file is missing, or any file is unreadable, oversized, or invalid
  */
 export function loadConfigFiles(options: {
   env: Readonly<Record<string, string | undefined>>;
@@ -313,6 +336,13 @@ const CREDENTIAL_KEY = /key|token|secret|password|credential/iu;
  * Validate one file's text. Values are checked for type here; ranges and
  * formats are checked by the option parser with the same validators as the
  * matching flags, so every limit has one source.
+ *
+ * @param text - Raw file contents
+ * @param path - File path used in error messages
+ * @param origin - Whether the file is explicit, project or user; project files may not set endpoints
+ * @param userPath - User config path suggested in the error for a forbidden project key
+ * @returns The validated layer with values keyed by dotted key path
+ * @throws {ConfigError} When the text is not a JSON object, holds credentials, has unknown or forbidden keys, mistyped values, or sets both baseImage and imageId
  */
 export function parseConfigFile(text: string, path: string, origin: ConfigOrigin, userPath?: string): ConfigLayer {
   let parsed: unknown;
@@ -388,7 +418,12 @@ function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
   }
 }
 
-/** Whether any string anywhere in the value looks like an Archil API key. */
+/**
+ * Whether any string anywhere in the value looks like an Archil API key.
+ *
+ * @param value - Parsed JSON value, searched recursively through arrays and objects
+ * @returns True when a string or object key starts with `key-`
+ */
 function containsApiKey(value: unknown): boolean {
   if (typeof value === "string") return value.startsWith("key-");
   if (Array.isArray(value)) return value.some(containsApiKey);
@@ -401,7 +436,12 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The directory a file-relative local path resolves from. */
+/**
+ * The directory a file-relative local path resolves from.
+ *
+ * @param layer - Config layer whose containing directory is wanted
+ * @returns Directory containing the layer's file
+ */
 export function layerDirectory(layer: ConfigLayer): string {
   return dirname(layer.path);
 }

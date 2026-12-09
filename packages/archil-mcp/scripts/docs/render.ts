@@ -3,6 +3,8 @@
  * published input schemas, descriptions and annotations), the `--help` text,
  * the error-code table and a `tools/list` snapshot. Hand-written prose lives in
  * the target files outside the generated blocks and in ./guide.ts.
+ *
+ * @summary Renderers for the generated documentation blocks and whole-file outputs
  */
 import { z } from "zod";
 import { CONFIG_USAGE, COPY_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
@@ -37,7 +39,13 @@ const PROBE_DEFAULTS: StartupDefaults = {
   timeoutSeconds: STARTUP_DEFAULTS.timeoutSeconds + 1,
 };
 
-/** The JSON Schema that `tools/list` publishes for one tool's input. */
+/**
+ * The JSON Schema that `tools/list` publishes for one tool's input.
+ *
+ * @param name - Tool whose input schema is converted
+ * @param defaults - Startup-configurable defaults baked into the schema; the CLI's own defaults unless overridden
+ * @returns JSON Schema (input side) for the tool's parameters
+ */
 export function publishedInputSchema(name: ToolName, defaults: StartupDefaults = STARTUP_DEFAULTS): JsonObject {
   return z.toJSONSchema(buildInputSchemas(defaults)[name], { io: "input" }) as JsonObject;
 }
@@ -60,7 +68,12 @@ function count(value: unknown): string {
   return typeof value === "number" ? value.toLocaleString("en-US") : String(value);
 }
 
-/** A compact type with its constraints, such as `integer, 1–32`. */
+/**
+ * A compact type with its constraints, such as `integer, 1–32`.
+ *
+ * @param property - One JSON Schema property object from a published input schema
+ * @returns Markdown-ready text covering type or enum values, numeric range, length and entry bounds, and name pattern
+ */
 function describeType(property: JsonObject): string {
   const parts: string[] = [];
   if (Array.isArray(property.enum)) parts.push(property.enum.map((entry) => code(entry)).join(" or "));
@@ -82,7 +95,12 @@ function describeType(property: JsonObject): string {
   return parts.join(", ");
 }
 
-/** Plain-language form of the cross-field rules the schema publishes. */
+/**
+ * Plain-language form of the cross-field rules the schema publishes.
+ *
+ * @param schema - Whole-tool JSON Schema, whose `anyOf` and `not` keywords carry the cross-field rules
+ * @returns One sentence per rule; empty when the schema has none
+ */
 function describeRules(schema: JsonObject): string[] {
   const rules: string[] = [];
   if (Array.isArray(schema.anyOf)) {
@@ -141,33 +159,56 @@ function renderTool(name: ToolName): string {
   ].join("\n");
 }
 
-/** The tool reference: one section per tool, in `tools/list` order. */
+/**
+ * The tool reference: one section per tool, in `tools/list` order.
+ *
+ * @returns Markdown for the `tools` generated block
+ */
 export function renderTools(): string {
   return TOOL_NAMES.map(renderTool).join("\n\n");
 }
 
-/** The `--help` output, verbatim. */
+/**
+ * The `--help` output, verbatim.
+ *
+ * @returns Fenced text block for the `help` generated block
+ */
 export function renderHelp(): string {
   return ["```text", USAGE.trimEnd(), "```"].join("\n");
 }
 
-/** The `archil-mcp shell --help` output, verbatim. */
+/**
+ * The `archil-mcp shell --help` output, verbatim.
+ *
+ * @returns Fenced text block for the `shell-help` generated block
+ */
 export function renderShellHelp(): string {
   return ["```text", SHELL_USAGE.trimEnd(), "```"].join("\n");
 }
 
-/** The `archil-mcp cp --help` output, verbatim. */
+/**
+ * The `archil-mcp cp --help` output, verbatim.
+ *
+ * @returns Fenced text block for the `copy-help` generated block
+ */
 export function renderCopyHelp(): string {
   return ["```text", COPY_USAGE.trimEnd(), "```"].join("\n");
 }
 
-/** The `archil-mcp config --help` output, verbatim. */
+/**
+ * The `archil-mcp config --help` output, verbatim.
+ *
+ * @returns Fenced text block for the `config-help` generated block
+ */
 export function renderConfigHelp(): string {
   return ["```text", CONFIG_USAGE.trimEnd(), "```"].join("\n");
 }
 
-/** One row per config file key: its type, matching option and environment variable, default and description. */
-/** The variables an env file may set, with the option each one supplies. */
+/**
+ * The variables an env file may set, with the option each one supplies.
+ *
+ * @returns Markdown table for the `env-names` generated block
+ */
 export function renderEnvNames(): string {
   const rows = [
     "| Variable | Supplies |",
@@ -179,6 +220,11 @@ export function renderEnvNames(): string {
   return rows.join("\n");
 }
 
+/**
+ * One row per config file key: its type, matching option and environment variable, default and description.
+ *
+ * @returns Markdown table for the `config-keys` generated block
+ */
 export function renderConfigKeys(): string {
   return [
     "| Key | Type | Option | Environment | Default | Project file | Description |",
@@ -195,7 +241,11 @@ export function renderConfigKeys(): string {
   ].join("\n");
 }
 
-/** JSON Schema for archil-mcp.json, derived from CONFIG_FILE_KEYS. */
+/**
+ * JSON Schema for archil-mcp.json, derived from CONFIG_FILE_KEYS.
+ *
+ * @returns Pretty-printed schema text ending in a newline, written whole to archil-mcp.schema.json
+ */
 export function renderConfigSchema(): string {
   const property = (spec: ConfigKeySpec): Record<string, unknown> => {
     const description = `${spec.description} Same as ${spec.flag}${spec.env === undefined ? "" : ` or ${spec.env}`}.`;
@@ -235,7 +285,11 @@ export function renderConfigSchema(): string {
   return `${JSON.stringify(schema, null, 2)}\n`;
 }
 
-/** Every error code, when it is returned, and the default recovery advice sent with it. */
+/**
+ * Every error code, when it is returned, and the default recovery advice sent with it.
+ *
+ * @returns Markdown table for the `errors` generated block
+ */
 export function renderErrors(): string {
   return [
     "| Code | Meaning | Default recovery advice |",
@@ -246,7 +300,11 @@ export function renderErrors(): string {
   ].join("\n");
 }
 
-/** A snapshot of the tool definitions `tools/list` returns with the CLI's default startup options. */
+/**
+ * A snapshot of the tool definitions `tools/list` returns with the CLI's default startup options.
+ *
+ * @returns Pretty-printed JSON text ending in a newline, written whole to docs/tools.json
+ */
 export function renderToolsJson(): string {
   const tools = TOOL_NAMES.map((name) => {
     const annotation = ANNOTATIONS[name];
@@ -288,7 +346,14 @@ export const WHOLE_FILES: Readonly<Record<string, () => string>> = Object.freeze
 
 const BLOCK_PATTERN = /(<!-- BEGIN GENERATED: ([\w-]+) \(yarn run docs\) -->\n)[\s\S]*?(<!-- END GENERATED: \2 -->)/gu;
 
-/** `text` with every generated block replaced by its current rendering. */
+/**
+ * `text` with every generated block replaced by its current rendering.
+ *
+ * @param text - Contents of a target file containing BEGIN/END GENERATED markers
+ * @param file - Path used only to label errors
+ * @returns The text with each block's body regenerated; content outside the blocks is untouched
+ * @throws {Error} When a marker names an unknown block id, or the file contains no generated blocks
+ */
 export function fillBlocks(text: string, file: string): string {
   let seen = 0;
   const result = text.replace(BLOCK_PATTERN, (_match, begin: string, id: string, end: string) => {

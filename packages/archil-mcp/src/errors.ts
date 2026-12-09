@@ -1,4 +1,9 @@
-/** Domain errors: every tool failure carries a code, a message and recovery guidance. */
+/**
+ * Domain errors: every tool failure carries a code, a message and recovery guidance.
+ * Credential-shaped text is redacted before it can reach clients or logs.
+ *
+ * @summary Domain error codes, the DomainError class and credential redaction
+ */
 
 export type ErrorCode =
   | "INVALID_ARGUMENT"
@@ -85,7 +90,12 @@ export class DomainError extends Error {
   }
 }
 
-/** Remove anything that looks like a credential from text bound for clients or logs. */
+/**
+ * Remove anything that looks like a credential from text bound for clients or logs.
+ *
+ * @param text - Arbitrary message text that may embed API keys, bearer tokens or Archil tokens
+ * @returns The text with each matched secret replaced by a `<redacted>` marker
+ */
 export function sanitize(text: string): string {
   return text
     .replace(/key-[A-Za-z0-9_-]{8,}/gu, "key-<redacted>")
@@ -93,6 +103,12 @@ export function sanitize(text: string): string {
     .replace(/archil\.token\.\S+/gu, "archil.token.<redacted>");
 }
 
+/**
+ * Extract a sanitized message from an unknown thrown value.
+ *
+ * @param error - Caught value; an Error contributes its message, anything else is stringified
+ * @returns The message with credentials redacted by {@link sanitize}
+ */
 export function errorMessage(error: unknown): string {
   return sanitize(error instanceof Error ? error.message : String(error));
 }

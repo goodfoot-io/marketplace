@@ -1,3 +1,10 @@
+/**
+ * Checks glob compilation and brace expansion against the path policy,
+ * including the pattern byte and alternative limits.
+ *
+ * @summary Unit tests for glob compilation and brace expansion
+ */
+
 import { describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
 import { compileGlob, expandBraces } from "../src/glob.js";

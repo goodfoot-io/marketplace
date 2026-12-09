@@ -2,6 +2,8 @@
  * Hand-written prose that the documentation generator places around the
  * source-derived contract. Both records are keyed by the source's own unions,
  * so adding a tool or an error code without explaining it fails typecheck.
+ *
+ * @summary Hand-written per-tool and per-error prose for the generated documentation
  */
 import type { ToolName } from "../../src/contracts.js";
 import type { ErrorCode } from "../../src/errors.js";

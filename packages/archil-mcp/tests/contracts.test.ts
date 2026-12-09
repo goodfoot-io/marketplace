@@ -1,3 +1,9 @@
+/**
+ * Checks the tool inventory, the JSON Schema published for each tool's input, and the output schemas against the contracts module.
+ *
+ * @summary Contract tests for tool names, descriptions and input and output schemas
+ */
+
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
@@ -8,7 +14,13 @@ type JsonObject = Record<string, unknown>;
 const DEFAULTS = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
 const schemas = buildInputSchemas(DEFAULTS);
 
-/** The JSON Schema tools/list publishes for a tool's input. */
+/**
+ * The JSON Schema tools/list publishes for a tool's input.
+ *
+ * @param name - Tool whose input schema is converted
+ * @param defaults - Default machine size and timeout baked into the schema descriptions and defaults
+ * @returns The input-direction JSON Schema object
+ */
 function published(name: ToolName, defaults = DEFAULTS): JsonObject {
   return z.toJSONSchema(buildInputSchemas(defaults)[name], { io: "input" }) as JsonObject;
 }

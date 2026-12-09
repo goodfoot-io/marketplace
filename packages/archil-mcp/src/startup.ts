@@ -2,6 +2,8 @@
  * Composition root: everything that must hold before MCP initialization is
  * acknowledged (configuration.md, Initialization and exit), and the orderly
  * shutdown that retires owned work.
+ *
+ * @summary Startup composition root that verifies prerequisites and builds the runtime
  */
 
 import { randomBytes } from "node:crypto";
@@ -54,6 +56,11 @@ export interface Runtime {
  * object access, ledger reconciliation, spool) and build the execution
  * manager and file tools. Any failure releases what was acquired and throws
  * `StartupError` with a sanitized-ready message.
+ *
+ * @param config - Resolved server configuration
+ * @param role - `server` for the MCP server or `shell` for the interactive shell, which share this startup path
+ * @returns The live runtime, including a `close` that must be called to release the state lock
+ * @throws {StartupError} When any prerequisite check fails
  */
 export async function openRuntime(config: ServerConfig, role: "server" | "shell" = "server"): Promise<Runtime> {
   let logger: DiagnosticLogger;
@@ -136,6 +143,10 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
  * The object-API access `archil-mcp cp` needs: check the key, region and disk
  * through the control service, then object access, and return the client.
  * Nothing local is locked and no execution environment is involved.
+ *
+ * @param connection - Key, region, disk and endpoints to verify
+ * @returns Object client bound to the disk, ready for streaming transfers
+ * @throws {StartupError} When the control service or object API check fails
  */
 export async function openObjectAccess(connection: ArchilConnection): Promise<ObjectClient> {
   const client = new Archil({
@@ -154,6 +165,17 @@ export async function openObjectAccess(connection: ArchilConnection): Promise<Ob
   return objects;
 }
 
+/**
+ * Open the runtime, attach the MCP server to a stdio transport and wire
+ * orderly shutdown.
+ *
+ * @param config - Resolved server configuration
+ * @param io - Transport streams; defaults to the process stdio
+ * @param io.stdin - Stream carrying incoming MCP messages
+ * @param io.stdout - Stream receiving outgoing MCP messages
+ * @returns Handle for waiting on and closing the running server
+ * @throws {StartupError} When a prerequisite check fails before the transport connects
+ */
 export async function startServer(
   config: ServerConfig,
   io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = {

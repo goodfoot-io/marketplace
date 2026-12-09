@@ -1,3 +1,10 @@
+/**
+ * Exercises the five native file tools against an in-memory fake S3 object API,
+ * covering path policy, paging budgets, conflicts and encoding.
+ *
+ * @summary Unit tests for the native file tools
+ */
+
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
@@ -19,7 +26,12 @@ function tools(overrides: Partial<Limits> = {}, options: FileToolOptions = {}, b
   return new FileTools(objects, { ...DEFAULT_LIMITS, ...overrides }, new TokenCodec(), options);
 }
 
-/** An outgoing-message size whose entry budget is exactly `bytes`. */
+/**
+ * Build an outgoing-message bound whose page entry budget is exactly `bytes`.
+ *
+ * @param bytes - Desired per-page entry budget in bytes
+ * @returns Outgoing-message limit in bytes to configure on the tools under test
+ */
 function outgoingFor(bytes: number): number {
   const base = 4096 + 2 * 16 * 1024;
   expect(pageEntryBudget(base + 2 * bytes)).toBe(bytes);

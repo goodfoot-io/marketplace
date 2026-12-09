@@ -2,6 +2,8 @@
  * In-process provider fakes for the execution manager. They implement the
  * adapter interfaces exactly and fail with `ProviderError`, as the Archil
  * adapters do.
+ *
+ * @summary Scripted in-process provider fakes and a test harness for the execution manager
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
@@ -45,7 +47,11 @@ export class FakeProcess implements RemoteProcess {
   disconnected = 0;
   /** When set, sendInput rejects with this error. */
   inputFailure: ProviderError | null = null;
-  /** What kill does; by default the process exits as cancelled. */
+  /**
+   * What kill does; by default the process exits as cancelled.
+   *
+   * @returns Nothing; replace it to simulate a process that ignores or delays termination
+   */
   onKill: () => void = () => this.finish({ status: "cancelled", exitCode: null, reason: "process killed" });
 
   private readonly queue: (RemoteOutput | { error: ProviderError })[] = [];
@@ -58,7 +64,14 @@ export class FakeProcess implements RemoteProcess {
 
   constructor(readonly id: string = `process_${Math.random().toString(16).slice(2)}`) {}
 
-  /** Emit output at the next provider offset (or an explicit one). */
+  /**
+   * Emit output at the next provider offset (or an explicit one).
+   *
+   * @param stream - Output stream the text is attributed to
+   * @param text - Text encoded as UTF-8 and queued for the output iterator
+   * @param offset - Explicit provider offset across both streams, to simulate gaps or replays; defaults to the end of the previous output
+   * @returns This process, for chaining
+   */
   emit(stream: "stdout" | "stderr", text: string, offset?: number): this {
     const data = encoder.encode(text);
     const at = offset ?? this.offset;
@@ -68,7 +81,11 @@ export class FakeProcess implements RemoteProcess {
     return this;
   }
 
-  /** Break the output stream; wait() then rejects too. */
+  /**
+   * Break the output stream; wait() then rejects too.
+   *
+   * @param message - Message of the `transport` ProviderError delivered to the output iterator and to wait()
+   */
   breakStream(message = "Process connection closed before exit"): void {
     const error = new ProviderError("transport", message);
     this.waitFailure = error;
@@ -85,7 +102,13 @@ export class FakeProcess implements RemoteProcess {
     this.exitWaiters = [];
   }
 
-  /** Exit shortly, after already queued output has been delivered. */
+  /**
+   * Exit shortly, after already queued output has been delivered.
+   *
+   * @param exit - Exit report delivered to wait() and the output iterator
+   * @param ms - Delay in milliseconds before the exit is applied
+   * @returns This process, for chaining
+   */
   finishLater(exit: RemoteExit, ms = 5): this {
     setTimeout(() => this.finish(exit), ms);
     return this;
@@ -134,7 +157,11 @@ export class FakeProcess implements RemoteProcess {
 
 export class FakeServerless implements ServerlessBackend {
   readonly starts: LaunchSpec[] = [];
-  /** Decide each start: return a process or throw a ProviderError. */
+  /**
+   * Decide each start (the launch specification is recorded in `starts`): return a process or throw a ProviderError.
+   *
+   * @returns The process the launch yields; the default prints "ok" and completes with exit code 0
+   */
   onStart: (spec: LaunchSpec) => FakeProcess = () =>
     new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
 
@@ -227,7 +254,11 @@ export class FakeDedicated implements DedicatedBackend {
   readonly creates: CreateSandboxSpec[] = [];
   readonly sandboxes: FakeSandbox[] = [];
   createFailure: ProviderError | null = null;
-  /** Configure each sandbox as it is created. */
+  /**
+   * Configure each sandbox as it is created, before it is returned to the manager.
+   *
+   * @returns Nothing; the default leaves the sandbox untouched
+   */
   onCreate: (sandbox: FakeSandbox) => void = () => undefined;
   private counter = 0;
 
@@ -319,6 +350,15 @@ export interface Harness {
   dispose(): void;
 }
 
+/**
+ * Build an execution manager wired to fresh fakes, a temporary spool directory and an in-memory ledger.
+ *
+ * @param options - Overrides merged over the test defaults
+ * @param options.config - Partial manager configuration
+ * @param options.limits - Partial limits, merged over the defaults
+ * @param options.globalSpoolBytes - Spool byte budget shared by all executions
+ * @returns The manager with its fakes; call `dispose` to delete the temporary directory
+ */
 export function createHarness(
   options: { config?: Partial<ManagerConfig>; limits?: Partial<Limits>; globalSpoolBytes?: number } = {},
 ): Harness {
@@ -369,6 +409,12 @@ export function createHarness(
   };
 }
 
+/**
+ * Build a valid execution input for tests.
+ *
+ * @param overrides - Fields replacing the defaults (`echo hi`, 2 vCPUs, 4096 MiB, 300 s timeout, no stdin)
+ * @returns A complete execution input
+ */
 export function execInput(overrides: Partial<ExecInput> = {}): ExecInput {
   return {
     command: "echo hi",
@@ -384,7 +430,13 @@ export function execInput(overrides: Partial<ExecInput> = {}): ExecInput {
   };
 }
 
-/** Poll until `check` holds. */
+/**
+ * Poll until `check` holds.
+ *
+ * @param check - Condition evaluated every 5 ms
+ * @param timeoutMs - Maximum wait in milliseconds
+ * @throws {Error} When the condition is still false after `timeoutMs`
+ */
 export async function until(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!(await check())) {
@@ -393,13 +445,25 @@ export async function until(check: () => boolean | Promise<boolean>, timeoutMs =
   }
 }
 
-/** Extract the per-execution bootstrap sentinel from a launch script. */
+/**
+ * Extract the per-execution bootstrap sentinel from a launch script.
+ *
+ * @param script - Guest bootstrap script passed to the provider
+ * @returns The `__ARCHIL_MCP_BOOTSTRAP_<nonce>__` marker
+ * @throws {Error} When the script contains no sentinel
+ */
 export function sentinelOf(script: string): string {
   const match = /__ARCHIL_MCP_BOOTSTRAP_[0-9a-f]+__/u.exec(script);
   if (match === null) throw new Error("no sentinel in script");
   return match[0];
 }
 
+/**
+ * Concatenate the data of every output event in a tool result.
+ *
+ * @param result - Structured tool result with an `output` event list
+ * @returns The output text in event order
+ */
 export function outputText(result: Record<string, unknown>): string {
   const output = result.output as { data: string }[];
   return output.map((event) => event.data).join("");

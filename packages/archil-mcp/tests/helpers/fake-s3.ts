@@ -6,6 +6,8 @@
  * file blocks its path, `If-None-Match: *` and `If-Match` preconditions,
  * ranged reads, multipart uploads, and ListObjectsV2 with prefix, delimiter,
  * max-keys and continuation tokens.
+ *
+ * @summary In-process fake of Archil's S3-compatible object API for tests
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -56,7 +58,13 @@ export class FakeS3 {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 
-  /** Store a file, creating parent directory markers as the service does. */
+  /**
+   * Store a file, creating parent directory markers as the service does.
+   *
+   * @param key - Object key without a leading slash; each parent segment gets a `dir/` marker
+   * @param body - File content; strings are stored as UTF-8
+   * @param mode - Octal mode string recorded as metadata, or null for none
+   */
   put(key: string, body: string | Buffer, mode: string | null = null): void {
     const segments = key.split("/");
     for (let index = 1; index < segments.length; index++)
@@ -64,7 +72,12 @@ export class FakeS3 {
     this.objects.set(key, { body: Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8"), mode });
   }
 
-  /** A file or directory (marker or implied by children) at `key`. */
+  /**
+   * A file or directory (marker or implied by children) at `key`.
+   *
+   * @param key - Object key, with or without a trailing slash
+   * @returns True when a file, directory marker or descendant exists
+   */
   exists(key: string): boolean {
     const bare = key.replace(/\/$/u, "");
     return (
@@ -286,6 +299,12 @@ export class FakeS3 {
   }
 }
 
+/**
+ * Escapes the five XML special characters for embedding text in a response body.
+ *
+ * @param value - Raw text such as an object key
+ * @returns The text with `&`, `<`, `>`, `"` and `'` replaced by entities
+ */
 export function escapeXml(value: string): string {
   return value
     .replace(/&/gu, "&amp;")

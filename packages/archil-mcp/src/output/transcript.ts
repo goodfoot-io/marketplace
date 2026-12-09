@@ -7,6 +7,8 @@
  * merges into one event; `sequence` orders events as this server observed
  * them. Reads never consume, never split a UTF-8 character, and never skip a
  * missing range silently: dropped and reclaimed bytes are reported as loss.
+ *
+ * @summary Per-execution output transcript spooled to disk with byte-exact loss accounting
  */
 
 import { closeSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
@@ -54,7 +56,11 @@ export class TranscriptSpool {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
   }
 
-  /** Called when the global quota is full; returns whether it freed a transcript. */
+  /**
+   * Register the callback used when the global quota is full.
+   *
+   * @param reclaimer - Frees one completed transcript and returns true, or returns false when none can be freed
+   */
   setReclaimer(reclaimer: () => boolean): void {
     this.reclaimer = reclaimer;
   }
@@ -63,7 +69,12 @@ export class TranscriptSpool {
     return new Transcript(join(this.directory, `${id}.out`), perExecutionLimit, this);
   }
 
-  /** Reserve `bytes` of global quota, reclaiming completed transcripts first. */
+  /**
+   * Reserve `bytes` of global quota, reclaiming completed transcripts first.
+   *
+   * @param bytes - Spool bytes about to be written
+   * @returns True when the quota was reserved; false when the limit would be exceeded even after reclaiming
+   */
   reserve(bytes: number): boolean {
     while (this.used + bytes > this.globalLimit) {
       if (this.reclaimer?.() !== true) return false;
@@ -101,7 +112,12 @@ export class Transcript {
     private readonly spool: TranscriptSpool,
   ) {}
 
-  /** Append received bytes; never throws, records loss instead. */
+  /**
+   * Append received bytes; never throws, records loss instead.
+   *
+   * @param stream - Source stream; consecutive chunks on the same stream merge into one event
+   * @param data - Raw bytes in arrival order; dropped when the transcript or global limit is hit, the spool write fails, or the transcript was disposed
+   */
   append(stream: OutputStream, data: Uint8Array): void {
     if (data.byteLength === 0) return;
     if (this.disposed) {
@@ -170,6 +186,11 @@ export class Transcript {
    * Read from `position` up to `maxBytes` original bytes and `maxEvents`
    * events. A trailing partial character is left for a later read while more
    * output can still arrive.
+   *
+   * @param position - Original transcript byte position to start from; clamped up to the earliest retained byte
+   * @param maxBytes - Upper bound on original bytes returned
+   * @param maxEvents - Upper bound on events returned
+   * @returns Events decoded as UTF-8, the bytes they cover and the position to resume from
    */
   read(position: number, maxBytes: number, maxEvents: number): TranscriptPage {
     const events: OutputEvent[] = [];
@@ -200,7 +221,11 @@ export class Transcript {
     return { events, bytes: cursor - Math.max(position, this.earliestPosition), next: cursor };
   }
 
-  /** Free the spool bytes; later reads start at the end and report the loss. */
+  /**
+   * Free the spool bytes; later reads start at the end and report the loss.
+   *
+   * @param reason - Loss reason recorded for any bytes still retained
+   */
   dispose(reason: OutputLoss["reason"] = "reclaimed"): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -261,7 +286,13 @@ export class Transcript {
   }
 }
 
-/** The largest end ≤ `end` that does not cut a UTF-8 sequence in two. */
+/**
+ * The largest end <= `end` that does not cut a UTF-8 sequence in two.
+ *
+ * @param bytes - Buffer holding UTF-8 data
+ * @param end - Proposed exclusive end offset in bytes
+ * @returns `end`, or the offset of the incomplete trailing sequence's lead byte when `end` would split it
+ */
 export function safeUtf8End(bytes: Uint8Array, end: number): number {
   let index = end - 1;
   let continuation = 0;

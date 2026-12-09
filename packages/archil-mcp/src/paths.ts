@@ -6,6 +6,8 @@
  * a `..` that would climb above the root is rejected before anything else.
  * There is no URL decoding, shell expansion or symlink resolution: the result
  * is a disk object key.
+ *
+ * @summary Workspace path policy that maps tool paths to /mnt/archil object keys
  */
 
 import { WORKSPACE_ROOT } from "./config.js";
@@ -20,6 +22,14 @@ export interface WorkspacePath {
   segments: readonly string[];
 }
 
+/**
+ * Normalize a caller-supplied path into an absolute guest path, an object key
+ * and its segments.
+ *
+ * @param raw - Relative path (resolved from /mnt/archil) or absolute path under /mnt/archil
+ * @returns The normalized path with `.` segments and repeated slashes collapsed
+ * @throws {DomainError} INVALID_ARGUMENT when the path contains a NUL character; UNSUPPORTED_PATH when it is absolute outside /mnt/archil or a `..` climbs above the root
+ */
 export function resolveWorkspacePath(raw: string): WorkspacePath {
   if (raw.includes("\0")) throw new DomainError("INVALID_ARGUMENT", "Paths must not contain NUL characters.");
   let rest: string;
@@ -43,6 +53,12 @@ export function resolveWorkspacePath(raw: string): WorkspacePath {
   return { absolute: key === "" ? WORKSPACE_ROOT : `${WORKSPACE_ROOT}/${key}`, key, segments };
 }
 
+/**
+ * Rebuild the absolute guest path for an object key.
+ *
+ * @param key - Object key relative to the disk root; trailing slashes (directory markers) are ignored
+ * @returns The /mnt/archil path, or the root itself for an empty key
+ */
 export function absoluteFromKey(key: string): string {
   const trimmed = key.replace(/\/+$/u, "");
   return trimmed === "" ? WORKSPACE_ROOT : `${WORKSPACE_ROOT}/${trimmed}`;
@@ -51,6 +67,9 @@ export function absoluteFromKey(key: string): string {
 /**
  * Whether the path is in the provider's reserved namespace: `.archil` directly
  * under the disk root. Archil accepts `.archil` as an ordinary name deeper down.
+ *
+ * @param path - Resolved workspace path to classify
+ * @returns True when the first segment is `.archil`
  */
 export function isReserved(path: WorkspacePath): boolean {
   return path.segments[0] === ".archil";

@@ -19,6 +19,14 @@ import { TOOL_NAMES } from "../src/contracts.js";
 import { recognisedEnvNames } from "../src/env-file.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
 
+/**
+ * Fails when a generated documentation block or whole generated file differs
+ * from what the renderers produce from the current source, and checks that
+ * every tool, config key, env variable and error code is represented.
+ *
+ * @summary Staleness tests for generated README, docs and schema content
+ */
+
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 const REGENERATE = "out of date; run: yarn workspace @goodfoot/archil-mcp run docs";
 

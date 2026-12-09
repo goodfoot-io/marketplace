@@ -5,6 +5,8 @@
  * the working directory and exported variables locally and passes them as
  * `cwd` and `env` with each command. A few built-ins (`cd`, `pwd`, `export`,
  * `unset`, `exit`, `help`) act on that local state.
+ *
+ * @summary Line parsing, built-in commands and output streaming for the archil-mcp interactive shell
  */
 
 import { posix } from "node:path";
@@ -75,6 +77,9 @@ export type SplitLine =
  * unquoted control or redirection operator is reported as `syntax`, because
  * only the remote shell can interpret it. `expands` records an unquoted or
  * double-quoted `$` or backtick, which this splitter does not expand.
+ *
+ * @param line - One trimmed input line as typed by the user
+ * @returns The words with quoting removed, or `syntax` when the line needs a real shell to interpret
  */
 export function splitWords(line: string): SplitLine {
   const words: string[] = [];
@@ -144,7 +149,11 @@ export class Shell {
     this.cwd = options.workdir;
   }
 
-  /** The interactive prompt, which shows a nonzero last status. */
+  /**
+   * Build the interactive prompt, which shows the working directory and a nonzero last status.
+   *
+   * @returns Prompt text such as `archil:/mnt/archil$ ` or `archil:/mnt/archil [2]$ `
+   */
   prompt(): string {
     return this.status === 0 ? `archil:${this.cwd}$ ` : `archil:${this.cwd} [${this.status}]$ `;
   }
@@ -152,6 +161,10 @@ export class Shell {
   /**
    * Run one input line. `detach` aborts following a running command (the
    * command itself continues); the line then ends with status 130.
+   *
+   * @param line - Raw input line; blank lines and `#` comments are ignored
+   * @param detach - Signal that stops following a running command without terminating it
+   * @returns `exit` with a status when the line asked to leave the shell, otherwise `continue`
    */
   async runLine(line: string, detach?: AbortSignal): Promise<LineOutcome> {
     const trimmed = line.trim();
@@ -279,6 +292,12 @@ export class Shell {
   /**
    * Run `command` remotely and follow it to the end. Output is written as it
    * arrives unless `capture` is set, in which case it is only returned.
+   *
+   * @param command - Bash command text to execute remotely
+   * @param cwd - Working directory on the disk in which the command starts
+   * @param detach - Signal that stops following the command without terminating it
+   * @param capture - When true, output is collected in the result instead of written to the terminal
+   * @returns Exit status mapped for the shell plus the collected stdout and stderr
    */
   private async run(
     command: string,
@@ -396,7 +415,12 @@ function eventsOf(record: Record<string, unknown>): { stream: unknown; data: str
   });
 }
 
-/** Nothing more will arrive: output is fully read and the outcome is settled. */
+/**
+ * Decide whether following a command can stop: output is fully read and the outcome is settled.
+ *
+ * @param record - Latest execution record returned by the manager
+ * @returns True when the record is `unknown` or fully observed with durability no longer pending
+ */
 function isFinished(record: Record<string, unknown>): boolean {
   if (record.status === "unknown") return true;
   const durability = record.durability as { status?: unknown } | undefined;

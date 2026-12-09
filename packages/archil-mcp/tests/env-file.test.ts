@@ -9,6 +9,13 @@ import { runCopyCommand } from "../src/copy-cli.js";
 import { loadEnvFiles, parseEnvFile, recognisedEnvNames } from "../src/env-file.js";
 import { StartupError } from "../src/startup.js";
 
+/**
+ * Covers parsing of `.env.archil` and `.env`, the permission and endpoint refusals, precedence against
+ * process environment and config files, and how the `config` and `cp` commands report the files they loaded.
+ *
+ * @summary Tests for environment-file discovery, parsing, refusal and precedence
+ */
+
 let root: string;
 let home: string;
 let project: string;
@@ -28,7 +35,14 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-/** Write an env file with explicit permissions (the umask may otherwise make it world-writable). */
+/**
+ * Write an env file with explicit permissions (the umask may otherwise make it world-writable).
+ *
+ * @param path - Destination file, overwritten if present
+ * @param lines - Lines joined with newlines; a trailing newline is added
+ * @param mode - POSIX permission bits applied after writing; the default 0o600 is the accepted private mode
+ * @returns `path`, so a call can be used inline as an argument
+ */
 function writeEnv(path: string, lines: string[], mode = 0o600): string {
   writeFileSync(path, `${lines.join("\n")}\n`);
   chmodSync(path, mode);

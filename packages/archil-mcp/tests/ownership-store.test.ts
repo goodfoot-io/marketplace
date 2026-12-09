@@ -5,6 +5,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { LedgerTargetMismatchError, OwnershipStore, StateLockedError } from "../src/ownership-store.js";
 
+/**
+ * Covers the state lock, owner identity and the orphan ledger: exclusive
+ * locking, recovery from a dead holder, atomic ledger writes and refusal of a
+ * ledger recorded for a different target.
+ *
+ * @summary Unit tests for the OwnershipStore state lock, owner ID and orphan ledger
+ */
+
 const TARGET = { controlBaseUrl: "https://control.example.test", region: "aws-us-east-1", diskId: "dsk-1" };
 
 let root: string;

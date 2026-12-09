@@ -5,6 +5,8 @@
  * mounted conditionally at the empty key, which the SDK maps to /mnt/archil.
  * Dedicated executions create a labelled sandbox with the same conditional
  * mount, no idle TTL, a bounded maximum TTL and delete-on-timeout.
+ *
+ * @summary Archil SDK implementations of serverless and dedicated execution with error classification
  */
 
 import { type Archil, ArchilError, type Sandbox, type SandboxProcess } from "disk";
@@ -251,6 +253,9 @@ function imageOptions(image: ImageSelection): { baseImage: string } | { imageId:
  * Classify an SDK failure. HTTP errors carry a status. A process runtime
  * refusal arrives as `<code>: <message>` before the process starts; anything
  * else is a transport failure whose effect is unknown.
+ *
+ * @param error - Value thrown by the SDK or an earlier classification
+ * @returns A `ProviderError` of kind notFound, unavailable, rejected or transport; an existing one is returned as is
  */
 export function classify(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;

@@ -7,6 +7,8 @@
  * identifiers, states, timings, byte counts and sanitized failure text — never
  * command text, environment values, input, output, file contents or
  * credentials.
+ *
+ * @summary Owner-only JSONL diagnostics and stderr operator notices
  */
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, writeSync } from "node:fs";

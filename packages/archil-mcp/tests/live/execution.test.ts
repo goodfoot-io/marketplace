@@ -1,6 +1,8 @@
 /**
  * Live gates: route matrix (1), durability barrier (3), fresh execution (4),
  * manager portability with the default image (5), stdin and terminal (9).
+ *
+ * @summary Live gates for routing, durability, fresh execution, portability and stdin against real sandboxes
  */
 
 import type { Archil, Disk } from "disk";
@@ -44,6 +46,10 @@ afterAll(async () => {
  * Wait until the provider lists the sandbox labelled for `executionId`, and
  * return its id. Commands probed this way outlast the 10-second initial
  * observation, so their sandbox is still running when exec_command returns.
+ *
+ * @param executionId - Execution whose labelled sandbox to wait for
+ * @returns Provider id of the first sandbox carrying the execution label
+ * @throws {Error} When no matching sandbox appears within 60 seconds
  */
 async function sandboxIdFor(executionId: string): Promise<string> {
   const deadline = Date.now() + 60_000;
@@ -283,6 +289,12 @@ describe.concurrent("gate 9: stdin and terminal", () => {
   });
 });
 
+/**
+ * Condense a tool result to one line for assertion failure messages.
+ *
+ * @param result - Tool result whose status, exit code and text to show
+ * @returns Status, exit code and the first 80 characters of the result text
+ */
 export function summary(result: Result): string {
   return `${String(result.status)} exit=${String(result.exitCode)} ${textOf(result).slice(0, 80)}`;
 }

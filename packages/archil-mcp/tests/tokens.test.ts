@@ -1,3 +1,10 @@
+/**
+ * Verifies the HMAC token codec's seal/open round trip and tamper rejection,
+ * and the bounded continuation store's eviction and expiry behaviour.
+ *
+ * @summary Unit tests for the token codec and continuation store
+ */
+
 import { describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
 import { ContinuationStore, TokenCodec } from "../src/tokens.js";

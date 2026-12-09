@@ -2644,6 +2644,7 @@ __metadata:
     "@modelcontextprotocol/server": "npm:2.4.0"
     "@types/node": "npm:^26.6.5"
     disk: "npm:1.19.2"
+    jsdoczoom: "npm:2.0.0"
     tsx: "npm:^4.23.13"
     typescript: "npm:^7.0.0"
     vite: "npm:8.3.4"

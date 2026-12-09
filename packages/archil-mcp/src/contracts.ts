@@ -6,6 +6,8 @@
  * options.
  * Runtime checks beyond JSON Schema (UTF-8 byte lengths, environment size,
  * cross-field rules) run in the handlers.
+ *
+ * @summary Tool names, descriptions and input and output schemas published to MCP clients
  */
 
 import { z } from "zod";
@@ -77,6 +79,14 @@ const encoding = z
   .default("utf8")
   .describe("Represent the complete file as strict UTF-8 text or standard padded base64.");
 
+/**
+ * Build the input schema of every tool. Defaults for resource and timeout
+ * arguments come from the resolved startup options so tools/list advertises
+ * the values that will actually apply.
+ *
+ * @param defaults - Startup resource and timeout defaults embedded in the schemas
+ * @returns Zod object schema per tool name
+ */
 export function buildInputSchemas(defaults: StartupDefaults) {
   return {
     exec_command: z

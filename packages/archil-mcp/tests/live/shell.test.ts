@@ -2,6 +2,8 @@
  * Live gate for `archil-mcp shell`: script mode, one-shot commands, builtins,
  * fresh environments, shared files with the MCP server, state-directory
  * isolation and locking, startup failures, help and timeouts.
+ *
+ * @summary Live end-to-end tests of the archil-mcp shell against real Archil resources
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
@@ -75,7 +77,16 @@ function spawnShell(
   return { child, stateDir, done };
 }
 
-/** Run the shell with `script` on stdin (script mode) and wait for it to exit. */
+/**
+ * Run the shell with `script` on stdin (script mode) and wait for it to exit.
+ *
+ * @param args - Command-line arguments passed to the shell
+ * @param script - Text written to standard input before it is closed
+ * @param options - Process settings
+ * @param options.stateDir - State directory to use; undefined creates a fresh temporary one and null omits `--state-dir` so the shell uses its default
+ * @param options.env - Extra environment variables for the process
+ * @returns The exit code with the collected stdout, stderr and state directory
+ */
 async function runShell(
   args: string[],
   script = "",
@@ -86,7 +97,11 @@ async function runShell(
   return run.done;
 }
 
-/** Gate 9: nothing owned by this shell is left behind. */
+/**
+ * Gate 9: nothing owned by this shell is left behind.
+ *
+ * @param stateDir - State directory whose owner ID and ledger are inspected; no live sandbox may carry that owner label and the ledger must be empty
+ */
 async function expectClean(stateDir: string): Promise<void> {
   const owner = ownerIdOf(stateDir);
   expect(await liveSandboxes(archil, { [OWNER_LABEL]: owner })).toEqual([]);

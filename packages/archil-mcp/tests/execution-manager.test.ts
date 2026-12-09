@@ -15,6 +15,14 @@ import {
   until,
 } from "./support/fakes.js";
 
+/**
+ * Drives `ExecutionManager` against the in-process provider fakes: routing between serverless and dedicated
+ * compute, admission limits, input, output cursors, observation, listing, shutdown and orphan-ledger
+ * reconciliation.
+ *
+ * @summary Behavioural tests of the execution manager using scripted provider fakes
+ */
+
 const harnesses: Harness[] = [];
 function harness(options?: Parameters<typeof createHarness>[0]): Harness {
   const created = createHarness(options);

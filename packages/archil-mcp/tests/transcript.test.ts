@@ -1,3 +1,9 @@
+/**
+ * Covers the per-execution transcript spool, including cursor reads, loss accounting and removal, and the UTF-8 boundary helper that avoids splitting a character.
+ *
+ * @summary Unit tests for the transcript spool and UTF-8 boundary handling
+ */
+
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

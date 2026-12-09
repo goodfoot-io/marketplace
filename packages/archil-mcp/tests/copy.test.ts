@@ -1,3 +1,9 @@
+/**
+ * Exercises operand parsing, copy planning, uploads (single PUT and multipart), resumable downloads and byte formatting against a fake S3 and temporary local directories.
+ *
+ * @summary Unit tests for the cp command's parsing, planning, upload and download behaviour
+ */
+
 import {
   chmodSync,
   existsSync,

@@ -1,3 +1,11 @@
+/**
+ * Drives the shell against a scripted executor: word splitting, remote lines
+ * with output streaming and status mapping, `cd` validation and the local
+ * built-in commands.
+ *
+ * @summary Unit tests for shell line parsing, command execution mapping and built-ins
+ */
+
 import { describe, expect, it } from "vitest";
 import type { ExecInput, ReadInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
@@ -92,7 +100,13 @@ function harness(respond: (input: ExecInput) => Script = () => ({ pages: [[]] })
   return { shell, executor, stdout: () => out.join(""), stderr: () => err.join("") };
 }
 
-/** Answer `cd` checks: existing directories print their physical path. */
+/**
+ * Answer `cd` checks: existing directories print their physical path.
+ *
+ * @param dirs - Map from requested directory to the physical path `pwd -P` reports; absent keys do not exist
+ * @param other - Script factory for every command that is not a `cd` check
+ * @returns An executor script factory for the fake shell executor
+ */
 function cdAware(dirs: Record<string, string>, other: (input: ExecInput) => Script = () => ({ pages: [[]] })) {
   return (input: ExecInput): Script => {
     const match = /^cd -- '(.*)' && pwd -P$/u.exec(input.command);

@@ -8,6 +8,8 @@
  * two image selectors form one selection: a selector at any level discards
  * both selectors from every lower level. Every failure is a `ConfigError`,
  * which the entry point turns into exit status 2.
+ *
+ * @summary Resolve CLI options, environment, env files and config files into validated startup configuration
  */
 
 import { homedir, tmpdir } from "node:os";
@@ -147,6 +149,9 @@ export interface ArchilConnection {
 /**
  * Lines to print on stderr at startup: env-file permission warnings, then
  * which env file supplied the API key (never the key itself).
+ *
+ * @param connection - Resolved connection carrying the collected env-file warnings and the API key's origin file
+ * @returns Ready-to-print stderr lines, empty when there is nothing to report
  */
 export function startupNotices(connection: ArchilConnection): string[] {
   const notices = [...(connection.envFileWarnings ?? [])];
@@ -462,6 +467,14 @@ export type Environment = Readonly<Record<string, string | undefined>>;
  * Parse argv, the environment and the config files. Throws `HelpRequested` /
  * `VersionRequested` for the informational commands before any credential or
  * option check.
+ *
+ * @param argv - Command-line arguments after the program name
+ * @param env - Environment variables consulted below CLI options in precedence
+ * @param cwd - Directory used to discover project config and env files and to resolve relative paths
+ * @returns Validated, immutable server configuration
+ * @throws {HelpRequested} When `-h` or `--help` is present
+ * @throws {VersionRequested} When `--version` is present
+ * @throws {ConfigError} When an option, environment value or config file is invalid or a required setting is missing
  */
 export function parseConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ServerConfig {
   return parseOptions(argv, env, cwd, "server").config;
@@ -477,6 +490,14 @@ export interface ShellConfig {
  * Parse `archil-mcp shell` options (argv after the `shell` word). Every server
  * option applies; `--command` is shell-only, and the default state directory
  * gets a `-shell` suffix so a shell can run beside a server for the same disk.
+ *
+ * @param argv - Arguments after the `shell` word
+ * @param env - Environment variables consulted below CLI options in precedence
+ * @param cwd - Directory used to discover project config and env files and to resolve relative paths
+ * @returns The server configuration plus the optional `--command` line
+ * @throws {HelpRequested} When `-h` or `--help` is present
+ * @throws {VersionRequested} When `--version` is present
+ * @throws {ConfigError} When an option, environment value or config file is invalid or a required setting is missing
  */
 export function parseShellConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): ShellConfig {
   const { config, command } = parseOptions(argv, env, cwd, "shell");
@@ -512,7 +533,12 @@ class Settings {
     readonly envFiles: readonly EnvFileLayer[] = [],
   ) {}
 
-  /** An environment variable: the real environment first, then each env file. Records no source. */
+  /**
+   * An environment variable: the real environment first, then each env file. Records no source.
+   *
+   * @param name - Environment variable name, such as `ARCHIL_API_KEY`
+   * @returns The value with its origin, or undefined when unset or empty everywhere
+   */
   variable(name: string): Setting | undefined {
     const fromEnv = nonEmpty(this.env[name]);
     if (fromEnv !== undefined)
@@ -557,7 +583,11 @@ class Settings {
     return undefined;
   }
 
-  /** The real environment, then each env file, as separate lookup levels for the image selection. */
+  /**
+   * The real environment, then each env file, as separate lookup levels for the image selection.
+   *
+   * @returns Lookup levels in precedence order; each `get` resolves one variable at that level only
+   */
   environmentLevels(): { path?: string; get(name: string): Setting | undefined }[] {
     const levels: { path?: string; get(name: string): Setting | undefined }[] = [
       {
@@ -587,12 +617,22 @@ class Settings {
     return levels;
   }
 
-  /** The raw command-line value of `flag`, without recording a source. */
+  /**
+   * The raw command-line value of `flag`, without recording a source.
+   *
+   * @param flag - Long option name including the leading dashes, such as `--base-image`
+   * @returns The value given on the command line, or undefined when the flag was absent
+   */
   cliValue(flag: string): string | undefined {
     return this.cli.get(flag);
   }
 
-  /** A list setting from the highest file layer that sets it. */
+  /**
+   * A list setting from the highest file layer that sets it.
+   *
+   * @param key - Config-file key holding a string array, such as `cp.exclude`
+   * @returns The array's string items, or an empty list when no layer sets the key
+   */
   list(key: string): readonly string[] {
     for (const layer of this.layers) {
       const value = layer.values.get(key);
@@ -605,7 +645,13 @@ class Settings {
     return [];
   }
 
-  /** An integer setting validated against the key table's bounds; the default when unset. */
+  /**
+   * An integer setting validated against the key table's bounds; the default when unset.
+   *
+   * @param key - Config-file key declared as an integer in the key table
+   * @returns The validated integer, or the key's default when no source sets it
+   * @throws {ConfigError} When the value is not an integer or lies outside the key's bounds
+   */
   integer(key: string): number {
     const spec = configKey(key);
     const setting = this.get(key);
@@ -665,6 +711,14 @@ const COPY_SHORT_FLAGS: Readonly<Record<string, keyof CopyOptions>> = Object.fre
  * POSIX style: bundled short flags (`-rpv`), `-j 4` or `-j4`, long options as
  * `--name=value` or `--name value`, `--` ending options, and a lone `-` as an
  * operand. Throws `HelpRequested` / `VersionRequested` before anything else.
+ *
+ * @param argv - Arguments after the `cp` word
+ * @param env - Environment variables consulted below CLI options in precedence
+ * @param cwd - Directory used to discover project config and env files and to resolve relative paths
+ * @returns Copy options, parsed operands and the connection configuration
+ * @throws {HelpRequested} When `-h` or `--help` appears before `--`
+ * @throws {VersionRequested} When `--version` appears before `--`
+ * @throws {ConfigError} When an option is unknown, repeated, missing its value or invalid
  */
 export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: string = process.cwd()): CopyConfig {
   const endOfOptions = argv.indexOf("--");
@@ -806,6 +860,14 @@ export interface ConfigExplanation {
  * Resolve the settings `archil-mcp config` reports: every key with its
  * effective value and source. Contacts nothing. Invalid settings throw
  * ConfigError; a missing API key or disk ID is reported in `missing`.
+ *
+ * @param argv - Arguments after the `config` word
+ * @param env - Environment variables consulted below CLI options in precedence
+ * @param cwd - Directory used to discover project config and env files
+ * @returns Every setting row with value and source, plus loaded files and missing required settings
+ * @throws {HelpRequested} When `-h` or `--help` is present
+ * @throws {VersionRequested} When `--version` is present
+ * @throws {ConfigError} When any supplied setting is invalid
  */
 export function explainConfig(
   argv: readonly string[],
@@ -900,6 +962,15 @@ interface Sources {
  * Read the config files (the explicit one, or the project and user files)
  * and the env files: `--env-file` alone, none with `--no-env-file`, or else
  * `.env.archil` and `.env` beside the explicit config file or in `cwd`.
+ *
+ * @param cli - Parsed command-line values keyed by long option name
+ * @param env - Environment variables, consulted for the config file path
+ * @param cwd - Directory searched when no explicit config file is given
+ * @param envFileOptions - `--env-file` path and whether `--no-env-file` disabled env files
+ * @param envFileOptions.explicit - Path given with `--env-file`, which replaces discovery
+ * @param envFileOptions.disabled - True when `--no-env-file` turned env-file loading off
+ * @returns The loaded config files, env files and the settings accessor over them
+ * @throws {ConfigError} When both env-file options are given or a file is unreadable, unsafe or invalid
  */
 function loadSources(
   cli: ReadonlyMap<string, string>,
@@ -1028,6 +1099,12 @@ function parseOptions(
  * an env file, never from a config file. In lenient mode (the `config`
  * command) a missing key or disk ID resolves to an empty string instead of
  * failing.
+ *
+ * @param settings - Settings accessor used to look up and record sources
+ * @param lenient - When true, missing credentials or disk ID do not throw
+ * @param envFileWarnings - Env-file permission warnings to carry on the connection
+ * @returns Credentials, disk identity and control and object endpoints
+ * @throws {ConfigError} When a required setting is missing in strict mode or the region or endpoint is invalid
  */
 function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings: readonly string[]): ArchilConnection {
   const keySetting = settings.variable(API_KEY_ENV);
@@ -1087,6 +1164,10 @@ function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings
  * The image selection: the CLI pair, then the environment pair, then each
  * config file from highest precedence, then the default. The first level
  * that sets either selector decides; setting both at one level is an error.
+ *
+ * @param settings - Settings accessor used to look up and record sources
+ * @returns The chosen base image or image ID
+ * @throws {ConfigError} When one level sets both selectors or a value is invalid
  */
 function resolveImage(settings: Settings): ImageSelection {
   const record = (source: SettingSource, chosen: "baseImage" | "imageId"): void => {
@@ -1157,6 +1238,12 @@ function guestPath(name: string, value: string): string {
   return `/${segments.join("/")}`;
 }
 
+/**
+ * Whether a path is the workspace root or lies beneath it.
+ *
+ * @param path - Normalized absolute guest path
+ * @returns True for the workspace root and any descendant, false for siblings that merely share the prefix
+ */
 export function isWithinWorkspace(path: string): boolean {
   return path === WORKSPACE_ROOT || path.startsWith(`${WORKSPACE_ROOT}/`);
 }
@@ -1200,7 +1287,11 @@ function quote(value: string): string {
   return JSON.stringify(value.length > 80 ? `${value.slice(0, 80)}…` : value);
 }
 
-/** Default per-instance spool parent when --spool-dir is not given. */
+/**
+ * Default per-instance spool parent when --spool-dir is not given.
+ *
+ * @returns The operating system temporary directory
+ */
 export function defaultSpoolParent(): string {
   return tmpdir();
 }
