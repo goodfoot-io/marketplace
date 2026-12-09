@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+/**
+ * CLI entry point. `--help` and `--version` need no credentials and contact
+ * nothing. A missing or invalid launch configuration exits 2; a failed
+ * prerequisite exits 1 before any initialize response; an orderly shutdown
+ * exits 0, or 1 when owned cleanup could not be confirmed.
+ */
+
+import { ConfigError, HelpRequested, parseConfig, USAGE, VersionRequested } from "./config.js";
+import { errorMessage, sanitize } from "./errors.js";
+import { SERVER_VERSION } from "./server.js";
+import { StartupError, startServer } from "./startup.js";
+
+async function main(argv: readonly string[]): Promise<number> {
+  let config: ReturnType<typeof parseConfig>;
+  try {
+    config = parseConfig(argv, process.env);
+  } catch (error) {
+    if (error instanceof HelpRequested) {
+      process.stdout.write(`${USAGE}\n`);
+      return 0;
+    }
+    if (error instanceof VersionRequested) {
+      process.stdout.write(`${SERVER_VERSION}\n`);
+      return 0;
+    }
+    if (error instanceof ConfigError) {
+      process.stderr.write(`archil-mcp: ${sanitize(error.message)}\n`);
+      return 2;
+    }
+    throw error;
+  }
+
+  let running: Awaited<ReturnType<typeof startServer>>;
+  try {
+    running = await startServer(config);
+  } catch (error) {
+    process.stderr.write(
+      `archil-mcp: ${sanitize(error instanceof StartupError ? error.message : errorMessage(error))}\n`,
+    );
+    return 1;
+  }
+  const onSignal = (signal: NodeJS.Signals): void => void running.shutdown(signal);
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  return await running.closed;
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exit(code);
+  },
+  (error: unknown) => {
+    process.stderr.write(`archil-mcp: failed to start: ${sanitize(errorMessage(error))}\n`);
+    process.exit(1);
+  },
+);

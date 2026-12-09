@@ -1,0 +1,406 @@
+/**
+ * In-process provider fakes for the execution manager. They implement the
+ * adapter interfaces exactly and fail with `ProviderError`, as the Archil
+ * adapters do.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type CreateSandboxSpec,
+  type DedicatedBackend,
+  type DedicatedSandbox,
+  type LaunchSpec,
+  ProviderError,
+  type RemoteExit,
+  type RemoteOutput,
+  type RemoteProcess,
+  type SandboxSettings,
+  type SandboxSnapshot,
+  type SandboxStatus,
+  type ServerlessBackend,
+} from "../../src/adapters/types.js";
+import { DEFAULT_LIMITS, type Limits } from "../../src/config.js";
+import type { ExecInput } from "../../src/contracts.js";
+import {
+  ExecutionManager,
+  type ManagerConfig,
+  type MarkerStore,
+  type OwnershipLedger,
+} from "../../src/execution-manager.js";
+import type { LogFields, Logger } from "../../src/logging.js";
+import { TranscriptSpool } from "../../src/output/transcript.js";
+import { TokenCodec } from "../../src/tokens.js";
+
+const encoder = new TextEncoder();
+
+export const FAKE_DISK_ID = "dsk-test";
+
+/** A remote process whose output, exit and input are scripted by the test. */
+export class FakeProcess implements RemoteProcess {
+  readonly inputs: string[] = [];
+  stdinClosed = false;
+  killed = 0;
+  disconnected = 0;
+  /** When set, sendInput rejects with this error. */
+  inputFailure: ProviderError | null = null;
+  /** What kill does; by default the process exits as cancelled. */
+  onKill: () => void = () => this.finish({ status: "cancelled", exitCode: null, reason: "process killed" });
+
+  private readonly queue: (RemoteOutput | { error: ProviderError })[] = [];
+  private ended = false;
+  private wake: (() => void) | null = null;
+  private exit: RemoteExit | null = null;
+  private exitWaiters: ((exit: RemoteExit) => void)[] = [];
+  private waitFailure: ProviderError | null = null;
+  private offset = 0;
+
+  constructor(readonly id: string = `process_${Math.random().toString(16).slice(2)}`) {}
+
+  /** Emit output at the next provider offset (or an explicit one). */
+  emit(stream: "stdout" | "stderr", text: string, offset?: number): this {
+    const data = encoder.encode(text);
+    const at = offset ?? this.offset;
+    this.offset = Math.max(this.offset, at + data.byteLength);
+    this.queue.push({ stream, offset: at, data });
+    this.wake?.();
+    return this;
+  }
+
+  /** Break the output stream; wait() then rejects too. */
+  breakStream(message = "Process connection closed before exit"): void {
+    const error = new ProviderError("transport", message);
+    this.waitFailure = error;
+    this.queue.push({ error });
+    this.wake?.();
+  }
+
+  finish(exit: RemoteExit): void {
+    if (this.exit !== null) return;
+    this.exit = exit;
+    this.ended = true;
+    this.wake?.();
+    for (const waiter of this.exitWaiters) waiter(exit);
+    this.exitWaiters = [];
+  }
+
+  /** Exit shortly, after already queued output has been delivered. */
+  finishLater(exit: RemoteExit, ms = 5): this {
+    setTimeout(() => this.finish(exit), ms);
+    return this;
+  }
+
+  async *output(): AsyncIterable<RemoteOutput> {
+    for (;;) {
+      const next = this.queue.shift();
+      if (next !== undefined) {
+        if ("error" in next) throw next.error;
+        yield next;
+        continue;
+      }
+      if (this.ended) return;
+      await new Promise<void>((resolve) => {
+        this.wake = resolve;
+      });
+      this.wake = null;
+    }
+  }
+
+  wait(): Promise<RemoteExit> {
+    if (this.waitFailure !== null) return Promise.reject(this.waitFailure);
+    if (this.exit !== null) return Promise.resolve(this.exit);
+    return new Promise((resolve) => this.exitWaiters.push(resolve));
+  }
+
+  async sendInput(data: Uint8Array): Promise<void> {
+    if (this.inputFailure !== null) throw this.inputFailure;
+    this.inputs.push(new TextDecoder().decode(data));
+  }
+
+  async closeStdin(): Promise<void> {
+    this.stdinClosed = true;
+  }
+
+  async kill(): Promise<void> {
+    this.killed++;
+    this.onKill();
+  }
+
+  async disconnect(): Promise<void> {
+    this.disconnected++;
+  }
+}
+
+export class FakeServerless implements ServerlessBackend {
+  readonly starts: LaunchSpec[] = [];
+  /** Decide each start: return a process or throw a ProviderError. */
+  onStart: (spec: LaunchSpec) => FakeProcess = () =>
+    new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+
+  async start(spec: LaunchSpec): Promise<RemoteProcess> {
+    this.starts.push(spec);
+    return this.onStart(spec);
+  }
+}
+
+export class FakeSandbox implements DedicatedSandbox {
+  status: SandboxStatus = "pending";
+  /** Refreshes while pending before the sandbox reports running; -1 stays pending. */
+  pendingRefreshes = 1;
+  runs: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">[] = [];
+  attaches: { processId: string; offset: number }[] = [];
+  stops = 0;
+  deletes = 0;
+  /** When true, the sandbox remains running after deletion. */
+  deleteIneffective = false;
+  stopFailure: ProviderError | null = null;
+  onRun: () => FakeProcess = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+  onAttach: (processId: string, offset: number) => FakeProcess = () => {
+    throw new ProviderError("transport", "attach unavailable");
+  };
+
+  /** What the provider reports; tests may alter it to simulate substitution. */
+  settings: SandboxSettings;
+  /** Polls that still report `deleting` after a delete request. */
+  deletingRefreshes = 0;
+
+  constructor(
+    readonly id: string,
+    public labels: Record<string, string>,
+    spec: { vcpuCount: number; memSizeMib: number } = { vcpuCount: 2, memSizeMib: 4096 },
+  ) {
+    this.settings = {
+      vcpuCount: spec.vcpuCount,
+      memSizeMib: spec.memSizeMib,
+      idleTtlSeconds: 0,
+      onTimeout: "delete",
+      mounts: [{ diskId: FAKE_DISK_ID, path: "/mnt/archil", conditional: true, readOnly: false }],
+    };
+  }
+
+  async refresh(): Promise<SandboxSnapshot> {
+    if (this.status === "deleting") {
+      if (this.deletingRefreshes > 0) this.deletingRefreshes--;
+      else this.status = "absent";
+    }
+    if (this.status === "pending" && this.pendingRefreshes >= 0) {
+      if (this.pendingRefreshes === 0) this.status = "running";
+      else this.pendingRefreshes--;
+    }
+    return this.snapshot();
+  }
+
+  async run(spec: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">): Promise<RemoteProcess> {
+    this.runs.push(spec);
+    return this.onRun();
+  }
+
+  async attach(processId: string, offset: number): Promise<RemoteProcess> {
+    this.attaches.push({ processId, offset });
+    return this.onAttach(processId, offset);
+  }
+
+  async stop(): Promise<SandboxSnapshot> {
+    this.stops++;
+    if (this.stopFailure !== null) throw this.stopFailure;
+    if (this.status !== "absent") this.status = "stopped";
+    return this.snapshot();
+  }
+
+  async delete(): Promise<void> {
+    this.deletes++;
+    if (!this.deleteIneffective) this.status = this.deletingRefreshes > 0 ? "deleting" : "absent";
+  }
+
+  private snapshot(): SandboxSnapshot {
+    return {
+      status: this.status,
+      exitReason: null,
+      labels: this.status === "absent" ? {} : { ...this.labels },
+      settings: this.status === "absent" ? null : { ...this.settings, mounts: [...this.settings.mounts] },
+    };
+  }
+}
+
+export class FakeDedicated implements DedicatedBackend {
+  readonly creates: CreateSandboxSpec[] = [];
+  readonly sandboxes: FakeSandbox[] = [];
+  createFailure: ProviderError | null = null;
+  /** Configure each sandbox as it is created. */
+  onCreate: (sandbox: FakeSandbox) => void = () => undefined;
+  private counter = 0;
+
+  async create(spec: CreateSandboxSpec): Promise<DedicatedSandbox> {
+    this.creates.push(spec);
+    if (this.createFailure !== null) throw this.createFailure;
+    const sandbox = new FakeSandbox(`sbx-${++this.counter}`, { ...spec.labels }, spec);
+    this.onCreate(sandbox);
+    this.sandboxes.push(sandbox);
+    return sandbox;
+  }
+
+  async get(id: string): Promise<DedicatedSandbox | null> {
+    const sandbox = this.sandboxes.find((candidate) => candidate.id === id);
+    return sandbox === undefined || sandbox.status === "absent" ? null : sandbox;
+  }
+
+  async list(labels: Record<string, string>): Promise<DedicatedSandbox[]> {
+    return this.sandboxes.filter(
+      (sandbox) =>
+        sandbox.status !== "absent" && Object.entries(labels).every(([key, value]) => sandbox.labels[key] === value),
+    );
+  }
+}
+
+export class FakeMarkers implements MarkerStore {
+  /** Marker text served for every key; null serves nothing. */
+  text: string | null = "sync=0 npm=1 uv=0 cargo=1\n";
+  readonly reads: string[] = [];
+  readonly deletes: string[] = [];
+
+  async getBounded(key: string): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "notFound" }> {
+    this.reads.push(key);
+    return this.text === null ? { kind: "notFound" } : { kind: "ok", bytes: encoder.encode(this.text) };
+  }
+
+  async delete(key: string): Promise<void> {
+    this.deletes.push(key);
+  }
+}
+
+export class MemoryLedger implements OwnershipLedger {
+  readonly ownerId = "own-0123456789abcdef01234567";
+  readonly entries = new Map<string, { sandboxId: string | null; status: string; failures: string[] }>();
+  readonly events: string[] = [];
+
+  recordIntent(executionId: string): void {
+    this.entries.set(executionId, { sandboxId: null, status: "intent", failures: [] });
+    this.events.push(`intent:${executionId}`);
+  }
+  recordSandbox(executionId: string, sandboxId: string): void {
+    const entry = this.entries.get(executionId);
+    if (entry !== undefined) Object.assign(entry, { sandboxId, status: "created" });
+    this.events.push(`sandbox:${sandboxId}`);
+  }
+  recordRetiring(executionId: string): void {
+    const entry = this.entries.get(executionId);
+    if (entry !== undefined) entry.status = "retiring";
+    this.events.push(`retiring:${executionId}`);
+  }
+  recordCleanupFailure(executionId: string, reason: string): void {
+    this.entries.get(executionId)?.failures.push(reason);
+    this.events.push(`failure:${executionId}`);
+  }
+  remove(executionId: string): void {
+    this.entries.delete(executionId);
+    this.events.push(`remove:${executionId}`);
+  }
+}
+
+export class SilentLogger implements Logger {
+  readonly events: { name: string; fields: LogFields }[] = [];
+  event(name: string, fields: LogFields = {}): void {
+    this.events.push({ name, fields });
+  }
+  notice(): void {}
+  close(): void {}
+}
+
+export interface Harness {
+  manager: ExecutionManager;
+  serverless: FakeServerless;
+  dedicated: FakeDedicated;
+  markers: FakeMarkers;
+  ledger: MemoryLedger;
+  logger: SilentLogger;
+  spool: TranscriptSpool;
+  instanceId: string;
+  dispose(): void;
+}
+
+export function createHarness(
+  options: { config?: Partial<ManagerConfig>; limits?: Partial<Limits>; globalSpoolBytes?: number } = {},
+): Harness {
+  const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
+  const limits: Limits = { ...DEFAULT_LIMITS, ...options.limits };
+  const spool = new TranscriptSpool(join(directory, "spool"), options.globalSpoolBytes ?? limits.transcriptBytesGlobal);
+  const serverless = new FakeServerless();
+  const dedicated = new FakeDedicated();
+  const markers = new FakeMarkers();
+  const ledger = new MemoryLedger();
+  const logger = new SilentLogger();
+  const instanceId = "srv-0123456789abcdef";
+  const config: ManagerConfig = {
+    diskId: FAKE_DISK_ID,
+    workdir: "/mnt/archil",
+    toolsDir: "/mnt/archil/.tools",
+    image: { kind: "baseImage", ref: "example:latest", source: "cli" },
+    vcpuCount: 2,
+    memSizeMib: 4096,
+    timeoutSeconds: 300,
+    maxConcurrentExecutions: 16,
+    maxWaitSeconds: 2,
+    limits,
+    ...options.config,
+  };
+  const manager = new ExecutionManager({
+    config,
+    serverless,
+    dedicated,
+    markers,
+    ownership: ledger,
+    spool,
+    codec: new TokenCodec(),
+    logger,
+    instanceId,
+    pollIntervalMs: 5,
+  });
+  return {
+    manager,
+    serverless,
+    dedicated,
+    markers,
+    ledger,
+    logger,
+    spool,
+    instanceId,
+    dispose: () => rmSync(directory, { recursive: true, force: true }),
+  };
+}
+
+export function execInput(overrides: Partial<ExecInput> = {}): ExecInput {
+  return {
+    command: "echo hi",
+    env: {},
+    vcpuCount: 2,
+    memSizeMib: 4096,
+    timeoutSeconds: 300,
+    stdin: false,
+    terminal: false,
+    cancellable: false,
+    maxOutputBytes: 32_768,
+    ...overrides,
+  };
+}
+
+/** Poll until `check` holds. */
+export async function until(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() > deadline) throw new Error("condition not reached in time");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+/** Extract the per-execution bootstrap sentinel from a launch script. */
+export function sentinelOf(script: string): string {
+  const match = /__ARCHIL_MCP_BOOTSTRAP_[0-9a-f]+__/u.exec(script);
+  if (match === null) throw new Error("no sentinel in script");
+  return match[0];
+}
+
+export function outputText(result: Record<string, unknown>): string {
+  const output = result.output as { data: string }[];
+  return output.map((event) => event.data).join("");
+}

@@ -1,0 +1,220 @@
+/** MCP registration for the ten-tool Archil surface. */
+
+import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+import type { z } from "zod";
+import manifest from "../package.json" with { type: "json" };
+import {
+  buildInputSchemas,
+  OUTPUT_SCHEMAS,
+  type StartupDefaults,
+  TOOL_DESCRIPTIONS,
+  type ToolName,
+} from "./contracts.js";
+import { DomainError, errorMessage } from "./errors.js";
+import type { ExecutionManager } from "./execution-manager.js";
+import type { FileTools } from "./files.js";
+import type { Logger } from "./logging.js";
+
+export const SERVER_NAME = "archil-mcp";
+/** The manifest is the single version surface; initialize cannot advertise another number. */
+export const SERVER_VERSION: string = manifest.version;
+
+export interface Annotation {
+  title: string;
+  readOnly: boolean;
+  destructive: boolean;
+  idempotent: boolean;
+}
+
+/** MCP tool annotations published in tools/list. */
+export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze({
+  exec_command: { title: "Run shell command", readOnly: false, destructive: true, idempotent: false },
+  read_process: { title: "Read execution", readOnly: true, destructive: false, idempotent: true },
+  write_stdin: { title: "Write execution input", readOnly: false, destructive: true, idempotent: false },
+  terminate_process: { title: "Terminate execution", readOnly: false, destructive: true, idempotent: true },
+  list_processes: { title: "List executions", readOnly: true, destructive: false, idempotent: true },
+  read_file: { title: "Read file", readOnly: true, destructive: false, idempotent: true },
+  write_file: { title: "Write file", readOnly: false, destructive: true, idempotent: true },
+  list_files: { title: "List files", readOnly: true, destructive: false, idempotent: true },
+  stat_file: { title: "Inspect file", readOnly: true, destructive: false, idempotent: true },
+  glob: { title: "Find files", readOnly: true, destructive: false, idempotent: true },
+});
+
+export interface ServerDependencies {
+  manager: ExecutionManager;
+  files: FileTools;
+  defaults: StartupDefaults;
+  outgoingMessageBytes: number;
+  logger: Logger;
+}
+
+type Handler = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
+
+export function createServer(deps: ServerDependencies): McpServer {
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    {
+      instructions:
+        "Shell and file access to one shared Archil workspace at /mnt/archil. Each exec_command runs in a fresh environment; files on the workspace persist between commands. Reuse operationId, writeId and cursors exactly when recovering a lost response.",
+    },
+  );
+  const schemas = buildInputSchemas(deps.defaults);
+  const { manager, files } = deps;
+
+  const handlers: Record<ToolName, Handler> = {
+    exec_command: (input, signal) => manager.execCommand(schemas.exec_command.parse(input), signal),
+    read_process: (input, signal) => manager.readProcess(schemas.read_process.parse(input), signal),
+    write_stdin: (input) => manager.writeStdin(schemas.write_stdin.parse(input)),
+    terminate_process: (input, signal) => manager.terminateProcess(schemas.terminate_process.parse(input), signal),
+    list_processes: (input) => manager.listProcesses(schemas.list_processes.parse(input)),
+    read_file: (input) => files.readFile(schemas.read_file.parse(input)),
+    write_file: (input) => files.writeFile(schemas.write_file.parse(input)),
+    list_files: (input) => files.listFiles(schemas.list_files.parse(input)),
+    stat_file: (input) => files.statFile(schemas.stat_file.parse(input)),
+    glob: (input) => files.glob(schemas.glob.parse(input)),
+  };
+
+  for (const name of Object.keys(handlers) as ToolName[]) {
+    const annotation = ANNOTATIONS[name];
+    const handler = handlers[name];
+    server.registerTool(
+      name,
+      {
+        title: annotation.title,
+        description: TOOL_DESCRIPTIONS[name],
+        inputSchema: publishOnly(schemas[name]),
+        outputSchema: OUTPUT_SCHEMAS[name] as StandardSchemaWithJSON,
+        annotations: {
+          title: annotation.title,
+          readOnlyHint: annotation.readOnly,
+          destructiveHint: annotation.destructive,
+          idempotentHint: annotation.idempotent,
+          openWorldHint: true,
+        },
+      },
+      async (input: unknown, ctx) => {
+        const started = Date.now();
+        let result: Record<string, unknown>;
+        let isError = false;
+        try {
+          const surrogate = unpairedSurrogatePath(input, []);
+          if (surrogate !== null)
+            throw new DomainError("INVALID_ARGUMENT", `${surrogate} contains an unpaired Unicode surrogate.`);
+          result = await handler(input, ctx.mcpReq.signal);
+        } catch (error) {
+          isError = true;
+          result = toErrorResult(error);
+        }
+        let text = JSON.stringify(result);
+        // Structured and text forms carry the same JSON; bound the whole serialized response.
+        if (serializedBytes(text, result) > deps.outgoingMessageBytes) {
+          isError = true;
+          result = new DomainError(
+            "RESOURCE_UNAVAILABLE",
+            "The response would exceed the 16 MiB stdio message limit.",
+            { recovery: "Request less output, or read the content in smaller pieces with a shell command." },
+          ).result();
+          text = JSON.stringify(result);
+        }
+        deps.logger.event("tool.call", {
+          tool: name,
+          outcome: isError ? "error" : "ok",
+          code: isError ? String((result.error as { code?: unknown } | undefined)?.code ?? "") : null,
+          elapsedMs: Date.now() - started,
+        });
+        return {
+          content: [{ type: "text" as const, text }],
+          structuredContent: result,
+          ...(isError ? { isError: true } : {}),
+        };
+      },
+    );
+  }
+  return server;
+}
+
+/** Room for the JSON-RPC envelope around a tool result: jsonrpc, id and result keys. */
+const ENVELOPE_BYTES = 1024;
+
+/** Bytes of the JSON-RPC response that will carry this result, including both of its forms. */
+function serializedBytes(text: string, result: Record<string, unknown>): number {
+  const body = JSON.stringify({ content: [{ type: "text", text }], structuredContent: result });
+  return Buffer.byteLength(body, "utf8") + ENVELOPE_BYTES;
+}
+
+/** The argument path of the first string holding an unpaired UTF-16 surrogate, or null. */
+function unpairedSurrogatePath(value: unknown, path: readonly string[]): string | null {
+  const here = () => (path.length === 0 ? "the arguments" : path.join("."));
+  if (typeof value === "string") return hasUnpairedSurrogate(value) ? here() : null;
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const found = unpairedSurrogatePath(item, [...path, String(index)]);
+      if (found !== null) return found;
+    }
+    return null;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [key, item] of Object.entries(value)) {
+      if (hasUnpairedSurrogate(key)) return `${[...path, "<name>"].join(".")} (a property name)`;
+      const found = unpairedSurrogatePath(item, [...path, key]);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+function hasUnpairedSurrogate(text: string): boolean {
+  for (let index = 0; index < text.length; index++) {
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) index++;
+      else return true;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return true;
+  }
+  return false;
+}
+
+/**
+ * Advertise a schema's JSON Schema in tools/list while passing arguments
+ * through unvalidated. The handler parses them itself, so a validation
+ * failure becomes an INVALID_ARGUMENT result under the error contract rather
+ * than the SDK's unstructured protocol text.
+ */
+function publishOnly(schema: z.ZodType): StandardSchemaWithJSON {
+  const standard = schema["~standard"];
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "archil-mcp",
+      validate: (value: unknown) => ({ value }),
+      jsonSchema: standard.jsonSchema,
+    },
+  };
+}
+
+function toErrorResult(error: unknown): Record<string, unknown> {
+  if (error instanceof DomainError) return error.result();
+  if (isZodError(error)) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
+  return new DomainError("OUTCOME_UNKNOWN", `The request failed unexpectedly: ${errorMessage(error)}`).result();
+}
+
+interface ZodLikeError {
+  issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>;
+}
+
+function isZodError(error: unknown): error is ZodLikeError {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "issues" in error &&
+    Array.isArray((error as { issues: unknown }).issues)
+  );
+}
+
+function formatIssues(issues: ZodLikeError["issues"]): string {
+  return issues
+    .slice(0, 5)
+    .map((issue) => (issue.path.length > 0 ? `${issue.path.map(String).join(".")}: ${issue.message}` : issue.message))
+    .join("; ");
+}

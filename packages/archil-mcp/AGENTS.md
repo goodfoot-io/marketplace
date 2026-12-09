@@ -1,0 +1,59 @@
+# archil-mcp
+
+This package is a stdio MCP server for one existing Archil disk. It is a software project and a member of the Yarn 4 workspace at `/workspace`. Its ten tools are backed by two kinds of compute, Archil serverless executions and dedicated sandboxes, plus the disk's object (S3) API. The user-facing overview is [README.md](README.md). This file covers how to work on the package.
+
+## Sources of truth
+
+`src/` is the authority for behavior. The docs describe current usage only; there are no design documents to keep in step.
+
+- **Generated from source:** the README's **Tools** section (from `src/contracts.ts` and `src/server.ts`), the option list in [docs/configuration.md](docs/configuration.md) (from `USAGE` in `src/config.ts`), the error table in [docs/results.md](docs/results.md) (from `DEFAULT_RECOVERY` in `src/errors.ts`), and all of [docs/tools.json](docs/tools.json). Each generated block sits between `<!-- BEGIN GENERATED: … -->` and `<!-- END GENERATED: … -->`; never edit inside one. Run `yarn workspace @goodfoot/archil-mcp run docs` after changing the source; `tests/docs.test.ts` fails when a generated part is stale.
+- **Hand-written:** the prose around those blocks, plus the per-tool explanations and per-error meanings in `scripts/docs/guide.ts`. Both records are keyed by the source unions, so a new tool or error code fails typecheck until it is explained. When behavior changes, update the matching prose in the same change.
+
+## Source map
+
+| Path | Owns |
+|---|---|
+| `src/main.ts` | CLI exit codes: help and version exit 0, a usage error exits 2, a startup failure or unconfirmed cleanup exits 1. Also wires SIGINT and SIGTERM. |
+| `src/config.ts` | Option and environment parsing, region endpoints, `DEFAULT_BASE_IMAGE`, `DEFAULT_LIMITS` and `USAGE` |
+| `src/startup.ts` | Ordered prerequisites before `initialize`: logger, state lock, control check, object check, ledger reconcile, spool, then stdio connect. Also shutdown. |
+| `src/server.ts` | Tool registration, annotations, structured and text results, the 16 MiB outgoing bound |
+| `src/contracts.ts` | Tool names, descriptions, input and output schemas |
+| `src/errors.ts` | `ErrorCode`, `DomainError`, credential redaction (`sanitize`) |
+| `src/execution-manager.ts` (large; read by section) | Routing, admission, records, deadlines, input, cursors, termination, sandbox retirement, durability, retention |
+| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and the barrier marker |
+| `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification |
+| `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and the unretried PUT |
+| `src/files.ts`, `src/paths.ts`, `src/glob.ts` | The five file tools, the `/mnt/archil` path policy and the glob compiler |
+| `src/tokens.ts` | HMAC token codec and the bounded continuation store |
+| `src/output/transcript.ts` | Per-execution transcript spool with loss accounting |
+| `src/ownership-store.ts` | State lock, owner ID, and the orphan ledger (atomic writes) |
+| `src/logging.ts` | Optional private JSONL diagnostics |
+| `tests/*.test.ts` | Unit tests. They use fakes and need no network. |
+| `tests/live/` | Live suites that create and delete real Archil resources. Run them only through `test:live`. |
+| `scripts/docs/` | The documentation generator (`render.ts`, `generate.ts`) and its hand-written prose (`guide.ts`) |
+| `docs/` | Usage documentation: configuration, results and errors, and the generated `tools.json` |
+
+## Validate
+
+Run commands scoped to this package; never run them repo-wide.
+
+```bash
+yarn workspace @goodfoot/archil-mcp run typecheck
+yarn workspace @goodfoot/archil-mcp run lint
+yarn workspace @goodfoot/archil-mcp run test
+yarn workspace @goodfoot/archil-mcp run build
+yarn workspace @goodfoot/archil-mcp run docs
+```
+
+`test:live` creates paid Archil resources. It needs `ARCHIL_API_KEY` and `ARCHIL_REGION`; the suite loads `packages/archil-mcp/.env`. Never print or read that file's contents directly. Load it with `set -a; . ./.env; set +a`. Run the live suite when you change adapters, the bootstrap, the object client, retirement or durability.
+
+## Load-bearing conventions
+
+- **Archil runs commands with `/bin/sh` (dash).** Any change to the launcher in `src/runtime.ts` must stay POSIX `sh` until the `exec bash` line. The `__ARCHIL_MCP_BOOTSTRAP_<nonce>__` sentinel and the exit codes 125 and 127 are matched in `src/execution-manager.ts`.
+- **Never manufacture outcomes.** Do not invent exit codes, `signal` values or confirmed durability or cleanup. Only provider evidence moves `cleanup` or `durability` to `confirmed`.
+- **Mutations are not retried.** `ObjectClient.put` and command submission run once. An ambiguous result is `OUTCOME_UNKNOWN` or a `failedToStart`/`unknown` record, never a replay.
+- **Only delete what this server owns.** Sandbox cleanup requires the exact `goodfoot-archil-mcp-owner` and `goodfoot-archil-mcp-execution` labels together with a ledger entry. Never delete by disk or name.
+- **Keep credentials out of output.** The API key never reaches the guest, responses, transcripts, logs or the ledger. Pass any new error text through `sanitize`.
+- **The server validates tool arguments itself.** `src/server.ts` publishes the zod schemas in `tools/list` but parses arguments in each handler, so invalid input returns the documented `INVALID_ARGUMENT` result. Do not switch to the MCP SDK's built-in input validation: it answers with plain-text errors outside the error contract.
+- **Tool descriptions and parameter descriptions are what the model reads.** Edit them in `src/contracts.ts`, then regenerate the docs.
+- Package rules from `packages/CLAUDE.md` apply: no `any`, no disabled TypeScript, ESLint or Biome rules, and no simulated functionality.

@@ -1,0 +1,288 @@
+/**
+ * Live gates: route matrix (1), durability barrier (3), fresh execution (4),
+ * manager portability with the default image (5), stdin and terminal (9).
+ */
+
+import type { Archil, Disk } from "disk";
+import { afterAll, beforeAll, describe, it } from "vitest";
+import {
+  archilClient,
+  type Credentials,
+  createDisk,
+  EXECUTION_LABEL,
+  errorCode,
+  LiveServer,
+  liveSandboxes,
+  loadCredentials,
+  OWNER_LABEL,
+  type Result,
+  sleep,
+  teardown,
+  textOf,
+} from "./harness.js";
+
+let credentials: Credentials;
+let archil: Archil;
+let disk: Disk;
+let server: LiveServer;
+const owners: string[] = [];
+
+beforeAll(async () => {
+  credentials = loadCredentials();
+  archil = archilClient(credentials);
+  disk = await createDisk(archil, "exec");
+  server = await LiveServer.start(credentials, disk.id);
+  owners.push(server.ownerId);
+});
+
+afterAll(async () => {
+  await server?.close();
+  await teardown(archil, owners, disk);
+});
+
+/**
+ * Wait until the provider lists the sandbox labelled for `executionId`, and
+ * return its id. Commands probed this way outlast the 10-second initial
+ * observation, so their sandbox is still running when exec_command returns.
+ */
+async function sandboxIdFor(executionId: string): Promise<string> {
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    const found = await liveSandboxes(archil, { [OWNER_LABEL]: server.ownerId, [EXECUTION_LABEL]: executionId });
+    if (found[0] !== undefined) return found[0].id;
+    await sleep(500);
+  }
+  throw new Error(`no sandbox appeared for ${executionId}`);
+}
+
+async function noSandboxFor(executionId: string): Promise<boolean> {
+  const found = await liveSandboxes(archil, { [OWNER_LABEL]: server.ownerId, [EXECUTION_LABEL]: executionId });
+  return found.length === 0;
+}
+
+describe.concurrent("gate 1: route matrix", () => {
+  it.for<[string, Record<string, unknown>]>([
+    ["default budget", {}],
+    ["300-second budget", { timeoutSeconds: 300 }],
+  ])("%s runs serverless", async ([, extra], { expect }) => {
+    const started = await server.call("exec_command", { command: "pwd; echo ok", ...extra });
+    const { last, output } = await server.complete(started);
+    expect(started.canCancel).toBe(false);
+    expect(last).toMatchObject({
+      status: "exited",
+      exitCode: 0,
+      canCancel: false,
+      cleanup: { status: "notRequired" },
+      completionConfirmed: true,
+    });
+    expect(output).toBe("/mnt/archil\nok\n");
+  });
+
+  it.for<[string, Record<string, unknown>]>([
+    ["301-second budget", { timeoutSeconds: 301 }],
+    ["cancellable", { cancellable: true }],
+  ])("%s runs on a dedicated sandbox", async ([, extra], { expect }) => {
+    const started = await server.call("exec_command", { command: "sleep 15; pwd; echo ok", ...extra });
+    expect(started.canCancel).toBe(true);
+    const sandboxId = await sandboxIdFor(String(started.executionId));
+    expect(sandboxId).toMatch(/\S+/u);
+    const { last, output } = await server.complete(started);
+    expect(last).toMatchObject({
+      status: "exited",
+      exitCode: 0,
+      canCancel: true,
+      cleanup: { status: "confirmed" },
+      completionConfirmed: true,
+    });
+    expect(output).toBe("/mnt/archil\nok\n");
+    expect(await noSandboxFor(String(started.executionId))).toBe(true);
+  });
+
+  it("stdin runs on a dedicated sandbox", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 120 });
+    expect(started).toMatchObject({ canCancel: true, stdinOpen: true, status: "starting" });
+    await sandboxIdFor(String(started.executionId));
+    const write = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "piped\n",
+      closeStdin: true,
+    });
+    expect(write.deliveryStatus).toBe("handedOff");
+    const { last, output } = await server.complete(started);
+    expect(output).toBe("piped\n");
+    expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "confirmed" } });
+  });
+
+  it("terminal runs on a dedicated sandbox", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "tty; stty size",
+      terminal: true,
+      timeoutSeconds: 120,
+    });
+    expect(started).toMatchObject({ canCancel: true, terminal: true });
+    await sandboxIdFor(String(started.executionId));
+    const { last, output } = await server.complete(started);
+    expect(output).toContain("/dev/pts/");
+    expect(output).toContain("24 80");
+    expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "confirmed" } });
+    expect((last.output as { stream: string }[]).every((event) => event.stream === "terminal")).toBe(true);
+  });
+});
+
+describe.concurrent("gate 3: durability barrier", () => {
+  async function markerAbsent(executionId: string): Promise<boolean> {
+    const read = await server.call("read_file", { path: `.tools/.archil-mcp/barriers/${executionId}` });
+    return read.isError && errorCode(read) === "NOT_FOUND";
+  }
+
+  it("confirms serverless durability through the barrier and removes the marker", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: "printf durable > durable-serverless.txt" });
+    const { last } = await server.complete(started);
+    expect(last.durability).toMatchObject({ status: "confirmed" });
+    expect(await markerAbsent(String(started.executionId))).toBe(true);
+    const read = await server.call("read_file", { path: "durable-serverless.txt" });
+    expect(read.content).toBe("durable");
+  });
+
+  it("confirms dedicated durability through a clean stop and removes the marker", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "printf durable > durable-dedicated.txt",
+      cancellable: true,
+    });
+    const { last } = await server.complete(started);
+    expect(last.durability).toMatchObject({ status: "confirmed" });
+    expect(String((last.durability as { detail: string }).detail)).toMatch(/clean stop/u);
+    expect(await markerAbsent(String(started.executionId))).toBe(true);
+    const read = await server.call("read_file", { path: "durable-dedicated.txt" });
+    expect(read.content).toBe("durable");
+  });
+});
+
+describe.concurrent("gate 4: fresh execution", () => {
+  const plant =
+    "echo private > /tmp/fresh-marker; nohup sleep 300 >/dev/null 2>&1 & echo shared > fresh-shared-$ROUTE; echo planted";
+  const probe =
+    "if [ -e /tmp/fresh-marker ]; then echo tmp:present; else echo tmp:absent; fi; " +
+    "n=0; for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null); case \"$c\" in 'sleep 300 ') n=$((n+1));; esac; done; echo sleepers:$n; " +
+    "cat fresh-shared-$ROUTE";
+
+  it("serverless executions share only the workspace", async ({ expect }) => {
+    const first = await server.complete(
+      await server.call("exec_command", { command: plant, env: { ROUTE: "serverless" }, timeoutSeconds: 60 }),
+    );
+    expect(first.output).toBe("planted\n");
+    const second = await server.complete(
+      await server.call("exec_command", { command: probe, env: { ROUTE: "serverless" }, timeoutSeconds: 60 }),
+    );
+    expect(second.output).toBe("tmp:absent\nsleepers:0\nshared\n");
+  });
+
+  it("consecutive dedicated executions get distinct sandboxes and leave none behind", async ({ expect }) => {
+    const firstStart = await server.call("exec_command", {
+      command: `${plant}; sleep 15`,
+      env: { ROUTE: "dedicated" },
+      cancellable: true,
+    });
+    const firstSandbox = await sandboxIdFor(String(firstStart.executionId));
+    const first = await server.complete(firstStart);
+    expect(first.output).toBe("planted\n");
+    const secondStart = await server.call("exec_command", {
+      command: `${probe}; sleep 15`,
+      env: { ROUTE: "dedicated" },
+      cancellable: true,
+    });
+    const secondSandbox = await sandboxIdFor(String(secondStart.executionId));
+    const second = await server.complete(secondStart);
+    expect(second.output).toBe("tmp:absent\nsleepers:0\nshared\n");
+    expect(secondSandbox).not.toBe(firstSandbox);
+    expect(await noSandboxFor(String(firstStart.executionId))).toBe(true);
+    expect(await noSandboxFor(String(secondStart.executionId))).toBe(true);
+  });
+});
+
+describe("gate 5: shared npm tools with the default image", () => {
+  it("installs a global npm command once and runs it from both routes", async ({ expect }) => {
+    const install = await server.complete(
+      await server.call("exec_command", {
+        command: "npm install --global json@11.0.0 2>&1 | tail -3; command -v json",
+      }),
+    );
+    expect(install.last.exitCode).toBe(0);
+    expect(install.output).toContain("/mnt/archil/.tools/npm/bin/json");
+
+    const fromServerless = await server.complete(await server.call("exec_command", { command: "json --version" }));
+    expect(fromServerless.output).toContain("json 11.0.0");
+    const fromDedicated = await server.complete(
+      await server.call("exec_command", { command: "json --version", cancellable: true }),
+    );
+    expect(fromDedicated.output).toContain("json 11.0.0");
+
+    const listing = await server.call("list_processes", {});
+    expect(listing.capabilities).toMatchObject({
+      tools: { bash: "available", npm: "available", uv: "unavailable", cargo: "unavailable" },
+    });
+  });
+});
+
+describe.concurrent("gate 9: stdin and terminal", () => {
+  it("delivers pipe input, replays a write identity and rejects a conflicting one", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "read -r first; echo got:$first; cat",
+      stdin: true,
+      timeoutSeconds: 120,
+    });
+    const first = await server.call("write_stdin", { executionId: started.executionId, data: "x\n", writeId: "w-1" });
+    expect(first).toMatchObject({ deliveryStatus: "handedOff", replayed: false, bytesAccepted: 2 });
+    const replay = await server.call("write_stdin", { executionId: started.executionId, data: "x\n", writeId: "w-1" });
+    expect(replay).toMatchObject({ replayed: true, deliveryStatus: "handedOff" });
+    const conflict = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "y\n",
+      writeId: "w-1",
+    });
+    expect(errorCode(conflict)).toBe("WRITE_CONFLICT");
+    const last = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "rest\n",
+      closeStdin: true,
+      writeId: "w-2",
+    });
+    expect(last.deliveryStatus).toBe("handedOff");
+    const closed = await server.call("write_stdin", { executionId: started.executionId, data: "late\n" });
+    expect(errorCode(closed)).toBe("STDIN_CLOSED");
+    const { output, last: final } = await server.complete(started);
+    expect(output).toBe("got:x\nrest\n");
+    expect(final.exitCode).toBe(0);
+  });
+
+  it("rejects input for an execution started without it", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: "echo no-input" });
+    const write = await server.call("write_stdin", { executionId: started.executionId, data: "x" });
+    expect(errorCode(write)).toBe("STDIN_UNAVAILABLE");
+    await server.complete(started);
+  });
+
+  it("drives a terminal program and refuses pipe-style EOF on a terminal", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "printf 'name? '; read -r name; echo hello $name",
+      terminal: true,
+      timeoutSeconds: 120,
+    });
+    const eof = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "ignored",
+      closeStdin: true,
+    });
+    expect(errorCode(eof)).toBe("TERMINAL_EOF_UNSUPPORTED");
+    const write = await server.call("write_stdin", { executionId: started.executionId, data: "bob\r" });
+    expect(write.deliveryStatus).toBe("handedOff");
+    const { output, last } = await server.complete(started);
+    expect(output).toContain("hello bob");
+    expect(output).not.toContain("ignored");
+    expect(last).toMatchObject({ exitCode: 0, terminal: true });
+  });
+});
+
+export function summary(result: Result): string {
+  return `${String(result.status)} exit=${String(result.exitCode)} ${textOf(result).slice(0, 80)}`;
+}

@@ -1,0 +1,267 @@
+/**
+ * Archil implementations of the provider surface, over the pinned `disk` SDK.
+ *
+ * Serverless executions use the SDK's streamed exec with the workspace disk
+ * mounted conditionally at the empty key, which the SDK maps to /mnt/archil.
+ * Dedicated executions create a labelled sandbox with the same conditional
+ * mount, no idle TTL, a bounded maximum TTL and delete-on-timeout.
+ */
+
+import { type Archil, ArchilError, type Sandbox, type SandboxProcess } from "disk";
+import type { ImageSelection } from "../config.js";
+import { sanitize } from "../errors.js";
+import {
+  type CreateSandboxSpec,
+  type DedicatedBackend,
+  type DedicatedSandbox,
+  type LaunchSpec,
+  ProviderError,
+  type RemoteExit,
+  type RemoteOutput,
+  type RemoteProcess,
+  type SandboxSnapshot,
+  type SandboxStatus,
+  type ServerlessBackend,
+} from "./types.js";
+
+const TERMINAL_SIZE = { cols: 80, rows: 24 } as const;
+const WORKSPACE_MOUNT = "/mnt/archil";
+
+export class ArchilServerless implements ServerlessBackend {
+  constructor(
+    private readonly client: Archil,
+    private readonly diskId: string,
+  ) {}
+
+  async start(spec: LaunchSpec): Promise<RemoteProcess> {
+    try {
+      const process = await this.client.exec({
+        stream: true,
+        disks: { "": { disk: this.diskId, conditional: true } },
+        command: spec.script,
+        env: spec.env,
+        vcpuCount: spec.vcpuCount,
+        memSizeMib: spec.memSizeMib,
+        timeoutSeconds: spec.timeoutSeconds,
+        collectOutput: false,
+        ...(spec.terminal ? { terminal: { ...TERMINAL_SIZE } } : {}),
+        ...imageOptions(spec.image),
+      });
+      return new SdkProcess(process);
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+}
+
+export class ArchilDedicated implements DedicatedBackend {
+  constructor(
+    private readonly client: Archil,
+    private readonly diskId: string,
+  ) {}
+
+  async create(spec: CreateSandboxSpec): Promise<DedicatedSandbox> {
+    try {
+      const sandbox = await this.client.sandboxes.create(
+        {
+          vcpuCount: spec.vcpuCount,
+          memSizeMiB: spec.memSizeMib,
+          ...imageOptions(spec.image),
+          mounts: [{ disk: this.diskId, path: WORKSPACE_MOUNT, conditional: true }],
+          idleTtlSeconds: 0,
+          maxTtlSeconds: spec.maxTtlSeconds,
+          onTimeout: "delete",
+          labels: spec.labels,
+        },
+        { wait: false },
+      );
+      return new SdkSandbox(sandbox);
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async get(id: string): Promise<DedicatedSandbox | null> {
+    try {
+      return new SdkSandbox(await this.client.sandboxes.get(id));
+    } catch (error) {
+      const classified = classify(error);
+      if (classified.kind === "notFound") return null;
+      throw classified;
+    }
+  }
+
+  async list(labels: Record<string, string>): Promise<DedicatedSandbox[]> {
+    try {
+      const sandboxes = await this.client.sandboxes.list({ labels });
+      return sandboxes.map((sandbox) => new SdkSandbox(sandbox));
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+}
+
+const ABSENT: SandboxSnapshot = Object.freeze({ status: "absent", exitReason: null, labels: {}, settings: null });
+
+class SdkSandbox implements DedicatedSandbox {
+  constructor(private readonly sandbox: Sandbox) {}
+
+  get id(): string {
+    return this.sandbox.id;
+  }
+
+  async refresh(): Promise<SandboxSnapshot> {
+    try {
+      await this.sandbox.refresh();
+      return this.snapshot();
+    } catch (error) {
+      const classified = classify(error);
+      if (classified.kind === "notFound") return ABSENT;
+      throw classified;
+    }
+  }
+
+  async run(spec: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">): Promise<RemoteProcess> {
+    try {
+      const process = await this.sandbox.run(spec.script, {
+        env: spec.env,
+        timeoutSeconds: spec.timeoutSeconds,
+        collectOutput: false,
+        ...(spec.terminal ? { terminal: { ...TERMINAL_SIZE } } : {}),
+      });
+      return new SdkProcess(process);
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async attach(processId: string, offset: number): Promise<RemoteProcess> {
+    try {
+      return new SdkProcess(await this.sandbox.attach(processId, { offset, collectOutput: false }));
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async stop(): Promise<SandboxSnapshot> {
+    try {
+      await this.sandbox.stop();
+      return this.snapshot();
+    } catch (error) {
+      const classified = classify(error);
+      if (classified.kind === "notFound") return ABSENT;
+      throw classified;
+    }
+  }
+
+  async delete(): Promise<void> {
+    try {
+      await this.sandbox.delete();
+    } catch (error) {
+      const classified = classify(error);
+      if (classified.kind !== "notFound") throw classified;
+    }
+  }
+
+  private snapshot(): SandboxSnapshot {
+    const sandbox = this.sandbox;
+    return {
+      status: sandbox.status as SandboxStatus,
+      exitReason: sandbox.exitReason ?? null,
+      labels: { ...sandbox.labels },
+      settings: {
+        vcpuCount: sandbox.vcpuCount,
+        memSizeMib: sandbox.memSizeMiB,
+        idleTtlSeconds: sandbox.idleTtlSeconds,
+        onTimeout: sandbox.onTimeout,
+        mounts: sandbox.mounts.map((mount) => ({
+          diskId: mount.diskId,
+          path: mount.path,
+          conditional: mount.conditional,
+          readOnly: mount.readOnly,
+        })),
+      },
+    };
+  }
+}
+
+class SdkProcess implements RemoteProcess {
+  constructor(private readonly process: SandboxProcess) {}
+
+  get id(): string {
+    return this.process.id;
+  }
+
+  async *output(): AsyncIterable<RemoteOutput> {
+    try {
+      for await (const chunk of this.process.output)
+        yield { stream: chunk.stream, offset: chunk.offset, data: chunk.data };
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async wait(): Promise<RemoteExit> {
+    try {
+      const result = await this.process.wait();
+      return { status: result.status, exitCode: result.exitCode ?? null, reason: result.exitReason ?? null };
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async sendInput(data: Uint8Array): Promise<void> {
+    try {
+      await this.process.sendInput(data);
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async closeStdin(): Promise<void> {
+    try {
+      await this.process.closeStdin();
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async kill(): Promise<void> {
+    try {
+      await this.process.kill();
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    try {
+      await this.process.disconnect();
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+}
+
+function imageOptions(image: ImageSelection): { baseImage: string } | { imageId: string } {
+  return image.kind === "baseImage" ? { baseImage: image.ref } : { imageId: image.id };
+}
+
+/**
+ * Classify an SDK failure. HTTP errors carry a status. A process runtime
+ * refusal arrives as `<code>: <message>` before the process starts; anything
+ * else is a transport failure whose effect is unknown.
+ */
+export function classify(error: unknown): ProviderError {
+  if (error instanceof ProviderError) return error;
+  const message = sanitize(error instanceof Error ? error.message : String(error));
+  if (error instanceof ArchilError) {
+    const status = error.status;
+    if (status === 404) return new ProviderError("notFound", message, status);
+    if (status === 429 || status === 503 || status === 507) return new ProviderError("unavailable", message, status);
+    if (status >= 400 && status < 500 && status !== 408) return new ProviderError("rejected", message, status);
+    return new ProviderError("transport", message, status);
+  }
+  if (/^[a-z][a-z0-9_]*: /u.test(message)) return new ProviderError("rejected", message);
+  return new ProviderError("transport", message);
+}

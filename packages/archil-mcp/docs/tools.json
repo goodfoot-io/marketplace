@@ -1,0 +1,517 @@
+{
+  "tools": [
+    {
+      "name": "exec_command",
+      "title": "Run shell command",
+      "description": "Run a shell command in the shared workspace. Return its result or an execution handle for subsequent observation and input.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "description": "Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution."
+          },
+          "cwd": {
+            "description": "Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "env": {
+            "default": {},
+            "description": "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved.",
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 128
+          },
+          "vcpuCount": {
+            "default": 2,
+            "description": "Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "memSizeMib": {
+            "default": 4096,
+            "description": "Allocated memory in MiB. Omission uses the startup default, initially 4096. The account and region must support the requested size.",
+            "type": "integer",
+            "minimum": 256,
+            "maximum": 65536
+          },
+          "timeoutSeconds": {
+            "default": 300,
+            "description": "Finite execution budget and host deadline from acceptance, including setup. Omission uses the startup default, initially 300. The provider receives the remaining runtime at submission; in-flight startup and network delays can extend actual remote completion. Polling never renews the budget.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          },
+          "stdin": {
+            "default": false,
+            "description": "Keep standard input available for later writes. False closes nonterminal input before the command runs.",
+            "type": "boolean"
+          },
+          "terminal": {
+            "default": false,
+            "description": "Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input and combines output into a terminal channel.",
+            "type": "boolean"
+          },
+          "cancellable": {
+            "default": false,
+            "description": "Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation.",
+            "type": "boolean"
+          },
+          "label": {
+            "description": "Optional short human-readable name shown in execution listings.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "operationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted."
+          },
+          "maxOutputBytes": {
+            "default": 32768,
+            "description": "Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor.",
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 65536
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "read_process",
+      "title": "Read execution",
+      "description": "Observe an execution and retrieve retained output without consuming it.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "executionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Execution handle returned by exec_command in this server instance."
+          },
+          "cursor": {
+            "description": "Output position returned by a previous execution response. Omission begins at the earliest retained output; any earlier output loss is reported explicitly.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "waitSeconds": {
+            "default": 10,
+            "description": "Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60
+          },
+          "maxOutputBytes": {
+            "default": 32768,
+            "description": "Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor.",
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 65536
+          },
+          "knownStateVersion": {
+            "description": "Last observed state version. Return immediately when a newer state is already known, even when there is no new output.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "executionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "write_stdin",
+      "title": "Write execution input",
+      "description": "Send text to an active execution or finish its standard input.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "executionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Execution handle whose standard input is still open."
+          },
+          "data": {
+            "default": "",
+            "description": "UTF-8 text to send, including any desired newline or terminal control characters. At most 65,536 encoded bytes.",
+            "type": "string",
+            "maxLength": 65536
+          },
+          "closeStdin": {
+            "default": false,
+            "description": "After sending the text, close nonterminal standard input. Closing a terminal this way is unsupported and rejects the whole write before any bytes are sent.",
+            "type": "boolean"
+          },
+          "writeId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write."
+          }
+        },
+        "required": [
+          "executionId"
+        ],
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "data"
+            ],
+            "properties": {
+              "data": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          {
+            "required": [
+              "closeStdin"
+            ],
+            "properties": {
+              "closeStdin": {
+                "const": true,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        ]
+      }
+    },
+    {
+      "name": "terminate_process",
+      "title": "Terminate execution",
+      "description": "Request that an execution stop and report whether termination has been confirmed.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "executionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Execution handle to terminate. A completed execution is an idempotent no-op."
+          },
+          "waitSeconds": {
+            "default": 10,
+            "description": "Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60
+          }
+        },
+        "required": [
+          "executionId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_processes",
+      "title": "List executions",
+      "description": "List active executions and inspect retained execution results.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "includeCompleted": {
+            "default": false,
+            "description": "Include recently completed executions in addition to active or unresolved executions.",
+            "type": "boolean"
+          },
+          "operationId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran."
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum execution records to return.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "continuationToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance."
+          }
+        },
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "operationId",
+            "continuationToken"
+          ],
+          "type": "object",
+          "properties": {
+            "operationId": {},
+            "continuationToken": {}
+          }
+        }
+      }
+    },
+    {
+      "name": "read_file",
+      "title": "Read file",
+      "description": "Read the complete contents of a file in the shared workspace.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "File path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported."
+          },
+          "encoding": {
+            "default": "utf8",
+            "description": "Represent the complete file as strict UTF-8 text or standard padded base64.",
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "write_file",
+      "title": "Write file",
+      "description": "Create or replace a file in the shared workspace.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Destination file path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported."
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 1398104,
+            "description": "Complete replacement contents in the selected encoding. At most 1,048,576 decoded bytes; empty content creates an empty file."
+          },
+          "encoding": {
+            "default": "utf8",
+            "description": "Represent the complete file as strict UTF-8 text or standard padded base64.",
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ]
+          },
+          "mode": {
+            "default": 420,
+            "description": "Unix permission bits as a decimal integer, such as 420 for 0644 or 493 for 0755. The replacement receives these permissions; existing permissions are not preserved.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 511
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_files",
+      "title": "List files",
+      "description": "List files and directories in the shared workspace.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "default": ".",
+            "description": "Directory to list, relative to /mnt/archil or absolute within it.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "recursive": {
+            "default": false,
+            "description": "Include descendant entries. False returns immediate children.",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 1000,
+            "description": "Maximum returned entries, counting both object entries and directories.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "continuationToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "stat_file",
+      "title": "Inspect file",
+      "description": "Inspect metadata for a file or directory in the shared workspace.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "File or directory path, relative to /mnt/archil or absolute within it."
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "glob",
+      "title": "Find files",
+      "description": "Find paths matching a glob pattern in the shared workspace.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Relative glob pattern beneath directory. Supports *, **, ?, character classes, and brace alternatives. Absolute patterns are accepted only within /mnt/archil when directory is omitted or '.', and are anchored at that root."
+          },
+          "directory": {
+            "default": ".",
+            "description": "Search root relative to /mnt/archil, or an absolute directory within it. Absolute patterns require the default search root.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "limit": {
+            "default": 1000,
+            "description": "Maximum matching object paths to return.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          },
+          "continuationToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance."
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

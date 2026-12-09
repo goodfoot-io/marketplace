@@ -1,0 +1,205 @@
+/**
+ * In-process stand-in for Archil's S3-compatible object API, reproducing the
+ * behaviour observed against the live service: directory markers as `dir/`
+ * keys, implicit parent directories on PUT, 501 for special files, 400 for
+ * the reserved `.archil` namespace, 409 when a PUT targets a directory, and
+ * ListObjectsV2 with prefix, delimiter, max-keys and continuation tokens.
+ */
+
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export interface StoredObject {
+  body: Buffer;
+  mode: string | null;
+}
+
+export interface RecordedRequest {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  headers: IncomingMessage["headers"];
+}
+
+/** Return true when the request was fully handled. */
+export type Intercept = (request: IncomingMessage, response: ServerResponse, recorded: RecordedRequest) => boolean;
+
+export class FakeS3 {
+  readonly objects = new Map<string, StoredObject>();
+  readonly special = new Set<string>();
+  readonly requests: RecordedRequest[] = [];
+  intercept: Intercept | undefined;
+  private server: Server | undefined;
+  private port = 0;
+
+  constructor(readonly diskId = "dsk-test") {}
+
+  get baseUrl(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  async start(): Promise<void> {
+    this.server = createServer((request, response) => void this.handle(request, response));
+    await new Promise<void>((resolve) => this.server?.listen(0, "127.0.0.1", resolve));
+    this.port = (this.server.address() as AddressInfo).port;
+  }
+
+  async stop(): Promise<void> {
+    const server = this.server;
+    if (server === undefined) return;
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  /** Store a file, creating parent directory markers as the service does. */
+  put(key: string, body: string | Buffer, mode: string | null = null): void {
+    const segments = key.split("/");
+    for (let index = 1; index < segments.length; index++)
+      this.objects.set(`${segments.slice(0, index).join("/")}/`, { body: Buffer.alloc(0), mode: null });
+    this.objects.set(key, { body: Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8"), mode });
+  }
+
+  mkdir(key: string): void {
+    this.put(`${key.replace(/\/$/u, "")}/`, "");
+  }
+
+  requestsFor(method: string, path?: string): RecordedRequest[] {
+    return this.requests.filter((entry) => entry.method === method && (path === undefined || entry.path === path));
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    const recorded: RecordedRequest = {
+      method: request.method ?? "GET",
+      path: url.pathname,
+      query: url.searchParams,
+      headers: request.headers,
+    };
+    this.requests.push(recorded);
+    if (this.intercept?.(request, response, recorded) === true) return;
+    const body = await readBody(request);
+    if (request.headers.authorization !== "Bearer key-test")
+      return error(response, 403, "AccessDenied", "Access denied");
+    const prefix = `/${this.diskId}`;
+    if (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`))
+      return error(response, 404, "NoSuchBucket", "No such bucket");
+    const key = url.pathname
+      .slice(prefix.length + 1)
+      .split("/")
+      .map(decodeURIComponent)
+      .join("/");
+    const method = request.method ?? "GET";
+    if (key === "" && method === "GET") return this.list(url.searchParams, response);
+    if (this.special.has(key))
+      return error(
+        response,
+        501,
+        "NotImplemented",
+        "The S3 API can only read regular files and directory markers. Use a filesystem client to access this object.",
+      );
+    if (method === "GET" || method === "HEAD") {
+      const object = this.objects.get(key);
+      if (object === undefined) return error(response, 404, "NoSuchKey", "The specified key does not exist", method);
+      response.writeHead(200, {
+        "content-length": String(object.body.byteLength),
+        "content-type": "application/octet-stream",
+        etag: `"etag-${object.body.byteLength}"`,
+        "last-modified": "Wed, 09 Dec 2026 01:21:33 GMT",
+      });
+      response.end(method === "HEAD" ? undefined : object.body);
+      return;
+    }
+    if (method === "PUT") {
+      if (key.split("/")[0] === ".archil")
+        return error(
+          response,
+          400,
+          "InvalidRequest",
+          'The path component ".archil" is reserved for server-internal use and cannot be written via S3.',
+        );
+      if ([...this.objects.keys()].some((existing) => existing.startsWith(`${key}/`)))
+        return error(response, 409, "OperationAborted", "The destination key names an existing directory.");
+      const mode = request.headers["x-archil-mode"];
+      this.put(key, body, typeof mode === "string" ? mode : null);
+      response.writeHead(200, { etag: `"put-${body.byteLength}"`, "content-length": "0" });
+      response.end();
+      return;
+    }
+    if (method === "DELETE") {
+      this.objects.delete(key);
+      response.writeHead(204);
+      response.end();
+      return;
+    }
+    error(response, 405, "MethodNotAllowed", "Method not allowed");
+  }
+
+  private list(query: URLSearchParams, response: ServerResponse): void {
+    const prefix = query.get("prefix") ?? "";
+    const delimiter = query.get("delimiter");
+    const maxKeys = Number(query.get("max-keys") ?? "1000");
+    const after = query.get("continuation-token");
+    const startAfter = after === null ? null : Buffer.from(after, "base64url").toString("utf8");
+    const entries: { kind: "object" | "prefix"; key: string }[] = [];
+    const seen = new Set<string>();
+    for (const key of [...this.objects.keys(), ...this.special].sort()) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      const slash = delimiter === "/" ? rest.indexOf("/") : -1;
+      if (slash !== -1) {
+        const common = `${prefix}${rest.slice(0, slash + 1)}`;
+        if (!seen.has(common)) {
+          seen.add(common);
+          entries.push({ kind: "prefix", key: common });
+        }
+        continue;
+      }
+      entries.push({ kind: "object", key });
+    }
+    const remaining = entries.filter((entry) => startAfter === null || entry.key > startAfter);
+    const page = remaining.slice(0, maxKeys);
+    const truncated = remaining.length > page.length;
+    const last = page.at(-1);
+    const contents = page
+      .filter((entry) => entry.kind === "object")
+      .map((entry) => {
+        const size = this.objects.get(entry.key)?.body.byteLength ?? 0;
+        return `<Contents><Key>${escapeXml(entry.key)}</Key><LastModified>2026-12-09T01:21:33.000Z</LastModified><ETag>&quot;etag-${size}&quot;</ETag><Size>${size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
+      })
+      .join("");
+    const prefixes = page
+      .filter((entry) => entry.kind === "prefix")
+      .map((entry) => `<CommonPrefixes><Prefix>${escapeXml(entry.key)}</Prefix></CommonPrefixes>`)
+      .join("");
+    const next =
+      truncated && last !== undefined
+        ? `<NextContinuationToken>${Buffer.from(last.key, "utf8").toString("base64url")}</NextContinuationToken>`
+        : "";
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${this.diskId}</Name>${
+      prefix === "" ? "<Prefix/>" : `<Prefix>${escapeXml(prefix)}</Prefix>`
+    }<MaxKeys>${maxKeys}</MaxKeys><IsTruncated>${truncated}</IsTruncated>${contents}${prefixes}<KeyCount>${page.length}</KeyCount>${next}</ListBucketResult>`;
+    response.writeHead(200, { "content-type": "application/xml" });
+    response.end(xml);
+  }
+}
+
+export function escapeXml(value: string): string {
+  return value
+    .replace(/&/gu, "&amp;")
+    .replace(/</gu, "&lt;")
+    .replace(/>/gu, "&gt;")
+    .replace(/"/gu, "&quot;")
+    .replace(/'/gu, "&apos;");
+}
+
+function error(response: ServerResponse, status: number, code: string, message: string, method = "GET"): void {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><Error><Code>${code}</Code><Message>${escapeXml(message)}</Message><RequestId>req-1</RequestId></Error>`;
+  response.writeHead(status, { "content-type": "application/xml", "content-length": String(Buffer.byteLength(xml)) });
+  response.end(method === "HEAD" ? undefined : xml);
+}
+
+async function readBody(request: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks);
+}

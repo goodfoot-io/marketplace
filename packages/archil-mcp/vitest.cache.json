@@ -1,0 +1,52 @@
+{
+  "files": {
+    "packages/archil-mcp/tests/config.test.ts": [],
+    "packages/archil-mcp/tests/contracts.test.ts": [],
+    "packages/archil-mcp/tests/paths.test.ts": [],
+    "packages/archil-mcp/tests/glob.test.ts": [],
+    "packages/archil-mcp/tests/tokens.test.ts": [],
+    "packages/archil-mcp/tests/transcript.test.ts": [],
+    "packages/archil-mcp/tests/runtime.test.ts": [],
+    "packages/archil-mcp/tests/ownership-store.test.ts": [],
+    "packages/archil-mcp/tests/object-client.test.ts": [],
+    "packages/archil-mcp/tests/files.test.ts": [],
+    "packages/archil-mcp/tests/execution-manager.test.ts": [],
+    "packages/archil-mcp/tests/server.test.ts": [],
+    "packages/archil-mcp/tests/cli.test.ts": [],
+    "packages/archil-mcp/tests/docs.test.ts": [
+      "packages/archil-mcp/README.md",
+      "packages/archil-mcp/docs/configuration.md",
+      "packages/archil-mcp/docs/results.md",
+      "packages/archil-mcp/docs/tools.json"
+    ]
+  },
+  "executables": {
+    "files": {
+      "packages/archil-mcp/tests/runtime.test.ts": [
+        "dash",
+        "bash",
+        "cat",
+        "env",
+        "mkdir",
+        "sync",
+        "sort",
+        "grep",
+        "printf"
+      ]
+    }
+  },
+  "roots": {
+    "files": {
+      "packages/archil-mcp/tests/cli.test.ts": [
+        "packages/archil-mcp/src/main.ts"
+      ]
+    }
+  },
+  "toolchain": {
+    "files": {
+      "packages/archil-mcp/tests/cli.test.ts": [
+        "tsx"
+      ]
+    }
+  }
+}

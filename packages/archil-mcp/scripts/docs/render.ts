@@ -1,0 +1,210 @@
+/**
+ * Renders the documentation that mirrors source: the tool reference (from the
+ * published input schemas, descriptions and annotations), the `--help` text,
+ * the error-code table and a `tools/list` snapshot. Hand-written prose lives in
+ * the target files outside the generated blocks and in ./guide.ts.
+ */
+import { z } from "zod";
+import { parseConfig, USAGE } from "../../src/config.js";
+import {
+  buildInputSchemas,
+  type StartupDefaults,
+  TOOL_DESCRIPTIONS,
+  TOOL_NAMES,
+  type ToolName,
+} from "../../src/contracts.js";
+import { DEFAULT_RECOVERY, type ErrorCode } from "../../src/errors.js";
+import { ANNOTATIONS } from "../../src/server.js";
+import { ERROR_MEANINGS, TOOL_EXPLANATIONS } from "./guide.js";
+
+type JsonObject = Record<string, unknown>;
+
+/** The CLI's own defaults for startup-configurable parameters, read by parsing a minimal configuration. */
+const STARTUP_DEFAULTS: StartupDefaults = (() => {
+  const { vcpuCount, memSizeMib, timeoutSeconds } = parseConfig(
+    ["--disk-id=documentation"],
+    { ARCHIL_API_KEY: "key-documentation", HOME: "/" },
+    "/",
+  );
+  return { vcpuCount, memSizeMib, timeoutSeconds };
+})();
+/** A second set, used only to detect which parameter defaults follow startup options. */
+const PROBE_DEFAULTS: StartupDefaults = {
+  vcpuCount: STARTUP_DEFAULTS.vcpuCount + 1,
+  memSizeMib: STARTUP_DEFAULTS.memSizeMib + 1,
+  timeoutSeconds: STARTUP_DEFAULTS.timeoutSeconds + 1,
+};
+
+/** The JSON Schema that `tools/list` publishes for one tool's input. */
+export function publishedInputSchema(name: ToolName, defaults: StartupDefaults = STARTUP_DEFAULTS): JsonObject {
+  return z.toJSONSchema(buildInputSchemas(defaults)[name], { io: "input" }) as JsonObject;
+}
+
+const ERROR_CODES = Object.keys(DEFAULT_RECOVERY) as ErrorCode[];
+
+function asObject(value: unknown): JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as JsonObject) : {};
+}
+
+function cell(text: string): string {
+  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+}
+
+function code(value: unknown): string {
+  return `\`${JSON.stringify(value)}\``;
+}
+
+function count(value: unknown): string {
+  return typeof value === "number" ? value.toLocaleString("en-US") : String(value);
+}
+
+/** A compact type with its constraints, such as `integer, 1–32`. */
+function describeType(property: JsonObject): string {
+  const parts: string[] = [];
+  if (Array.isArray(property.enum)) parts.push(property.enum.map((entry) => code(entry)).join(" or "));
+  else if (property.type === "object") {
+    const values = asObject(property.additionalProperties).type ?? "value";
+    parts.push(`object of ${String(values)} values`);
+  } else parts.push(String(property.type));
+  if (property.minimum !== undefined && property.maximum !== undefined)
+    parts.push(`${count(property.minimum)}–${count(property.maximum)}`);
+  if (property.maxLength !== undefined)
+    parts.push(
+      property.minLength !== undefined && property.minLength !== 0
+        ? `${count(property.minLength)}–${count(property.maxLength)} chars`
+        : `up to ${count(property.maxLength)} chars`,
+    );
+  if (property.maxProperties !== undefined) parts.push(`up to ${count(property.maxProperties)} entries`);
+  const names = asObject(property.propertyNames).pattern;
+  if (typeof names === "string") parts.push(`names match \`${names}\``);
+  return parts.join(", ");
+}
+
+/** Plain-language form of the cross-field rules the schema publishes. */
+function describeRules(schema: JsonObject): string[] {
+  const rules: string[] = [];
+  if (Array.isArray(schema.anyOf)) {
+    const branches = schema.anyOf.map((branch) => {
+      const object = asObject(branch);
+      const [key] = (object.required as string[] | undefined) ?? [];
+      const property = asObject(asObject(object.properties)[key ?? ""]);
+      if (property.const !== undefined) return `\`${key}\` is ${code(property.const)}`;
+      if (property.minLength !== undefined) return `\`${key}\` is non-empty`;
+      return `\`${key}\` is given`;
+    });
+    rules.push(`At least one must hold: ${branches.join(", or ")}.`);
+  }
+  const not = asObject(schema.not);
+  if (Array.isArray(not.required))
+    rules.push(`Do not combine ${(not.required as string[]).map((key) => `\`${key}\``).join(" and ")}.`);
+  return rules;
+}
+
+function renderTool(name: ToolName): string {
+  const schema = publishedInputSchema(name);
+  const probe = asObject(publishedInputSchema(name, PROBE_DEFAULTS).properties);
+  const properties = asObject(schema.properties);
+  const required = new Set((schema.required as string[] | undefined) ?? []);
+  const annotation = ANNOTATIONS[name];
+  const hints = [
+    annotation.readOnly ? "read-only" : "changes state",
+    annotation.destructive ? "destructive" : "non-destructive",
+    annotation.idempotent ? "idempotent" : "not idempotent",
+  ].join(", ");
+  const rows = Object.entries(properties).map(([key, value]) => {
+    const property = asObject(value);
+    const followsStartup = JSON.stringify(asObject(probe[key]).default) !== JSON.stringify(property.default);
+    const fallback =
+      property.default === undefined
+        ? "—"
+        : followsStartup
+          ? `server default, initially ${code(property.default)}`
+          : code(property.default);
+    const status = required.has(key) ? "**required**" : fallback;
+    return `| \`${key}\` | ${cell(describeType(property))} | ${cell(status)} | ${cell(String(property.description ?? ""))} |`;
+  });
+  return [
+    `### \`${name}\``,
+    "",
+    TOOL_EXPLANATIONS[name],
+    "",
+    `**Description** sent to the model, with title "${annotation.title}" (${hints}):`,
+    "",
+    `> ${TOOL_DESCRIPTIONS[name]}`,
+    "",
+    "| Parameter | Type | Required / default | Description |",
+    "|---|---|---|---|",
+    ...rows,
+    ...describeRules(schema).flatMap((rule) => ["", rule]),
+  ].join("\n");
+}
+
+/** The tool reference: one section per tool, in `tools/list` order. */
+export function renderTools(): string {
+  return TOOL_NAMES.map(renderTool).join("\n\n");
+}
+
+/** The `--help` output, verbatim. */
+export function renderHelp(): string {
+  return ["```text", USAGE.trimEnd(), "```"].join("\n");
+}
+
+/** Every error code, when it is returned, and the default recovery advice sent with it. */
+export function renderErrors(): string {
+  return [
+    "| Code | Meaning | Default recovery advice |",
+    "|---|---|---|",
+    ...ERROR_CODES.map(
+      (errorCode) => `| \`${errorCode}\` | ${cell(ERROR_MEANINGS[errorCode])} | ${cell(DEFAULT_RECOVERY[errorCode])} |`,
+    ),
+  ].join("\n");
+}
+
+/** A snapshot of the tool definitions `tools/list` returns with the CLI's default startup options. */
+export function renderToolsJson(): string {
+  const tools = TOOL_NAMES.map((name) => {
+    const annotation = ANNOTATIONS[name];
+    return {
+      name,
+      title: annotation.title,
+      description: TOOL_DESCRIPTIONS[name],
+      annotations: {
+        readOnlyHint: annotation.readOnly,
+        destructiveHint: annotation.destructive,
+        idempotentHint: annotation.idempotent,
+        openWorldHint: true,
+      },
+      inputSchema: publishedInputSchema(name),
+    };
+  });
+  return `${JSON.stringify({ tools }, null, 2)}\n`;
+}
+
+/** Generated blocks, by id. Each target file marks where its blocks go. */
+const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
+  tools: renderTools,
+  help: renderHelp,
+  errors: renderErrors,
+});
+
+/** Files with generated blocks, relative to the package root. */
+export const BLOCK_FILES: readonly string[] = ["README.md", "docs/configuration.md", "docs/results.md"];
+/** Files generated in full, relative to the package root. */
+export const WHOLE_FILES: Readonly<Record<string, () => string>> = Object.freeze({
+  "docs/tools.json": renderToolsJson,
+});
+
+const BLOCK_PATTERN = /(<!-- BEGIN GENERATED: ([\w-]+) \(yarn run docs\) -->\n)[\s\S]*?(<!-- END GENERATED: \2 -->)/gu;
+
+/** `text` with every generated block replaced by its current rendering. */
+export function fillBlocks(text: string, file: string): string {
+  let seen = 0;
+  const result = text.replace(BLOCK_PATTERN, (_match, begin: string, id: string, end: string) => {
+    const render = BLOCKS[id];
+    if (render === undefined) throw new Error(`${file}: unknown generated block "${id}".`);
+    seen++;
+    return `${begin}\n${render()}\n\n${end}`;
+  });
+  if (seen === 0) throw new Error(`${file}: no generated blocks found.`);
+  return result;
+}

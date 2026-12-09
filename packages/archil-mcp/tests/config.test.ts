@@ -1,0 +1,192 @@
+import { describe, expect, it } from "vitest";
+import { ConfigError, DEFAULT_BASE_IMAGE, HelpRequested, parseConfig, USAGE, VersionRequested } from "../src/config.js";
+
+const env = { ARCHIL_API_KEY: "key-test", HOME: "/home/test" } as const;
+
+describe("parseConfig", () => {
+  it("applies documented defaults", () => {
+    const config = parseConfig(["--disk-id=dsk-abc123"], env, "/work");
+    expect(config).toMatchObject({
+      diskId: "dsk-abc123",
+      region: "aws-us-east-1",
+      controlBaseUrl: "https://control.green.us-east-1.aws.prod.archil.com",
+      s3BaseUrl: "https://s3.green.us-east-1.aws.prod.archil.com",
+      image: { kind: "baseImage", ref: DEFAULT_BASE_IMAGE, source: "default" },
+      workdir: "/mnt/archil",
+      toolsDir: "/mnt/archil/.tools",
+      vcpuCount: 2,
+      memSizeMib: 4096,
+      timeoutSeconds: 300,
+      maxConcurrentExecutions: 16,
+      maxWaitSeconds: 20,
+    });
+    expect(config.stateDir).toMatch(/\/\.local\/state\/archil-mcp\/dsk-abc123$/u);
+    expect(config.logFile).toBeUndefined();
+    expect(config.spoolDir).toBeUndefined();
+  });
+
+  it("prefers CLI values over the environment and resolves local paths from cwd", () => {
+    const config = parseConfig(
+      ["--disk-id=dsk-cli", "--state-dir=./state", "--log=diag.jsonl", "--vcpu-count=4"],
+      { ...env, ARCHIL_DISK_ID: "dsk-env", ARCHIL_MCP_VCPU_COUNT: "8", ARCHIL_MCP_MEM_SIZE_MIB: "8192" },
+      "/work",
+    );
+    expect(config.diskId).toBe("dsk-cli");
+    expect(config.vcpuCount).toBe(4);
+    expect(config.memSizeMib).toBe(8192);
+    expect(config.stateDir).toBe("/work/state");
+    expect(config.logFile).toBe("/work/diag.jsonl");
+  });
+
+  it("uses an absolute XDG_STATE_HOME for the default state directory", () => {
+    const config = parseConfig(["--disk-id=dsk-1"], { ...env, XDG_STATE_HOME: "/xdg" });
+    expect(config.stateDir).toBe("/xdg/archil-mcp/dsk-1");
+    const relative = parseConfig(["--disk-id=dsk-1"], { ...env, XDG_STATE_HOME: "relative" });
+    expect(relative.stateDir).not.toContain("relative");
+  });
+
+  it("treats an empty ARCHIL_MCP_LOG as disabled", () => {
+    expect(parseConfig(["--disk-id=d"], { ...env, ARCHIL_MCP_LOG: "" }).logFile).toBeUndefined();
+  });
+
+  it("returns help and version before checking credentials", () => {
+    expect(() => parseConfig(["--help"], {})).toThrow(HelpRequested);
+    expect(() => parseConfig(["-h", "--bogus"], {})).toThrow(HelpRequested);
+    expect(() => parseConfig(["--version"], {})).toThrow(VersionRequested);
+  });
+
+  it.each([
+    [[], {}, "ARCHIL_API_KEY is required in the server process environment."],
+    [[], env, "specify an existing disk with --disk-id or ARCHIL_DISK_ID."],
+    [["--disk-id=d", "--max-wait-seconds=21"], env, "--max-wait-seconds must be an integer from 0 to 20."],
+    [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],
+    [["--disk-id=d", "--timeout-seconds=1.5"], env, "--timeout-seconds must be an integer from 1 to 86400."],
+    [["--disk-id=d", "--disk-id=e"], env, "--disk-id was given more than once."],
+    [["--disk-id=d", "--unknown=1"], env, "unknown option --unknown."],
+    [["--disk-id=d", "extra"], env, 'unexpected argument "extra".'],
+    [["--disk-id"], env, "--disk-id requires a value, written as --disk-id=<value>."],
+    [["--disk-id=d", "--workdir=relative"], env, "--workdir must be an absolute POSIX guest path."],
+    [["--disk-id=d", "--tools-dir=/tmp/tools"], env, "--tools-dir must be a directory inside /mnt/archil."],
+    [["--disk-id=d", "--region=mars-1"], env, "--region must be one of"],
+    [["--disk-id=../x"], env, "--disk-id must be a single identifier"],
+  ])("rejects %j", (argv, environment, message) => {
+    expect(() => parseConfig(argv, environment)).toThrow(ConfigError);
+    expect(() => parseConfig(argv, environment)).toThrow(message);
+  });
+
+  describe("image selection", () => {
+    it("rejects two CLI selectors", () => {
+      expect(() => parseConfig(["--disk-id=d", "--base-image=a", "--image-id=b"], env)).toThrow(
+        "select one of --base-image and --image-id.",
+      );
+    });
+
+    it("lets one CLI selector discard both environment selectors", () => {
+      const config = parseConfig(["--disk-id=d", "--image-id=img-1"], {
+        ...env,
+        ARCHIL_BASE_IMAGE: "python:3.13",
+        ARCHIL_IMAGE_ID: "img-env",
+      });
+      expect(config.image).toEqual({ kind: "imageId", id: "img-1", source: "cli" });
+    });
+
+    it("rejects two environment selectors and accepts one", () => {
+      expect(() => parseConfig(["--disk-id=d"], { ...env, ARCHIL_BASE_IMAGE: "a", ARCHIL_IMAGE_ID: "b" })).toThrow(
+        "select one of ARCHIL_BASE_IMAGE and ARCHIL_IMAGE_ID.",
+      );
+      expect(parseConfig(["--disk-id=d"], { ...env, ARCHIL_BASE_IMAGE: "python:3.13" }).image).toEqual({
+        kind: "baseImage",
+        ref: "python:3.13",
+        source: "env",
+      });
+    });
+  });
+
+  describe("endpoints", () => {
+    it("requires an object URL with a custom control URL", () => {
+      expect(() => parseConfig(["--disk-id=d", "--base-url=https://control.example.test"], env)).toThrow(
+        "a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.",
+      );
+      const config = parseConfig(
+        ["--disk-id=d", "--base-url=https://control.example.test/", "--s3-base-url=https://s3.example.test"],
+        env,
+      );
+      expect(config.baseUrlOverride).toBe("https://control.example.test");
+      expect(config.s3BaseUrl).toBe("https://s3.example.test");
+    });
+
+    it("keeps the regional control URL when only the object URL is given", () => {
+      const config = parseConfig(
+        ["--disk-id=d", "--region=aws-eu-west-1", "--s3-base-url=https://s3.example.test"],
+        env,
+      );
+      expect(config.controlBaseUrl).toBe("https://control.green.eu-west-1.aws.prod.archil.com");
+      expect(config.baseUrlOverride).toBeUndefined();
+    });
+
+    it.each([[["--region=gcp-us-central1"]], [["--region=gcp-us-central1", "--s3-base-url=https://s3.example.test"]]])(
+      "rejects the storage-only public region (%j)",
+      (argv) => {
+        expect(() => parseConfig(["--disk-id=d", ...argv], env)).toThrow(
+          "public gcp-us-central1 supports disk storage only. Select a disk in a public compute region or a compute-enabled BYOC deployment.",
+        );
+      },
+    );
+
+    it("accepts a storage-only region name for a BYOC deployment with custom endpoints", () => {
+      const config = parseConfig(
+        [
+          "--disk-id=d",
+          "--region=gcp-us-central1",
+          "--base-url=https://control.byoc.example.test",
+          "--s3-base-url=https://s3.byoc.example.test",
+        ],
+        env,
+      );
+      expect(config.region).toBe("gcp-us-central1");
+      expect(config.controlBaseUrl).toBe("https://control.byoc.example.test");
+    });
+
+    it("rejects a tools directory in the reserved .archil namespace", () => {
+      expect(() => parseConfig(["--disk-id=d", "--tools-dir=/mnt/archil/.archil/tools"], env)).toThrow(
+        "--tools-dir must not use the reserved /mnt/archil/.archil namespace.",
+      );
+    });
+
+    it.each([
+      "http://control.example.test",
+      "https://user:pass@control.example.test",
+      "https://control.example.test/?q=1",
+      "not a url",
+    ])("rejects unsafe endpoint %s", (url) => {
+      expect(() =>
+        parseConfig(["--disk-id=d", `--base-url=${url}`, "--s3-base-url=https://s3.example.test"], env),
+      ).toThrow(ConfigError);
+    });
+  });
+});
+
+describe("USAGE", () => {
+  it("names the pinned default image and documents every option the parser accepts", () => {
+    expect(USAGE).toContain(DEFAULT_BASE_IMAGE);
+    for (const option of [
+      "--disk-id",
+      "--region",
+      "--base-url",
+      "--s3-base-url",
+      "--base-image",
+      "--image-id",
+      "--workdir",
+      "--tools-dir",
+      "--vcpu-count",
+      "--mem-size-mib",
+      "--timeout-seconds",
+      "--max-concurrent-executions",
+      "--max-wait-seconds",
+      "--state-dir",
+      "--spool-dir",
+      "--log",
+    ])
+      expect(USAGE).toContain(`${option}=`);
+  });
+});

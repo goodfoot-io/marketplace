@@ -1,0 +1,176 @@
+/**
+ * Composition root: everything that must hold before MCP initialization is
+ * acknowledged (configuration.md, Initialization and exit), and the orderly
+ * shutdown that retires owned work.
+ */
+
+import { randomBytes } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
+import { Archil } from "disk";
+import { ArchilDedicated, ArchilServerless, classify } from "./adapters/archil.js";
+import type { ServerConfig } from "./config.js";
+import { DomainError, errorMessage } from "./errors.js";
+import { ExecutionManager, reconcileLedger } from "./execution-manager.js";
+import { FileTools } from "./files.js";
+import { DiagnosticLogger, type Logger } from "./logging.js";
+import { ObjectClient } from "./object-client.js";
+import { TranscriptSpool } from "./output/transcript.js";
+import { OwnershipStore } from "./ownership-store.js";
+import { createServer } from "./server.js";
+import { TokenCodec } from "./tokens.js";
+
+/** A prerequisite failed: exit 1 with a sanitized diagnostic. */
+export class StartupError extends Error {
+  override readonly name = "StartupError";
+}
+
+export interface RunningServer {
+  instanceId: string;
+  logger: Logger;
+  /** Resolves with the process exit status once shutdown completes. */
+  closed: Promise<number>;
+  shutdown(reason: string): Promise<number>;
+}
+
+export async function startServer(
+  config: ServerConfig,
+  io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = {
+    stdin: process.stdin,
+    stdout: process.stdout,
+  },
+): Promise<RunningServer> {
+  let logger: DiagnosticLogger;
+  try {
+    logger = new DiagnosticLogger(config.logFile);
+  } catch (error) {
+    throw new StartupError(errorMessage(error));
+  }
+  const instanceId = `srv-${randomBytes(8).toString("hex")}`;
+  logger.event("server.starting", { instanceId, diskId: config.diskId, region: config.region });
+
+  let ownership: OwnershipStore;
+  try {
+    ownership = OwnershipStore.open(config.stateDir, instanceId, {
+      controlBaseUrl: config.controlBaseUrl,
+      region: config.region,
+      diskId: config.diskId,
+    });
+  } catch (error) {
+    logger.close();
+    throw new StartupError(errorMessage(error));
+  }
+
+  try {
+    const client = new Archil({
+      apiKey: config.apiKey,
+      region: config.region,
+      ...(config.baseUrlOverride === undefined ? {} : { baseUrl: config.baseUrlOverride }),
+      s3BaseUrl: config.s3BaseUrl,
+    });
+    await verifyControl(client, config);
+    const objects = new ObjectClient({ baseUrl: config.s3BaseUrl, diskId: config.diskId, apiKey: config.apiKey });
+    await verifyObjects(objects, config);
+
+    const dedicated = new ArchilDedicated(client, config.diskId);
+    const reconciled = await reconcileLedger(ownership.entries(), ownership, dedicated, logger);
+    logger.event("server.reconciled", { retired: reconciled.retired, unresolved: reconciled.unresolved });
+    if (reconciled.unresolved > 0)
+      logger.notice(
+        `archil-mcp: ${reconciled.unresolved} previously owned execution environment(s) could not be retired yet; their records are kept and retried on the next start.`,
+      );
+
+    const spoolDirectory = mkdtempSync(join(config.spoolDir ?? tmpdir(), "archil-mcp-"));
+    const spool = new TranscriptSpool(spoolDirectory, config.limits.transcriptBytesGlobal, (error) =>
+      logger.event("spool.error", { reason: errorMessage(error) }),
+    );
+    const codec = new TokenCodec();
+    const manager = new ExecutionManager({
+      config,
+      serverless: new ArchilServerless(client, config.diskId),
+      dedicated,
+      markers: objects,
+      ownership,
+      spool,
+      codec,
+      logger,
+      instanceId,
+    });
+    const files = new FileTools(objects, config.limits, codec);
+    const server = createServer({
+      manager,
+      files,
+      defaults: { vcpuCount: config.vcpuCount, memSizeMib: config.memSizeMib, timeoutSeconds: config.timeoutSeconds },
+      outgoingMessageBytes: config.limits.outgoingMessageBytes,
+      logger,
+    });
+
+    let resolveClosed: (code: number) => void = () => undefined;
+    const closed = new Promise<number>((resolve) => {
+      resolveClosed = resolve;
+    });
+    let shuttingDown: Promise<number> | null = null;
+    const shutdown = (reason: string): Promise<number> => {
+      shuttingDown ??= (async () => {
+        logger.event("server.shutdown", { reason });
+        const { unresolved } = await manager.shutdown(config.limits.shutdownGraceSeconds * 1000);
+        await server
+          .close()
+          .catch((error: unknown) => logger.event("server.close_failed", { reason: errorMessage(error) }));
+        spool.dispose();
+        ownership.release();
+        if (unresolved > 0)
+          logger.notice(
+            `archil-mcp: cleanup is unconfirmed after ${config.limits.shutdownGraceSeconds} seconds. The ownership ledger was preserved for reconciliation.`,
+          );
+        logger.event("server.stopped", { unresolved });
+        logger.close();
+        const code = unresolved > 0 ? 1 : 0;
+        resolveClosed(code);
+        return code;
+      })();
+      return shuttingDown;
+    };
+
+    const transport = new StdioServerTransport(io.stdin as NodeJS.ReadStream, io.stdout as NodeJS.WriteStream, {
+      maxBufferSize: config.limits.incomingMessageBytes,
+    });
+    transport.onclose = () => void shutdown("stdin closed");
+    await server.connect(transport);
+    logger.event("server.ready", { instanceId });
+    return { instanceId, logger, closed, shutdown };
+  } catch (error) {
+    ownership.release();
+    logger.close();
+    if (error instanceof StartupError) throw error;
+    throw new StartupError(errorMessage(error));
+  }
+}
+
+async function verifyControl(client: Archil, config: ServerConfig): Promise<void> {
+  try {
+    await client.disks.get(config.diskId);
+  } catch (error) {
+    const failure = classify(error);
+    if (failure.status === 401 || failure.status === 403)
+      throw new StartupError(
+        `the Archil control service rejected the API key in ${config.region}. Check ARCHIL_API_KEY and the region.`,
+      );
+    if (failure.kind === "notFound")
+      throw new StartupError(`disk ${config.diskId} was not found in ${config.region}. Check the disk ID and region.`);
+    throw new StartupError(`the Archil control service could not verify disk ${config.diskId}: ${failure.message}`);
+  }
+}
+
+async function verifyObjects(objects: ObjectClient, config: ServerConfig): Promise<void> {
+  try {
+    await objects.list({ prefix: "", delimiter: true, maxKeys: 1 });
+  } catch (error) {
+    const detail = error instanceof DomainError && error.code !== "PROVIDER_REJECTED" ? ` (${error.message})` : "";
+    throw new StartupError(
+      `the Archil object service denied access to ${config.diskId} in ${config.region}. Check the disk ID, region and key permissions.${detail}`,
+    );
+  }
+}

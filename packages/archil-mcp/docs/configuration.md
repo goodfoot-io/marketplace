@@ -1,0 +1,309 @@
+# Configuring archil-mcp
+
+This page is for operators who launch `archil-mcp` from an MCP client. It covers credentials, choosing a disk and region, the guest runtime, resources, local state, diagnostics, startup checks and exit codes. Client setup snippets are in the [README](../README.md#add-it-to-your-client). Tool parameters are in the [tool reference](../README.md#tools). What results and errors mean is in [results.md](results.md).
+
+An MCP client starts one `archil-mcp` process over stdin and stdout. Each process serves one existing Archil disk. Stdout carries only JSON-RPC; errors and notices go to stderr.
+
+## Contents
+
+- [Credentials](#credentials)
+- [Disk and region](#disk-and-region)
+- [Guest image](#guest-image)
+- [Resources and routing](#resources-and-routing)
+- [Working directory and shared tools](#working-directory-and-shared-tools)
+- [Concurrency and waits](#concurrency-and-waits)
+- [Local state and cleanup ownership](#local-state-and-cleanup-ownership)
+- [Diagnostics log](#diagnostics-log)
+- [Startup, shutdown and exit codes](#startup-shutdown-and-exit-codes)
+- [All options](#all-options)
+
+## Credentials
+
+The server reads the API key only from the `ARCHIL_API_KEY` environment variable. There is no command-line flag for it, so the key never appears in a process listing or a client's argument list. Use an Archil account API key (`key-…`) that has access to the disk's region; a disk mount token is not enough.
+
+Set it in the MCP client's `env` block for the server, or make it available in the environment the client launches the server from. The README shows how each client does this. If `ARCHIL_API_KEY` is missing or blank, the server exits with status 2 before contacting anything:
+
+```text
+archil-mcp: ARCHIL_API_KEY is required in the server process environment.
+```
+
+The key is never passed to the guest and never written to tool results, transcripts, the diagnostic log or the local state directory. Error text that might contain `key-…` values, bearer headers or disk tokens is redacted before it is printed.
+
+## Disk and region
+
+| Setting | Option | Environment | Default |
+|---|---|---|---|
+| Disk | `--disk-id=<id>` | `ARCHIL_DISK_ID` | Required |
+| Region | `--region=<region>` | `ARCHIL_REGION` | `aws-us-east-1` |
+| Control API | `--base-url=<url>` | `ARCHIL_BASE_URL` | The region's endpoint |
+| Object API | `--s3-base-url=<url>` | `ARCHIL_S3_BASE_URL` | The region's endpoint |
+
+The disk must already exist, be writable, and be in the selected region. The same disk serves the file tools and both kinds of execution.
+
+These regions offer both serverless execution and sandboxes, and are the ones the server accepts:
+
+| Region | Control endpoint |
+|---|---|
+| `aws-us-east-1` | `https://control.green.us-east-1.aws.prod.archil.com` |
+| `aws-us-west-2` | `https://control.green.us-west-2.aws.prod.archil.com` |
+| `aws-eu-west-1` | `https://control.green.eu-west-1.aws.prod.archil.com` |
+
+The object endpoint is the control endpoint with `control.` replaced by `s3.`.
+
+`gcp-us-central1` provides storage only, so the server refuses it with exit status 2. Any other unknown region is also refused unless you supply custom endpoints.
+
+**BYOC deployments.** Pass both `--base-url` and `--s3-base-url`. A custom control URL without an object URL is refused. Both must be absolute `https://` URLs with no embedded credentials, query or fragment. With custom endpoints, the region name is passed through and not checked against the list above.
+
+## Guest image
+
+Every command runs in a fresh Linux guest with the disk mounted at `/mnt/archil`. With no image selected, both execution routes use this pinned image:
+
+```text
+node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc
+```
+
+It is Debian 12 with Bash, Node.js 24, npm, Python 3 and a C toolchain. It does not include uv or Cargo. `list_processes` reports this under `capabilities.tools`.
+
+To use a different image, set exactly one selector:
+
+| Option | Environment | Meaning |
+|---|---|---|
+| `--base-image=<ref>` | `ARCHIL_BASE_IMAGE` | A public Linux/amd64 OCI image, by tag or digest |
+| `--image-id=<id>` | `ARCHIL_IMAGE_ID` | An existing Archil image with a successful build |
+
+- A selector on the command line discards both environment selectors.
+- Two command-line selectors are an error, and so are two non-empty environment selectors.
+- A custom image must provide `bash`, `cat` and `env`. Archil starts commands with `/bin/sh`, and a small launcher hands over to Bash. If the image lacks any of the three, each execution ends as `failedToStart` with `startError.code: "BOOTSTRAP_FAILED"`.
+- For a custom image, tool capabilities start as `unverified`. Each completed command updates them with what it found in the guest.
+
+## Resources and routing
+
+| Setting | Option | Environment | Default | Range |
+|---|---|---|---|---|
+| vCPUs per execution | `--vcpu-count=<n>` | `ARCHIL_MCP_VCPU_COUNT` | 2 | 1–32 |
+| Memory per execution (MiB) | `--mem-size-mib=<n>` | `ARCHIL_MCP_MEM_SIZE_MIB` | 4096 | 256–65536 |
+| Default time budget (s) | `--timeout-seconds=<n>` | `ARCHIL_MCP_TIMEOUT_SECONDS` | 300 | 1–86400 |
+
+These are the defaults for `exec_command`'s `vcpuCount`, `memSizeMib` and `timeoutSeconds`. A call can override each one within the same range. The published tool schema shows the server's defaults.
+
+The server, not the caller, chooses where a command runs:
+
+- **Serverless execution.** Used for a time budget of 300 seconds or less, with `stdin`, `terminal` and `cancellable` all false. It runs at the requested size. Archil retires the environment, so `cleanup.status` is `notRequired`. A serverless command cannot be cancelled; it runs until it exits or reaches its time budget.
+- **Dedicated sandbox.** Used for everything else: a budget over 300 seconds, input, a terminal, or `cancellable: true`. Each execution gets a fresh sandbox labelled with this server's ownership labels. When the command ends, the server stops and deletes the sandbox, and reports `cleanup.status: "confirmed"` only once it has seen the deletion. Before the command starts, the server checks that the sandbox has the requested size, the ownership labels, the right timeout behaviour and a single read-write mount of the configured disk at `/mnt/archil`. If any check fails, the command never runs.
+
+A dedicated sandbox's maximum lifetime is the remaining budget plus 120 seconds, at least 60 seconds and at most 86,400. At the deadline the server stops the command (`stopReason: "timeout"`) and deletes the sandbox. If the server is gone, Archil deletes the sandbox when that lifetime ends.
+
+If Archil rejects a size, image or quota, the execution reports `failedToStart` with `PROVIDER_REJECTED` or `RESOURCE_UNAVAILABLE`. The server never reduces the size or switches routes. The server does not look up plan entitlements, so a size your plan does not allow shows up as Archil's rejection.
+
+## Working directory and shared tools
+
+| Setting | Option | Environment | Default |
+|---|---|---|---|
+| Default working directory | `--workdir=<guest-path>` | `ARCHIL_MCP_WORKDIR` | `/mnt/archil` |
+| Shared tools directory | `--tools-dir=<guest-path>` | `ARCHIL_MCP_TOOLS_DIR` | `/mnt/archil/.tools` |
+
+Both must be absolute guest paths without `..`.
+
+**Working directory.** It must exist when a command starts; if it does not, the execution fails with `BOOTSTRAP_FAILED`. A call's own `cwd` replaces the default. An absolute `cwd` is used as given. A relative `cwd` resolves from `/mnt/archil`, not from `--workdir`.
+
+**Tools directory.** It must be inside `/mnt/archil`, and not in the reserved `/mnt/archil/.archil`. It lives on the shared disk, so tools installed by one command are available to every later command on either route. Before each command, the launcher creates these directories and exports:
+
+| Variable | Path under the tools directory |
+|---|---|
+| `NPM_CONFIG_PREFIX` | `npm` |
+| `NPM_CONFIG_CACHE` | `cache/npm` |
+| `UV_TOOL_DIR` | `uv/tools` |
+| `UV_TOOL_BIN_DIR` | `uv/bin` |
+| `UV_PYTHON_INSTALL_DIR` | `uv/python` |
+| `UV_PYTHON_BIN_DIR` | `uv/python-bin` |
+| `UV_CACHE_DIR` | `cache/uv` |
+| `CARGO_INSTALL_ROOT` | `cargo` |
+
+`PATH` is prefixed with `npm/bin`, `uv/bin`, `uv/python-bin` and `cargo/bin` under the tools directory. So `npm install --global <pkg>` in one execution puts `<pkg>` on `PATH` for the next.
+
+**Overriding these variables.** A variable set in a call's `env` replaces the default, and a caller-supplied `PATH` replaces the prefixed one. Caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
+
+## Concurrency and waits
+
+| Setting | Option | Environment | Default | Range |
+|---|---|---|---|---|
+| Active executions | `--max-concurrent-executions=<n>` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | 16 | 1–256 |
+| Longest observation wait (s) | `--max-wait-seconds=<n>` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | 20 | 0–20 |
+
+**Active executions.** These count across both routes. An execution keeps its slot while it is starting or running, and also while its cleanup is unconfirmed. A start at the limit fails immediately with `CAPACITY_EXCEEDED`; nothing is queued.
+
+**Observation waits.** `--max-wait-seconds` caps the `waitSeconds` that `read_process` and `terminate_process` accept, and the initial wait in `exec_command`. With 0, every call returns a snapshot immediately.
+
+**Initial wait.** `exec_command` waits up to 10 seconds, or the cap if lower, for the command to finish before it returns. A command started with `stdin` or `terminal` returns at once, so you can start sending input.
+
+## Local state and cleanup ownership
+
+| Setting | Option | Environment | Default |
+|---|---|---|---|
+| State directory | `--state-dir=<path>` | `ARCHIL_MCP_STATE_DIR` | `<state-base>/archil-mcp/<disk-id>` |
+| Output spool | `--spool-dir=<path>` | `ARCHIL_MCP_SPOOL_DIR` | A fresh per-run directory under the system temp directory |
+
+`<state-base>` is `XDG_STATE_HOME` when that is set to an absolute path, otherwise `~/.local/state`. Relative paths resolve from the directory the server was launched in.
+
+The state directory is created with mode 0700 and holds:
+
+| File | Contents |
+|---|---|
+| `lock` | The PID and instance ID of the server that holds the directory. Only one live server may use a state directory. A lock left by a process that has exited is taken over. |
+| `owner.json` | A stable owner ID (`own-…`), used as the value of the `goodfoot-archil-mcp-owner` sandbox label. |
+| `ledger.json` | The cleanup target (control endpoint, region and disk ID) and one entry for every dedicated sandbox that is being created, running or retiring. It is written atomically with mode 0600. |
+
+**One target per ledger.** A ledger is bound to the target it was created for. Starting with a different disk, region or control endpoint fails with exit status 1 and leaves the ledger untouched. For example:
+
+```text
+archil-mcp: the requested disk differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this disk.
+```
+
+**Running a second server.** To run a second server, even against the same disk, give it its own `--state-dir`. A second server on a locked directory exits with status 1:
+
+```text
+archil-mcp: <dir> is locked by another live server. Use a different --state-dir to start a second instance.
+```
+
+**Leftover sandboxes.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its next start reads the ledger and stops and deletes the sandboxes recorded there. It acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID. It never deletes by disk or name. If a recorded sandbox cannot be retired, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
+
+**Output spool.** The spool holds each execution's output on the machine running the server: up to 256 MiB per execution and 2 GiB in total. It is removed at shutdown.
+
+## Diagnostics log
+
+| Option | Environment | Default |
+|---|---|---|
+| `--log=<path>` | `ARCHIL_MCP_LOG` | Off. An empty `ARCHIL_MCP_LOG` also means off. |
+
+When enabled, the server appends JSON Lines records to the file, creating it with mode 0600. Its directory must already exist. The server refuses to start, with exit status 1, if the path is a symbolic link or not a regular file.
+
+Each record has `time`, `event` and event-specific fields. Events include:
+- `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`
+- `execution.accepted`, `execution.deadline`, `execution.evicted`
+- `tool.call`, which records the tool, outcome, error code and elapsed time
+- sandbox, marker and reconcile failures
+
+String values are redacted and truncated to 2,000 characters. Full commands, environment values and file contents are not logged.
+
+If writing the log fails, the server prints one notice to stderr and keeps running without the log.
+
+## Startup, shutdown and exit codes
+
+The server checks everything below before it answers the client's `initialize`. If any step fails, it prints one `archil-mcp: …` line to stderr, writes nothing to stdout and exits.
+
+1. **Parse options and environment.** A usage error exits 2.
+2. **Open the diagnostics log**, if one was requested.
+3. **Lock the state directory** and check that its ledger matches the requested target.
+4. **Check the disk through the control API.** The messages for this step:
+   - `the Archil control service rejected the API key in <region>. Check ARCHIL_API_KEY and the region.`
+   - `disk <id> was not found in <region>. Check the disk ID and region.`
+5. **Check the object API** with a one-entry listing:
+   - `the Archil object service denied access to <disk> in <region>. Check the disk ID, region and key permissions.`
+6. **Clean up leftover sandboxes** recorded in the ledger.
+7. **Create the output spool**, then connect stdio.
+
+**Shutdown.** Closing stdin, `SIGINT` or `SIGTERM` starts a shutdown:
+- The server stops accepting new executions.
+- It stops and deletes every dedicated sandbox it owns, waiting up to 30 seconds.
+- It releases the state lock.
+
+Within the same 30 seconds the server also waits for running serverless commands to finish. It cannot stop them, so one still running after that keeps running in Archil under its own time budget.
+
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| 0 | `--help` or `--version`, or a clean shutdown with every owned cleanup confirmed |
+| 1 | A startup check failed, or shutdown could not confirm a cleanup. In the second case the ledger keeps the entry and the next start retries it. |
+| 2 | A usage error: unknown or repeated option, missing value, a value out of range, missing `ARCHIL_API_KEY` or disk ID, or a rejected region or endpoint |
+
+## All options
+
+Write options as `--name=value`. A command-line value overrides its environment variable, which overrides the default. The full `--help` text:
+
+<!-- BEGIN GENERATED: help (yarn run docs) -->
+
+```text
+Usage
+  archil-mcp [options]
+  archil-mcp --help
+  archil-mcp --version
+
+Run an MCP server over stdio for one existing Archil disk.
+The MCP client launches this process. Service-mode stdout carries JSON-RPC.
+Human-readable errors and optional diagnostics go to stderr.
+
+Archil connection
+  --disk-id=<id>                Existing writable disk ID (required).
+                                Environment ARCHIL_DISK_ID.
+  --region=<region>             Disk and compute region (default aws-us-east-1).
+                                Environment ARCHIL_REGION. Public compute regions:
+                                aws-us-east-1, aws-us-west-2, aws-eu-west-1.
+                                For BYOC, use the deployment's compute capability.
+  --base-url=<url>              Control API URL (default regional).
+                                Environment ARCHIL_BASE_URL.
+  --s3-base-url=<url>           Object API URL (default regional). Required
+                                with a custom control URL.
+                                Environment ARCHIL_S3_BASE_URL.
+
+  ARCHIL_API_KEY                Required in the server process environment.
+                                Supply an Archil account API key.
+
+Guest runtime
+  --base-image=<ref>            Public Linux/amd64 OCI image, tag or digest.
+                                Environment ARCHIL_BASE_IMAGE.
+  --image-id=<id>               Existing Archil image with a successful build.
+                                Environment ARCHIL_IMAGE_ID.
+  --workdir=<guest-path>        Default starting directory (default /mnt/archil).
+                                Environment ARCHIL_MCP_WORKDIR.
+  --tools-dir=<guest-path>      Directory on the shared disk for installed
+                                tools and caches (default /mnt/archil/.tools).
+                                Environment ARCHIL_MCP_TOOLS_DIR.
+  --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
+                                Environment ARCHIL_MCP_VCPU_COUNT.
+  --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
+                                Environment ARCHIL_MCP_MEM_SIZE_MIB.
+  --timeout-seconds=<n>         Default execution deadline in seconds
+                                (default 300, 1–86400).
+                                Environment ARCHIL_MCP_TIMEOUT_SECONDS.
+
+  Choose one image selector. A CLI selection replaces both environment image
+  settings. With neither selector, use the pinned default image
+  node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc
+  (Node.js and npm; no uv or Cargo).
+  Supply absolute POSIX guest paths for --workdir and --tools-dir.
+
+Execution and local storage
+  --max-concurrent-executions=<n>
+                                Active executions (default 16, 1–256).
+                                Starts at capacity receive CAPACITY_EXCEEDED.
+                                Environment ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS.
+  --max-wait-seconds=<n>        Longest wait for an observation (default 20,
+                                0–20). Zero requests an immediate snapshot.
+                                Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
+  --state-dir=<path>            Local directory for the cleanup owner and
+                                orphan ledger. One live server per directory.
+                                Bound to control endpoint, region and disk ID.
+                                Default <state-base>/archil-mcp/<disk-id>.
+                                Environment ARCHIL_MCP_STATE_DIR.
+  --spool-dir=<path>            Local directory for execution output (default
+                                fresh, per instance, under system temp).
+                                Environment ARCHIL_MCP_SPOOL_DIR.
+  --log=<path>                  Append private JSONL diagnostics (default off).
+                                Environment ARCHIL_MCP_LOG.
+  -h, --help                    Print this help and exit.
+  --version                     Print the package version and exit.
+
+  A CLI value overrides its environment setting. Relative local paths resolve
+  from the original working directory. <state-base> uses absolute XDG_STATE_HOME
+  or the OS user's home directory plus /.local/state. Retain up to 64 safely
+  completed operation records plus all active and unresolved records. Shutdown
+  cleanup grace is 30 seconds.
+
+Examples
+  archil-mcp --disk-id=dsk-abc123
+  archil-mcp --disk-id=dsk-abc123 --workdir=/mnt/archil/project
+  archil-mcp --disk-id=dsk-abc123 --state-dir=./archil-state
+```
+
+<!-- END GENERATED: help -->

@@ -1,0 +1,207 @@
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { afterEach, describe, expect, it } from "vitest";
+import manifest from "../package.json" with { type: "json" };
+import { DEFAULT_LIMITS } from "../src/config.js";
+import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
+import { FileTools } from "../src/files.js";
+import { ObjectClient } from "../src/object-client.js";
+import { createServer, SERVER_NAME, SERVER_VERSION } from "../src/server.js";
+import { TokenCodec } from "../src/tokens.js";
+import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
+
+interface Connected {
+  client: Client;
+  harness: Harness;
+  requests: string[];
+}
+
+const open: Connected[] = [];
+afterEach(async () => {
+  for (const connection of open.splice(0)) {
+    await connection.client.close();
+    await connection.harness.manager.shutdown(2000);
+    connection.harness.dispose();
+  }
+});
+
+async function connect(options: { outgoingMessageBytes?: number } = {}): Promise<Connected> {
+  const harness = createHarness();
+  const requests: string[] = [];
+  // No file tool in these tests should need the object service; record any attempt.
+  const objects = new ObjectClient({
+    baseUrl: "https://s3.example.test",
+    diskId: "dsk-test",
+    apiKey: "key-secret-value",
+    fetch: async (input) => {
+      requests.push(String(input));
+      return new Response(null, { status: 503 });
+    },
+  });
+  const server = createServer({
+    manager: harness.manager,
+    files: new FileTools(objects, DEFAULT_LIMITS, new TokenCodec()),
+    defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
+    outgoingMessageBytes: options.outgoingMessageBytes ?? 16 * 1024 * 1024,
+    logger: harness.logger,
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  await client.connect(clientTransport);
+  const connection = { client, harness, requests };
+  open.push(connection);
+  return connection;
+}
+
+interface ToolResult {
+  content: { type: string; text: string }[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+}
+
+async function call(client: Client, name: string, args: Record<string, unknown>): Promise<ToolResult> {
+  return (await client.callTool({ name, arguments: args })) as ToolResult;
+}
+
+/** The text block must carry exactly the structured result. */
+function expectMirrored(result: ToolResult): Record<string, unknown> {
+  expect(result.content).toHaveLength(1);
+  expect(result.content[0]?.type).toBe("text");
+  expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(result.structuredContent);
+  return result.structuredContent ?? {};
+}
+
+describe("initialize", () => {
+  it("identifies the server by name and package version", async () => {
+    const { client } = await connect();
+    expect(client.getServerVersion()).toMatchObject({ name: SERVER_NAME, version: manifest.version });
+    expect(SERVER_NAME).toBe("archil-mcp");
+    expect(SERVER_VERSION).toBe(manifest.version);
+  });
+});
+
+describe("tools/list", () => {
+  it("lists the ten tools with documented descriptions, annotations and startup defaults", async () => {
+    const { client } = await connect();
+    const { tools } = await client.listTools();
+    expect(tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
+    for (const tool of tools) {
+      expect(tool.description).toBe(TOOL_DESCRIPTIONS[tool.name as keyof typeof TOOL_DESCRIPTIONS]);
+      expect(tool.annotations?.openWorldHint).toBe(true);
+      expect(tool.outputSchema).toBeDefined();
+    }
+    const hints = Object.fromEntries(
+      tools.map((tool) => [
+        tool.name,
+        [tool.annotations?.readOnlyHint, tool.annotations?.destructiveHint, tool.annotations?.idempotentHint],
+      ]),
+    );
+    expect(hints).toEqual({
+      exec_command: [false, true, false],
+      read_process: [true, false, true],
+      write_stdin: [false, true, false],
+      terminate_process: [false, true, true],
+      list_processes: [true, false, true],
+      read_file: [true, false, true],
+      write_file: [false, true, true],
+      list_files: [true, false, true],
+      stat_file: [true, false, true],
+      glob: [true, false, true],
+    });
+    const exec = tools.find((tool) => tool.name === "exec_command");
+    const properties = exec?.inputSchema.properties as Record<string, { default?: unknown }>;
+    expect(properties.timeoutSeconds?.default).toBe(600);
+    expect(exec?.inputSchema.additionalProperties).toBe(false);
+    const write = tools.find((tool) => tool.name === "write_stdin");
+    expect(write?.inputSchema.anyOf).toHaveLength(2);
+  });
+});
+
+describe("tools/call", () => {
+  it("returns an execution record in matching structured and text forms", async () => {
+    const { client, harness } = await connect();
+    harness.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "hello\n").finishLater({ status: "completed", exitCode: 7, reason: null });
+    const result = await call(client, "exec_command", { command: "echo hello; exit 7", timeoutSeconds: 60 });
+    expect(result.isError).toBeUndefined();
+    const record = expectMirrored(result);
+    // A nonzero exit is a successful observation of a failed command.
+    expect(record).toMatchObject({ resultKind: "execution", status: "exited", exitCode: 7 });
+  });
+
+  it("returns a domain error with isError and the error contract", async () => {
+    const { client } = await connect();
+    const result = await call(client, "read_process", { executionId: "exe-0123456789ab-0011223344556677" });
+    expect(result.isError).toBe(true);
+    const error = expectMirrored(result);
+    expect(error).toMatchObject({ resultKind: "error", error: { code: "EXECUTION_NOT_FOUND" } });
+    expect(typeof (error.error as { recovery: unknown }).recovery).toBe("string");
+  });
+
+  it("carries error context such as the active observation", async () => {
+    const { client, harness } = await connect();
+    harness.serverless.onStart = () => new FakeProcess();
+    const started = expectMirrored(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
+    const result = await call(client, "terminate_process", { executionId: started.executionId, waitSeconds: 0 });
+    expect(result.isError).toBe(true);
+    expect(expectMirrored(result)).toMatchObject({
+      resultKind: "error",
+      error: { code: "CANCELLATION_UNSUPPORTED" },
+      executionId: started.executionId,
+      accepted: true,
+      observation: { status: "running" },
+    });
+  });
+
+  it.each([
+    ["write_stdin", { executionId: "exe-x" }],
+    ["list_processes", { operationId: "a", continuationToken: "b" }],
+    ["exec_command", { command: "x", unexpected: 1 }],
+    ["exec_command", { command: "x", vcpuCount: 0 }],
+    ["exec_command", { command: "x", env: { ARCHIL_MCP_INTERNAL_X: "1" } }],
+    ["exec_command", { command: "echo \ud800" }],
+    ["exec_command", { command: "x", env: { NAME: "\udc00" } }],
+    ["stat_file", { path: "a\ud83d" }],
+  ])("reports %s %j as INVALID_ARGUMENT without side effects", async (name, args) => {
+    const { client, harness, requests } = await connect();
+    const result = await call(client, name, args);
+    expect(result.isError).toBe(true);
+    expect(expectMirrored(result)).toMatchObject({ resultKind: "error", error: { code: "INVALID_ARGUMENT" } });
+    expect(harness.serverless.starts).toHaveLength(0);
+    expect(harness.dedicated.creates).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
+  it("accepts a valid surrogate pair", async () => {
+    const { client, harness } = await connect();
+    const result = await call(client, "exec_command", { command: "echo 😀", timeoutSeconds: 60 });
+    expect(result.isError).toBeUndefined();
+    expect(harness.serverless.starts).toHaveLength(1);
+  });
+
+  it("replaces a response above the outgoing message bound with RESOURCE_UNAVAILABLE", async () => {
+    const { client, harness } = await connect({ outgoingMessageBytes: 64 * 1024 });
+    // Quotes double under JSON escaping, and the text block is escaped once more inside the message.
+    harness.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", '"'.repeat(30_000))
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await call(client, "exec_command", { command: "big", timeoutSeconds: 60, maxOutputBytes: 65_536 });
+    expect(result.isError).toBe(true);
+    expect(expectMirrored(result)).toMatchObject({ error: { code: "RESOURCE_UNAVAILABLE" } });
+  });
+
+  it("serves file tools without compute", async () => {
+    const { client, harness } = await connect();
+    const result = await call(client, "stat_file", { path: "/mnt/archil" });
+    expect(expectMirrored(result)).toMatchObject({ resultKind: "file", path: "/mnt/archil", kind: "directory" });
+    expect(harness.serverless.starts).toHaveLength(0);
+  });
+
+  it("keeps the API key out of provider failures", async () => {
+    const { client } = await connect();
+    const result = await call(client, "read_file", { path: "notes.txt" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).not.toContain("key-secret-value");
+  });
+});

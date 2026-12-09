@@ -1,0 +1,156 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import manifest from "../package.json" with { type: "json" };
+import { USAGE } from "../src/config.js";
+
+const PACKAGE = new URL("..", import.meta.url).pathname;
+const SECRET = "key-cli-test-secret-0123456789";
+
+interface Outcome {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+const directories: string[] = [];
+afterEach(() => {
+  for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+});
+
+function scratch(): string {
+  const directory = mkdtempSync(join(tmpdir(), "archil-mcp-cli-"));
+  directories.push(directory);
+  return directory;
+}
+
+/** Run the CLI from source with a controlled environment and closed stdin. */
+function run(args: string[], env: Record<string, string> = {}): Promise<Outcome> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "src/main.ts", ...args], {
+      cwd: PACKAGE,
+      env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end();
+  });
+}
+
+describe("informational commands", () => {
+  it.each([["--help"], ["-h"]])("%s prints usage to stdout and exits 0 without credentials", async (flag) => {
+    const outcome = await run([flag]);
+    expect(outcome).toEqual({ code: 0, stdout: `${USAGE}\n`, stderr: "" });
+  });
+
+  it("--version prints the package version and exits 0 without credentials", async () => {
+    expect(await run(["--version"])).toEqual({ code: 0, stdout: `${manifest.version}\n`, stderr: "" });
+  });
+});
+
+describe("configuration errors exit 2", () => {
+  it.each([
+    [
+      [],
+      { ARCHIL_DISK_ID: "dsk-abc123" },
+      "archil-mcp: ARCHIL_API_KEY is required in the server process environment.\n",
+    ],
+    [[], { ARCHIL_API_KEY: SECRET }, "archil-mcp: specify an existing disk with --disk-id or ARCHIL_DISK_ID.\n"],
+    [
+      ["--disk-id=dsk-abc123", "--max-wait-seconds=21"],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: --max-wait-seconds must be an integer from 0 to 20.\n",
+    ],
+    [
+      ["--disk-id=dsk-abc123", "--region=gcp-us-central1"],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: public gcp-us-central1 supports disk storage only. Select a disk in a public compute region or a compute-enabled BYOC deployment.\n",
+    ],
+    [
+      ["--disk-id=dsk-abc123", "--base-url=https://control.example.test"],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.\n",
+    ],
+    [
+      ["--disk-id=dsk-abc123", "--base-image=debian:bookworm", "--image-id=img-example"],
+      { ARCHIL_API_KEY: SECRET },
+      "archil-mcp: select one of --base-image and --image-id.\n",
+    ],
+  ])("%j with %j", async (args, env, stderr) => {
+    expect(await run(args, env)).toEqual({ code: 2, stdout: "", stderr });
+  });
+});
+
+describe("startup failures exit 1", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("refuses a state directory locked by another live process", async () => {
+    const state = scratch();
+    writeFileSync(
+      join(state, "lock"),
+      JSON.stringify({ pid: process.pid, instanceId: "srv-other", lockedAt: new Date().toISOString() }),
+    );
+    const outcome = await run(["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    expect(outcome).toEqual({
+      code: 1,
+      stdout: "",
+      stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
+    });
+  });
+
+  it("refuses a ledger bound to another disk and leaves it untouched", async () => {
+    const state = scratch();
+    // Bind the directory to dsk-first by letting a start acquire it; the unreachable endpoint then fails startup.
+    const first = await run(["--disk-id=dsk-first", `--state-dir=${state}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    expect(first.code).toBe(1);
+    const ledger = readFileSync(join(state, "ledger.json"), "utf8");
+    const outcome = await run(["--disk-id=dsk-other", `--state-dir=${state}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    expect(outcome).toEqual({
+      code: 1,
+      stdout: "",
+      stderr:
+        "archil-mcp: the requested disk differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this disk.\n",
+    });
+    expect(readFileSync(join(state, "ledger.json"), "utf8")).toBe(ledger);
+  });
+
+  it("reports an unreachable control service without stdout output or the key", async () => {
+    const state = scratch();
+    const outcome = await run(["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toBe("");
+    expect(outcome.stderr).toMatch(/^archil-mcp: the Archil control service could not verify disk dsk-abc123: .+\n$/u);
+    expect(outcome.stderr).not.toContain(SECRET);
+  });
+
+  it("fails on an unsafe diagnostics destination before contacting Archil", async () => {
+    const state = scratch();
+    const logDirectory = join(scratch(), "missing");
+    const outcome = await run(
+      ["--disk-id=dsk-abc123", `--state-dir=${state}`, `--log=${join(logDirectory, "log.jsonl")}`, ...unreachable],
+      { ARCHIL_API_KEY: SECRET },
+    );
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toBe("");
+    expect(outcome.stderr).not.toContain(SECRET);
+  });
+});
