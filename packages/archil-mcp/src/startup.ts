@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { Archil } from "disk";
 import { ArchilDedicated, ArchilServerless, classify } from "./adapters/archil.js";
-import type { ServerConfig } from "./config.js";
+import type { ArchilConnection, ServerConfig } from "./config.js";
 import { DomainError, errorMessage } from "./errors.js";
 import { ExecutionManager, reconcileLedger } from "./execution-manager.js";
 import { FileTools } from "./files.js";
@@ -132,6 +132,28 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
   }
 }
 
+/**
+ * The object-API access `archil-mcp cp` needs: check the key, region and disk
+ * through the control service, then object access, and return the client.
+ * Nothing local is locked and no execution environment is involved.
+ */
+export async function openObjectAccess(connection: ArchilConnection): Promise<ObjectClient> {
+  const client = new Archil({
+    apiKey: connection.apiKey,
+    region: connection.region,
+    ...(connection.baseUrlOverride === undefined ? {} : { baseUrl: connection.baseUrlOverride }),
+    s3BaseUrl: connection.s3BaseUrl,
+  });
+  await verifyControl(client, connection);
+  const objects = new ObjectClient({
+    baseUrl: connection.s3BaseUrl,
+    diskId: connection.diskId,
+    apiKey: connection.apiKey,
+  });
+  await verifyObjects(objects, connection);
+  return objects;
+}
+
 export async function startServer(
   config: ServerConfig,
   io: { stdin: NodeJS.ReadableStream; stdout: NodeJS.WritableStream } = {
@@ -190,7 +212,7 @@ export async function startServer(
   }
 }
 
-async function verifyControl(client: Archil, config: ServerConfig): Promise<void> {
+async function verifyControl(client: Archil, config: ArchilConnection): Promise<void> {
   try {
     await client.disks.get(config.diskId);
   } catch (error) {
@@ -205,7 +227,7 @@ async function verifyControl(client: Archil, config: ServerConfig): Promise<void
   }
 }
 
-async function verifyObjects(objects: ObjectClient, config: ServerConfig): Promise<void> {
+async function verifyObjects(objects: ObjectClient, config: ArchilConnection): Promise<void> {
   try {
     await objects.list({ prefix: "", delimiter: true, maxKeys: 1 });
   } catch (error) {

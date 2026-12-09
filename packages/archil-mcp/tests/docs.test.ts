@@ -3,12 +3,13 @@ import { describe, expect, it } from "vitest";
 import {
   BLOCK_FILES,
   fillBlocks,
+  renderCopyHelp,
   renderErrors,
   renderShellHelp,
   renderTools,
   WHOLE_FILES,
 } from "../scripts/docs/render.js";
-import { SHELL_USAGE } from "../src/config.js";
+import { COPY_USAGE, SHELL_USAGE } from "../src/config.js";
 import { TOOL_NAMES } from "../src/contracts.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
 
@@ -38,6 +39,13 @@ describe("generated documentation", () => {
     expect(
       fillBlocks("<!-- BEGIN GENERATED: shell-help (yarn run docs) -->\n<!-- END GENERATED: shell-help -->", "x.md"),
     ).toContain(SHELL_USAGE);
+  });
+
+  it("renders the copy help verbatim for a copy-help block", () => {
+    expect(renderCopyHelp()).toBe(`\`\`\`text\n${COPY_USAGE}\n\`\`\``);
+    expect(
+      fillBlocks("<!-- BEGIN GENERATED: copy-help (yarn run docs) -->\n<!-- END GENERATED: copy-help -->", "x.md"),
+    ).toContain(COPY_USAGE);
   });
 
   it("rejects an unknown generated block", () => {

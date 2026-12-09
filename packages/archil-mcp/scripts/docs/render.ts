@@ -5,7 +5,7 @@
  * the target files outside the generated blocks and in ./guide.ts.
  */
 import { z } from "zod";
-import { parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
+import { COPY_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
 import {
   buildInputSchemas,
   type StartupDefaults,
@@ -154,6 +154,11 @@ export function renderShellHelp(): string {
   return ["```text", SHELL_USAGE.trimEnd(), "```"].join("\n");
 }
 
+/** The `archil-mcp cp --help` output, verbatim. */
+export function renderCopyHelp(): string {
+  return ["```text", COPY_USAGE.trimEnd(), "```"].join("\n");
+}
+
 /** Every error code, when it is returned, and the default recovery advice sent with it. */
 export function renderErrors(): string {
   return [
@@ -190,6 +195,7 @@ const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
   tools: renderTools,
   help: renderHelp,
   "shell-help": renderShellHelp,
+  "copy-help": renderCopyHelp,
   errors: renderErrors,
 });
 

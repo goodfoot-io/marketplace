@@ -109,7 +109,8 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   continuationTokens: 4096,
 });
 
-export interface ServerConfig {
+/** Where and how to reach one Archil disk: shared by the server, the shell and `cp`. */
+export interface ArchilConnection {
   apiKey: string;
   diskId: string;
   region: string;
@@ -117,6 +118,9 @@ export interface ServerConfig {
   /** Explicit control URL override; undefined uses the SDK's regional default. */
   baseUrlOverride?: string;
   s3BaseUrl: string;
+}
+
+export interface ServerConfig extends ArchilConnection {
   image: ImageSelection;
   workdir: string;
   toolsDir: string;
@@ -144,14 +148,16 @@ export class VersionRequested extends Error {
 export const USAGE = `Usage
   archil-mcp [options]
   archil-mcp shell [options]
+  archil-mcp cp [options] SOURCE... DEST
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
-\`archil-mcp shell\` opens a command shell on the same disk instead; run
-\`archil-mcp shell --help\` for its options.
+\`archil-mcp shell\` opens a command shell on the same disk instead, and
+\`archil-mcp cp\` copies files to and from it; run either with --help for
+its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -272,6 +278,70 @@ Examples
   archil-mcp shell --disk-id=dsk-abc123 --command='ls -la'
   printf 'cd project\\nnpm test\\n' | archil-mcp shell --disk-id=dsk-abc123`;
 
+export const COPY_USAGE = `Usage
+  archil-mcp cp [options] SOURCE... DEST
+  archil-mcp cp --help
+
+Copy files and directories between this computer and one existing Archil
+disk through Archil's object API; no execution environment is started.
+Write a disk path as archil:PATH, where PATH is relative to the disk root
+(/mnt/archil) or an absolute path below it; archil: alone is the root. Every
+other operand is a local path: write ./archil:name for a local file whose
+name starts with "archil:". One side must be on the disk and the other local.
+A lone "-" streams one file from stdin (upload) or to stdout (download).
+
+Where files land
+  As with cp: when DEST is an existing directory, or ends in "/", each SOURCE
+  is copied inside it under its own name; otherwise SOURCE is copied to DEST.
+  With several sources DEST must be a directory. A SOURCE that is "." (or
+  ends in "/."), or archil: itself, copies the directory's contents instead.
+
+Copy options
+  -r, -R, --recursive           Copy directories and everything below them.
+  -p, --preserve                Upload the exact rwx permission bits. Without
+                                it uploads keep read and execute bits but drop
+                                group and other write. Archil stores no
+                                setuid, setgid or sticky bits. Downloads cannot
+                                use it: the object API does not report
+                                permissions.
+  -n, --no-clobber              Never replace an existing file; skip it.
+  -L, --dereference             Follow symlinks found inside directories.
+                                Without it they are skipped with a warning.
+                                A symlink named as a SOURCE is always followed.
+  --exclude=<glob>              Skip matching files and directories (may be
+                                repeated). A pattern without "/" matches a name
+                                at any depth; one with "/" matches the path
+                                below SOURCE. Supports * ** ? [...] {a,b}.
+  --dry-run                     Print what would be copied; change nothing.
+  -j, --parallel=<n>            Requests in flight at once (default 8, 1–64).
+  -q, --quiet                   Print only errors.
+  -v, --verbose                 Print each file as it is copied.
+
+Archil connection
+  --disk-id, --region, --base-url and --s3-base-url work as for the MCP
+  server, with the same environment variables; ARCHIL_API_KEY is required.
+  Run \`archil-mcp --help\` for details.
+
+Behavior
+  Existing files are replaced. Each file is replaced in one step: an upload
+  becomes visible only when complete, and a download is written beside its
+  target and renamed into place. Files over 64 MiB upload in 16 MiB parts.
+  Failed requests are retried; a download whose connection drops resumes.
+  Modification times are not kept. Symlinks and special files on the disk
+  cannot be read through the object API and are skipped with a warning.
+  Downloaded files get default permissions (your umask applies).
+
+Exit status
+  0 when everything was copied (skipped files included); 1 when nothing could
+  be copied; 2 for a usage error; 23 when some files failed and others were
+  copied; 130 when interrupted.
+
+Examples
+  archil-mcp cp -r ./src archil:project/
+  archil-mcp cp archil:project/out/report.pdf .
+  archil-mcp cp -r --exclude=node_modules archil:project ./backup
+  tar czf - ./data | archil-mcp cp - archil:data.tgz`;
+
 interface OptionSpec {
   env?: string;
 }
@@ -321,6 +391,152 @@ export function parseShellConfig(argv: readonly string[], env: Environment, cwd:
   return parseOptions(argv, env, cwd, "shell");
 }
 
+export interface CopyOptions {
+  recursive: boolean;
+  preserve: boolean;
+  noClobber: boolean;
+  dereference: boolean;
+  dryRun: boolean;
+  quiet: boolean;
+  verbose: boolean;
+  /** Requests in flight at once. */
+  parallel: number;
+  /** `--exclude` globs, in the order given. */
+  excludes: string[];
+}
+
+export interface CopyConfig {
+  connection: ArchilConnection;
+  options: CopyOptions;
+  /** SOURCE... DEST, as written. */
+  operands: string[];
+}
+
+const CONNECTION_OPTIONS = new Set(["--disk-id", "--region", "--base-url", "--s3-base-url"]);
+const COPY_FLAGS: Readonly<Record<string, keyof CopyOptions>> = Object.freeze({
+  "--recursive": "recursive",
+  "--preserve": "preserve",
+  "--no-clobber": "noClobber",
+  "--dereference": "dereference",
+  "--dry-run": "dryRun",
+  "--quiet": "quiet",
+  "--verbose": "verbose",
+});
+const COPY_SHORT_FLAGS: Readonly<Record<string, keyof CopyOptions>> = Object.freeze({
+  r: "recursive",
+  R: "recursive",
+  p: "preserve",
+  n: "noClobber",
+  L: "dereference",
+  q: "quiet",
+  v: "verbose",
+});
+
+/**
+ * Parse `archil-mcp cp` arguments (argv after the `cp` word) in the usual
+ * POSIX style: bundled short flags (`-rpv`), `-j 4` or `-j4`, long options as
+ * `--name=value` or `--name value`, `--` ending options, and a lone `-` as an
+ * operand. Throws `HelpRequested` / `VersionRequested` before anything else.
+ */
+export function parseCopyConfig(argv: readonly string[], env: Environment): CopyConfig {
+  const endOfOptions = argv.indexOf("--");
+  for (const argument of endOfOptions === -1 ? argv : argv.slice(0, endOfOptions)) {
+    if (argument === "-h" || argument === "--help") throw new HelpRequested();
+    if (argument === "--version") throw new VersionRequested();
+  }
+  const flags = new Set<keyof CopyOptions>();
+  const cli = new Map<string, string>();
+  const excludes: string[] = [];
+  let parallelRaw: string | undefined;
+  const operands: string[] = [];
+
+  const setValue = (name: string, raw: string): void => {
+    if (raw.length === 0) throw new ConfigError(`${name} requires a nonempty value.`);
+    if (name === "--exclude") {
+      excludes.push(raw);
+      return;
+    }
+    if (name === "--parallel") {
+      parallelRaw = raw;
+      return;
+    }
+    if (cli.has(name)) throw new ConfigError(`${name} was given more than once.`);
+    cli.set(name, raw);
+  };
+
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index] ?? "";
+    if (argument === "--") {
+      operands.push(...argv.slice(index + 1));
+      break;
+    }
+    if (argument === "-" || !argument.startsWith("-")) {
+      operands.push(argument);
+      continue;
+    }
+    if (argument.startsWith("--")) {
+      const separator = argument.indexOf("=");
+      const name = separator === -1 ? argument : argument.slice(0, separator);
+      const flag = COPY_FLAGS[name];
+      if (flag !== undefined) {
+        if (separator !== -1) throw new ConfigError(`${name} takes no value.`);
+        flags.add(flag);
+        continue;
+      }
+      if (name !== "--exclude" && name !== "--parallel" && !CONNECTION_OPTIONS.has(name))
+        throw new ConfigError(`unknown option ${name}.`);
+      if (separator !== -1) {
+        setValue(name, argument.slice(separator + 1));
+        continue;
+      }
+      const next = argv[index + 1];
+      if (next === undefined) throw new ConfigError(`${name} requires a value.`);
+      setValue(name, next);
+      index++;
+      continue;
+    }
+    // A bundle of short flags; -j takes the rest of the bundle or the next argument.
+    for (let position = 1; position < argument.length; position++) {
+      const letter = argument[position] ?? "";
+      if (letter === "j") {
+        const rest = argument.slice(position + 1);
+        const value = rest !== "" ? rest : argv[++index];
+        if (value === undefined) throw new ConfigError("-j requires a value.");
+        setValue("--parallel", value);
+        break;
+      }
+      const flag = COPY_SHORT_FLAGS[letter];
+      if (flag === undefined) throw new ConfigError(`unknown option -${letter}.`);
+      flags.add(flag);
+    }
+  }
+
+  if (operands.length < 2)
+    throw new ConfigError("give at least one SOURCE and a DEST, for example: archil-mcp cp ./file archil:dir/");
+  if (flags.has("quiet") && flags.has("verbose")) throw new ConfigError("choose one of --quiet and --verbose.");
+  const value = (name: string): string | undefined => {
+    const fromCli = cli.get(name);
+    if (fromCli !== undefined) return fromCli;
+    const variable = OPTIONS[name]?.env;
+    return variable === undefined ? undefined : nonEmpty(env[variable]);
+  };
+  return {
+    connection: resolveConnection(value, env),
+    options: {
+      recursive: flags.has("recursive"),
+      preserve: flags.has("preserve"),
+      noClobber: flags.has("noClobber"),
+      dereference: flags.has("dereference"),
+      dryRun: flags.has("dryRun"),
+      quiet: flags.has("quiet"),
+      verbose: flags.has("verbose"),
+      parallel: integer("--parallel", parallelRaw, 8, 1, 64),
+      excludes,
+    },
+    operands,
+  };
+}
+
 function parseOptions(
   argv: readonly string[],
   env: Environment,
@@ -353,33 +569,8 @@ function parseOptions(
     return fromEnv === undefined || fromEnv === "" ? undefined : fromEnv;
   };
 
-  const apiKey = env.ARCHIL_API_KEY;
-  if (apiKey === undefined || apiKey.trim() === "")
-    throw new ConfigError("ARCHIL_API_KEY is required in the server process environment.");
-
-  const diskId = value("--disk-id");
-  if (diskId === undefined) throw new ConfigError("specify an existing disk with --disk-id or ARCHIL_DISK_ID.");
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(diskId))
-    throw new ConfigError("--disk-id must be a single identifier of letters, digits, '-' or '_'.");
-
-  const region = value("--region") ?? "aws-us-east-1";
-  const baseUrlOverride = value("--base-url");
-  const s3Override = value("--s3-base-url");
-  if (baseUrlOverride !== undefined) validateServiceUrl("--base-url", baseUrlOverride);
-  if (s3Override !== undefined) validateServiceUrl("--s3-base-url", s3Override);
-  if (baseUrlOverride !== undefined && s3Override === undefined)
-    throw new ConfigError("a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.");
-  if (baseUrlOverride === undefined && STORAGE_ONLY_REGIONS.has(region))
-    throw new ConfigError(
-      `public ${region} supports disk storage only. Select a disk in a public compute region or a compute-enabled BYOC deployment.`,
-    );
-  const regional = REGION_CONTROL_URLS[region];
-  if (baseUrlOverride === undefined && regional === undefined)
-    throw new ConfigError(
-      `--region must be one of ${Object.keys(REGION_CONTROL_URLS).join(", ")}, or supply --base-url and --s3-base-url.`,
-    );
-  const controlBaseUrl = stripTrailingSlash(baseUrlOverride ?? regional ?? "");
-  const s3BaseUrl = stripTrailingSlash(s3Override ?? controlBaseUrl.replace(/^https:\/\/control\./u, "https://s3."));
+  const connection = resolveConnection(value, env);
+  const { diskId } = connection;
 
   const image = resolveImage(cli, env);
 
@@ -411,12 +602,7 @@ function parseOptions(
   const logValue = cli.get("--log") ?? (env.ARCHIL_MCP_LOG === "" ? undefined : env.ARCHIL_MCP_LOG);
 
   const config: ServerConfig = {
-    apiKey,
-    diskId,
-    region,
-    controlBaseUrl,
-    ...(baseUrlOverride === undefined ? {} : { baseUrlOverride: stripTrailingSlash(baseUrlOverride) }),
-    s3BaseUrl,
+    ...connection,
     image,
     workdir,
     toolsDir,
@@ -432,6 +618,46 @@ function parseOptions(
   };
   const command = cli.get("--command");
   return command === undefined ? { config } : { config, command };
+}
+
+/** Credentials, disk and endpoints, from the CLI value lookup and the environment. */
+function resolveConnection(value: (name: string) => string | undefined, env: Environment): ArchilConnection {
+  const apiKey = env.ARCHIL_API_KEY;
+  if (apiKey === undefined || apiKey.trim() === "")
+    throw new ConfigError("ARCHIL_API_KEY is required in the server process environment.");
+
+  const diskId = value("--disk-id");
+  if (diskId === undefined) throw new ConfigError("specify an existing disk with --disk-id or ARCHIL_DISK_ID.");
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(diskId))
+    throw new ConfigError("--disk-id must be a single identifier of letters, digits, '-' or '_'.");
+
+  const region = value("--region") ?? "aws-us-east-1";
+  const baseUrlOverride = value("--base-url");
+  const s3Override = value("--s3-base-url");
+  if (baseUrlOverride !== undefined) validateServiceUrl("--base-url", baseUrlOverride);
+  if (s3Override !== undefined) validateServiceUrl("--s3-base-url", s3Override);
+  if (baseUrlOverride !== undefined && s3Override === undefined)
+    throw new ConfigError("a custom control endpoint requires --s3-base-url or ARCHIL_S3_BASE_URL.");
+  if (baseUrlOverride === undefined && STORAGE_ONLY_REGIONS.has(region))
+    throw new ConfigError(
+      `public ${region} supports disk storage only. Select a disk in a public compute region or a compute-enabled BYOC deployment.`,
+    );
+  const regional = REGION_CONTROL_URLS[region];
+  if (baseUrlOverride === undefined && regional === undefined)
+    throw new ConfigError(
+      `--region must be one of ${Object.keys(REGION_CONTROL_URLS).join(", ")}, or supply --base-url and --s3-base-url.`,
+    );
+  const controlBaseUrl = stripTrailingSlash(baseUrlOverride ?? regional ?? "");
+  const s3BaseUrl = stripTrailingSlash(s3Override ?? controlBaseUrl.replace(/^https:\/\/control\./u, "https://s3."));
+
+  return {
+    apiKey,
+    diskId,
+    region,
+    controlBaseUrl,
+    ...(baseUrlOverride === undefined ? {} : { baseUrlOverride: stripTrailingSlash(baseUrlOverride) }),
+    s3BaseUrl,
+  };
 }
 
 function resolveImage(cli: ReadonlyMap<string, string>, env: Environment): ImageSelection {

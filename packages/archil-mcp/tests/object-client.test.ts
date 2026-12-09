@@ -24,6 +24,130 @@ async function failure(promise: Promise<unknown>): Promise<DomainError> {
   throw new Error("expected a DomainError");
 }
 
+async function text(stream: ReadableStream<Uint8Array>): Promise<string> {
+  return Buffer.from(await new Response(stream).arrayBuffer()).toString("utf8");
+}
+
+describe("ObjectClient transfers", () => {
+  const signal = (): AbortSignal => AbortSignal.timeout(5000);
+
+  it("puts bytes or a stream with mode and length, and honours If-None-Match", async () => {
+    expect(await client.putObject("a", Buffer.from("abc"), { mode: 0o750, signal: signal() })).toEqual({
+      kind: "written",
+      etag: "put-3",
+    });
+    expect(s3.objects.get("a")?.mode).toBe("750");
+    const parts = [Buffer.from("de"), Buffer.from("f")];
+    const stream = (): ReadableStream<Uint8Array> =>
+      new ReadableStream({
+        start(controller) {
+          for (const part of parts) controller.enqueue(new Uint8Array(part));
+          controller.close();
+        },
+      });
+    await client.putObject("s", { length: 3, stream }, { mode: 0o644, signal: signal() });
+    expect(s3.objects.get("s")?.body.toString()).toBe("def");
+    expect(s3.requestsFor("PUT", `/${s3.diskId}/s`)[0]?.headers["content-length"]).toBe("3");
+    expect(
+      await client.putObject("a", Buffer.from("zz"), { mode: 0o644, signal: signal(), ifNoneMatch: true }),
+    ).toEqual({ kind: "exists" });
+    expect(s3.objects.get("a")?.body.toString()).toBe("abc");
+    expect(s3.requestsFor("PUT", `/${s3.diskId}/a`)[1]?.headers["if-none-match"]).toBe("*");
+  });
+
+  it("reports a write to a path under a file as NOT_DIRECTORY", async () => {
+    s3.put("f", "x");
+    const error = await failure(client.put("f/child", Buffer.from("y"), 0o644));
+    expect(error.code).toBe("NOT_DIRECTORY");
+    expect(error.message).toContain("blocks the path");
+  });
+
+  it("marks transport failures of a stream put as retryable unknown outcomes", async () => {
+    s3.intercept = (request) => {
+      request.socket.destroy();
+      return true;
+    };
+    const error = await failure(client.putObject("a", Buffer.from("x"), { mode: 0o644, signal: signal() }));
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(error.context.retryable).toBe(true);
+  });
+
+  it("runs the multipart protocol: create with mode, parts, complete, abort", async () => {
+    const id = await client.createMultipartUpload("big", 0o640, signal());
+    const first = await client.uploadPart("big", id, 1, Buffer.from("hello "), signal());
+    const second = await client.uploadPart("big", id, 2, Buffer.from("world"), signal());
+    expect(first).toBe('"part-1-6"');
+    const done = await client.completeMultipartUpload(
+      "big",
+      id,
+      [
+        { partNumber: 1, etag: first },
+        { partNumber: 2, etag: second },
+      ],
+      { signal: signal() },
+    );
+    expect(done).toEqual({ kind: "written", etag: "etag-11-2" });
+    expect(s3.objects.get("big")).toMatchObject({ mode: "640" });
+    expect(s3.objects.get("big")?.body.toString()).toBe("hello world");
+    const completion = s3.requestsFor("POST").at(-1);
+    expect(completion?.query.get("uploadId")).toBe(id);
+    expect(
+      await client.completeMultipartUpload("big", id, [{ partNumber: 1, etag: first }], { signal: signal() }),
+    ).toEqual({ kind: "noSuchUpload" });
+
+    const other = await client.createMultipartUpload("gone", 0o644, signal());
+    await client.abortMultipartUpload("gone", other, signal());
+    expect(s3.uploads.has(other)).toBe(false);
+    await client.abortMultipartUpload("gone", other, signal());
+  });
+
+  it("completes with If-None-Match and reports an existing target", async () => {
+    s3.put("big", "old");
+    const id = await client.createMultipartUpload("big", 0o644, signal());
+    const etag = await client.uploadPart("big", id, 1, Buffer.from("new"), signal());
+    expect(
+      await client.completeMultipartUpload("big", id, [{ partNumber: 1, etag }], {
+        signal: signal(),
+        ifNoneMatch: true,
+      }),
+    ).toEqual({ kind: "exists" });
+    expect(s3.objects.get("big")?.body.toString()).toBe("old");
+  });
+
+  it("treats an <Error> inside a 200 completion as a retryable unknown outcome", async () => {
+    s3.intercept = (request, response) => {
+      if (request.method !== "POST") return false;
+      response.writeHead(200, { "content-type": "application/xml" });
+      response.end("<Error><Code>InternalError</Code><Message>try again</Message></Error>");
+      return true;
+    };
+    const error = await failure(
+      client.completeMultipartUpload("k", "upload-9", [{ partNumber: 1, etag: '"e"' }], { signal: signal() }),
+    );
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(error.context.retryable).toBe(true);
+  });
+
+  it("opens reads with ranges and ETag pins", async () => {
+    s3.put("a", "0123456789");
+    const whole = await client.openRead("a", { signal: signal() });
+    expect(whole).toMatchObject({ kind: "ok", offset: 0, totalBytes: 10, etag: "etag-10" });
+    if (whole.kind === "ok") expect(await text(whole.body)).toBe("0123456789");
+    const tail = await client.openRead("a", { signal: signal(), offset: 4, ifMatch: "etag-10" });
+    expect(tail).toMatchObject({ kind: "ok", offset: 4, totalBytes: 10 });
+    if (tail.kind === "ok") expect(await text(tail.body)).toBe("456789");
+    const ranged = s3.requestsFor("GET").at(-1);
+    expect(ranged?.headers.range).toBe("bytes=4-");
+    expect(ranged?.headers["if-match"]).toBe('"etag-10"');
+    expect(await client.openRead("a", { signal: signal(), offset: 4, ifMatch: "etag-3" })).toEqual({
+      kind: "changed",
+    });
+    expect(await client.openRead("missing", { signal: signal() })).toEqual({ kind: "notFound" });
+    s3.special.add("link");
+    expect((await failure(client.openRead("link", { signal: signal() }))).code).toBe("UNSUPPORTED_FILE_TYPE");
+  });
+});
+
 describe("ObjectClient", () => {
   it("reads, heads, writes with an octal mode, lists and deletes", async () => {
     await client.put("dir/a b/é.txt", Buffer.from("hello"), 0o640);

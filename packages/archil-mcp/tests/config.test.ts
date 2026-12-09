@@ -4,6 +4,7 @@ import {
   DEFAULT_BASE_IMAGE,
   HelpRequested,
   parseConfig,
+  parseCopyConfig,
   parseShellConfig,
   USAGE,
   VersionRequested,
@@ -225,5 +226,115 @@ describe("parseShellConfig", () => {
 
   it("returns help before checking credentials", () => {
     expect(() => parseShellConfig(["--help"], {})).toThrow(HelpRequested);
+  });
+});
+
+describe("parseCopyConfig", () => {
+  const copyEnv = { ...env, ARCHIL_DISK_ID: "dsk-env" } as const;
+
+  it("applies defaults and resolves the connection from the environment", () => {
+    const parsed = parseCopyConfig(["a", "archil:b"], copyEnv);
+    expect(parsed.operands).toEqual(["a", "archil:b"]);
+    expect(parsed.options).toEqual({
+      recursive: false,
+      preserve: false,
+      noClobber: false,
+      dereference: false,
+      dryRun: false,
+      quiet: false,
+      verbose: false,
+      parallel: 8,
+      excludes: [],
+    });
+    expect(parsed.connection).toMatchObject({
+      apiKey: "key-test",
+      diskId: "dsk-env",
+      region: "aws-us-east-1",
+      s3BaseUrl: "https://s3.green.us-east-1.aws.prod.archil.com",
+    });
+  });
+
+  it("reads bundled short flags, -j in either form and long flags", () => {
+    expect(parseCopyConfig(["-rpvL", "-j4", "a", "archil:b"], copyEnv).options).toMatchObject({
+      recursive: true,
+      preserve: true,
+      verbose: true,
+      dereference: true,
+      parallel: 4,
+    });
+    expect(parseCopyConfig(["-Rnj", "12", "a", "archil:b"], copyEnv).options).toMatchObject({
+      recursive: true,
+      noClobber: true,
+      parallel: 12,
+    });
+    expect(parseCopyConfig(["-j", "3", "a", "archil:b"], copyEnv).options.parallel).toBe(3);
+    expect(
+      parseCopyConfig(
+        ["--recursive", "--no-clobber", "--dry-run", "--quiet", "--parallel=64", "a", "archil:b"],
+        copyEnv,
+      ).options,
+    ).toMatchObject({ recursive: true, noClobber: true, dryRun: true, quiet: true, parallel: 64 });
+    expect(parseCopyConfig(["--parallel", "2", "a", "archil:b"], copyEnv).options.parallel).toBe(2);
+  });
+
+  it("collects repeated --exclude values in order, in both spellings", () => {
+    expect(
+      parseCopyConfig(["--exclude=*.log", "--exclude", "node_modules", "a", "archil:b"], copyEnv).options.excludes,
+    ).toEqual(["*.log", "node_modules"]);
+  });
+
+  it("treats everything after -- and a lone - as operands", () => {
+    expect(parseCopyConfig(["-", "archil:b"], copyEnv).operands).toEqual(["-", "archil:b"]);
+    expect(parseCopyConfig(["-r", "--", "-weird", "--help", "archil:b"], copyEnv)).toMatchObject({
+      operands: ["-weird", "--help", "archil:b"],
+      options: { recursive: true },
+    });
+  });
+
+  it("accepts connection options as --name=value or --name value", () => {
+    const parsed = parseCopyConfig(["--disk-id", "dsk-cli", "--region=aws-eu-west-1", "a", "archil:b"], {
+      ...copyEnv,
+      ARCHIL_REGION: "aws-us-west-2",
+    });
+    expect(parsed.connection).toMatchObject({
+      diskId: "dsk-cli",
+      region: "aws-eu-west-1",
+      s3BaseUrl: "https://s3.green.eu-west-1.aws.prod.archil.com",
+    });
+    expect(
+      parseCopyConfig(
+        ["--base-url", "https://control.example.test", "--s3-base-url=https://s3.example.test/", "a", "archil:b"],
+        copyEnv,
+      ).connection,
+    ).toMatchObject({ baseUrlOverride: "https://control.example.test", s3BaseUrl: "https://s3.example.test" });
+  });
+
+  it.each([
+    [["a"], "give at least one SOURCE and a DEST"],
+    [["-qv", "a", "archil:b"], "choose one of --quiet and --verbose."],
+    [["-x", "a", "archil:b"], "unknown option -x."],
+    [["--state-dir=/s", "a", "archil:b"], "unknown option --state-dir."],
+    [["--recursive=yes", "a", "archil:b"], "--recursive takes no value."],
+    [["--parallel=0", "a", "archil:b"], "--parallel must be an integer from 1 to 64."],
+    [["-j65", "a", "archil:b"], "--parallel must be an integer from 1 to 64."],
+    [["a", "archil:b", "-j"], "-j requires a value."],
+    [["a", "archil:b", "--exclude"], "--exclude requires a value."],
+    [["--exclude=", "a", "archil:b"], "--exclude requires a nonempty value."],
+    [["--disk-id=a", "--disk-id=b", "a", "archil:b"], "--disk-id was given more than once."],
+  ])("rejects %j", (argv, message) => {
+    expect(() => parseCopyConfig(argv, copyEnv)).toThrow(ConfigError);
+    expect(() => parseCopyConfig(argv, copyEnv)).toThrow(message);
+  });
+
+  it("requires the API key and a disk", () => {
+    expect(() => parseCopyConfig(["a", "archil:b"], { ARCHIL_DISK_ID: "dsk-1" })).toThrow("ARCHIL_API_KEY is required");
+    expect(() => parseCopyConfig(["a", "archil:b"], env)).toThrow("specify an existing disk");
+  });
+
+  it("answers --help and --version before checking anything, but not after --", () => {
+    expect(() => parseCopyConfig(["--help"], {})).toThrow(HelpRequested);
+    expect(() => parseCopyConfig(["-h", "-qv"], {})).toThrow(HelpRequested);
+    expect(() => parseCopyConfig(["--version"], {})).toThrow(VersionRequested);
+    expect(() => parseCopyConfig(["--", "--help", "archil:b"], copyEnv)).not.toThrow();
   });
 });

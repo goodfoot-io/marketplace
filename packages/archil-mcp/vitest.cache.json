@@ -19,7 +19,9 @@
       "packages/archil-mcp/docs/results.md",
       "packages/archil-mcp/docs/tools.json"
     ],
-    "packages/archil-mcp/tests/shell.test.ts": []
+    "packages/archil-mcp/tests/shell.test.ts": [],
+    "packages/archil-mcp/tests/copy.test.ts": [],
+    "packages/archil-mcp/tests/copy-cli.test.ts": []
   },
   "executables": {
     "files": {

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
-import { SHELL_USAGE, USAGE } from "../src/config.js";
+import { COPY_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
 
 const PACKAGE = new URL("..", import.meta.url).pathname;
 const SECRET = "key-cli-test-secret-0123456789";
@@ -210,6 +210,26 @@ describe("archil-mcp shell", () => {
       code: 1,
       stdout: "",
       stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
+    });
+  });
+});
+
+describe("archil-mcp cp", () => {
+  it("prints its usage without credentials", async () => {
+    expect(await run(["cp", "--help"])).toEqual({ code: 0, stdout: `${COPY_USAGE}\n`, stderr: "" });
+  });
+
+  it("exits 2 for a usage error without contacting anything", async () => {
+    expect(await run(["cp", "a", "b"], { ARCHIL_API_KEY: SECRET, ARCHIL_DISK_ID: "dsk-abc123" })).toEqual({
+      code: 2,
+      stdout: "",
+      stderr:
+        'archil-mcp cp: one side must be on the disk: write disk paths as archil:PATH ("a" and "b" are both local).\n',
+    });
+    expect(await run(["cp", "a", "archil:b"], { ARCHIL_DISK_ID: "dsk-abc123" })).toEqual({
+      code: 2,
+      stdout: "",
+      stderr: "archil-mcp cp: ARCHIL_API_KEY is required in the server process environment.\n",
     });
   });
 });

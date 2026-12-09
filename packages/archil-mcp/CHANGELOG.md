@@ -1,5 +1,10 @@
 # @goodfoot/archil-mcp npm package changelog
 
+## 0.3.0
+- Added `archil-mcp cp`, which copies files and directories between your computer and the disk through Archil's object API, written `archil-mcp cp [options] SOURCE... DEST` with disk paths as `archil:PATH`. It follows `cp` placement rules, replaces existing files by default, and supports `-r`, `-p`, `-n`, `-L`, `--exclude`, `--dry-run`, `-j`, `-q`, `-v` and `-` for stdin or stdout
+- Made each copied file appear in one step: uploads over 64 MiB go in 16 MiB parts, downloads are renamed into place, failed requests are retried and a download whose connection drops resumes where it stopped
+- Fixed the error for a write whose path runs through an existing file: it is now `NOT_DIRECTORY` instead of `IS_DIRECTORY`
+
 ## 0.2.0
 - Added `archil-mcp shell`, a command-line shell on the disk. Each line runs once as a fresh serverless execution, exactly as `exec_command` runs it, while the shell keeps the working directory and exported variables between lines
 - Added the shell's built-in commands (`cd`, `pwd`, `export`, `unset`, `help`, `exit`), script mode for piped input, `--command` for a single line, and exit statuses 124 (deadline), 125 (could not start) and 130 (stopped following)

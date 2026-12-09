@@ -9,7 +9,9 @@ It provides ten tools:
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
-**Contents:** [Before you start](#before-you-start) · [Credentials and settings](#credentials-and-settings) · [Add it to your client](#add-it-to-your-client) · [How commands run](#how-commands-run) · [Interactive shell](#interactive-shell) · [Tools](#tools) · [Limitations](#limitations) · [More documentation](#more-documentation)
+The same package also gives you two commands of your own: [`archil-mcp shell`](#interactive-shell) to run commands on the disk, and [`archil-mcp cp`](#copying-files) to copy files between your computer and the disk.
+
+**Contents:** [Before you start](#before-you-start) · [Credentials and settings](#credentials-and-settings) · [Add it to your client](#add-it-to-your-client) · [How commands run](#how-commands-run) · [Interactive shell](#interactive-shell) · [Copying files](#copying-files) · [Tools](#tools) · [Limitations](#limitations) · [More documentation](#more-documentation)
 
 ## Before you start
 
@@ -246,6 +248,30 @@ Limitations:
 
 The full help text, including every option, is in [docs/configuration.md](docs/configuration.md#shell).
 
+## Copying files
+
+`archil-mcp cp` copies files and directories between your computer and the disk, in the style of `scp`. Write a disk path as `archil:PATH`, where `PATH` is relative to the disk root (`/mnt/archil`) or an absolute path below it; `archil:` alone is the root. Every other operand is a local path. It talks to Archil's object API directly and starts no execution environment.
+
+```bash
+export ARCHIL_API_KEY=key-...
+export ARCHIL_DISK_ID=dsk-0123456789abcdef
+npx -y @goodfoot/archil-mcp cp -r ./src archil:project/                 # upload a directory
+npx -y @goodfoot/archil-mcp cp archil:project/out/report.pdf .          # download a file
+npx -y @goodfoot/archil-mcp cp -r --exclude=node_modules archil:project ./backup
+tar czf - ./data | npx -y @goodfoot/archil-mcp cp - archil:data.tgz     # upload from stdin
+npx -y @goodfoot/archil-mcp cp archil:data.tgz - | tar xzf -           # download to stdout
+```
+
+- **Where files land:** as with `cp`. When DEST is an existing directory, or ends in `/`, each SOURCE goes inside it under its own name; otherwise SOURCE is copied to DEST itself. With several sources DEST must be a directory. A SOURCE of `.` or `archil:` copies the directory's contents.
+- **Options:** `-r` copies directories, `-n` skips files that already exist, `-p` uploads exact permission bits, `-L` follows symlinks inside directories, `--exclude=GLOB` skips matches, `--dry-run` lists what would be copied, `-j N` sets requests in flight (default 8), `-q` and `-v` set how much is printed.
+- **Existing files are replaced,** each in one step: an upload becomes visible only when complete, and a download is written beside its target and renamed into place. Interrupting with Ctrl-C leaves no partial files.
+- **Large files** over 64 MiB upload in 16 MiB parts. Failed requests are retried, and a download whose connection drops resumes from where it stopped (within the same run). A single download stream ran at about 20 MiB/s in testing; many files copy in parallel.
+- **Not kept:** modification times, and permissions on download (the object API does not report them; downloaded files get your umask's defaults). Uploads keep read and execute bits.
+- **Symlinks:** local symlinks inside directories are skipped with a warning unless you pass `-L`; one named as a SOURCE is followed. Symlinks and special files on the disk cannot be read through the object API and are skipped with a warning.
+- **Exit status:** 0 when everything was copied (skipped files included), 1 when nothing could be copied, 2 for a usage error, 23 when some files failed, 130 when interrupted.
+
+The full help text is in [docs/configuration.md](docs/configuration.md#copy).
+
 ## Tools
 
 This section is generated from the server's source with `yarn run docs`. Each tool lists what it is for, then the description and parameters exactly as your MCP client receives them. The same definitions are in machine-readable form in [docs/tools.json](docs/tools.json).
@@ -435,7 +461,7 @@ Finds paths on the shared disk that match a glob pattern, without starting any c
 
 | Document | Read it to |
 |---|---|
-| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, local state, logging and exit codes |
+| [docs/configuration.md](docs/configuration.md) | See every option and environment variable, local state, logging and exit codes, and the full `shell` and `cp` help |
 | [docs/results.md](docs/results.md) | Interpret result fields, output paging, retries and error codes |
 | [docs/tools.json](docs/tools.json) | Get the tool definitions in the form `tools/list` returns them |
 | [CHANGELOG.md](CHANGELOG.md) | See what changed in each release |

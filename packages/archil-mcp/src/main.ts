@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+
 /**
- * CLI entry point. `archil-mcp shell` hands over to the shell (shell-cli.ts).
+ * CLI entry point. `archil-mcp shell` hands over to the shell (shell-cli.ts)
+ * and `archil-mcp cp` to the copy command (copy-cli.ts).
  * `--help` and `--version` need no credentials and contact
  * nothing. A missing or invalid launch configuration exits 2; a failed
  * prerequisite exits 1 before any initialize response; an orderly shutdown
@@ -8,6 +10,7 @@
  */
 
 import { ConfigError, HelpRequested, parseConfig, USAGE, VersionRequested } from "./config.js";
+import { runCopyCommand } from "./copy-cli.js";
 import { errorMessage, sanitize } from "./errors.js";
 import { SERVER_VERSION } from "./server.js";
 import { runShellCommand } from "./shell-cli.js";
@@ -16,6 +19,14 @@ import { StartupError, startServer } from "./startup.js";
 async function main(argv: readonly string[]): Promise<number> {
   if (argv[0] === "shell")
     return await runShellCommand(argv.slice(1), {
+      stdin: process.stdin,
+      stdout: process.stdout,
+      stderr: process.stderr,
+      env: process.env,
+      cwd: process.cwd(),
+    });
+  if (argv[0] === "cp")
+    return await runCopyCommand(argv.slice(1), {
       stdin: process.stdin,
       stdout: process.stdout,
       stderr: process.stderr,

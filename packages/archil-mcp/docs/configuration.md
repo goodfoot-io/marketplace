@@ -17,6 +17,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 - [Startup, shutdown and exit codes](#startup-shutdown-and-exit-codes)
 - [All options](#all-options)
 - [Shell](#shell)
+- [Copy](#copy)
 
 ## Credentials
 
@@ -228,14 +229,16 @@ Write options as `--name=value`. A command-line value overrides its environment 
 Usage
   archil-mcp [options]
   archil-mcp shell [options]
+  archil-mcp cp [options] SOURCE... DEST
   archil-mcp --help
   archil-mcp --version
 
 Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
-`archil-mcp shell` opens a command shell on the same disk instead; run
-`archil-mcp shell --help` for its options.
+`archil-mcp shell` opens a command shell on the same disk instead, and
+`archil-mcp cp` copies files to and from it; run either with --help for
+its options.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -368,3 +371,77 @@ Examples
 ```
 
 <!-- END GENERATED: shell-help -->
+
+## Copy
+
+`archil-mcp cp` copies files and directories between your computer and the disk through Archil's object API. It starts no execution environment, takes no state directory or lock, and needs only the connection settings: `ARCHIL_API_KEY`, `--disk-id`, `--region`, and for custom deployments `--base-url` and `--s3-base-url`, with the same environment variables as the server. Before copying it checks the key, region and disk the way the server does at startup. The [README](../README.md#copying-files) introduces it; the full `cp --help` text:
+
+<!-- BEGIN GENERATED: copy-help (yarn run docs) -->
+
+```text
+Usage
+  archil-mcp cp [options] SOURCE... DEST
+  archil-mcp cp --help
+
+Copy files and directories between this computer and one existing Archil
+disk through Archil's object API; no execution environment is started.
+Write a disk path as archil:PATH, where PATH is relative to the disk root
+(/mnt/archil) or an absolute path below it; archil: alone is the root. Every
+other operand is a local path: write ./archil:name for a local file whose
+name starts with "archil:". One side must be on the disk and the other local.
+A lone "-" streams one file from stdin (upload) or to stdout (download).
+
+Where files land
+  As with cp: when DEST is an existing directory, or ends in "/", each SOURCE
+  is copied inside it under its own name; otherwise SOURCE is copied to DEST.
+  With several sources DEST must be a directory. A SOURCE that is "." (or
+  ends in "/."), or archil: itself, copies the directory's contents instead.
+
+Copy options
+  -r, -R, --recursive           Copy directories and everything below them.
+  -p, --preserve                Upload the exact rwx permission bits. Without
+                                it uploads keep read and execute bits but drop
+                                group and other write. Archil stores no
+                                setuid, setgid or sticky bits. Downloads cannot
+                                use it: the object API does not report
+                                permissions.
+  -n, --no-clobber              Never replace an existing file; skip it.
+  -L, --dereference             Follow symlinks found inside directories.
+                                Without it they are skipped with a warning.
+                                A symlink named as a SOURCE is always followed.
+  --exclude=<glob>              Skip matching files and directories (may be
+                                repeated). A pattern without "/" matches a name
+                                at any depth; one with "/" matches the path
+                                below SOURCE. Supports * ** ? [...] {a,b}.
+  --dry-run                     Print what would be copied; change nothing.
+  -j, --parallel=<n>            Requests in flight at once (default 8, 1–64).
+  -q, --quiet                   Print only errors.
+  -v, --verbose                 Print each file as it is copied.
+
+Archil connection
+  --disk-id, --region, --base-url and --s3-base-url work as for the MCP
+  server, with the same environment variables; ARCHIL_API_KEY is required.
+  Run `archil-mcp --help` for details.
+
+Behavior
+  Existing files are replaced. Each file is replaced in one step: an upload
+  becomes visible only when complete, and a download is written beside its
+  target and renamed into place. Files over 64 MiB upload in 16 MiB parts.
+  Failed requests are retried; a download whose connection drops resumes.
+  Modification times are not kept. Symlinks and special files on the disk
+  cannot be read through the object API and are skipped with a warning.
+  Downloaded files get default permissions (your umask applies).
+
+Exit status
+  0 when everything was copied (skipped files included); 1 when nothing could
+  be copied; 2 for a usage error; 23 when some files failed and others were
+  copied; 130 when interrupted.
+
+Examples
+  archil-mcp cp -r ./src archil:project/
+  archil-mcp cp archil:project/out/report.pdf .
+  archil-mcp cp -r --exclude=node_modules archil:project ./backup
+  tar czf - ./data | archil-mcp cp - archil:data.tgz
+```
+
+<!-- END GENERATED: copy-help -->

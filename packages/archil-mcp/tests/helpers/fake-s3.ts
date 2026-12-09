@@ -2,8 +2,10 @@
  * In-process stand-in for Archil's S3-compatible object API, reproducing the
  * behaviour observed against the live service: directory markers as `dir/`
  * keys, implicit parent directories on PUT, 501 for special files, 400 for
- * the reserved `.archil` namespace, 409 when a PUT targets a directory, and
- * ListObjectsV2 with prefix, delimiter, max-keys and continuation tokens.
+ * the reserved `.archil` namespace, 409 when a PUT targets a directory or a
+ * file blocks its path, `If-None-Match: *` and `If-Match` preconditions,
+ * ranged reads, multipart uploads, and ListObjectsV2 with prefix, delimiter,
+ * max-keys and continuation tokens.
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -28,6 +30,9 @@ export class FakeS3 {
   readonly objects = new Map<string, StoredObject>();
   readonly special = new Set<string>();
   readonly requests: RecordedRequest[] = [];
+  /** Unfinished multipart uploads by upload ID. */
+  readonly uploads = new Map<string, { key: string; mode: string | null; parts: Map<number, Buffer> }>();
+  private nextUpload = 1;
   intercept: Intercept | undefined;
   private server: Server | undefined;
   private port = 0;
@@ -57,6 +62,16 @@ export class FakeS3 {
     for (let index = 1; index < segments.length; index++)
       this.objects.set(`${segments.slice(0, index).join("/")}/`, { body: Buffer.alloc(0), mode: null });
     this.objects.set(key, { body: Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8"), mode });
+  }
+
+  /** A file or directory (marker or implied by children) at `key`. */
+  exists(key: string): boolean {
+    const bare = key.replace(/\/$/u, "");
+    return (
+      this.objects.has(bare) ||
+      this.objects.has(`${bare}/`) ||
+      [...this.objects.keys()].some((existing) => existing.startsWith(`${bare}/`))
+    );
   }
 
   mkdir(key: string): void {
@@ -97,9 +112,79 @@ export class FakeS3 {
         "NotImplemented",
         "The S3 API can only read regular files and directory markers. Use a filesystem client to access this object.",
       );
+    const uploadId = url.searchParams.get("uploadId");
+    if (method === "POST" && url.searchParams.has("uploads")) {
+      const id = `upload-${this.nextUpload++}`;
+      const mode = request.headers["x-archil-mode"];
+      this.uploads.set(id, { key, mode: typeof mode === "string" ? mode : null, parts: new Map() });
+      response.writeHead(200, { "content-type": "application/xml" });
+      response.end(
+        `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><Key>${escapeXml(key)}</Key><UploadId>${id}</UploadId></InitiateMultipartUploadResult>`,
+      );
+      return;
+    }
+    if (uploadId !== null) {
+      const upload = this.uploads.get(uploadId);
+      if (upload === undefined) return error(response, 404, "NoSuchUpload", "The upload does not exist", method);
+      if (method === "PUT") {
+        const partNumber = Number(url.searchParams.get("partNumber"));
+        upload.parts.set(partNumber, body);
+        response.writeHead(200, { etag: `"part-${partNumber}-${body.byteLength}"`, "content-length": "0" });
+        response.end();
+        return;
+      }
+      if (method === "DELETE") {
+        this.uploads.delete(uploadId);
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      if (method === "POST") {
+        if (request.headers["if-none-match"] === "*" && this.exists(key))
+          return error(
+            response,
+            412,
+            "PreconditionFailed",
+            "At least one of the preconditions you specified did not hold.",
+          );
+        const numbers = [...body.toString("utf8").matchAll(/<PartNumber>(\d+)<\/PartNumber>/gu)].map((match) =>
+          Number(match[1]),
+        );
+        const assembled = Buffer.concat(numbers.map((number) => upload.parts.get(number) ?? Buffer.alloc(0)));
+        this.uploads.delete(uploadId);
+        this.put(key, assembled, upload.mode);
+        response.writeHead(200, { "content-type": "application/xml" });
+        response.end(
+          `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><Key>${escapeXml(key)}</Key><ETag>&quot;etag-${assembled.byteLength}-${numbers.length}&quot;</ETag></CompleteMultipartUploadResult>`,
+        );
+        return;
+      }
+    }
     if (method === "GET" || method === "HEAD") {
       const object = this.objects.get(key);
       if (object === undefined) return error(response, 404, "NoSuchKey", "The specified key does not exist", method);
+      const ifMatch = request.headers["if-match"];
+      if (typeof ifMatch === "string" && ifMatch !== `"etag-${object.body.byteLength}"`)
+        return error(
+          response,
+          412,
+          "PreconditionFailed",
+          "At least one of the preconditions you specified did not hold.",
+          method,
+        );
+      const range = /^bytes=(\d+)-$/u.exec(request.headers.range ?? "");
+      if (range !== null) {
+        const start = Number(range[1]);
+        const slice = object.body.subarray(start);
+        response.writeHead(206, {
+          "content-length": String(slice.byteLength),
+          "content-range": `bytes ${start}-${object.body.byteLength - 1}/${object.body.byteLength}`,
+          "content-type": "application/octet-stream",
+          etag: `"etag-${object.body.byteLength}"`,
+        });
+        response.end(method === "HEAD" ? undefined : slice);
+        return;
+      }
       response.writeHead(200, {
         "content-length": String(object.body.byteLength),
         "content-type": "application/octet-stream",
@@ -117,8 +202,26 @@ export class FakeS3 {
           "InvalidRequest",
           'The path component ".archil" is reserved for server-internal use and cannot be written via S3.',
         );
-      if ([...this.objects.keys()].some((existing) => existing.startsWith(`${key}/`)))
+      if (request.headers["if-none-match"] === "*" && this.exists(key))
+        return error(
+          response,
+          412,
+          "PreconditionFailed",
+          "At least one of the preconditions you specified did not hold.",
+        );
+      if (!key.endsWith("/") && [...this.objects.keys()].some((existing) => existing.startsWith(`${key}/`)))
         return error(response, 409, "OperationAborted", "The destination key names an existing directory.");
+      const segments = key.replace(/\/$/u, "").split("/");
+      for (let index = 1; index < segments.length; index++) {
+        const ancestor = segments.slice(0, index).join("/");
+        if (this.objects.has(ancestor))
+          return error(
+            response,
+            409,
+            "OperationAborted",
+            `Cannot create the object: an existing object at /${ancestor} blocks the path. Delete or rename it first.`,
+          );
+      }
       const mode = request.headers["x-archil-mode"];
       this.put(key, body, typeof mode === "string" ? mode : null);
       response.writeHead(200, { etag: `"put-${body.byteLength}"`, "content-length": "0" });
