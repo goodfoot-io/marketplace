@@ -7,7 +7,7 @@
  * @summary Renderers for the generated documentation blocks and whole-file outputs
  */
 import { z } from "zod";
-import { CONFIG_USAGE, COPY_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
+import { CONFIG_USAGE, COPY_USAGE, INIT_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
 import { CONFIG_FILE_KEYS, CONFIG_FILE_NAME, type ConfigKeySpec } from "../../src/config-file.js";
 import {
   buildInputSchemas,
@@ -205,6 +205,15 @@ export function renderConfigHelp(): string {
 }
 
 /**
+ * The `archil-mcp init --help` output, verbatim.
+ *
+ * @returns Fenced text block for the `init-help` generated block
+ */
+export function renderInitHelp(): string {
+  return ["```text", INIT_USAGE.trimEnd(), "```"].join("\n");
+}
+
+/**
  * The variables an env file may set, with the option each one supplies.
  *
  * @returns Markdown table for the `env-names` generated block
@@ -331,6 +340,7 @@ const BLOCKS: Readonly<Record<string, () => string>> = Object.freeze({
   "shell-help": renderShellHelp,
   "copy-help": renderCopyHelp,
   "config-help": renderConfigHelp,
+  "init-help": renderInitHelp,
   "config-keys": renderConfigKeys,
   "env-names": renderEnvNames,
   errors: renderErrors,

@@ -2,20 +2,22 @@
 
 /**
  * CLI entry point. `archil-mcp shell` hands over to the shell (shell-cli.ts),
- * `archil-mcp cp` to the copy command (copy-cli.ts) and `archil-mcp config`
- * to the settings report (config-cli.ts).
+ * `archil-mcp cp` to the copy command (copy-cli.ts), `archil-mcp config`
+ * to the settings report (config-cli.ts) and `archil-mcp init` to the setup
+ * wizard (init.ts).
  * `--help` and `--version` need no credentials and contact
  * nothing. A missing or invalid launch configuration exits 2; a failed
  * prerequisite exits 1 before any initialize response; an orderly shutdown
  * exits 0, or 1 when owned cleanup could not be confirmed.
  *
- * @summary CLI entry point for the archil-mcp server, shell, cp and config commands with exit code handling
+ * @summary CLI entry point for the archil-mcp server, shell, cp, config and init commands with exit code handling
  */
 
 import { ConfigError, HelpRequested, parseConfig, startupNotices, USAGE, VersionRequested } from "./config.js";
 import { runConfigCommand } from "./config-cli.js";
 import { runCopyCommand } from "./copy-cli.js";
 import { errorMessage, sanitize } from "./errors.js";
+import { runInitCommand } from "./init.js";
 import { SERVER_VERSION } from "./server.js";
 import { runShellCommand } from "./shell-cli.js";
 import { StartupError, startServer } from "./startup.js";
@@ -31,6 +33,14 @@ async function main(argv: readonly string[]): Promise<number> {
     });
   if (argv[0] === "cp")
     return await runCopyCommand(argv.slice(1), {
+      stdin: process.stdin,
+      stdout: process.stdout,
+      stderr: process.stderr,
+      env: process.env,
+      cwd: process.cwd(),
+    });
+  if (argv[0] === "init")
+    return await runInitCommand(argv.slice(1), {
       stdin: process.stdin,
       stdout: process.stdout,
       stderr: process.stderr,

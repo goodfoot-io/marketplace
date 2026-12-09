@@ -9,7 +9,7 @@ It provides ten tools:
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
-The same package also gives you two commands of your own: [`archil-mcp shell`](#interactive-shell) to run commands on the disk, and [`archil-mcp cp`](#copying-files) to copy files between your computer and the disk.
+The same package also gives you commands of your own: [`archil-mcp init`](#quick-setup) to set up a project, [`archil-mcp shell`](#interactive-shell) to run commands on the disk, and [`archil-mcp cp`](#copying-files) to copy files between your computer and the disk.
 
 **Contents:** [Before you start](#before-you-start) · [Credentials and settings](#credentials-and-settings) · [Add it to your client](#add-it-to-your-client) · [How commands run](#how-commands-run) · [Interactive shell](#interactive-shell) · [Copying files](#copying-files) · [Tools](#tools) · [Limitations](#limitations) · [More documentation](#more-documentation)
 
@@ -19,7 +19,19 @@ You need:
 
 1. **Node.js 22.19.0 or later** on the machine where your MCP client runs. The client launches the server with `npx`.
 2. **An Archil API key.** Create one in the Archil console. Keys start with `key-` and belong to one region.
-3. **An existing disk** in a region that has compute: `aws-us-east-1`, `aws-us-west-2` or `aws-eu-west-1`. Note its ID (for example `dsk-0123456789abcdef`). `gcp-us-central1` has storage only and is refused.
+3. **A disk** in a region that has compute (or let [`init`](#quick-setup) create one): `aws-us-east-1`, `aws-us-west-2` or `aws-eu-west-1`. Note its ID (for example `dsk-0123456789abcdef`). `gcp-us-central1` has storage only and is refused.
+
+### Quick setup
+
+In your project directory, run the setup wizard:
+
+```bash
+npx -y @goodfoot/archil-mcp init
+```
+
+It asks for your API key (hidden as you type) and region, checks the key, then asks for a disk ID from the list it shows; leave it blank to create a new disk after confirming its name. It writes `./archil-mcp.json` and `./.env.archil` (the key only, mode 600), offers to add `.env.archil` to `.gitignore`, checks the result as the server would at startup, and prints the command that adds the server to Claude Code. Existing files are updated only after you confirm the changes. Details are in [docs/configuration.md](docs/configuration.md#setup-wizard).
+
+### Try it by hand
 
 Try it from a terminal first. The server talks MCP over stdin and stdout, so on success it waits silently; press Ctrl-C to stop it. A problem with the key, region or disk is reported on stderr with exit code 1.
 

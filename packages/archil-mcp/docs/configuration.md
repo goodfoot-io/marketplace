@@ -6,6 +6,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 
 ## Contents
 
+- [Setup wizard](#setup-wizard)
 - [Credentials](#credentials)
 - [Config file](#config-file)
 - [Env files](#env-files)
@@ -21,6 +22,55 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 - [Shell](#shell)
 - [Copy](#copy)
 
+## Setup wizard
+
+`archil-mcp init` sets up the working directory in one interactive pass, so a project needs no flags or exported variables afterwards. It asks for the API key (hidden as you type), the region and a disk, then writes [`archil-mcp.json`](#config-file) and [`.env.archil`](#env-files) in the working directory:
+
+```bash
+cd my-project
+npx -y @goodfoot/archil-mcp init
+```
+
+- **Key and region.** The key is checked at once by listing the region's disks; a rejected key is asked for again. If `ARCHIL_API_KEY` is already in the environment, pressing Enter uses it.
+- **Disk.** The region's disks are listed by ID and name. Enter an ID to use that disk; an ID the account does not have is asked for again. Leave it blank to create a new disk: init offers the name `archil-mcp-<directory>` and creates the disk only after you confirm. Declining returns to the disk prompt.
+- **Files.** `.env.archil` holds only `ARCHIL_API_KEY`, with mode 600, and is written atomically. `archil-mcp.json` holds `$schema`, `region` and `diskId`. Both always go in the working directory; init never writes to your home directory. When git does not ignore `.env.archil`, init offers to add `/.env.archil` to `./.gitignore`.
+- **Existing files.** init updates them in place, keeping every other setting and line, lists each change and asks before writing. Overwriting defaults to no. A file that is already invalid stops init before it asks anything.
+- **Check.** Afterwards init reads the settings exactly as every command does and runs the server's startup checks of the key, disk and object access. It warns when another source, such as `ARCHIL_DISK_ID` in the environment, overrides what it wrote.
+
+The full `init --help` text:
+
+<!-- BEGIN GENERATED: init-help (yarn run docs) -->
+
+```text
+Usage
+  archil-mcp init
+  archil-mcp init --help
+
+Set up the working directory for archil-mcp, interactively. init asks for
+your Archil API key (the input is hidden) and the region, and checks the key
+by listing the region's disks. It then asks for a disk ID, listing the
+region's disks as a hint; leave it blank to create a new disk, named
+archil-mcp-<directory> unless you give another name, after you confirm.
+
+Files written in the working directory
+  archil-mcp.json    $schema, region and diskId.
+  .env.archil        ARCHIL_API_KEY only, mode 600, written atomically. If git
+                     does not ignore it, init offers to add it to .gitignore.
+
+An existing file is updated, not replaced: its other settings and lines are
+kept, and init lists every change and asks before writing. It then reads
+the settings as every command does, warns when another source overrides what
+it wrote, and runs the server's startup checks of the key, disk and object
+access.
+
+init takes no options and needs a terminal. It exits 0 when the files are
+written and checked, 1 when a check or write fails or the changes are
+declined, 2 for any argument or when stdin or stdout is not a terminal, and
+130 when interrupted with Ctrl-C.
+```
+
+<!-- END GENERATED: init-help -->
+
 ## Credentials
 
 The server reads the API key only from `ARCHIL_API_KEY`: from the environment, or from a [`.env.archil` or `.env` file](#env-files) beside the project. There is no command-line flag for it, so the key never appears in a process listing or a client's argument list. Use an Archil account API key (`key-…`) that has access to the disk's region; a disk mount token is not enough.
@@ -28,7 +78,7 @@ The server reads the API key only from `ARCHIL_API_KEY`: from the environment, o
 Set it in the MCP client's `env` block for the server, make it available in the environment the client launches the server from, or put it in the project's `.env.archil`. The README shows how each client does this. If no `ARCHIL_API_KEY` is found, the server exits with status 2 before contacting anything:
 
 ```text
-archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.
+archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.
 ```
 
 The key is never passed to the guest and never written to tool results, transcripts, the diagnostic log or the local state directory. Error text that might contain `key-…` values, bearer headers or disk tokens is redacted before it is printed.
@@ -428,6 +478,7 @@ Usage
   archil-mcp shell [options]
   archil-mcp cp [options] SOURCE... DEST
   archil-mcp config [options]
+  archil-mcp init
   archil-mcp --help
   archil-mcp --version
 
@@ -435,8 +486,9 @@ Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
 `archil-mcp shell` opens a command shell on the same disk instead,
-`archil-mcp cp` copies files to and from it, and `archil-mcp config` shows
-the settings in effect; run any of them with --help for its options.
+`archil-mcp cp` copies files to and from it, `archil-mcp config` shows
+the settings in effect, and `archil-mcp init` sets up a directory
+interactively; run any of them with --help for details.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).

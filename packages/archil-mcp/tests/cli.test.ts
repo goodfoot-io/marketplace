@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
-import { COPY_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
+import { COPY_USAGE, INIT_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
 
 /**
  * Spawns the real entry point from source with a controlled environment and an empty working directory, so exit
@@ -78,12 +78,31 @@ describe("informational commands", () => {
   });
 });
 
+describe("archil-mcp init", () => {
+  it("prints its usage without credentials", async () => {
+    expect(await run(["init", "--help"])).toEqual({ code: 0, stdout: `${INIT_USAGE}\n`, stderr: "" });
+  });
+
+  it("exits 2 without a terminal and for any option", async () => {
+    expect(await run(["init"])).toEqual({
+      code: 2,
+      stdout: "",
+      stderr: "archil-mcp init: init is interactive; run it in a terminal.\n",
+    });
+    expect(await run(["init", "--disk-id=dsk-1"])).toEqual({
+      code: 2,
+      stdout: "",
+      stderr: "archil-mcp init: init takes no options; it asks for everything it needs.\n",
+    });
+  });
+});
+
 describe("configuration errors exit 2", () => {
   it.each([
     [
       [],
       { ARCHIL_DISK_ID: "dsk-abc123" },
-      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
+      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.\n",
     ],
     [
       [],
@@ -195,7 +214,7 @@ describe("archil-mcp shell", () => {
     [
       ["shell", "--disk-id=dsk-abc123"],
       {},
-      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
+      "archil-mcp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.\n",
     ],
   ])("%j is a usage error (exit 2)", async (args, env, stderr) => {
     expect(await run(args, env)).toEqual({ code: 2, stdout: "", stderr });
@@ -253,7 +272,7 @@ describe("archil-mcp cp", () => {
       code: 2,
       stdout: "",
       stderr:
-        "archil-mcp cp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.\n",
+        "archil-mcp cp: ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.\n",
     });
   });
 });

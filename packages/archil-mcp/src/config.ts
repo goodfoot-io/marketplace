@@ -184,6 +184,7 @@ export const USAGE = `Usage
   archil-mcp shell [options]
   archil-mcp cp [options] SOURCE... DEST
   archil-mcp config [options]
+  archil-mcp init
   archil-mcp --help
   archil-mcp --version
 
@@ -191,8 +192,9 @@ Run an MCP server over stdio for one existing Archil disk.
 The MCP client launches this process. Service-mode stdout carries JSON-RPC.
 Human-readable errors and optional diagnostics go to stderr.
 \`archil-mcp shell\` opens a command shell on the same disk instead,
-\`archil-mcp cp\` copies files to and from it, and \`archil-mcp config\` shows
-the settings in effect; run any of them with --help for its options.
+\`archil-mcp cp\` copies files to and from it, \`archil-mcp config\` shows
+the settings in effect, and \`archil-mcp init\` sets up a directory
+interactively; run any of them with --help for details.
 
 Archil connection
   --disk-id=<id>                Existing writable disk ID (required).
@@ -466,6 +468,32 @@ Example
     "vcpuCount": 4,
     "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
   }`;
+
+export const INIT_USAGE = `Usage
+  archil-mcp init
+  archil-mcp init --help
+
+Set up the working directory for archil-mcp, interactively. init asks for
+your Archil API key (the input is hidden) and the region, and checks the key
+by listing the region's disks. It then asks for a disk ID, listing the
+region's disks as a hint; leave it blank to create a new disk, named
+archil-mcp-<directory> unless you give another name, after you confirm.
+
+Files written in the working directory
+  archil-mcp.json    $schema, region and diskId.
+  .env.archil        ARCHIL_API_KEY only, mode 600, written atomically. If git
+                     does not ignore it, init offers to add it to .gitignore.
+
+An existing file is updated, not replaced: its other settings and lines are
+kept, and init lists every change and asks before writing. It then reads
+the settings as every command does, warns when another source overrides what
+it wrote, and runs the server's startup checks of the key, disk and object
+access.
+
+init takes no options and needs a terminal. It exits 0 when the files are
+written and checked, 1 when a check or write fails or the changes are
+declined, 2 for any argument or when stdin or stdout is not a terminal, and
+130 when interrupted with Ctrl-C.`;
 
 /** Every option the server and shell accept, with its environment variable. */
 const OPTIONS: Readonly<Record<string, string>> = Object.freeze({
@@ -1201,7 +1229,9 @@ function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings
     apiKey === undefined || keySetting === undefined ? { kind: "default" } : keySetting.source,
   );
   if (apiKey === undefined && !lenient)
-    throw new ConfigError("ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.");
+    throw new ConfigError(
+      "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.",
+    );
 
   const diskSetting = settings.get("diskId");
   if (diskSetting === undefined && !lenient)

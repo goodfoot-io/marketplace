@@ -264,7 +264,7 @@ describe("resolution", () => {
       diskId: "dsk-other",
     });
     expect(failure(() => parseConfig(["--no-env-file", "--disk-id=d"], env, project))).toBe(
-      "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file.",
+      "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.",
     );
     expect(failure(() => parseConfig([`--env-file=${other}`, "--no-env-file"], env, project))).toBe(
       "choose one of --env-file and --no-env-file.",
