@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ListPage, ObjectClient } from "../src/object-client.js";
 import { SHELL_BUILTINS } from "../src/shell.js";
+import { completionCommandDirs } from "../src/shell-cli.js";
 import {
   COMMON_COMMANDS,
   type CompleterOptions,
@@ -242,5 +243,26 @@ describe("ShellCompleter", () => {
     cwd = `${ROOT}/project`;
     const result = await new Promise<[string[], string]>((resolve) => callback("cat al", (_, value) => resolve(value)));
     expect(result).toEqual([["alpha.txt "], "al"]);
+  });
+});
+
+describe("completionCommandDirs", () => {
+  const toolsDir = "/mnt/archil/.tools";
+  const tools = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"].map((entry) => `${toolsDir}/${entry}`);
+
+  it("lists the shared tool directories when path is unset", () => {
+    expect(completionCommandDirs({ toolsDir })).toEqual(tools);
+  });
+
+  it("follows the path setting, expanding the placeholder to the tool directories", () => {
+    expect(completionCommandDirs({ toolsDir, path: ["/mnt/archil/bin", "$PATH", "/usr/local/bin"] })).toEqual([
+      "/mnt/archil/bin",
+      ...tools,
+      "/usr/local/bin",
+    ]);
+  });
+
+  it("drops the tool directories when path replaces PATH", () => {
+    expect(completionCommandDirs({ toolsDir, path: ["/mnt/archil/bin"] })).toEqual(["/mnt/archil/bin"]);
   });
 });

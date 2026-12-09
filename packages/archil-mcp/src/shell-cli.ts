@@ -10,7 +10,9 @@ import { createInterface, type Interface } from "node:readline";
 import {
   ConfigError,
   HelpRequested,
+  PATH_PLACEHOLDER,
   parseShellConfig,
+  type ServerConfig,
   SHELL_USAGE,
   startupNotices,
   VersionRequested,
@@ -117,7 +119,7 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
         lister: { list: async (options) => (await runtime.backend()).objects.list(options) },
         mountRoot: WORKSPACE_ROOT,
         builtins: SHELL_BUILTINS,
-        commandDirs: toolPathDirectories(config.toolsDir),
+        commandDirs: completionCommandDirs(config),
       });
       status = await interactive(shell, io, completer);
     } else {
@@ -243,4 +245,19 @@ function interactive(shell: Shell, io: ShellProcess, completer: ShellCompleter):
     rl.setPrompt(shell.prompt());
     rl.prompt();
   });
+}
+
+/**
+ * Directories whose programs complete as a first word, in PATH order: the
+ * `path` setting with its placeholder standing for the shared tool
+ * directories, or the tool directories alone when `path` is unset. The image's
+ * own PATH cannot be listed, so the placeholder contributes only those.
+ *
+ * @param config - Resolved configuration with the tools directory and optional `path` setting
+ * @returns Guest directories to list; ones outside the disk complete to nothing
+ */
+export function completionCommandDirs(config: Pick<ServerConfig, "toolsDir" | "path">): string[] {
+  const tools = toolPathDirectories(config.toolsDir);
+  if (config.path === undefined) return tools;
+  return config.path.flatMap((entry) => (entry === PATH_PLACEHOLDER ? tools : [entry]));
 }

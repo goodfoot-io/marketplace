@@ -22,7 +22,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIG_USAGE, COPY_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
+import { CONFIG_USAGE, COPY_USAGE, INIT_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
 
 const packageDir = new URL("../", import.meta.url).pathname;
 const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as { version: string };
@@ -50,6 +50,7 @@ const LAUNCHES: ReadonlyArray<{ args: string[]; stdout: string }> = [
   { args: ["shell", "--help"], stdout: `${SHELL_USAGE}\n` },
   { args: ["cp", "--help"], stdout: `${COPY_USAGE}\n` },
   { args: ["config", "--help"], stdout: `${CONFIG_USAGE}\n` },
+  { args: ["init", "--help"], stdout: `${INIT_USAGE}\n` },
 ];
 
 const failures: string[] = [];

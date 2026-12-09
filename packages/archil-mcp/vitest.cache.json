@@ -25,7 +25,9 @@
     "packages/archil-mcp/tests/copy-cli.test.ts": [],
     "packages/archil-mcp/tests/config-file.test.ts": [],
     "packages/archil-mcp/tests/env-file.test.ts": [],
-    "packages/archil-mcp/tests/shell-completion.test.ts": []
+    "packages/archil-mcp/tests/shell-completion.test.ts": [],
+    "packages/archil-mcp/tests/init.test.ts": [],
+    "packages/archil-mcp/tests/startup.test.ts": []
   },
   "executables": {
     "files": {
