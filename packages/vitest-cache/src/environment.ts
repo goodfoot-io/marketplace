@@ -107,21 +107,28 @@ export function environmentValue(name: string, value: string, worktree?: string)
 }
 
 /**
- * Sorted significant [name, value] pairs for the result key.
+ * Result-key entry for the cache location: `GOODFOOT_VITEST_CACHE_DIR`, or `TMPDIR` when that is unset or empty. The name is not a valid environment variable name, so it cannot collide with a significant variable.
+ */
+const CACHE_LOCATION_ENTRY = '<cache directory>';
+
+/**
+ * Sorted significant [name, value] pairs for the result key, followed by the cache location entry when a location variable is set. `TMPDIR` stays significant in its own right because tests can read it.
  *
  * @param environment - Execution-visible environment.
  * @param worktree - Active worktree for local launcher normalization.
- * @returns Sorted significant name/value pairs, excluding session and launcher metadata.
+ * @returns Sorted significant name/value pairs, excluding session and launcher metadata, then the cache location.
  */
 export function keyedEnvironment(environment: NodeJS.ProcessEnv, worktree?: string): [string, string][] {
-  return Object.entries(environment)
+  const significant = Object.entries(environment)
     .filter((entry): entry is [string, string] => entry[1] !== undefined)
     .filter(([name]) => !isSessionVariable(name) && !LAUNCHER_NAMES.has(name) && !LAUNCHER_PREFIXES.test(name))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([name, value]) => [
+    .map(([name, value]): [string, string] => [
       name,
       name === 'GOODFOOT_TEST_OUTPUT_RESULT' ? 'enabled' : environmentValue(name, value, worktree)
     ]);
+  const location = environment.GOODFOOT_VITEST_CACHE_DIR || environment.TMPDIR;
+  return location ? [...significant, [CACHE_LOCATION_ENTRY, location]] : significant;
 }
 
 const PRELOAD =

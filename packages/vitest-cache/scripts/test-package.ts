@@ -24,6 +24,7 @@ const environment: NodeJS.ProcessEnv = {
   TEMP: temporary
 };
 delete environment.GOODFOOT_VITEST_FORCE;
+delete environment.GOODFOOT_VITEST_CACHE_DIR;
 delete environment.GOODFOOT_TEST_VERBOSE;
 delete environment.DISABLE_TEST_CACHE;
 

@@ -41,7 +41,7 @@ test('observes resolved worker env', () => {
     const marker = path.join(root, 'executions.txt');
     const environment: NodeJS.ProcessEnv = {
       ...process.env,
-      TMPDIR: results,
+      GOODFOOT_VITEST_CACHE_DIR: results,
       CACHE_ENV_EXECUTIONS: marker,
       GOODFOOT_TEST_VERBOSE: '0',
       GOODFOOT_VITEST_FORCE: '',

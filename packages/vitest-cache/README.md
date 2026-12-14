@@ -182,7 +182,7 @@ An install change need not invalidate result keys: reached installed closures
 participate in result keys, while installation state keys the separate module cache.
 
 If resource contention makes cold timing suspect, repeat the actual command with
-a fresh isolated `TMPDIR` for result/digest caches and require `miss: new` counts.
+a fresh isolated `GOODFOOT_VITEST_CACHE_DIR` for result/digest caches and require `miss: new` counts.
 Run warm with that same environment and installation; report wall and fingerprint
 times. Preserve the shared module cache. FORCE executes tests but does not make
 existing digest records cold.
@@ -287,7 +287,9 @@ terminal/editor metadata (`CODEX_*`, `CLAUDE_*`, `ANTIGRAVITY_*`, `TRACEPARENT`,
 directory `turbo` ran from), is removed from both the key and the environment cached
 suites execute with. Other `TURBO_*` variables remain significant, including
 the application port in `TURBO_IS_MFE`. Launcher and cache-control variables (`npm_*`, `YARN_*`,
-`GOODFOOT_VITEST_*`, …) stay in the environment but not the key. `PATH` entries
+`GOODFOOT_VITEST_*`, …) stay in the environment but not the key, except that
+the key records the cache location: `GOODFOOT_VITEST_CACHE_DIR`, or `TMPDIR`
+when that is unset or empty. `PATH` entries
 are literal except Yarn launcher folders and `node_modules/.bin` folders inside
 the active worktree. Every other variable is significant.
 
@@ -388,8 +390,15 @@ files, non-console reporters, Node preloads/loaders other than `--import tsx`,
 `NODE_V8_COVERAGE`, `NODE_PATH`, `TS_NODE_*` and `TSX_*` neither reuse nor
 publish.
 
-Records live under `$TMPDIR/goodfoot-vitest-cache/<common Git directory
-hash>/`, shared by the repository's worktrees.
+Records and digests live under `<common Git directory>/.vitest/cache/`, shared
+by the repository's worktrees and invisible to Git. Set
+`GOODFOOT_VITEST_CACHE_DIR` to move them: the cache then lives in
+`<GOODFOOT_VITEST_CACHE_DIR>/<common Git directory hash>/`, so one directory can
+serve several repositories. A relative value resolves against the repository
+root. An empty value is an error, and the run proceeds without the cache.
+Result keys record `GOODFOOT_VITEST_CACHE_DIR`, or `TMPDIR` when it is unset or
+empty, so moving the cache also changes keys; `TMPDIR` remains significant on
+its own.
 
 ## Execution lock
 

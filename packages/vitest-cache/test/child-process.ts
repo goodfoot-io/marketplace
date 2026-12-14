@@ -122,6 +122,8 @@ export async function runScript(source: string, args: string[] = [], expectedCod
     await writeFile(entry, prelude + source);
     return (
       await runProcess(process.execPath, [...args, entry], {
+        // Keep result and digest records out of the enclosing repository's Git directory.
+        environment: { ...process.env, GOODFOOT_VITEST_CACHE_DIR: path.join(directory, 'cache') },
         label: 'smoke script',
         progress,
         expectedCode,

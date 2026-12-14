@@ -334,7 +334,7 @@ function normalizedOptions(top: string) {
 
 async function createSession(ctx: Vitest, policy: Policy, retained: FingerprintRuntime | null): Promise<Session> {
   const { top, common } = await repository(ctx.config.root);
-  const folder = await sharedCacheFolder(common);
+  const folder = await sharedCacheFolder(common, top);
   const rootConfig = ctx.vite?.config?.configFile ?? ctx.config.config;
   const digestFolder = path.join(folder, 'digests');
   if (retained && (!retained.reusable || retained.root !== top || retained.folder !== digestFolder)) {

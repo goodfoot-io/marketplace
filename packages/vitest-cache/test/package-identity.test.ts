@@ -42,6 +42,24 @@ test('cache controls do not split keys and capture paths normalize to enabled', 
   ]);
 });
 
+test('result keys record GOODFOOT_VITEST_CACHE_DIR, else TMPDIR, while TMPDIR stays significant', () => {
+  expect(keyedEnvironment({ TMPDIR: '/tmp/a' })).toEqual([
+    ['TMPDIR', '/tmp/a'],
+    ['<cache directory>', '/tmp/a']
+  ]);
+  expect(keyedEnvironment({ TMPDIR: '/tmp/a', GOODFOOT_VITEST_CACHE_DIR: '/cache/a' })).toEqual([
+    ['TMPDIR', '/tmp/a'],
+    ['<cache directory>', '/cache/a']
+  ]);
+  expect(keyedEnvironment({ TMPDIR: '/tmp/a', GOODFOOT_VITEST_CACHE_DIR: '' })).toEqual([
+    ['TMPDIR', '/tmp/a'],
+    ['<cache directory>', '/tmp/a']
+  ]);
+  expect(keyedEnvironment({ GOODFOOT_VITEST_CACHE_DIR: '/cache/a' })).not.toEqual(
+    keyedEnvironment({ GOODFOOT_VITEST_CACHE_DIR: '/cache/b' })
+  );
+});
+
 test('configuration provides the package context keys from its environment switches', async () => {
   vi.stubEnv('GOODFOOT_TEST_VERBOSE', '0');
   vi.stubEnv('GOODFOOT_TEST_OUTPUT_RESULT', '/tmp/capture.jsonl');

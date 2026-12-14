@@ -1,5 +1,11 @@
 # @goodfoot/vitest-cache npm package changelog
 
+## 1.1.0
+
+- Changed the result and digest cache location from `$TMPDIR/goodfoot-vitest-cache/` to `<common Git directory>/.vitest/cache/`, so cached results persist where temporary directories do not.
+- Added `GOODFOOT_VITEST_CACHE_DIR` to override the cache location.
+- Result keys now record the cache location, `GOODFOOT_VITEST_CACHE_DIR` or else `TMPDIR`, so existing records miss once after upgrading.
+
 ## 1.0.5
 
 - Added repository metadata required for npm provenance verification.

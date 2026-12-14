@@ -49,7 +49,7 @@ assert.equal(configCandidates.length, 1, 'provide --config when no unique Vitest
 const configPath = configCandidates[0];
 assert(configPath && fs.statSync(configPath).isFile(), 'Vitest configuration must be a file');
 const cacheRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vitest-fingerprint-benchmark-'));
-process.env.TMPDIR = cacheRoot;
+process.env.GOODFOOT_VITEST_CACHE_DIR = cacheRoot;
 process.env.GOODFOOT_VITEST_FORCE = '1';
 process.argv = [process.execPath, 'vitest', 'run'];
 const profilePath = values.profile;
