@@ -10,7 +10,7 @@ description: "Configure and troubleshoot @goodfoot/vitest-cache: input
 ## Integrate
 
 1. Inspect config, scripts, setup, executed APIs and transitive initialization. Read [Cache contracts](references/cache-contracts.md); preserve pools, projects, setup, isolation, plugins, selectors and reporters.
-2. Require Git, Linux/macOS, `flock`, a C11 compiler, enabled install scripts, Node 24+, manifest-compatible Vitest/Vite peers, and Yarn `node-modules` with root `node_modules/.yarn-state.yml`.
+2. Require Git, Linux/macOS, a C11 compiler, enabled install scripts, Node 24+, manifest-compatible Vitest/Vite peers, and Yarn `node-modules` with root `node_modules/.yarn-state.yml`.
 3. Install the devDependency (`workspace:*` locally). Build before workspace checks; published exports are ESM. Resolve peer warnings; rebuild affected artifacts. Wrap config once, preserving projects/factories.
 
 ```ts

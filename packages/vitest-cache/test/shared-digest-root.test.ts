@@ -13,17 +13,21 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { CACHE_DIRECTORY_VARIABLE, sharedCacheFolder } from '../src/shared-digest-root.ts';
 
 let temporary: string;
-let saved: string | undefined;
+const saved = new Map<string, string | undefined>();
 
 beforeEach(() => {
   temporary = realpathSync(mkdtempSync(path.join(tmpdir(), 'vitest-cache-location-')));
-  saved = process.env[CACHE_DIRECTORY_VARIABLE];
+  for (const name of [CACHE_DIRECTORY_VARIABLE, 'TMPDIR']) saved.set(name, process.env[name]);
   delete process.env[CACHE_DIRECTORY_VARIABLE];
+  // os.tmpdir() reads TMPDIR on each call; keep the default folder out of the real temporary directory.
+  process.env.TMPDIR = temporary;
 });
 
 afterEach(() => {
-  if (saved === undefined) delete process.env[CACHE_DIRECTORY_VARIABLE];
-  else process.env[CACHE_DIRECTORY_VARIABLE] = saved;
+  for (const [name, value] of saved) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   rmSync(temporary, { recursive: true, force: true });
 });
 
@@ -44,12 +48,12 @@ function repository() {
   return { main, linked, common };
 }
 
-test('the default folder is .vitest/cache in the common Git directory, shared by linked worktrees', async () => {
+test('the default folder is in the temporary directory, named by the common Git directory and shared by linked worktrees', async () => {
   const { main, linked, common } = repository();
-  const expected = path.join(common, '.vitest', 'cache');
+  const expected = path.join(tmpdir(), 'goodfoot-vitest-cache', hash('sha256', common, 'hex'));
+  expect(expected.startsWith(temporary)).toBe(true);
   expect(await sharedCacheFolder(common, main)).toBe(expected);
   expect(await sharedCacheFolder(common, linked)).toBe(expected);
-  expect(statSync(path.join(common, '.vitest')).mode & 0o777).toBe(0o700);
   expect(statSync(expected).mode & 0o777).toBe(0o700);
 });
 
@@ -74,5 +78,5 @@ test('an empty override fails instead of falling back to the default', async () 
   const { main, common } = repository();
   process.env[CACHE_DIRECTORY_VARIABLE] = '';
   await expect(sharedCacheFolder(common, main)).rejects.toThrow('GOODFOOT_VITEST_CACHE_DIR is empty');
-  expect(() => statSync(path.join(common, '.vitest'))).toThrow();
+  expect(() => statSync(path.join(tmpdir(), 'goodfoot-vitest-cache'))).toThrow();
 });

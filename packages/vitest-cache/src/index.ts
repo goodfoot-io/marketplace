@@ -26,7 +26,6 @@ import type { InputGraph, WalkCache } from './input-graph.ts';
 import { collectInputGraph, createWalkCache } from './input-graph.ts';
 import type { KeyEntry } from './key-change.ts';
 import { COMPONENTS, describeKeyChange } from './key-change.ts';
-import { acquireTestLock } from './lock.ts';
 import type { Plan } from './plan.ts';
 import { publishPlan } from './plan.ts';
 import type { Components, StagedRecord } from './publication.ts';
@@ -757,7 +756,6 @@ export class ContentCacheSequencer extends BaseSequencer {
 /** Plan and stage per-file content results; publish only after original output/global/pool teardown acceptance. */
 export class ContentCacheReporter implements Reporter {
   ctx: Vitest | undefined = undefined;
-  lock: Awaited<ReturnType<typeof acquireTestLock>> | undefined = undefined;
   #runtime: FingerprintRuntime | null = null;
 
   /**
@@ -794,13 +792,12 @@ export class ContentCacheReporter implements Reporter {
    * Plan cache reuse before global setup, preserving unknown selection when fingerprinting is unavailable.
    *
    * @param specifications - Original selected test specifications.
-   * @throws For lock/discovery failures not handled by cache-miss paths.
+   * @throws For discovery failures not handled by cache-miss paths.
    */
   async onTestRunStart(specifications: readonly TestSpecification[]) {
     const ctx = this.vitest;
     publishPlan(null);
     sessions.delete(ctx);
-    if (!ctx.config.watch && !this.lock) this.lock = await acquireTestLock(ctx.config.root);
     if (!specifications.length) {
       await this.#retireRuntime();
       return;
@@ -1005,9 +1002,6 @@ export class ContentCacheReporter implements Reporter {
       else await commitRecords(session.folder, session.stage);
     } catch (error) {
       console.warn(`vitest cache: results not recorded: ${errorMessage(error)}`);
-    } finally {
-      await this.lock?.release();
-      this.lock = undefined;
     }
   }
 }

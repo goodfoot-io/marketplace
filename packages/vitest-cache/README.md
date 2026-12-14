@@ -7,7 +7,7 @@ sequencer and reporter. Run `yarn test` in this package;
 ## Usage
 
 Use a Git checkout, Yarn's `node-modules` linker with root
-`node_modules/.yarn-state.yml`, POSIX `flock`, and Node 24 or newer.
+`node_modules/.yarn-state.yml`, and Node 24 or newer.
 Linux and macOS installations require a C11 compiler (`cc`, or the executable
 selected by `CC`) and enabled package install scripts. The install script builds
 the required Node-API metadata checker locally using bundled, licensed Node
@@ -390,9 +390,10 @@ files, non-console reporters, Node preloads/loaders other than `--import tsx`,
 `NODE_V8_COVERAGE`, `NODE_PATH`, `TS_NODE_*` and `TSX_*` neither reuse nor
 publish.
 
-Records and digests live under `<common Git directory>/.vitest/cache/`, shared
-by the repository's worktrees and invisible to Git. Set
-`GOODFOOT_VITEST_CACHE_DIR` to move them: the cache then lives in
+Records and digests live under `$TMPDIR/goodfoot-vitest-cache/<common Git
+directory hash>/`, shared by the repository's worktrees. They do not persist
+where the temporary directory does not. Set `GOODFOOT_VITEST_CACHE_DIR` to move
+them, for example to persistent storage: the cache then lives in
 `<GOODFOOT_VITEST_CACHE_DIR>/<common Git directory hash>/`, so one directory can
 serve several repositories. A relative value resolves against the repository
 root. An empty value is an error, and the run proceeds without the cache.
@@ -400,10 +401,16 @@ Result keys record `GOODFOOT_VITEST_CACHE_DIR`, or `TMPDIR` when it is unset or
 empty, so moving the cache also changes keys; `TMPDIR` remains significant on
 its own.
 
-## Execution lock
+## Concurrent runs
 
-Each run takes `tests:<package>` in the worktree's `goodfoot-vitest-locks`
-directory, unless an ancestor process already holds it. Watch mode takes no lock.
+Runs are not serialized: concurrent runs of the same package proceed together,
+as they do in Vitest itself. Cache files stay consistent, because every record
+and digest is written to a temporary file and renamed into place. Interference
+between concurrent runs is an accepted risk. A test that passes only because
+another run left shared state (fixtures, ports, databases, output files) in a
+favorable condition records a pass that later runs reuse until its inputs
+change. Concurrent runs also both miss the cache and execute the same files.
+Run one test command per package at a time where that matters.
 
 ## Module cache
 

@@ -2,8 +2,8 @@
 
 ## 1.1.0
 
-- Changed the result and digest cache location from `$TMPDIR/goodfoot-vitest-cache/` to `<common Git directory>/.vitest/cache/`, so cached results persist where temporary directories do not.
-- Added `GOODFOOT_VITEST_CACHE_DIR` to override the cache location.
+- Added `GOODFOOT_VITEST_CACHE_DIR` to move the result and digest cache from its default under `$TMPDIR/goodfoot-vitest-cache/`, for example to persistent storage.
+- Removed the per-package `flock` execution lock, and with it the `flock` requirement. Concurrent runs of a package are no longer serialized; interference between them is an accepted risk (see README, Concurrent runs).
 - Result keys now record the cache location, `GOODFOOT_VITEST_CACHE_DIR` or else `TMPDIR`, so existing records miss once after upgrading.
 
 ## 1.0.5
