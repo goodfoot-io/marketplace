@@ -1,7 +1,6 @@
-packages/archil-mcp/README.md#L24-L32 rk64:186b2e282a93d674
-packages/archil-mcp/docs/configuration.md#L25-L38 rk64:3864c66f444f0e41
-packages/archil-mcp/src/config.ts#L480-L504 rk64:c3a43b05f6abdfe5
-packages/archil-mcp/src/init.ts rk64:dd86ce2699ae0b8b
+packages/archil-mcp/README.md#L24-L32 rk64:2e1adc7bd8bc6546
+packages/archil-mcp/docs/configuration.md#L26-L39 rk64:b21afc18695cb611
+packages/archil-mcp/src/config.ts#L506-L534 rk64:c6185a115cff2ec5
+packages/archil-mcp/src/init.ts rk64:606d1b606b8f696c
 
-
-INIT_USAGE, the README Quick setup section and the Setup wizard prose in docs/configuration.md restate init.ts by hand: the question order, the disk prompt where blank means create after a confirmed name defaulting to archil-mcp-<directory>, the two files written only in the working directory with .env.archil holding only the key at mode 600, in-place updates confirmed before writing, the .gitignore offer, the post-write startup check, and exit statuses 0, 1, 2 and 130. The code is authoritative; the generated init-help block is checked by the docs freshness test.
+INIT_USAGE, the README Quick setup section and the Setup wizard prose in docs/configuration.md restate init.ts by hand: the question order, the key prompt where Enter uses the ARCHIL_API_KEY from the environment or else keeps the key stored in .env.archil, the disk prompt where blank means create after a confirmed name defaulting to archil-mcp-<directory> unless archil-mcp.json already names a disk, in which case Enter keeps that disk and typing "new" creates one, the two files written only in the working directory with .env.archil holding only the key at mode 600, in-place updates confirmed before writing, the .gitignore offer, the post-write startup check, and exit statuses 0, 1, 2 and 130. The code is authoritative; the generated init-help block is checked by the docs freshness test.

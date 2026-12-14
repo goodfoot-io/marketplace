@@ -1,6 +1,6 @@
 packages/archil-mcp/AGENTS.md#L71-L71 rk64:7ccd4717c668962f
 packages/archil-mcp/src/env-file.ts#L30-L30 rk64:b996897c18284c51
-packages/archil-mcp/tests/cli.test.ts#L31-L54 rk64:cd68105188689012
+packages/archil-mcp/tests/cli.test.ts#L32-L55 rk64:cd68105188689012
 packages/archil-mcp/tests/config.test.ts#L28-L34 rk64:412f322e560e4626
 packages/archil-mcp/tests/live/harness.ts#L93-L98 rk64:8f96a08bf103b80d
 
