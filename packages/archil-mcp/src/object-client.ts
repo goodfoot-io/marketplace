@@ -21,10 +21,20 @@ export interface ObjectClientOptions {
   baseUrl: string;
   diskId: string;
   apiKey: string;
+  /**
+   * Owner for every file and directory this client creates, sent as
+   * `x-archil-uid` and `x-archil-gid` on PutObject and CreateMultipartUpload.
+   * Archil gives the parent directories a write creates the same owner.
+   * Undefined sends neither header, so Archil's default, root, applies.
+   */
+  owner?: { uid: number; gid: number };
   /** Total budget for one file-tool operation, in milliseconds. Defaults to 30 seconds. */
   operationBudgetMs?: number;
   fetch?: typeof fetch;
 }
+
+/** Longest one attempt of a metadata request may take before it is abandoned and retried. */
+const ATTEMPT_MS = 10_000;
 
 /** One deadline shared by every native request a single file-tool call makes. */
 export class OperationBudget {
@@ -53,6 +63,17 @@ export class OperationBudget {
    */
   signal(): AbortSignal {
     return AbortSignal.timeout(Math.max(1, this.remainingMs()));
+  }
+
+  /**
+   * Create a signal for one attempt of a small metadata request (HEAD or
+   * list). It is cut short of the whole budget so that a stalled connection
+   * leaves time for the retries; a body download keeps the full `signal`.
+   *
+   * @returns Signal that aborts after `ATTEMPT_MS` or the remaining budget, whichever is sooner
+   */
+  attemptSignal(): AbortSignal {
+    return AbortSignal.timeout(Math.max(1, Math.min(ATTEMPT_MS, this.remainingMs())));
   }
 
   timeout(operation: string, subject: string): DomainError {
@@ -88,6 +109,14 @@ export type BoundedRead =
   | { kind: "ok"; bytes: Uint8Array; metadata: ObjectMetadata }
   | { kind: "tooLarge"; sizeBytes: number | null }
   | { kind: "notFound" };
+
+/** Receives one read attempt's body in order. */
+export interface StreamSink<T> {
+  /** Accept the next bytes; return false to stop reading. */
+  write(chunk: Uint8Array): boolean;
+  /** Produce the result; `complete` is false when the sink stopped the read early. */
+  finish(complete: boolean): T;
+}
 
 /** A request body streamed from elsewhere: exactly `length` bytes. */
 export interface StreamBody {
@@ -179,6 +208,58 @@ export class ObjectClient {
   }
 
   /**
+   * Stream an object's body into a sink that may end the read early. A
+   * transient failure is retried from the start with a fresh sink, so a sink
+   * never sees the same bytes twice.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param budget - Shared deadline covering every attempt and backoff of this read
+   * @param open - Creates the sink for one attempt, given the object's declared size when known
+   * @returns The sink's value, the object's metadata, its size (null when undeclared and not read to the end) and whether the whole body was read, or `notFound`
+   */
+  async readStream<T>(
+    key: string,
+    budget: OperationBudget,
+    open: (declaredBytes: number | null) => StreamSink<T>,
+  ): Promise<
+    | { kind: "ok"; value: T; metadata: ObjectMetadata; sizeBytes: number | null; complete: boolean }
+    | { kind: "notFound" }
+  > {
+    return this.withReadRetries("GetObject", key, budget, async () => {
+      const response = await this.request("GET", key, budget.signal());
+      if (response.status === 404) {
+        await discard(response);
+        return { kind: "notFound" } as const;
+      }
+      if (!response.ok) throw await this.failure("GetObject", key, response);
+      const declared = parseLength(response.headers.get("content-length"));
+      const sink = open(declared);
+      let received = 0;
+      let complete = true;
+      const reader = response.body?.getReader();
+      if (reader !== undefined) {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          if (!sink.write(value)) {
+            complete = false;
+            await reader.cancel().catch(() => undefined);
+            break;
+          }
+        }
+      }
+      return {
+        kind: "ok",
+        value: sink.finish(complete),
+        metadata: metadataFrom(response.headers, declared ?? received),
+        sizeBytes: declared ?? (complete ? received : null),
+        complete,
+      } as const;
+    });
+  }
+
+  /**
    * Fetch metadata for `key` with a HEAD request, retrying transient failures.
    *
    * @param key - Object key relative to the disk root, without a leading slash
@@ -187,7 +268,7 @@ export class ObjectClient {
    */
   async head(key: string, budget = this.budget()): Promise<ObjectMetadata | null> {
     return this.withReadRetries("HeadObject", key, budget, async () => {
-      const response = await this.request("HEAD", key, budget.signal());
+      const response = await this.request("HEAD", key, budget.attemptSignal());
       if (response.status === 404) return null;
       if (!response.ok) throw await this.failure("HeadObject", key, response);
       return metadataFrom(response.headers, parseLength(response.headers.get("content-length")) ?? 0);
@@ -236,7 +317,7 @@ export class ObjectClient {
   ): Promise<{ kind: "written"; etag: string | null } | { kind: "exists" }> {
     const headers: Record<string, string> = {
       "content-type": "application/octet-stream",
-      "x-archil-mode": options.mode.toString(8),
+      ...this.ownership(options.mode),
     };
     if (options.ifNoneMatch === true) headers["if-none-match"] = "*";
     if (!(body instanceof Uint8Array)) headers["content-length"] = String(body.length);
@@ -253,6 +334,20 @@ export class ObjectClient {
   }
 
   /**
+   * The headers that set a created file's permission bits and, when configured, its owner.
+   *
+   * @param mode - POSIX permission bits, sent in octal
+   * @returns `x-archil-mode`, plus `x-archil-uid` and `x-archil-gid` when an owner is configured
+   */
+  private ownership(mode: number): Record<string, string> {
+    const owner = this.options.owner;
+    return {
+      "x-archil-mode": mode.toString(8),
+      ...(owner === undefined ? {} : { "x-archil-uid": String(owner.uid), "x-archil-gid": String(owner.gid) }),
+    };
+  }
+
+  /**
    * Start a multipart upload whose parts will form `key` with permission bits `mode`.
    *
    * @param key - Object key relative to the disk root, without a leading slash
@@ -262,7 +357,7 @@ export class ObjectClient {
    */
   async createMultipartUpload(key: string, mode: number, signal: AbortSignal): Promise<string> {
     const response = await this.transient("CreateMultipartUpload", key, () =>
-      this.request("POST", key, signal, { query: "uploads", headers: { "x-archil-mode": mode.toString(8) } }),
+      this.request("POST", key, signal, { query: "uploads", headers: this.ownership(mode) }),
     );
     if (!response.ok) throw await this.failure("CreateMultipartUpload", key, response);
     const uploadId = xmlValue(await response.text(), "UploadId");
@@ -509,7 +604,7 @@ export class ObjectClient {
     if (options.continuationToken) query.set("continuation-token", options.continuationToken);
     if (options.maxKeys !== undefined) query.set("max-keys", String(options.maxKeys));
     return this.withReadRetries("ListObjectsV2", options.prefix, budget, async () => {
-      const response = await this.request("GET", "", budget.signal(), { query: query.toString() });
+      const response = await this.request("GET", "", budget.attemptSignal(), { query: query.toString() });
       if (!response.ok) throw await this.failure("ListObjectsV2", options.prefix, response);
       return parseListing(await response.text());
     });
@@ -593,7 +688,13 @@ export class ObjectClient {
         `${subject} is a symlink or special file that the native object API cannot read.`,
       );
     if (response.status === 409 && code === "OperationAborted" && /blocks the path/iu.test(message))
-      return new DomainError("NOT_DIRECTORY", `A file in the path of ${subject} is not a directory: ${message}`);
+      return new DomainError(
+        "NOT_DIRECTORY",
+        `A file or symbolic link already exists where ${subject} needs a parent directory.`,
+        {
+          recovery: "Choose a path whose parent directories are real directories, or remove what blocks it first.",
+        },
+      );
     if (response.status === 409 && code === "OperationAborted")
       return new DomainError("IS_DIRECTORY", `${subject} names an existing directory.`);
     if (response.status === 409)

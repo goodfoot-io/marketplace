@@ -194,8 +194,30 @@ function acquireLock(directory: string, instanceId: string): void {
         throw new StateLockedError(
           `${directory} is locked by another live server. Use a different --state-dir to start a second instance.`,
         );
-      // The holder exited without releasing the lock: take it over.
-      rmSync(lock, { force: true });
+      // The holder exited without releasing the lock: take it over. Another starting
+      // server may have done the same a moment ago, so the lock is moved aside and
+      // read again; a live holder found there gets its lock back.
+      const aside = `${candidate}.stale`;
+      try {
+        renameSync(lock, aside);
+      } catch (error) {
+        if (isCode(error, "ENOENT")) continue;
+        throw error;
+      }
+      const moved = readLockHolder(aside);
+      if (moved !== undefined && processAlive(moved)) {
+        try {
+          linkSync(aside, lock);
+        } catch (error) {
+          if (!isCode(error, "EEXIST")) throw error;
+        } finally {
+          rmSync(aside, { force: true });
+        }
+        throw new StateLockedError(
+          `${directory} is locked by another live server. Use a different --state-dir to start a second instance.`,
+        );
+      }
+      rmSync(aside, { force: true });
     }
     throw new StateLockedError(`${directory} could not be locked.`);
   } finally {

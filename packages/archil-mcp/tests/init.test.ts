@@ -164,6 +164,17 @@ describe("archil-mcp init arguments", () => {
   });
 });
 
+describe("archil-mcp init module", () => {
+  it("loads the disk SDK and the startup module only when the wizard uses them", () => {
+    // `init --help` and usage errors import this module; a static import here would load the SDK for them.
+    const source = readFileSync(new URL("../src/init.ts", import.meta.url), "utf8");
+    const staticImports = [...source.matchAll(/^import (?!type )[^;]*? from "([^"]+)";/gmsu)].map((match) => match[1]);
+    expect(staticImports).not.toContain("disk");
+    expect(staticImports).not.toContain("./adapters/archil.js");
+    expect(staticImports).not.toContain("./startup.js");
+  });
+});
+
 describe("archil-mcp init wizard", () => {
   it("writes both files for an existing disk, checks them and never echoes the key", async () => {
     const cwd = scratch();
@@ -247,6 +258,43 @@ describe("archil-mcp init wizard", () => {
     expect(result.code).toBe(0);
     expect(account.keys).toEqual([KEY]);
     expect(result.stdout).toContain("Enter uses ARCHIL_API_KEY from the environment");
+  });
+
+  it("keeps the stored key and the configured disk when both prompts are answered with Enter", async () => {
+    const cwd = scratch();
+    writeFileSync(join(cwd, ".env.archil"), `ARCHIL_API_KEY=${KEY}\n`, { mode: 0o600 });
+    writeFileSync(
+      join(cwd, "archil-mcp.json"),
+      JSON.stringify({ $schema: SCHEMA_URL, region: "aws-us-east-1", diskId: "dsk-existing" }),
+    );
+    const { deps, account, verified } = fakeDeps();
+    const result = await run(cwd, "\r\r\r", deps);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Enter keeps the key in .env.archil");
+    expect(result.stdout).toContain('Disk ID (Enter keeps dsk-existing; type "new" to create a disk)');
+    expect(result.stdout).toContain("already hold these settings");
+    expect(result.stdout).not.toContain(KEY);
+    expect(account.keys).toEqual([KEY]);
+    expect(account.created).toEqual([]);
+    expect(verified).toHaveLength(1);
+  });
+
+  it('creates a disk only on "new" when a disk is configured, and drops a configured disk that no longer exists', async () => {
+    const cwd = scratch();
+    writeFileSync(join(cwd, "archil-mcp.json"), JSON.stringify({ diskId: "dsk-existing" }));
+    const created = fakeDeps();
+    const first = await run(cwd, answers("new", "", "y", "y"), created.deps);
+    expect(first.code).toBe(0);
+    expect(created.account.created).toEqual(["archil-mcp-project"]);
+
+    const gone = scratch();
+    writeFileSync(join(gone, "archil-mcp.json"), JSON.stringify({ diskId: "dsk-gone" }));
+    const missing = fakeDeps();
+    const second = await run(gone, answers("", "dsk-existing", "y"), missing.deps);
+    expect(second.code).toBe(0);
+    expect(second.stdout).toContain("No disk dsk-gone was found");
+    expect(second.stdout).toContain("Disk ID (leave blank to create a new disk)");
+    expect(missing.account.created).toEqual([]);
   });
 
   it("adds .env.archil to .gitignore when git does not ignore it", async () => {

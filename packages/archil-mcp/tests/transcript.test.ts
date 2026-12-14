@@ -143,6 +143,21 @@ describe("Transcript", () => {
   });
 });
 
+describe("tailStart", () => {
+  it.each([
+    ["everything when it fits", "a\nb\n", 10, 0],
+    ["the first line that begins inside the window", "aaaa\nbb\ncc\n", 7, 5],
+    ["the window's start when a line begins there", "aaaa\nbb\ncc\n", 6, 5],
+    ["the window's start when its only newline ends it", "aaaaaaa\n", 4, 4],
+    ["a character boundary without a newline", "ééé", 3, 4],
+  ])("starts at %s", (_name, text, maxBytes, expected) => {
+    const spool = new TranscriptSpool(join(root, "spool"), 1 << 20);
+    const transcript = spool.create("exe-tail", 1 << 20);
+    transcript.append("stdout", bytes(text));
+    expect(transcript.tailStart(maxBytes)).toBe(expected);
+  });
+});
+
 describe("safeUtf8End", () => {
   it.each([
     [[0x61, 0x62], 2, 2],

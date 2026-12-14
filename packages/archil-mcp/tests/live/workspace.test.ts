@@ -1,6 +1,7 @@
 /**
  * Live gates: shared mount and cross-route visibility (2), native file
- * behaviour (7) and output pressure (8).
+ * behaviour (7), output pressure (8), file-tool pages, edits, exclusions and
+ * consistency with running commands (9), and the configured file owner (10).
  *
  * @summary Live suite for shared-mount visibility, file tools and output pressure
  */
@@ -47,7 +48,7 @@ async function run(command: string, extra: Record<string, unknown> = {}): Promis
 }
 
 const serverless = (command: string) => run(command);
-const dedicated = (command: string) => run(command, { cancellable: true });
+const dedicated = (command: string) => run(command, { timeoutSeconds: 600 });
 
 async function names(path: string): Promise<string[]> {
   const listing = await server.call("list_files", { path });
@@ -309,5 +310,170 @@ describe("gate 8: output pressure", () => {
     expect(collected === expected).toBe(true);
     const guest = (await serverless(`(${generator}) | sha256sum | cut -d' ' -f1`)).output.trim();
     expect(createHash("sha256").update(collected, "utf8").digest("hex")).toBe(guest);
+  });
+});
+
+describe.concurrent("gate 9: file tool pages, edits, exclusions and consistency", () => {
+  it("sees every file a finished command wrote, immediately, through read, stat and glob", async ({ expect }) => {
+    const count = 25;
+    const { last } = await run(
+      `mkdir -p cons/deep && for i in $(seq 1 ${count}); do printf 'v%s\\n' "$i" > cons/f$i.txt; done && printf deep > cons/deep/d.txt`,
+    );
+    // The command's result has confirmed its writes durable; nothing waits between it and the reads.
+    expect(last.durability).toMatchObject({ status: "confirmed" });
+    const indexes = Array.from({ length: count }, (_, index) => index + 1);
+    const [reads, stats, matched, listed] = await Promise.all([
+      Promise.all(indexes.map((index) => server.call("read_file", { path: `cons/f${index}.txt` }))),
+      Promise.all(indexes.map((index) => server.call("stat_file", { path: `cons/f${index}.txt` }))),
+      server.call("glob", { pattern: "**/*.txt", directory: "cons" }),
+      server.call("list_files", { path: "cons", recursive: true }),
+    ]);
+    expect(reads.map((read) => read.content)).toEqual(indexes.map((index) => `v${index}\n`));
+    expect(stats.map((stat) => [stat.kind, stat.sizeBytes])).toEqual(
+      indexes.map((index) => ["file", Buffer.byteLength(`v${index}\n`)]),
+    );
+    expect((matched.paths as string[]).length).toBe(count + 1);
+    expect((listed.entries as unknown[]).length).toBe(count + 1);
+  });
+
+  it("replaces a file a running command holds open for writing; the command's later writes do not reach it", async ({
+    expect,
+  }) => {
+    await run("mkdir -p held && printf 'line0\\n' > held/edit.txt");
+    const started = await server.call("exec_command", {
+      command:
+        "exec 3>>held/write.txt 4>>held/edit.txt; i=1; while [ $i -le 15 ]; do " +
+        "echo line$i >&3; echo line$i >&4; i=$((i+1)); sleep 1; done; echo finished",
+      timeoutSeconds: 120,
+    });
+    expect(started.isError).toBe(false);
+    // Let the command write a few lines first.
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    const written = await server.call("write_file", { path: "held/write.txt", content: "replaced\n" });
+    const edited = await server.call("edit_file", {
+      path: "held/edit.txt",
+      edits: [{ oldText: "line0\n", newText: "edited\n" }],
+    });
+    // Archil documents a 409 for a conflicting write delegation, which would be DELEGATION_CONFLICT.
+    // It has answered with success here: the object write replaces the file under the running command.
+    for (const result of [written, edited])
+      if (result.isError) expect(errorCode(result), JSON.stringify(result)).toBe("DELEGATION_CONFLICT");
+    const { last, output } = await server.complete(started, 300_000);
+    expect(last.status).toBe("exited");
+    expect(output).toContain("finished");
+    // The command's writes after the replacement go to the file it had open, which is no longer
+    // at that path (they are lost, or fail with an I/O error): the replacement stays as written.
+    if (!written.isError)
+      expect((await server.call("read_file", { path: "held/write.txt" })).content).toBe("replaced\n");
+    if (!edited.isError) {
+      const content = String((await server.call("read_file", { path: "held/edit.txt" })).content);
+      expect(content.startsWith("edited\n")).toBe(true);
+      expect(content).not.toContain("line15");
+    }
+  });
+
+  it("edits exactly, refuses stale ETags, and writes the requested mode", async ({ expect }) => {
+    await server.call("write_file", { path: "ed/run.sh", content: "#!/bin/sh\necho one\n", mode: 493 });
+    await server.call("write_file", { path: "ed/crlf.txt", content: "a\r\nb\r\n" });
+    const read = await server.call("read_file", { path: "ed/run.sh" });
+    const edited = await server.call("edit_file", {
+      path: "ed/run.sh",
+      edits: [{ oldText: "echo one", newText: "echo two" }],
+      expectedEtag: read.etag,
+      mode: 493,
+    });
+    expect(edited).toMatchObject({ isError: false, replacements: 1, changedLines: [[2, 2]] });
+    expect(
+      errorCode(
+        await server.call("edit_file", {
+          path: "ed/run.sh",
+          edits: [{ oldText: "echo two", newText: "echo three" }],
+          expectedEtag: read.etag,
+        }),
+      ),
+    ).toBe("FILE_CHANGED");
+    expect(
+      errorCode(await server.call("edit_file", { path: "ed/crlf.txt", edits: [{ oldText: "a\nb", newText: "x" }] })),
+    ).toBe("EDIT_NO_MATCH");
+    await server.call("edit_file", { path: "ed/crlf.txt", edits: [{ oldText: "b\r\n", newText: "c\r\n" }] });
+    // The object API cannot report the old permissions. Without mode, a script (its text begins
+    // with #!) is written 0755 and anything else 0644, whatever the file had before.
+    await server.call("write_file", { path: "ed/plain.sh", content: "#!/bin/sh\necho p\n", mode: 448 });
+    await server.call("edit_file", { path: "ed/plain.sh", edits: [{ oldText: "echo p", newText: "echo q" }] });
+    await server.call("write_file", { path: "ed/tool.txt", content: "p\n", mode: 493 });
+    await server.call("edit_file", { path: "ed/tool.txt", edits: [{ oldText: "p", newText: "q" }] });
+    expect(
+      (await serverless("./ed/run.sh; stat -c %a ed/run.sh ed/plain.sh ed/tool.txt; od -c ed/crlf.txt | head -1"))
+        .output,
+    ).toBe("two\n755\n755\n644\n0000000   a  \\r  \\n   c  \\r  \\n\n");
+  });
+
+  it("reports that the object API refuses If-Match on PUT, which is why edits are not atomic", async ({ expect }) => {
+    const response = await fetch(`https://s3.${regionHost(credentials.region)}/${disk.id}/ed/if-match.txt`, {
+      method: "PUT",
+      body: "x",
+      headers: { authorization: `Bearer ${credentials.apiKey}`, "if-match": '"0"' },
+    });
+    expect(response.status).toBe(501);
+    await response.body?.cancel();
+  });
+
+  it("pages lines of small and large files", async ({ expect }) => {
+    await run("mkdir -p pages && seq 1 3000 > pages/n.txt && seq 1 400000 > pages/big.txt");
+    const first = await server.call("read_file", { path: "pages/n.txt" });
+    expect(first).toMatchObject({ isError: false, startLine: 1, endLine: 2000, totalLines: 3000, truncated: true });
+    expect(first.nextOffset).toBe(2001);
+    const tail = await server.call("read_file", { path: "pages/n.txt", offset: 2999, lineNumbers: true });
+    expect(tail).toMatchObject({ content: "2999\t2999\n3000\t3000\n", truncated: false, nextOffset: null });
+    const big = await server.call("read_file", { path: "pages/big.txt", offset: 200000, limit: 2 });
+    expect(big).toMatchObject({ isError: false, content: "200000\n200001\n", totalLines: null, truncated: true });
+  });
+
+  it("skips excluded directories and says so", async ({ expect }) => {
+    await run(
+      "mkdir -p ex/src ex/node_modules/dep ex/.git && touch ex/src/a.js ex/zz.js ex/.git/HEAD && " +
+        "cd ex/node_modules/dep && seq -f 'm%05g.js' 1 3000 | xargs touch",
+    );
+    const matched = await server.call("glob", { pattern: "**/*.js", directory: "ex" });
+    expect(matched).toMatchObject({
+      isError: false,
+      paths: ["/mnt/archil/ex/src/a.js", "/mnt/archil/ex/zz.js"],
+      excluded: { count: 2, directories: ["/mnt/archil/ex/.git", "/mnt/archil/ex/node_modules"] },
+      continuationToken: null,
+    });
+    // The excluded subtree is never scanned.
+    expect(Number(matched.scannedEntries)).toBeLessThan(50);
+    const listed = await server.call("list_files", { path: "ex", recursive: true });
+    expect((listed.entries as { path: string }[]).map((entry) => entry.path)).toEqual([
+      "/mnt/archil/ex/src/a.js",
+      "/mnt/archil/ex/zz.js",
+    ]);
+    const everything = await server.call("glob", { pattern: "**/*.js", directory: "ex", exclude: [] });
+    expect((everything.paths as string[]).length).toBe(200);
+    expect(typeof everything.continuationToken).toBe("string");
+    expect(everything).not.toHaveProperty("excluded");
+  });
+});
+
+describe("gate 10: file owner", () => {
+  it("gives files written with --file-uid and --file-gid that owner, seen from a command", async ({ expect }) => {
+    const owned = await LiveServer.start(credentials, disk.id, ["--file-uid=1000", "--file-gid=1001"]);
+    owners.push(owned.ownerId);
+    try {
+      const written = await owned.call("write_file", { path: "owner/new/a.txt", content: "one\n" });
+      expect(written.isError).toBe(false);
+      const edited = await owned.call("edit_file", {
+        path: "owner/new/a.txt",
+        edits: [{ oldText: "one", newText: "two" }],
+      });
+      expect(edited.isError).toBe(false);
+      const plain = await server.call("write_file", { path: "owner/plain.txt", content: "x\n" });
+      expect(plain.isError).toBe(false);
+      // The parent directories the first write created take its owner; a server without the setting writes as root.
+      const { output } = await serverless("stat -c '%u:%g %a %n' owner/new owner/new/a.txt owner/plain.txt");
+      expect(output).toBe("1000:1001 755 owner/new\n1000:1001 644 owner/new/a.txt\n0:0 644 owner/plain.txt\n");
+    } finally {
+      await owned.close();
+    }
   });
 });

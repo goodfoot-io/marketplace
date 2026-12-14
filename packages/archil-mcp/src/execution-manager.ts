@@ -3,11 +3,11 @@
  *
  * Owns every admitted execution independently of the request that started or
  * observes it. Routing is fixed at admission: a budget of at most 300 seconds
- * without input, terminal or cancellation runs as a streamed serverless
- * execution; anything else gets one fresh dedicated sandbox, retired after the
- * command. Observation never owns execution: cancelling a read or losing a
- * response never stops a command — only `terminate_process`, the deadline
- * watchdog or shutdown does, and only for dedicated executions.
+ * runs as a streamed serverless execution, with or without input or a
+ * terminal; a longer budget gets one fresh dedicated sandbox, retired after
+ * the command. Observation never owns execution: cancelling a read or losing a
+ * response never stops a command — only `terminate_process`, a deadline or
+ * shutdown does.
  *
  * Three facts stay separate in every record: the command's outcome, whether
  * its output is closed, and whether its resources and shared-disk writes are
@@ -37,15 +37,21 @@ import {
   type ToolName,
   WORKSPACE_ROOT,
 } from "./config.js";
-import type { ExecInput, ListInput, ReadInput, TerminateInput, WriteInput } from "./contracts.js";
+import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
 import { DomainError, errorMessage } from "./errors.js";
+import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
-import type { OutputLoss, OutputStream, Transcript, TranscriptSpool } from "./output/transcript.js";
+import { cleanTerminalText } from "./output/terminal.js";
+import type {
+  OutputEvent,
+  OutputLoss,
+  OutputStream,
+  Transcript,
+  TranscriptPage,
+  TranscriptSpool,
+} from "./output/transcript.js";
 import { buildBootstrap, parseMarker } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
-
-/** Serverless budget ceiling; longer budgets select a dedicated sandbox. */
-export const SERVERLESS_MAX_SECONDS = 300;
 
 /** The provider's limit on one submitted command. */
 export const PROVIDER_COMMAND_BYTES = 100 * 1024;
@@ -61,10 +67,36 @@ const SANDBOX_CLEANUP_MARGIN_SECONDS = 120;
 const OPERATION_TOMBSTONES = 1024;
 const RECONCILE_INTERVAL_MS = 30_000;
 const KILL_SETTLE_MS = 5_000;
+const SERVERLESS_OVERDUE_MS = 30_000;
 const WRITE_ACK_WAIT_MS = 5_000;
+/** How long output must stay quiet before a read that has seen new output returns it. */
+const OUTPUT_QUIET_MS = 1_000;
+/** How long exec_command with input or a terminal waits for the program's first output. */
+const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
+/** The exit code Archil reports for a command that a signal ended. */
+const SIGNALLED_EXIT_CODE = -1;
+/** What a result says about that exit code, since the provider gives no reason of its own. */
+export const SIGNALLED_EXIT_REASON =
+  "A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.";
 const MARKER_BYTES = 4096;
 const HEAD_BYTES = 512;
+/** How much of the end of a command's error output is kept to look for Archil's commit notice. */
+const ERROR_TAIL_BYTES = 1024;
+/**
+ * The line Archil ends a serverless command's stderr with when committing the
+ * command's writes failed. Archil's serverless execution documentation
+ * (Limits) says: "When a command finishes, its writes to the mounted disk are
+ * committed before the response returns. If committing fails, the command's
+ * exit code is non-zero and stderr says `archil: command output may not have
+ * been durably committed`." Serverless durability rests on that guarantee.
+ */
+export const COMMIT_FAILURE_NOTICE = "archil: command output may not have been durably committed";
+/**
+ * How Archil ends a stream it cut at its 4 MiB output limit ("Output past
+ * 4 MiB on a stream is dropped, and the stream ends with `[output truncated]`").
+ */
+const OUTPUT_TRUNCATED_NOTICE = "[output truncated]";
 
 export type ExecutionStatus = "starting" | "running" | "exited" | "failedToStart" | "unknown";
 export type StopReason = "user" | "timeout" | "shutdown" | "interrupted";
@@ -105,7 +137,6 @@ interface ExecutionRecord {
   startError: { code: string; message: string } | null;
   stdinRequested: boolean;
   terminal: boolean;
-  canCancel: boolean;
   stdinClosed: boolean;
   stateVersion: number;
   transcript: Transcript;
@@ -119,6 +150,11 @@ interface ExecutionRecord {
   process: RemoteProcess | null;
   sandbox: DedicatedSandbox | null;
   stopRequested: StopReason | null;
+  /**
+   * The kill sent to a serverless process, once one has been sent: resolves
+   * true when the provider accepted it, false when sending it failed.
+   */
+  kill: Promise<boolean> | null;
   retirement: Promise<void> | null;
   processDone: Promise<void>;
   resolveProcessDone: () => void;
@@ -127,9 +163,38 @@ interface ExecutionRecord {
   headState: "pending" | "output" | "bootstrap";
   heldOutput: { stream: OutputStream; data: Uint8Array }[];
   sentinel: string;
-  markerKey: string;
+  /** Object key of the barrier marker; null on the serverless route, which has none. */
+  markerKey: string | null;
+  /** The last bytes of the command's stderr (its terminal output with a terminal), where Archil reports a failed commit. */
+  errorTail: Uint8Array;
   watchdog: NodeJS.Timeout | null;
   waiters: Set<() => void>;
+  /** When output last arrived from the provider, or 0 before any has. */
+  lastOutputAt: number;
+}
+
+/** Which part of the output a result carries and in what form. */
+interface PageRequest {
+  /** Transcript position the page starts at; ignored for a tail read. */
+  position: number;
+  /** Read the last `maxOutputBytes` of retained output instead of reading from `position`. */
+  tail: boolean;
+  maxOutputBytes: number;
+  /** Return terminal output exactly as received instead of cleaned. */
+  raw: boolean;
+  /** Return the full record instead of the compact one. */
+  verbose: boolean;
+  /** The wait limit that applied to the call, reported in verbose results. */
+  effectiveWait: number;
+}
+
+/** Options the MCP tools do not expose, for the local shell. */
+export interface ReadOptions {
+  /**
+   * Return once new output exists instead of collecting until the output is
+   * quiet, so the shell can stream output while it arrives.
+   */
+  returnOnFirstOutput?: boolean;
 }
 
 export interface ManagerConfig {
@@ -181,6 +246,21 @@ export interface ManagerDependencies {
    */
   pollIntervalMs?: number;
   /**
+   * How long past its expected end a serverless execution may stay silent
+   * before the server gives up on it. Defaults to 30 seconds.
+   */
+  serverlessOverdueMs?: number;
+  /**
+   * How long a killed command is given to report its end before the server
+   * falls back to stopping its environment or giving up. Defaults to 5 seconds.
+   */
+  killSettleMs?: number;
+  /**
+   * How long output must stay quiet before a read that has seen new output
+   * returns. Defaults to 1 second.
+   */
+  outputQuietMs?: number;
+  /**
    * Settles when the ledger left by earlier runs has been reconciled. New
    * executions and shutdown cleanup wait for it; it must never reject.
    */
@@ -190,6 +270,13 @@ export interface ManagerDependencies {
 export const OWNER_LABEL = "goodfoot-archil-mcp-owner";
 /** First wait between sandbox state polls; later waits double up to the poll interval. */
 export const INITIAL_POLL_MS = 100;
+/**
+ * Polls made at {@link INITIAL_POLL_MS} before the delay starts doubling. An
+ * environment is usually ready within one to three seconds, and a state
+ * request costs a few tens of milliseconds, so backing off sooner only delays
+ * noticing it.
+ */
+export const FAST_POLLS = 20;
 export const EXECUTION_LABEL = "goodfoot-archil-mcp-execution";
 
 export class ExecutionManager {
@@ -200,6 +287,11 @@ export class ExecutionManager {
   private readonly capabilities: Record<ToolName, CapabilityState>;
   private readonly instanceTag: string;
   private readonly pollIntervalMs: number;
+  private readonly serverlessOverdueMs: number;
+  private readonly killSettleMs: number;
+  private readonly outputQuietMs: number;
+  /** Marker removals still in flight; shutdown waits for them within its grace. */
+  private readonly markerDeletions = new Set<Promise<void>>();
   private globalPendingInput = 0;
   private admitting = true;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -213,6 +305,9 @@ export class ExecutionManager {
         ? { ...DEFAULT_IMAGE_CAPABILITIES }
         : { bash: "unverified", npm: "unverified", uv: "unverified", cargo: "unverified" };
     this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
+    this.serverlessOverdueMs = deps.serverlessOverdueMs ?? SERVERLESS_OVERDUE_MS;
+    this.killSettleMs = deps.killSettleMs ?? KILL_SETTLE_MS;
+    this.outputQuietMs = deps.outputQuietMs ?? OUTPUT_QUIET_MS;
     deps.spool.setReclaimer(() => this.reclaimTranscript());
     this.reconcileTimer = setInterval(() => void this.reconcileUnresolved(), RECONCILE_INTERVAL_MS);
     this.reconcileTimer.unref();
@@ -252,10 +347,7 @@ export class ExecutionManager {
     const stdinRequested = input.stdin || terminal;
     // Size never changes the route: serverless runs the requested shape, and a
     // provider rejection of that shape is reported, never downgraded.
-    const route =
-      input.timeoutSeconds <= SERVERLESS_MAX_SECONDS && !stdinRequested && !input.cancellable
-        ? "serverless"
-        : "dedicated";
+    const route = input.timeoutSeconds <= config.limits.serverlessMaxSeconds ? "serverless" : "dedicated";
     const fingerprint = fingerprintOf({
       command: input.command,
       cwd,
@@ -265,8 +357,6 @@ export class ExecutionManager {
       timeoutSeconds: input.timeoutSeconds,
       stdin: stdinRequested,
       terminal,
-      cancellable: input.cancellable,
-      label: input.label ?? null,
     });
 
     this.expireRecords();
@@ -278,10 +368,10 @@ export class ExecutionManager {
           throw new DomainError(
             "OPERATION_CONFLICT",
             `operationId ${input.operationId} was used with different execution arguments.`,
-            { context: { executionId: existing.executionId, accepted: true } },
+            { context: { executionId: existing.executionId, accepted: false } },
           );
-        await this.initialObservation(existing, signal);
-        return this.view(existing, { replayed: true, maxOutputBytes: input.maxOutputBytes, effectiveWait: 0 });
+        const effectiveWait = await this.initialObservation(existing, input.maxOutputBytes, signal);
+        return this.view(existing, this.firstPage(existing, input, effectiveWait), true);
       }
     }
 
@@ -301,7 +391,9 @@ export class ExecutionManager {
       cwd,
       envOverrides: input.env,
       stdinOpen: stdinRequested,
+      terminal,
       toolsDir: config.toolsDir,
+      barrier: route === "dedicated",
       ...(config.path === undefined ? {} : { path: config.path }),
     });
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
@@ -338,7 +430,6 @@ export class ExecutionManager {
       startError: null,
       stdinRequested,
       terminal,
-      canCancel: route === "dedicated",
       stdinClosed: !stdinRequested,
       stateVersion: 1,
       transcript: this.deps.spool.create(executionId, config.limits.transcriptBytesPerExecution),
@@ -355,6 +446,7 @@ export class ExecutionManager {
       process: null,
       sandbox: null,
       stopRequested: null,
+      kill: null,
       retirement: null,
       processDone,
       resolveProcessDone,
@@ -363,8 +455,10 @@ export class ExecutionManager {
       heldOutput: [],
       sentinel: bootstrap.sentinel,
       markerKey: bootstrap.markerKey,
+      errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),
+      lastOutputAt: 0,
     };
     this.records.set(executionId, record);
     this.orderOf(record);
@@ -394,14 +488,31 @@ export class ExecutionManager {
     if (route === "dedicated") {
       record.watchdog = setTimeout(() => this.deadlineReached(record), Math.max(0, record.deadlineAt - Date.now()));
       record.watchdog.unref();
+    } else {
+      this.armServerlessWatchdog(record, Math.max(0, record.deadlineAt - Date.now()) + this.serverlessOverdueMs);
     }
 
-    await this.initialObservation(record, signal);
-    return this.view(record, {
-      replayed: false,
+    const effectiveWait = await this.initialObservation(record, input.maxOutputBytes, signal);
+    return this.view(record, this.firstPage(record, input, effectiveWait), false);
+  }
+
+  /**
+   * The page exec_command returns: output from the start, in the requested form.
+   *
+   * @param record - Execution just started or replayed
+   * @param input - The exec_command arguments
+   * @param effectiveWait - The wait limit that applied to the call
+   * @returns The page request for the first result
+   */
+  private firstPage(record: ExecutionRecord, input: ExecInput, effectiveWait: number): PageRequest {
+    return {
+      position: record.transcript.earliest,
+      tail: false,
       maxOutputBytes: input.maxOutputBytes,
-      effectiveWait: stdinRequested ? 0 : this.initialWindowSeconds(),
-    });
+      raw: input.raw,
+      verbose: input.verbose,
+      effectiveWait,
+    };
   }
 
   /**
@@ -412,17 +523,39 @@ export class ExecutionManager {
    * @returns Milliseconds to wait, between `min(INITIAL_POLL_MS, pollIntervalMs)` and `pollIntervalMs`
    */
   private pollDelay(poll: number): number {
-    return Math.min(this.pollIntervalMs, INITIAL_POLL_MS * 2 ** Math.min(poll, 16));
+    return Math.min(this.pollIntervalMs, INITIAL_POLL_MS * 2 ** Math.min(Math.max(0, poll - FAST_POLLS), 16));
   }
 
   private initialWindowSeconds(): number {
     return Math.min(this.deps.config.limits.initialObservationSeconds, this.deps.config.maxWaitSeconds);
   }
 
-  private async initialObservation(record: ExecutionRecord, signal: AbortSignal | undefined): Promise<void> {
-    if (record.stdinRequested) return;
-    const windowMs = Math.min(this.initialWindowSeconds() * 1000, Math.max(0, record.deadlineAt - Date.now()));
-    await this.waitFor(record, windowMs, signal, () => this.settled(record));
+  /**
+   * Wait before exec_command answers: for a command without input, until it
+   * settles or the initial window ends; for one with input or a terminal,
+   * briefly, for the program's first output, so input can be sent soon.
+   *
+   * @param record - Execution just started or replayed
+   * @param maxOutputBytes - Page size; output filling it ends the brief wait
+   * @param signal - Request abort signal; aborting ends only the wait
+   * @returns The wait limit in seconds that applied
+   */
+  private async initialObservation(
+    record: ExecutionRecord,
+    maxOutputBytes: number,
+    signal: AbortSignal | undefined,
+  ): Promise<number> {
+    if (record.stdinRequested) {
+      const seconds = Math.min(INTERACTIVE_WAIT_SECONDS, this.deps.config.maxWaitSeconds);
+      await this.collect(record, record.transcript.earliest, seconds * 1000, maxOutputBytes, signal, () =>
+        this.ended(record),
+      );
+      return seconds;
+    }
+    // The window is not cut at the deadline: a command that overruns a short
+    // budget is reported once its stop is confirmed, not at the instant the budget ends.
+    await this.waitFor(record, this.initialWindowSeconds() * 1000, signal, () => this.settled(record));
+    return this.initialWindowSeconds();
   }
 
   // ── serverless driver ────────────────────────────────────────────────────
@@ -451,8 +584,21 @@ export class ExecutionManager {
       this.finalize(record);
       return;
     }
+    if (this.abandoned(record)) {
+      // The watchdog gave up on this start; a command that begins now must not run unobserved.
+      void process.disconnect().catch((error: unknown) =>
+        this.deps.logger.event("execution.disconnect_failed", {
+          executionId: record.executionId,
+          reason: errorMessage(error),
+        }),
+      );
+      return;
+    }
     record.process = process;
     this.markRunning(record);
+    // A stop that arrived while the command was being submitted found no process to kill.
+    if (record.stopRequested !== null) void this.stopServerless(record, record.stopRequested);
+    void this.pumpInput(record);
     const consumed = await this.consume(record, process);
     let exit: RemoteExit | null = null;
     if (consumed) {
@@ -465,17 +611,27 @@ export class ExecutionManager {
         });
       }
     }
+    // The watchdog has already reported this execution as overdue and released it.
+    if (this.abandoned(record)) return;
     this.closeOutput(record);
     record.resolveProcessDone();
     if (exit === null) {
+      // An accepted kill closes the stream without an exit frame: the provider stops the command and its environment.
+      if (record.kill !== null && (await record.kill)) {
+        this.recordStopped(record);
+        this.finalize(record);
+        return;
+      }
       this.markUnknown(record, "The connection to the execution was lost before its exit was observed.");
       record.stopReason = "interrupted";
       record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
+      this.failQueuedInput(record, "The connection to the execution was lost.");
       this.releaseUnknownAtDeadline(record);
       return;
     }
     this.recordExit(record, exit);
-    await this.readMarker(record, exit.status === "completed" && record.status === "exited");
+    this.failQueuedInput(record, "The execution ended before the input was delivered.");
+    if (exit.status === "completed" && record.status === "exited") this.recordCommit(record);
     this.finalize(record);
   }
 
@@ -622,6 +778,8 @@ export class ExecutionManager {
     }
     record.process = process;
     this.markRunning(record);
+    // A stop that arrived while the command was being submitted found no process to kill.
+    if (record.stopRequested !== null) void this.stopDedicated(record, record.stopRequested);
     void this.pumpInput(record);
 
     let exit: RemoteExit | null = null;
@@ -732,7 +890,7 @@ export class ExecutionManager {
               }
             : { status: "unverified", detail: "The environment ended without an observed clean stop." };
     }
-    await this.readMarker(record, false);
+    await this.readMarker(record);
     try {
       await sandbox.delete();
       await this.awaitDeletion(sandbox);
@@ -820,6 +978,8 @@ export class ExecutionManager {
         const data = chunk.offset < expected ? chunk.data.subarray(expected - chunk.offset) : chunk.data;
         const stream: OutputStream = record.terminal ? "terminal" : chunk.stream;
         this.captureHead(record, data);
+        if (record.terminal || chunk.stream === "stderr") record.errorTail = keepTail(record.errorTail, data);
+        record.lastOutputAt = Date.now();
         this.appendOutput(record, stream, data);
         this.providerOffsets.set(record.executionId, Math.max(expected, chunk.offset + chunk.data.byteLength));
         this.notify(record);
@@ -913,29 +1073,71 @@ export class ExecutionManager {
     }
     record.status = "exited";
     record.exitCode = exit.exitCode;
-    record.exitReason = exit.reason;
+    // Archil reports a command that a signal ended as exit code -1 and names neither the signal nor a reason.
+    record.exitReason = exit.reason ?? (exit.exitCode === SIGNALLED_EXIT_CODE ? SIGNALLED_EXIT_REASON : null);
+    // The launcher found Bash: its failure would have been reported behind the sentinel.
+    if (exit.status === "completed") this.capabilities.bash = "available";
     if (exit.status === "timed_out") record.stopReason = "timeout";
-    else if (exit.status === "cancelled") record.stopReason = record.stopRequested ?? "user";
+    else if (exit.status === "cancelled") record.stopReason = record.stopRequested ?? "interrupted";
     if (exit.status !== "completed" && record.durability.status === "pending")
       record.durability = {
         status: "unverified",
-        detail: "The command was stopped before completing; not all of its writes may be committed.",
+        detail: "The command was stopped before completing; writes it had not flushed with fsync may be lost.",
       };
     this.touch(record);
   }
 
   /**
-   * Read and remove the barrier marker; for serverless completions it is the durability evidence.
+   * Durability of a serverless command the provider reports completed. The
+   * server makes no request of its own here: Archil commits a finished
+   * serverless command's writes before it returns the exit, and reports a
+   * failed commit as {@link COMMIT_FAILURE_NOTICE} at the end of stderr.
    *
-   * @param record - Execution whose marker object is read; a failed start has none
-   * @param establishesDurability - True when a found marker confirms that shared-disk writes are committed
+   * @param record - Serverless execution whose exit was just recorded
    */
-  private async readMarker(record: ExecutionRecord, establishesDurability: boolean): Promise<void> {
+  private recordCommit(record: ExecutionRecord): void {
+    if (record.durability.status !== "pending") return;
+    const text = Buffer.from(record.errorTail).toString("utf8");
+    const visible = record.terminal ? cleanTerminalText(text, true).text : text;
+    const lastLine = (
+      visible
+        .trimEnd()
+        .split(/\r\n|\r|\n/u)
+        .at(-1) ?? ""
+    ).trim();
+    if (lastLine.startsWith(COMMIT_FAILURE_NOTICE))
+      record.durability = {
+        status: "failed",
+        detail: `Archil reported that committing the command's writes to the disk failed ("${COMMIT_FAILURE_NOTICE}"); some of its writes may be missing.`,
+      };
+    else if (record.exitCode !== 0 && lastLine.includes(OUTPUT_TRUNCATED_NOTICE))
+      record.durability = {
+        status: "unverified",
+        detail:
+          "The command failed and Archil cut its error output at the 4 MiB limit, so a report that committing its writes failed may have been dropped.",
+      };
+    else
+      record.durability = {
+        status: "confirmed",
+        detail:
+          "Archil commits a finished serverless command's writes before returning its exit and reported no commit failure. This rests on Archil's documented guarantee for serverless execution; this server did not check the disk itself.",
+      };
+    this.touch(record);
+  }
+
+  /**
+   * Read and remove a dedicated execution's barrier marker, which reports the
+   * image's package managers. Durability there comes from the clean stop.
+   *
+   * @param record - Execution whose marker object is read; a failed start or a serverless execution has none
+   */
+  private async readMarker(record: ExecutionRecord): Promise<void> {
     // The guest writes the barrier only after the user's command, which a failed start never reached.
-    if (record.status === "failedToStart") return;
+    const markerKey = record.markerKey;
+    if (record.status === "failedToStart" || markerKey === null) return;
     let text: string | null = null;
     try {
-      const read = await this.deps.markers.getBounded(record.markerKey, MARKER_BYTES);
+      const read = await this.deps.markers.getBounded(markerKey, MARKER_BYTES);
       if (read.kind === "ok") text = Buffer.from(read.bytes).toString("utf8");
     } catch (error) {
       this.deps.logger.event("marker.read_failed", { executionId: record.executionId, reason: errorMessage(error) });
@@ -946,27 +1148,21 @@ export class ExecutionManager {
       this.capabilities.npm = marker.npm ? "available" : "unavailable";
       this.capabilities.uv = marker.uv ? "available" : "unavailable";
       this.capabilities.cargo = marker.cargo ? "available" : "unavailable";
-      try {
-        await this.deps.markers.delete(record.markerKey);
-      } catch (error) {
-        this.deps.logger.event("marker.delete_failed", {
-          executionId: record.executionId,
-          reason: errorMessage(error),
-        });
-      }
-    }
-    if (establishesDurability && record.durability.status === "pending") {
-      record.durability =
-        marker?.synced === true
-          ? { status: "confirmed", detail: "The shared-disk flush barrier written after the command is visible." }
-          : marker !== undefined
-            ? {
-                status: "unverified",
-                detail: "The barrier marker is visible but the workspace flush reported failure.",
-              }
-            : { status: "unverified", detail: "The shared-disk flush barrier was not observed after the command." };
     }
     this.touch(record);
+    // The marker has served its purpose once read; removing it does not hold up the result.
+    if (marker !== undefined) {
+      const deletion = this.deps.markers
+        .delete(markerKey)
+        .catch((error: unknown) =>
+          this.deps.logger.event("marker.delete_failed", {
+            executionId: record.executionId,
+            reason: errorMessage(error),
+          }),
+        )
+        .finally(() => this.markerDeletions.delete(deletion));
+      this.markerDeletions.add(deletion);
+    }
   }
 
   private markRunning(record: ExecutionRecord): void {
@@ -1057,6 +1253,133 @@ export class ExecutionManager {
     this.touch(record);
   }
 
+  /**
+   * Whether the watchdog gave up on the execution while its driver was still awaiting the provider.
+   *
+   * @param record - Execution whose driver is resuming after an await
+   * @returns True when the record was marked unknown in the meantime
+   */
+  private abandoned(record: ExecutionRecord): boolean {
+    return record.status === "unknown";
+  }
+
+  private armServerlessWatchdog(record: ExecutionRecord, delayMs: number): void {
+    record.watchdog = setTimeout(
+      () => void this.serverlessOverdue(record).catch((error: unknown) => this.driverFailed(record, error)),
+      delayMs,
+    );
+    record.watchdog.unref();
+  }
+
+  /**
+   * Give up on a serverless execution the provider has neither started nor
+   * ended well past its deadline. The provider's stream has no keepalive, so a
+   * dead connection would otherwise hold the record and its slot forever.
+   * Closing the connection stops the command if it is still running; its exit
+   * was not observed, so the outcome is reported as unknown.
+   *
+   * @param record - Serverless execution whose watchdog fired
+   */
+  private async serverlessOverdue(record: ExecutionRecord): Promise<void> {
+    record.watchdog = null;
+    if (record.status !== "starting" && record.status !== "running") return;
+    // The provider counts the budget from the moment the command starts, so a slow start moves its end.
+    const expectedEnd = (record.startedAt ?? record.createdAt) + record.timeoutSeconds * 1000;
+    const wait = expectedEnd + this.serverlessOverdueMs - Date.now();
+    if (wait > 0) {
+      this.armServerlessWatchdog(record, wait);
+      return;
+    }
+    this.deps.logger.event("execution.overdue", { executionId: record.executionId, status: record.status });
+    const started = record.status === "running";
+    if (started) {
+      // Stop it as any other stop request would; the driver reports the result when the stream ends.
+      await this.stopServerless(record, "timeout");
+      await Promise.race([record.processDone, sleep(this.killSettleMs)]);
+      if (!this.abandonable(record)) return;
+    }
+    this.markUnknown(
+      record,
+      started
+        ? "The provider reported no exit after the deadline and the stop was not confirmed; the connection was closed."
+        : "The provider neither started nor refused the command by its deadline.",
+    );
+    record.stopReason = "timeout";
+    record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
+    record.resolveProcessDone();
+    this.failQueuedInput(record, "The execution was given up on after its deadline.");
+    this.releaseUnknownAtDeadline(record);
+    void record.process?.disconnect().catch((error: unknown) =>
+      this.deps.logger.event("execution.disconnect_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      }),
+    );
+  }
+
+  /**
+   * Whether the driver has still not reported an end for the execution, so the watchdog must.
+   *
+   * @param record - Serverless execution the watchdog tried to stop
+   * @returns True while the record is still starting or running
+   */
+  private abandonable(record: ExecutionRecord): boolean {
+    return record.status === "starting" || record.status === "running";
+  }
+
+  /**
+   * Ask the provider to stop a serverless command. A kill closes the stream,
+   * which stops the command and its environment; no exit frame follows, so the
+   * driver reports the stop when the stream ends. A request made before the
+   * provider has returned the process is applied when it does.
+   *
+   * @param record - Serverless execution to stop
+   * @param reason - Why it is stopped; the first reason recorded for an execution is kept
+   */
+  private async stopServerless(record: ExecutionRecord, reason: StopReason): Promise<void> {
+    record.stopRequested ??= reason;
+    this.touch(record);
+    const process = record.process;
+    if (process === null || record.status !== "running") return;
+    record.kill ??= process.kill().then(
+      () => true,
+      (error: unknown) => {
+        this.deps.logger.event("execution.kill_failed", {
+          executionId: record.executionId,
+          reason: errorMessage(error),
+        });
+        return false;
+      },
+    );
+    await record.kill;
+  }
+
+  /**
+   * Record the end of a serverless command whose kill the provider accepted.
+   * No exit frame exists for it, so there is no exit code to report.
+   *
+   * @param record - Serverless execution whose stream ended after an accepted kill
+   */
+  private recordStopped(record: ExecutionRecord): void {
+    record.status = "exited";
+    record.exitedAt = Date.now();
+    record.exitCode = null;
+    record.stopReason = record.stopRequested;
+    record.exitReason = "The command and its environment were stopped on request.";
+    record.stdinClosed = true;
+    record.durability = {
+      status: "unverified",
+      detail: "The command was stopped before completing; writes it had not flushed with fsync may be lost.",
+    };
+    this.failQueuedInput(record, "The execution was stopped before the input was delivered.");
+    this.deps.logger.event("execution.exited", {
+      executionId: record.executionId,
+      status: "stopped",
+      elapsedMs: record.exitedAt - record.createdAt,
+    });
+    this.touch(record);
+  }
+
   private deadlineReached(record: ExecutionRecord): void {
     record.watchdog = null;
     if (record.route !== "dedicated" || this.completionConfirmed(record)) return;
@@ -1077,7 +1400,7 @@ export class ExecutionManager {
           reason: errorMessage(error),
         });
       }
-      await Promise.race([record.processDone, sleep(KILL_SETTLE_MS)]);
+      await Promise.race([record.processDone, sleep(this.killSettleMs)]);
       if (record.status === "running") {
         // No exit frame arrived; stopping the environment ends the command.
         await process.disconnect().catch((error: unknown) =>
@@ -1093,13 +1416,18 @@ export class ExecutionManager {
 
   // ── input ────────────────────────────────────────────────────────────────
 
-  async writeStdin(input: WriteInput): Promise<Record<string, unknown>> {
+  async writeStdin(input: WriteInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const record = this.lookup(input.executionId);
     const limits = this.deps.config.limits;
-    const bytes = Buffer.from(input.data, "utf8");
+    const bytes = decodeContent(input.data, input.encoding);
     if (bytes.byteLength > limits.inputBytes)
-      throw new DomainError("INVALID_ARGUMENT", `data exceeds ${limits.inputBytes} UTF-8 bytes.`);
-    const fingerprint = fingerprintOf({ data: input.data, closeStdin: input.closeStdin });
+      throw new DomainError("INVALID_ARGUMENT", `data exceeds ${limits.inputBytes} bytes.`);
+    const fingerprint = fingerprintOf({
+      data: Buffer.from(bytes).toString("base64"),
+      closeStdin: input.closeStdin,
+    });
+    // The page starts where the response to this input can begin, unless the caller names an earlier position.
+    const start = input.cursor === undefined ? record.transcript.latest : this.position(record, input.cursor);
     if (input.writeId !== undefined) {
       const existing = record.writes.get(input.writeId);
       if (existing !== undefined) {
@@ -1107,7 +1435,7 @@ export class ExecutionManager {
           throw new DomainError("WRITE_CONFLICT", `writeId ${input.writeId} was used with different input.`, {
             context: { executionId: record.executionId },
           });
-        return this.writeView(record, existing, true);
+        return this.respondToWrite(record, existing, true, input, start, signal);
       }
     }
     if (!record.stdinRequested)
@@ -1155,7 +1483,65 @@ export class ExecutionManager {
     while (!write.settled && Date.now() < deadline)
       await this.waitFor(record, deadline - Date.now(), undefined, () => write.settled);
     this.trimWrites(record);
-    return this.writeView(record, write, false);
+    return this.respondToWrite(record, write, false, input, start, signal);
+  }
+
+  /**
+   * Answer a write: once the input is handed off, wait as read_process does
+   * for the program's response, then return the delivery result with a page.
+   *
+   * @param record - Execution that received the input
+   * @param write - The write being reported, new or replayed
+   * @param replayed - Whether a repeated writeId matched this write
+   * @param input - The write_stdin arguments
+   * @param start - Transcript position the page starts at
+   * @param signal - Request abort signal; aborting ends only the wait
+   * @returns The input result
+   */
+  private async respondToWrite(
+    record: ExecutionRecord,
+    write: WriteRecord,
+    replayed: boolean,
+    input: WriteInput,
+    start: number,
+    signal: AbortSignal | undefined,
+  ): Promise<Record<string, unknown>> {
+    const waitSeconds = write.deliveryStatus === "handedOff" ? this.cappedWait(input.waitSeconds) : 0;
+    const initialVersion = record.stateVersion;
+    await this.collect(record, start, waitSeconds * 1000, input.maxOutputBytes, signal, () =>
+      this.stateWake(record, undefined, initialVersion),
+    );
+    const page: PageRequest = {
+      position: start,
+      tail: false,
+      maxOutputBytes: input.maxOutputBytes,
+      raw: input.raw,
+      verbose: input.verbose,
+      effectiveWait: waitSeconds,
+    };
+    if (input.verbose)
+      return {
+        resultKind: "input",
+        executionId: record.executionId,
+        writeId: write.writeId,
+        replayed,
+        bytesAccepted: write.bytes.byteLength,
+        closeStdin: write.closeStdin,
+        deliveryStatus: write.deliveryStatus,
+        detail: write.detail,
+        ...this.summaryState(record),
+        ...this.pageFields(record, page),
+      };
+    return {
+      resultKind: "input",
+      executionId: record.executionId,
+      writeId: write.writeId,
+      deliveryStatus: write.deliveryStatus,
+      ...(replayed ? { replayed: true } : {}),
+      // Delivery details matter only when the input was not handed off.
+      ...(write.deliveryStatus === "handedOff" ? {} : { detail: write.detail }),
+      ...this.pageFields(record, page),
+    };
   }
 
   private async pumpInput(record: ExecutionRecord): Promise<void> {
@@ -1194,6 +1580,8 @@ export class ExecutionManager {
   }
 
   private settleWrite(record: ExecutionRecord, write: WriteRecord, status: DeliveryStatus, detail: string): void {
+    // The write in flight stays queued while it is sent, so an ending process may already have settled it.
+    if (write.settled) return;
     const index = record.inputQueue.indexOf(write);
     if (index !== -1) record.inputQueue.splice(index, 1);
     record.pendingInputBytes -= write.bytes.byteLength;
@@ -1214,85 +1602,92 @@ export class ExecutionManager {
       record.writes.delete(write.writeId);
   }
 
-  private writeView(record: ExecutionRecord, write: WriteRecord, replayed: boolean): Record<string, unknown> {
-    return {
-      resultKind: "input",
-      executionId: record.executionId,
-      writeId: write.writeId,
-      accepted: true,
-      replayed,
-      bytesAccepted: write.bytes.byteLength,
-      closeStdin: write.closeStdin,
-      deliveryStatus: write.deliveryStatus,
-      detail: write.detail,
-    };
-  }
-
   // ── observation ──────────────────────────────────────────────────────────
 
-  async readProcess(input: ReadInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async readProcess(
+    input: ReadInput,
+    signal?: AbortSignal,
+    options: ReadOptions = {},
+  ): Promise<Record<string, unknown>> {
     const record = this.lookup(input.executionId);
-    const start = input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor);
-    const waitSeconds = Math.min(input.waitSeconds, this.deps.config.maxWaitSeconds);
+    if (input.cursor !== undefined && input.from !== undefined)
+      throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
+    const tail = input.from === "end";
+    // A tail read waits for output beyond what exists now, then reads the end as it stands on return.
+    const start =
+      input.cursor !== undefined
+        ? this.position(record, input.cursor)
+        : tail
+          ? record.transcript.latest
+          : record.transcript.earliest;
+    const waitSeconds = this.cappedWait(input.waitSeconds);
     const initialVersion = record.stateVersion;
-    await this.waitFor(record, waitSeconds * 1000, signal, () => {
-      if (record.transcript.latest > start) return true;
-      if (input.knownStateVersion !== undefined && record.stateVersion > input.knownStateVersion) return true;
-      if (input.knownStateVersion === undefined && record.stateVersion > initialVersion) return true;
-      return this.completionConfirmed(record) && record.durability.status !== "pending";
-    });
+    await this.collect(
+      record,
+      start,
+      waitSeconds * 1000,
+      input.maxOutputBytes,
+      signal,
+      () => this.stateWake(record, input.knownStateVersion, initialVersion),
+      options.returnOnFirstOutput === true,
+    );
     return this.view(record, {
       position: start,
+      tail,
       maxOutputBytes: input.maxOutputBytes,
+      raw: input.raw,
+      verbose: input.verbose,
       effectiveWait: waitSeconds,
     });
   }
 
   async terminateProcess(input: TerminateInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const record = this.lookup(input.executionId);
-    const waitSeconds = Math.min(input.waitSeconds, this.deps.config.maxWaitSeconds);
+    if (input.cursor !== undefined && input.from !== undefined)
+      throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
+    const start = input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor);
+    const waitSeconds = this.cappedWait(input.waitSeconds);
     const finished = record.status === "exited" || record.status === "failedToStart";
-    if (!finished && record.route === "serverless")
-      throw new DomainError(
-        "CANCELLATION_UNSUPPORTED",
-        "This execution cannot be cancelled. It is still running under its existing deadline.",
-        {
-          context: {
-            executionId: record.executionId,
-            accepted: true,
-            observation: {
-              status: record.status,
-              canCancel: false,
-              timeoutReached: this.timeoutReached(record),
-              deadlineAt: new Date(record.deadlineAt).toISOString(),
-            },
-          },
-        },
-      );
-    if (!finished || (record.route === "dedicated" && record.cleanup.status !== "confirmed")) {
+    if (record.route === "serverless") {
+      if (!finished) {
+        void this.stopServerless(record, "user");
+        // An execution whose outcome is unknown has no connection left to stop and will not change.
+        await this.waitFor(
+          record,
+          waitSeconds * 1000,
+          signal,
+          () => this.completionConfirmed(record) || record.status === "unknown",
+        );
+      }
+    } else if (!finished || record.cleanup.status !== "confirmed") {
       if (!finished) void this.stopDedicated(record, "user");
       else if (record.cleanup.status === "unverified" || record.cleanup.status === "failed") void this.retire(record);
       await this.waitFor(record, waitSeconds * 1000, signal, () => this.completionConfirmed(record));
     }
     return this.view(record, {
-      position: record.transcript.earliest,
-      maxOutputBytes: 0,
+      position: start,
+      // A stop reads the end of the output unless told where to read: the caller has usually seen the rest.
+      tail: input.cursor === undefined && input.from !== "start",
+      maxOutputBytes: input.maxOutputBytes,
+      raw: input.raw,
+      verbose: input.verbose,
       effectiveWait: waitSeconds,
     });
   }
 
   async listProcesses(input: ListInput): Promise<Record<string, unknown>> {
     this.expireRecords();
-    const { config } = this.deps;
     let operation: Record<string, unknown> | null = null;
     let executions: Record<string, unknown>[] = [];
     let continuationToken: string | null = null;
+    const entry = (record: ExecutionRecord): Record<string, unknown> =>
+      input.verbose ? this.summary(record) : this.listEntry(record);
     if (input.operationId !== undefined) {
       const executionId = this.operations.get(input.operationId);
       const record = executionId === undefined ? undefined : this.records.get(executionId);
       operation =
         record !== undefined
-          ? { operationId: input.operationId, status: "found", execution: this.summary(record) }
+          ? { operationId: input.operationId, status: "found", execution: entry(record) }
           : {
               operationId: input.operationId,
               status: this.tombstones.has(input.operationId) ? "expired" : "notFound",
@@ -1310,7 +1705,7 @@ export class ExecutionManager {
         .filter(({ order }) => order > after)
         .sort((a, b) => a.order - b.order);
       const page = candidates.slice(0, input.limit);
-      executions = page.map(({ record }) => this.summary(record));
+      executions = page.map(({ record }) => entry(record));
       const last = page.at(-1);
       if (candidates.length > page.length && last !== undefined)
         continuationToken = this.listings.issue("list_processes", query, last.order);
@@ -1318,6 +1713,39 @@ export class ExecutionManager {
     return {
       resultKind: "listing",
       serverInstanceId: this.deps.instanceId,
+      ...(input.includeServerInfo ? this.serverInfo() : {}),
+      executions,
+      operation,
+      continuationToken,
+    };
+  }
+
+  /**
+   * What `list_processes` reports about the server with `includeServerInfo`.
+   *
+   * @returns The workspace root, defaults for new commands, capabilities and limits
+   */
+  private serverInfo(): Record<string, unknown> {
+    const { config } = this.deps;
+    const limits: Record<(typeof SERVER_LIMIT_NAMES)[number], number> = {
+      maxConcurrentExecutions: config.maxConcurrentExecutions,
+      activeExecutions: [...this.records.values()].filter((record) => record.slotHeld).length,
+      maxWaitSeconds: config.maxWaitSeconds,
+      initialObservationSeconds: this.initialWindowSeconds(),
+      commandBytes: config.limits.commandBytes,
+      envEntries: config.limits.envEntries,
+      envBytes: config.limits.envBytes,
+      outputDefaultBytes: config.limits.outputDefaultBytes,
+      outputMaxBytes: config.limits.outputMaxBytes,
+      inputBytes: config.limits.inputBytes,
+      fileBytes: config.limits.fileBytes,
+      listingResults: config.limits.listingResults,
+      globScanEntries: config.limits.globScanEntries,
+      completedRecords: config.limits.completedRecords,
+      retentionSeconds: config.limits.retentionSeconds,
+      transcriptBytesPerExecution: config.limits.transcriptBytesPerExecution,
+    };
+    return {
       workspaceRoot: WORKSPACE_ROOT,
       defaults: {
         cwd: config.workdir,
@@ -1330,29 +1758,9 @@ export class ExecutionManager {
       capabilities: {
         stdin: true,
         terminal: { supported: true, cols: 80, rows: 24 },
-        cancellation: "available when requested, or for executions with input, a terminal or a budget over 300 seconds",
         tools: { ...this.capabilities },
       },
-      limits: {
-        maxConcurrentExecutions: config.maxConcurrentExecutions,
-        activeExecutions: [...this.records.values()].filter((record) => record.slotHeld).length,
-        maxWaitSeconds: config.maxWaitSeconds,
-        initialObservationSeconds: this.initialWindowSeconds(),
-        commandBytes: config.limits.commandBytes,
-        envEntries: config.limits.envEntries,
-        envBytes: config.limits.envBytes,
-        outputMaxBytes: config.limits.outputMaxBytes,
-        inputBytes: config.limits.inputBytes,
-        fileBytes: config.limits.fileBytes,
-        listingResults: config.limits.listingResults,
-        globScanEntries: config.limits.globScanEntries,
-        completedRecords: config.limits.completedRecords,
-        retentionSeconds: config.limits.retentionSeconds,
-        transcriptBytesPerExecution: config.limits.transcriptBytesPerExecution,
-      },
-      executions,
-      operation,
-      continuationToken,
+      limits,
     };
   }
 
@@ -1369,39 +1777,173 @@ export class ExecutionManager {
 
   // ── views ────────────────────────────────────────────────────────────────
 
-  private view(
-    record: ExecutionRecord,
-    options: { position?: number; maxOutputBytes: number; effectiveWait: number; replayed?: boolean },
-  ): Record<string, unknown> {
-    const transcript = record.transcript;
-    const position = Math.max(options.position ?? transcript.earliest, transcript.earliest);
-    const page =
-      options.maxOutputBytes === 0
-        ? { events: [], bytes: 0, next: position }
-        : transcript.read(position, options.maxOutputBytes, this.deps.config.limits.outputEventsPerPage);
-    const completion = this.completionConfirmed(record);
+  /**
+   * An execution result: the compact form, or with `verbose` the full record.
+   *
+   * @param record - Execution being reported
+   * @param page - The output page and form requested
+   * @param replayed - For exec_command, whether an operationId matched an existing execution
+   * @returns The execution result
+   */
+  private view(record: ExecutionRecord, page: PageRequest, replayed?: boolean): Record<string, unknown> {
+    if (page.verbose)
+      return {
+        ...this.summary(record),
+        ...(replayed === undefined ? {} : { replayed }),
+        ...this.pageFields(record, page),
+      };
     return {
-      ...this.summary(record),
-      ...(options.replayed === undefined ? {} : { replayed: options.replayed }),
-      output: page.events,
-      readFromCursor: this.cursor(record, position),
-      nextCursor: this.cursor(record, page.next),
-      earliestCursor: this.cursor(record, transcript.earliest),
-      latestCursor: this.cursor(record, transcript.latest),
-      outputBytes: page.bytes,
-      hasMoreOutput: transcript.latest > page.next,
-      effectiveWaitSeconds: options.effectiveWait,
-      observationComplete: completion && page.next >= transcript.latest,
+      resultKind: "execution",
+      executionId: record.executionId,
+      ...(replayed === true ? { replayed: true } : {}),
+      ...this.pageFields(record, page),
     };
   }
 
+  /**
+   * The state and output fields of a result. The compact form keeps what a
+   * caller acts on ({@link compactState}), small fields first and the output
+   * last. The verbose form adds every cursor and the page's raw byte count to the
+   * summary fields the caller merges in.
+   *
+   * @param record - Execution being reported
+   * @param request - The output page and form requested
+   * @returns Fields in their published order
+   */
+  private pageFields(record: ExecutionRecord, request: PageRequest): Record<string, unknown> {
+    const transcript = record.transcript;
+    const position = request.tail
+      ? transcript.tailStart(request.maxOutputBytes)
+      : Math.max(request.position, transcript.earliest);
+    const page = this.readPage(record, position, request.maxOutputBytes, request.raw);
+    const skipped = request.tail ? { skippedBytes: position - transcript.earliest } : {};
+    if (request.verbose)
+      return {
+        readFromCursor: this.cursor(record, position),
+        nextCursor: this.cursor(record, page.next),
+        earliestCursor: this.cursor(record, transcript.earliest),
+        latestCursor: this.cursor(record, transcript.latest),
+        outputBytes: page.bytes,
+        ...skipped,
+        hasMoreOutput: transcript.latest > page.next,
+        effectiveWaitSeconds: request.effectiveWait,
+        observationComplete: this.completionConfirmed(record) && page.next >= transcript.latest,
+        output: page.events,
+      };
+    return {
+      ...this.compactState(record),
+      ...skipped,
+      hasMoreOutput: transcript.latest > page.next,
+      nextCursor: this.cursor(record, page.next),
+      output: mergeEvents(page.events),
+    };
+  }
+
+  /**
+   * A default `list_processes` entry: the execution's identity, then the same
+   * state fields as a compact page.
+   *
+   * @param record - Execution being listed
+   * @returns Fields in their published order
+   */
+  private listEntry(record: ExecutionRecord): Record<string, unknown> {
+    return {
+      executionId: record.executionId,
+      ...(record.label === null ? {} : { label: record.label }),
+      commandSummary: record.commandSummary,
+      ...this.compactState(record),
+    };
+  }
+
+  /**
+   * The state fields of compact results: outcome, stop, failure, input, time
+   * and output size. Cleanup and durability appear only while they are short
+   * of their expected outcome.
+   *
+   * @param record - Execution being reported
+   * @returns Fields in their published order
+   */
+  private compactState(record: ExecutionRecord): Record<string, unknown> {
+    const transcript = record.transcript;
+    const ended = this.ended(record);
+    const cleanupNotable =
+      record.cleanup.status === "inProgress" ||
+      record.cleanup.status === "unverified" ||
+      record.cleanup.status === "failed" ||
+      (record.cleanup.status === "notRequested" && ended);
+    const durabilityNotable =
+      record.durability.status === "unverified" ||
+      record.durability.status === "failed" ||
+      (record.durability.status === "pending" && ended);
+    const loss = transcript.loss;
+    return {
+      status: record.status,
+      exitCode: record.exitCode,
+      ...(record.stopRequested === null ? {} : { stopRequested: record.stopRequested }),
+      ...(record.stopReason === null ? {} : { stopReason: record.stopReason }),
+      ...(this.timeoutReached(record) ? { timeoutReached: true } : {}),
+      ...(record.startError === null ? {} : { startError: { ...record.startError } }),
+      ...((record.status === "unknown" || record.exitCode === SIGNALLED_EXIT_CODE) && record.exitReason !== null
+        ? { exitReason: record.exitReason }
+        : {}),
+      ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
+      elapsedSeconds: this.elapsedSeconds(record),
+      ...(cleanupNotable ? { cleanup: { ...record.cleanup } } : {}),
+      ...(durabilityNotable ? { durability: { ...record.durability } } : {}),
+      ...(loss === null ? {} : { outputLoss: loss }),
+      totalOutputBytes: transcript.retainedBytes,
+    };
+  }
+
+  /**
+   * Read one page of output. Terminal output is cleaned unless `raw` is set;
+   * an escape sequence cut off by the end of the page is left for the next
+   * page, so the cursor stops before it.
+   *
+   * @param record - Execution whose transcript is read
+   * @param position - Transcript position to start at
+   * @param maxBytes - Most raw bytes the page covers
+   * @param raw - Return terminal output as received
+   * @returns The page; its byte count and next position always refer to raw output
+   */
+  private readPage(record: ExecutionRecord, position: number, maxBytes: number, raw: boolean): TranscriptPage {
+    const transcript = record.transcript;
+    const page = transcript.read(position, maxBytes, this.deps.config.limits.outputEventsPerPage);
+    const first = page.events[0];
+    if (!record.terminal || raw || first === undefined) return page;
+    const text = page.events.map((event) => event.data).join("");
+    // Nothing can complete a sequence at the end of closed, fully read output.
+    const complete = transcript.closed && page.next >= transcript.latest;
+    let cleaned = cleanTerminalText(text, complete);
+    let held = cleaned.heldBack === 0 ? 0 : Buffer.byteLength(text.slice(text.length - cleaned.heldBack), "utf8");
+    if (held >= page.bytes) {
+      // Holding the sequence back would leave the page empty and the cursor where it was.
+      cleaned = cleanTerminalText(text, true);
+      held = 0;
+    }
+    return {
+      events: cleaned.text === "" ? [] : [{ ...first, data: cleaned.text }],
+      bytes: page.bytes - held,
+      next: page.next - held,
+    };
+  }
+
+  /**
+   * Every field of an execution record without its output page, as
+   * `list_processes` and verbose results report it.
+   *
+   * @param record - Execution being reported
+   * @returns The summary, beginning with resultKind and executionId
+   */
   private summary(record: ExecutionRecord): Record<string, unknown> {
+    return { resultKind: "execution", executionId: record.executionId, ...this.summaryState(record) };
+  }
+
+  private summaryState(record: ExecutionRecord): Record<string, unknown> {
     const expiresAt =
       record.completedAt === null ? null : record.completedAt + this.deps.config.limits.retentionSeconds * 1000;
     const loss: OutputLoss | null = record.transcript.loss;
     return {
-      resultKind: "execution",
-      executionId: record.executionId,
       operationId: record.operationId,
       serverInstanceId: this.deps.instanceId,
       accepted: true,
@@ -1414,19 +1956,20 @@ export class ExecutionManager {
       startedAt: iso(record.startedAt),
       exitedAt: iso(record.exitedAt),
       deadlineAt: iso(record.deadlineAt),
+      elapsedSeconds: this.elapsedSeconds(record),
       timeoutSeconds: record.timeoutSeconds,
       timeoutReached: this.timeoutReached(record),
+      stopRequested: record.stopRequested,
       stopReason: record.stopReason,
       exitCode: record.exitCode,
       signal: null,
       exitReason: record.exitReason,
       startError: record.startError,
-      stdinOpen:
-        record.stdinRequested && !record.stdinClosed && (record.status === "starting" || record.status === "running"),
+      stdinOpen: this.stdinOpen(record),
       terminal: record.terminal,
-      canCancel: record.canCancel,
       stateVersion: record.stateVersion,
       outputClosed: record.transcript.closed,
+      totalOutputBytes: record.transcript.retainedBytes,
       outputLoss: loss,
       invalidUtf8Observed: record.transcript.invalidUtf8Observed,
       cleanup: { ...record.cleanup },
@@ -1438,6 +1981,26 @@ export class ExecutionManager {
         expired: false,
       },
     };
+  }
+
+  private stdinOpen(record: ExecutionRecord): boolean {
+    return (
+      record.stdinRequested && !record.stdinClosed && (record.status === "starting" || record.status === "running")
+    );
+  }
+
+  /**
+   * Seconds from acceptance to the command's end, or to now while it is still
+   * active, to a tenth of a second.
+   *
+   * @param record - Execution being reported
+   * @returns Elapsed seconds, rounded to one decimal place
+   */
+  private elapsedSeconds(record: ExecutionRecord): number {
+    const end =
+      record.exitedAt ??
+      (record.status === "starting" || record.status === "running" ? Date.now() : (record.completedAt ?? Date.now()));
+    return Math.round(Math.max(0, end - record.createdAt) / 100) / 10;
   }
 
   private cursor(record: ExecutionRecord, position: number): string {
@@ -1475,11 +2038,27 @@ export class ExecutionManager {
 
   private settled(record: ExecutionRecord): boolean {
     if (record.status === "unknown") return true;
-    return this.completionConfirmed(record) && record.durability.status !== "pending";
+    // completedAt is set when the driver finalizes, after which the record no longer changes.
+    return this.completionConfirmed(record) && record.durability.status !== "pending" && record.completedAt !== null;
+  }
+
+  /**
+   * Whether nothing more will change for an observer without a new request:
+   * the execution is settled, or its cleanup has stopped short of confirmation.
+   *
+   * @param record - Execution being observed
+   * @returns True when waiting longer cannot reveal a new state
+   */
+  private resting(record: ExecutionRecord): boolean {
+    if (this.settled(record)) return true;
+    const ended = record.status === "exited" || record.status === "failedToStart";
+    return ended && (record.cleanup.status === "unverified" || record.cleanup.status === "failed");
   }
 
   private timeoutReached(record: ExecutionRecord): boolean {
     if (record.stopReason === "timeout") return true;
+    // A command that never started has no run for the deadline to end.
+    if (record.status === "failedToStart") return false;
     return Date.now() >= record.deadlineAt && (record.exitedAt === null || record.exitedAt >= record.deadlineAt);
   }
 
@@ -1518,6 +2097,78 @@ export class ExecutionManager {
 
   private notify(record: ExecutionRecord): void {
     for (const waiter of [...record.waiters]) waiter();
+  }
+
+  /**
+   * Wait for output past `start` or a state change, then keep collecting
+   * output until it has been quiet for the quiet period, the page is full,
+   * the wait ends or the execution comes to rest. One response then carries a
+   * whole burst of output instead of its first fragment.
+   *
+   * @param record - Execution being observed
+   * @param start - Transcript position the caller's page starts at
+   * @param ms - Longest total wait in milliseconds
+   * @param maxBytes - Page size; this much output past `start` ends the wait
+   * @param signal - Request abort signal; aborting ends only the wait
+   * @param stateChanged - Whether a state change without output should end the wait
+   * @param returnOnFirstOutput - Return once new output exists, without collecting more
+   */
+  private async collect(
+    record: ExecutionRecord,
+    start: number,
+    ms: number,
+    maxBytes: number,
+    signal: AbortSignal | undefined,
+    stateChanged: () => boolean,
+    returnOnFirstOutput = false,
+  ): Promise<void> {
+    const deadline = Date.now() + ms;
+    const transcript = record.transcript;
+    await this.waitFor(record, ms, signal, () => transcript.latest > start || this.resting(record) || stateChanged());
+    if (returnOnFirstOutput || transcript.latest <= start) return;
+    const full = (): boolean => transcript.latest - start >= maxBytes;
+    for (;;) {
+      if (this.resting(record) || full() || signal?.aborted === true) return;
+      const seen = transcript.latest;
+      const until = Math.min(deadline, record.lastOutputAt + this.outputQuietMs);
+      if (Date.now() >= until) return;
+      await this.waitFor(
+        record,
+        until - Date.now(),
+        signal,
+        () => transcript.latest > seen || this.resting(record) || full(),
+      );
+    }
+  }
+
+  /**
+   * Whether a state change should end a read's wait before any output arrives.
+   *
+   * @param record - Execution being observed
+   * @param knownStateVersion - The caller's last observed version, if it passed one
+   * @param initialVersion - The version when the call began
+   * @returns True for a change worth reporting while the command is active
+   */
+  private stateWake(record: ExecutionRecord, knownStateVersion: number | undefined, initialVersion: number): boolean {
+    // After the command has ended, cleanup and durability move through several
+    // internal steps; only the final state, which `resting` detects, is worth a response.
+    if (this.ended(record)) return false;
+    if (knownStateVersion !== undefined) return record.stateVersion > knownStateVersion;
+    return record.stateVersion > initialVersion;
+  }
+
+  private ended(record: ExecutionRecord): boolean {
+    return record.status === "exited" || record.status === "failedToStart" || record.status === "unknown";
+  }
+
+  /**
+   * A requested wait, capped by the server's `--max-wait-seconds`.
+   *
+   * @param seconds - The wait the caller asked for
+   * @returns The wait that applies
+   */
+  private cappedWait(seconds: number): number {
+    return Math.min(seconds, this.deps.config.maxWaitSeconds);
   }
 
   /**
@@ -1676,10 +2327,21 @@ export class ExecutionManager {
             if (!this.completionConfirmed(record)) await this.retire(record);
           })(),
         );
-      } else {
-        pending.push(this.waitFor(record, Math.max(0, deadline - Date.now()), undefined, () => this.settled(record)));
+      } else if (record.status === "starting" || record.status === "running") {
+        pending.push(
+          (async () => {
+            await this.stopServerless(record, "shutdown");
+            await this.waitFor(
+              record,
+              Math.max(0, deadline - Date.now()),
+              undefined,
+              () => this.completionConfirmed(record) || record.status === "unknown",
+            );
+          })(),
+        );
       }
     }
+    pending.push(...this.markerDeletions);
     await Promise.race([Promise.allSettled(pending), sleep(Math.max(0, deadline - Date.now()))]);
     const unresolved = [...this.records.values()].filter(
       (record) => record.route === "dedicated" && record.sandbox !== null && record.cleanup.status !== "confirmed",
@@ -1785,6 +2447,22 @@ function resolveCwd(cwd: string): string {
   return `/${segments.join("/")}`;
 }
 
+/**
+ * The last {@link ERROR_TAIL_BYTES} of `tail` followed by `data`.
+ *
+ * @param tail - Bytes kept so far
+ * @param data - Newly received bytes
+ * @returns The end of the combined bytes
+ */
+function keepTail(tail: Uint8Array, data: Uint8Array): Uint8Array {
+  if (data.byteLength >= ERROR_TAIL_BYTES) return data.slice(data.byteLength - ERROR_TAIL_BYTES);
+  const kept = tail.subarray(Math.max(0, tail.byteLength + data.byteLength - ERROR_TAIL_BYTES));
+  const combined = new Uint8Array(kept.byteLength + data.byteLength);
+  combined.set(kept);
+  combined.set(data, kept.byteLength);
+  return combined;
+}
+
 function summarize(command: string): string {
   const firstLine = command.split("\n", 1)[0] ?? "";
   const summary = firstLine.length > 160 ? `${firstLine.slice(0, 160)}…` : firstLine;
@@ -1793,6 +2471,23 @@ function summarize(command: string): string {
 
 function fingerprintOf(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+/**
+ * The compact form of a page's events: stream and text only, with adjacent
+ * events from the same stream joined into one.
+ *
+ * @param events - Page events in transcript order
+ * @returns One entry per run of output on one stream
+ */
+function mergeEvents(events: readonly OutputEvent[]): { stream: OutputStream; data: string }[] {
+  const merged: { stream: OutputStream; data: string }[] = [];
+  for (const event of events) {
+    const last = merged.at(-1);
+    if (last !== undefined && last.stream === event.stream) last.data += event.data;
+    else merged.push({ stream: event.stream, data: event.data });
+  }
+  return merged;
 }
 
 function iso(ms: number | null): string | null {

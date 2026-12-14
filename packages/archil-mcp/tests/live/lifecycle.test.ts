@@ -9,6 +9,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Archil, Disk, Sandbox } from "disk";
 import { afterAll, beforeAll, describe, it } from "vitest";
+import { TOOL_NAMES } from "../../src/contracts.js";
 import {
   archilClient,
   type Credentials,
@@ -78,29 +79,44 @@ async function untilOutput(live: LiveServer, started: Result, marker: string): P
 }
 
 describe.concurrent("gate 6: cancellation and timeout", () => {
-  it("refuses to cancel a serverless execution and leaves it running to completion", async ({ expect }) => {
-    // The command must outlive exec_command's initial observation window.
-    const started = await server.call("exec_command", { command: "sleep 25; echo finished" });
-    expect(started.status).toBe("running");
-    const refused = await server.call("terminate_process", { executionId: started.executionId });
-    expect(errorCode(refused), JSON.stringify(refused)).toBe("CANCELLATION_UNSUPPORTED");
-    const { last, output } = await server.complete(started);
-    expect(output).toBe("finished\n");
-    expect(last).toMatchObject({ status: "exited", exitCode: 0, stopReason: null });
+  it("stops a serverless execution on request", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "echo started; sleep 60; echo finished > terminate-serverless.txt",
+      stdin: true,
+      timeoutSeconds: 120,
+    });
+    await untilOutput(server, started, "started");
+    const before = Date.now();
+    const terminated = await server.call("terminate_process", { executionId: started.executionId });
+    expect(terminated, JSON.stringify(terminated)).toMatchObject({
+      isError: false,
+      status: "exited",
+      exitCode: null,
+      stopRequested: "user",
+      stopReason: "user",
+      durability: { status: "unverified" },
+      cleanup: { status: "notRequired" },
+      completionConfirmed: true,
+      outputBytes: 8,
+    });
+    expect(Date.now() - before).toBeLessThan(10_000);
+    // The command was stopped, so what it would have written later never appears.
+    await sleep(5_000);
+    expect(errorCode(await server.call("stat_file", { path: "terminate-serverless.txt" }))).toBe("NOT_FOUND");
   });
 
-  it("terminates a cancellable execution, retires its sandbox and reports an observed or unknown exit", async ({
+  it("terminates a dedicated execution, retires its sandbox and reports an observed or unknown exit", async ({
     expect,
   }) => {
     const started = await server.call("exec_command", {
       command: "echo started; sleep 600 & wait",
-      cancellable: true,
       timeoutSeconds: 900,
     });
     await awaitSandbox(server.ownerId, String(started.executionId));
     await untilOutput(server, started, "started");
     const terminated = await server.call("terminate_process", { executionId: started.executionId });
-    expect(terminated).toMatchObject({ isError: false, stopReason: "user", outputBytes: 0 });
+    // The stop result carries the output so far, read from the start when no cursor is given.
+    expect(terminated).toMatchObject({ isError: false, stopReason: "user", stopRequested: "user", outputBytes: 8 });
     const { last } = await server.complete(started, 180_000);
     expect(last.stopReason).toBe("user");
     expect(["exited", "unknown"]).toContain(last.status);
@@ -113,11 +129,11 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
   it("retires a dedicated sandbox when its deadline passes", async ({ expect }) => {
     const started = await server.call("exec_command", {
       command: "echo started; sleep 600",
-      cancellable: true,
-      timeoutSeconds: 25,
+      // The shortest budget that still gets a dedicated sandbox.
+      timeoutSeconds: 301,
     });
     await awaitSandbox(server.ownerId, String(started.executionId));
-    const { last, output } = await server.complete(started, 180_000);
+    const { last, output } = await server.complete(started, 480_000);
     expect(output).toBe("started\n");
     expect(last).toMatchObject({ timeoutReached: true, stopReason: "timeout", cleanup: { status: "confirmed" } });
     expect(await sandboxesFor(server.ownerId, String(started.executionId))).toEqual([]);
@@ -132,7 +148,7 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
   });
 
   it("never kills work because a read wait elapsed", async ({ expect }) => {
-    const started = await server.call("exec_command", { command: "sleep 20; echo alive", cancellable: true });
+    const started = await server.call("exec_command", { command: "sleep 20; echo alive", timeoutSeconds: 600 });
     for (let poll = 0; poll < 3; poll++) {
       const read = await server.call("read_process", { executionId: started.executionId, waitSeconds: 1 });
       expect(read).toMatchObject({ isError: false, stopReason: null });
@@ -151,7 +167,7 @@ describe("gate 10: faults and ownership", () => {
         const started = await server.call("exec_command", {
           command: `sleep 12; echo job-$N`,
           env: { N: String(index) },
-          cancellable: index !== 2,
+          ...(index === 2 ? {} : { timeoutSeconds: 600 }),
         });
         return server.complete(started);
       }),
@@ -172,7 +188,6 @@ describe("gate 10: faults and ownership", () => {
     owners.push(owner);
     const started = await first.call("exec_command", {
       command: "echo started; sleep 600",
-      cancellable: true,
       timeoutSeconds: 1200,
     });
     const executionId = String(started.executionId);
@@ -240,7 +255,7 @@ describe("gate 10: faults and ownership", () => {
 });
 
 describe("gate 11: package release over stdio and account checks", () => {
-  it("initializes, lists ten tools and calls one from the built artifact, then exits 0 on stdin EOF", async ({
+  it("initializes, lists every tool and calls one from the built artifact, then exits 0 on stdin EOF", async ({
     expect,
   }) => {
     const stateDir = tempDir("raw");
@@ -253,20 +268,7 @@ describe("gate 11: package release over stdio and account checks", () => {
     expect(init.result).toMatchObject({ serverInfo: { name: "archil-mcp" } });
     const listed = await raw.request("tools/list", {});
     const tools = (listed.result as { tools: { name: string; annotations?: unknown; outputSchema?: unknown }[] }).tools;
-    expect(tools.map((tool) => tool.name).sort()).toEqual(
-      [
-        "exec_command",
-        "glob",
-        "list_files",
-        "list_processes",
-        "read_file",
-        "read_process",
-        "stat_file",
-        "terminate_process",
-        "write_file",
-        "write_stdin",
-      ].sort(),
-    );
+    expect(tools.map((tool) => tool.name).sort()).toEqual([...TOOL_NAMES].sort());
     const ran = await raw.callTool("exec_command", { command: "echo over-stdio" });
     expect(ran).toMatchObject({ resultKind: "execution" });
     owners.push(JSON.parse(readFileSync(join(stateDir, "owner.json"), "utf8")).ownerId as string);

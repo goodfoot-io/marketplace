@@ -10,7 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type ListPage, ObjectClient } from "../src/object-client.js";
 import { SHELL_BUILTINS } from "../src/shell.js";
-import { completionCommandDirs } from "../src/shell-cli.js";
+import { completionCommandDirs, preparedLister } from "../src/shell-cli.js";
 import {
   COMMON_COMMANDS,
   type CompleterOptions,
@@ -264,5 +264,38 @@ describe("completionCommandDirs", () => {
 
   it("drops the tool directories when path replaces PATH", () => {
     expect(completionCommandDirs({ toolsDir, path: ["/mnt/archil/bin"] })).toEqual(["/mnt/archil/bin"]);
+  });
+});
+
+describe("preparedLister", () => {
+  it("lists through the backend once it is ready", async () => {
+    s3.put("docs/readme.md", "x");
+    const shell = completer({ lister: preparedLister(async () => client) });
+    expect(await shell.complete("cat docs/re", ROOT)).toEqual([["docs/readme.md "], "docs/re"]);
+  });
+
+  it("completes to nothing within the time limit while the backend is still preparing", async () => {
+    let listed = false;
+    const never = new Promise<CompletionLister>(() => {});
+    const shell = completer({
+      timeoutMs: 50,
+      lister: preparedLister(async () => {
+        listed = true;
+        return never;
+      }),
+    });
+    const started = Date.now();
+    expect(await shell.complete("cat docs/re", ROOT)).toEqual([[], "docs/re"]);
+    expect(listed).toBe(true);
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+
+  it("completes to nothing when preparation failed", async () => {
+    const shell = completer({
+      lister: preparedLister(async () => {
+        throw new Error("the key was rejected");
+      }),
+    });
+    expect(await shell.complete("cat docs/re", ROOT)).toEqual([[], "docs/re"]);
   });
 });

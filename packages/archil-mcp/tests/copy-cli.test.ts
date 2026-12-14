@@ -123,6 +123,14 @@ describe("runCopyCommand", () => {
     expect(readFileSync(join(cwd, "b.txt"), "utf8")).toBe("hello");
   });
 
+  it("keeps --verbose lines out of a file streamed to standard output", async () => {
+    s3.put("a.txt", "hello\n");
+    const outcome = await run(["-v", "archil:a.txt", "-"]);
+    expect(outcome.code).toBe(0);
+    expect(outcome.stdout).toBe("hello\n");
+    expect(outcome.stderr).toContain("archil:a.txt -> - (6 B)\n");
+  });
+
   it("prints the plan for --dry-run and changes nothing", async () => {
     s3.put("a.txt", "hello");
     const outcome = await run(["--dry-run", "archil:a.txt", "b.txt"]);

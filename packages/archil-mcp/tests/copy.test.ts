@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigError, type CopyOptions } from "../src/config.js";
 import { Copier, type CopyReporter, type CopyTuning, formatBytes, parseOperand, planCopy } from "../src/copy.js";
@@ -355,6 +355,37 @@ describe("uploads", () => {
     expect(s3.uploads.size).toBe(0);
   });
 
+  it("gives uploaded files, multipart uploads and created directories the configured owner", async () => {
+    objects = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      owner: { uid: 1000, gid: 1000 },
+    });
+    local("tree/small.txt", "small");
+    writeFileSync(join(cwd, "tree/big.bin"), Buffer.alloc(2 * MIB, 1));
+    mkdirSync(join(cwd, "tree/empty"));
+    const { stats } = await copy({
+      operands: ["tree", "archil:dest/"],
+      options: { recursive: true },
+      tuning: { multipartThreshold: MIB, partBytes: MIB },
+    });
+    expect(stats).toMatchObject({ files: 2, failed: 0 });
+    const creating = [
+      ...s3.requestsFor("PUT").filter((request) => !request.query.has("partNumber")),
+      ...s3.requestsFor("POST").filter((request) => request.query.has("uploads")),
+    ];
+    // The directory markers, the small file and the multipart upload.
+    expect(creating.map((request) => request.path).sort()).toEqual([
+      `/${s3.diskId}/dest/tree/`,
+      `/${s3.diskId}/dest/tree/big.bin`,
+      `/${s3.diskId}/dest/tree/empty/`,
+      `/${s3.diskId}/dest/tree/small.txt`,
+    ]);
+    for (const request of creating)
+      expect(request.headers).toMatchObject({ "x-archil-uid": "1000", "x-archil-gid": "1000" });
+  });
+
   it("aborts the multipart upload when a part fails", async () => {
     writeFileSync(join(cwd, "big.bin"), Buffer.alloc(3 * MIB, 7));
     s3.intercept = (request, response, recorded) => {
@@ -414,6 +445,31 @@ describe("uploads", () => {
     expect(stats).toMatchObject({ files: 0, failed: 1 });
     expect(reporter.failures[0]).toContain("may or may not have been applied");
     expect(s3.requestsFor("PUT")).toHaveLength(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "reports an unreadable local file as a local failure, without retrying it as a network error",
+    async () => {
+      local("secret.txt", "abc", 0o000);
+      const started = Date.now();
+      const { stats, reporter } = await copy({ operands: ["secret.txt", "archil:secret.txt"] });
+      expect(stats).toMatchObject({ files: 0, failed: 1 });
+      expect(reporter.failures).toEqual(["secret.txt: permission denied."]);
+      expect(s3.objects.has("secret.txt")).toBe(false);
+      // One attempt at most reached the service, and no retry backoff was spent.
+      expect(s3.requestsFor("PUT").length).toBeLessThanOrEqual(1);
+      expect(Date.now() - started).toBeLessThan(450);
+    },
+  );
+
+  it("stops reading standard input when interrupted", async () => {
+    const controller = new AbortController();
+    const stdin = new PassThrough();
+    stdin.write("partial");
+    setTimeout(() => controller.abort(), 30);
+    const { stats } = await copy({ operands: ["-", "archil:never.txt"], stdin, signal: controller.signal });
+    expect(stats).toMatchObject({ interrupted: true, files: 0 });
+    expect(s3.objects.has("never.txt")).toBe(false);
   });
 
   it("uploads standard input as one PUT when small and in parts when large", async () => {
@@ -602,6 +658,63 @@ describe("downloads", () => {
     const directory = await copy({ operands: ["archil:d", "-"] });
     expect(directory.reporter.failures).toEqual(["archil:d: is a directory; only a file can go to standard output."]);
   });
+
+  it("fails quietly when standard output is closed by its reader", async () => {
+    s3.put("big", Buffer.alloc(2 * MIB, 7));
+    const stdout = new Writable({
+      highWaterMark: 1024,
+      write(_chunk, _encoding, callback) {
+        callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      },
+    });
+    const { stats, reporter } = await copy({ operands: ["archil:big", "-"], stdout });
+    expect(stats).toMatchObject({ files: 0, failed: 1 });
+    expect(reporter.failures).toEqual(["archil:big: standard output was closed before the copy finished."]);
+  });
+
+  it("does not count a slow consumer as an idle download", async () => {
+    const content = Buffer.alloc(300_000, 5);
+    s3.put("big", content);
+    let written = 0;
+    const stdout = new Writable({
+      highWaterMark: 1024,
+      write(chunk: Buffer, _encoding, callback) {
+        written += chunk.byteLength;
+        setTimeout(callback, written === chunk.byteLength ? 250 : 0);
+      },
+    });
+    const { stats } = await copy({ operands: ["archil:big", "-"], stdout, tuning: { idleMs: 100 } });
+    expect(stats).toMatchObject({ files: 1, failed: 0, bytes: content.length });
+    expect(written).toBe(content.length);
+    expect(s3.requestsFor("GET")).toHaveLength(1);
+  });
+
+  it("keeps resuming a download that makes progress on every attempt", async () => {
+    const content = Buffer.alloc(100_000);
+    for (let index = 0; index < content.length; index++) content[index] = index % 251;
+    s3.put("big", content);
+    let cuts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "GET" || cuts >= 4) return false;
+      cuts++;
+      const start = Number(/^bytes=(\d+)-$/u.exec(String(recorded.headers.range ?? ""))?.[1] ?? 0);
+      const etag = `"etag-${content.length}"`;
+      if (start === 0) response.writeHead(200, { "content-length": String(content.length), etag });
+      else
+        response.writeHead(206, {
+          "content-length": String(content.length - start),
+          "content-range": `bytes ${start}-${content.length - 1}/${content.length}`,
+          etag,
+        });
+      response.write(content.subarray(start, start + 10_000), () => response.socket?.destroy());
+      return true;
+    };
+    const { stats } = await copy({ operands: ["archil:big", "big"] });
+    // Four broken attempts would exhaust the limit if progress did not start the count over.
+    expect(cuts).toBe(4);
+    expect(stats).toMatchObject({ files: 1, failed: 0, bytes: content.length });
+    expect(readFileSync(join(cwd, "big")).equals(content)).toBe(true);
+  }, 15_000);
 
   it("stops promptly when interrupted and leaves no temporary files", async () => {
     s3.put("slow", Buffer.alloc(1000));

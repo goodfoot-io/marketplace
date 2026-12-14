@@ -1,32 +1,36 @@
 /**
- * The five native file tools: read_file, write_file, list_files, stat_file and
- * glob. None of them launches compute; every request addresses the
- * configured disk's object API through one path policy.
+ * The six native file tools: read_file, write_file, edit_file, list_files,
+ * stat_file and glob. None of them launches compute; every request addresses
+ * the configured disk's object API through one path policy.
  *
  * Each call runs inside one operation budget shared by all of its native
- * requests. List and glob pages stop at the entry limit or the serialized
- * response-byte bound, whichever comes first, and keep the first omitted entry
- * in bounded continuation state.
+ * requests. Text reads return a page of lines within a character budget.
+ * List and glob pages stop at the entry limit or the serialized response-byte
+ * bound, whichever comes first, and keep their scan position in bounded
+ * continuation state. Recursive listings and globs leave excluded directory
+ * subtrees out without reading them (see `tree-scan.ts`).
  *
- * @summary The five native file tools over the disk's object API with budgeted, paged results
+ * @summary The six native file tools over the disk's object API with budgeted, paged results
  */
 
 import type { Limits } from "./config.js";
+import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError } from "./errors.js";
 import { compileGlob } from "./glob.js";
-import type { ListedObject, ObjectClient, OperationBudget } from "./object-client.js";
+import { type LinePage, LinePager } from "./line-pages.js";
+import type { ObjectClient, OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
+import { type ScanEntry, type ScanState, startScan, TreeScan } from "./tree-scan.js";
 
 export interface FileEntry {
   path: string;
-  kind: "directory" | "object";
+  kind: "directory" | "file";
   sizeBytes: number | null;
-  etag: string | null;
   lastModified: string | null;
 }
 
-interface PageState {
+interface ImmediateState {
   kind: "list";
   providerToken: string | null;
   /** Entries already fetched from the provider but not yet returned. */
@@ -35,12 +39,17 @@ interface PageState {
   exhausted: boolean;
 }
 
+interface RecursiveState {
+  kind: "tree";
+  scan: ScanState;
+}
+
 interface GlobState {
   kind: "glob";
-  providerToken: string | null;
-  buffered: ListedObject[];
-  exhausted: boolean;
+  scan: ScanState;
 }
+
+type ContinuationState = ImmediateState | RecursiveState | GlobState;
 
 /** Continuation state bounds for list_files and glob together. */
 export const CONTINUATION_LIMITS = Object.freeze({
@@ -48,6 +57,18 @@ export const CONTINUATION_LIMITS = Object.freeze({
   maxBytes: 64 * 1024 * 1024,
   idleMs: 15 * 60 * 1000,
 });
+
+/** Lines a text read returns by default. */
+export const DEFAULT_LINE_LIMIT = 2000;
+/**
+ * Characters a text page's content may add to the serialized result, escapes
+ * included, so a page with its envelope stays under about 40,000 characters.
+ */
+export const TEXT_PAGE_CHARS = 36_000;
+/** A text read never streams further into a file than this to reach its page. */
+export const TEXT_SCAN_BYTES = 64 * 1024 * 1024;
+/** Excluded directories named in one page's `excluded` report. */
+const EXCLUDED_REPORTED = 20;
 
 /**
  * Stop paginating once less than this much of the operation budget remains and
@@ -59,6 +80,11 @@ const PAGE_RESERVE_MS = 5_000;
 /** Response bytes reserved for everything in a list or glob page except its entries. */
 const ENVELOPE_RESERVE_BYTES = 16 * 1024;
 
+/** Mode an edited file gets when the caller gives none and it is not a script: 0644. */
+const DEFAULT_MODE = 0o644;
+/** Mode an edited file gets when the caller gives none and its text begins with `#!`: 0755. */
+const SCRIPT_MODE = 0o755;
+
 /** Room for transport framing beside the doubled (structured and text) JSON result. */
 const FRAMING_BYTES = 4096;
 
@@ -69,7 +95,7 @@ export interface FileToolOptions {
 
 export class FileTools {
   /** One store for both tools, so they share the token, byte and idle bounds. */
-  private readonly continuations: ContinuationStore<PageState | GlobState>;
+  private readonly continuations: ContinuationStore<ContinuationState>;
   /** Serialized bytes a page's entries may use; see `pageEntryBudget`. */
   private readonly entryBytes: number;
 
@@ -79,49 +105,71 @@ export class FileTools {
     codec: TokenCodec,
     options: FileToolOptions = {},
   ) {
-    this.continuations = new ContinuationStore<PageState | GlobState>(codec, {
+    this.continuations = new ContinuationStore<ContinuationState>(codec, {
       ...(options.continuation ?? CONTINUATION_LIMITS),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
     this.entryBytes = pageEntryBudget(limits.outgoingMessageBytes);
   }
 
-  async readFile(input: { path: string; encoding: "utf8" | "base64" }): Promise<Record<string, unknown>> {
+  async readFile(input: {
+    path: string;
+    encoding: "utf8" | "base64";
+    offset?: number | undefined;
+    limit?: number | undefined;
+    lineNumbers?: boolean | undefined;
+  }): Promise<Record<string, unknown>> {
     const path = resolveWorkspacePath(input.path);
     if (path.key === "") throw isDirectory(path);
     const budget = this.objects.budget();
-    const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
-    if (read.kind === "notFound") {
-      if ((await this.directoryEvidence(path, budget)) === "directory") throw isDirectory(path);
-      throw notFound(path);
+    // A trailing slash asks for a directory, which is never readable as a file.
+    if (input.path.endsWith("/")) {
+      await this.requireDirectory(path, budget, true);
+      throw isDirectory(path);
     }
-    if (read.kind === "tooLarge")
+    if (input.encoding === "base64") return this.readWhole(path, budget);
+    const options = {
+      offset: input.offset ?? 1,
+      limit: input.limit ?? DEFAULT_LINE_LIMIT,
+      lineNumbers: input.lineNumbers ?? false,
+      budgetChars: TEXT_PAGE_CHARS,
+      subject: path.absolute,
+    };
+    const read = await this.objects.readStream(path.key, budget, (declared) => {
+      const pager = new LinePager(options);
+      // A file beyond the read limit is read only as far as its page; a smaller one is read whole, to count its lines.
+      const large = declared === null || declared > this.limits.fileBytes;
+      return {
+        write: (chunk: Uint8Array): boolean => {
+          pager.write(chunk);
+          if (pager.bytesRead >= TEXT_SCAN_BYTES) return false;
+          return !(large && pager.settled);
+        },
+        finish: (complete: boolean): LinePage => pager.finish(complete),
+      };
+    });
+    if (read.kind === "notFound") throw await this.missingFile(path, budget);
+    const page = read.value;
+    if (page.endLine < page.startLine && page.totalLines === null)
       throw new DomainError(
         "FILE_TOO_LARGE",
-        `${path.absolute} exceeds the ${this.limits.fileBytes}-byte read limit${
-          read.sizeBytes === null ? "" : ` (${read.sizeBytes} bytes)`
-        }. No partial content was returned.`,
+        `Line ${page.startLine} of ${path.absolute} is not within the first ${TEXT_SCAN_BYTES} bytes that a read scans.`,
+        { recovery: "Read that part with a shell command such as sed -n or tail." },
       );
-    let content: string;
-    if (input.encoding === "utf8") {
-      try {
-        content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read.bytes);
-      } catch {
-        throw new DomainError("INVALID_ENCODING", `${path.absolute} is not valid UTF-8.`, {
-          recovery: "Read it again with encoding base64.",
-        });
-      }
-    } else {
-      content = Buffer.from(read.bytes).toString("base64");
-    }
     return {
       resultKind: "file",
       path: path.absolute,
-      encoding: input.encoding,
-      content,
-      sizeBytes: read.bytes.byteLength,
+      encoding: "utf8",
+      content: page.content,
+      sizeBytes: read.sizeBytes,
       etag: read.metadata.etag,
       lastModified: read.metadata.lastModified,
+      startLine: page.startLine,
+      endLine: page.endLine,
+      totalLines: page.totalLines,
+      truncated: page.truncated,
+      nextOffset: page.nextOffset,
+      ...(page.cutLine === null ? {} : { cutLine: page.cutLine }),
     };
   }
 
@@ -131,10 +179,7 @@ export class FileTools {
     encoding: "utf8" | "base64";
     mode: number;
   }): Promise<Record<string, unknown>> {
-    const path = resolveWorkspacePath(input.path);
-    if (path.key === "" || /\/$/u.test(input.path)) throw isDirectory(path);
-    if (isReserved(path))
-      throw new DomainError("RESERVED_PATH", `${path.absolute} is in the provider's reserved .archil namespace.`);
+    const path = writablePath(input.path);
     const bytes = decodeContent(input.content, input.encoding);
     if (bytes.byteLength > this.limits.fileBytes)
       throw new DomainError(
@@ -145,26 +190,92 @@ export class FileTools {
     return { resultKind: "file", path: path.absolute, sizeBytes: bytes.byteLength, mode: input.mode, etag };
   }
 
+  /**
+   * Read a UTF-8 file, apply exact-text edits in memory and write it back in one PUT.
+   *
+   * @param input - Validated edit_file arguments
+   * @param input.path - File to edit
+   * @param input.edits - Replacements applied in order, all or nothing
+   * @param input.expectedEtag - ETag the file must still have when it is read
+   * @param input.mode - Permission bits for the rewritten file
+   * @returns The written file's path, size, mode and ETag, the replacement count and the changed line ranges
+   * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
+   */
+  async editFile(input: {
+    path: string;
+    edits: readonly TextEdit[];
+    expectedEtag?: string | undefined;
+    mode?: number | undefined;
+  }): Promise<Record<string, unknown>> {
+    const path = writablePath(input.path);
+    const budget = this.objects.budget();
+    const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
+    if (read.kind === "notFound") throw await this.missingFile(path, budget);
+    if (read.kind === "tooLarge") throw tooLarge(path, this.limits.fileBytes, read.sizeBytes);
+    if (input.expectedEtag !== undefined) {
+      const expected = input.expectedEtag.replace(/^"(.*)"$/u, "$1");
+      if (read.metadata.etag === null)
+        throw new DomainError(
+          "PROVIDER_REJECTED",
+          `The object service reported no ETag for ${path.absolute}, so expectedEtag cannot be checked. Nothing was written.`,
+          { recovery: "Read the file again, then edit it without expectedEtag." },
+        );
+      if (read.metadata.etag !== expected)
+        throw new DomainError(
+          "FILE_CHANGED",
+          `${path.absolute} has changed since it was read: its ETag is now ${read.metadata.etag}, not ${expected}. Nothing was written.`,
+          { context: { etag: read.metadata.etag } },
+        );
+    }
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read.bytes);
+    } catch {
+      throw new DomainError("INVALID_ENCODING", `${path.absolute} is not valid UTF-8 text. Nothing was written.`, {
+        recovery: "edit_file changes text files only; replace a binary file whole with write_file and encoding base64.",
+      });
+    }
+    const outcome = applyEdits(text, input.edits, path.absolute);
+    const bytes = Buffer.from(outcome.text, "utf8");
+    if (bytes.byteLength > this.limits.fileBytes)
+      throw new DomainError(
+        "FILE_TOO_LARGE",
+        `The edited file would be ${bytes.byteLength} bytes; files are limited to ${this.limits.fileBytes} bytes. Nothing was written.`,
+      );
+    // The current mode cannot be read back, so a script is recognised by its first line and kept executable.
+    const mode = input.mode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
+    const { etag } = await this.objects.put(path.key, bytes, mode, budget);
+    return {
+      resultKind: "file",
+      path: path.absolute,
+      sizeBytes: bytes.byteLength,
+      mode,
+      etag,
+      replacements: outcome.replacements,
+      changedLines: outcome.changedLines,
+    };
+  }
+
   async statFile(input: { path: string }): Promise<Record<string, unknown>> {
     const path = resolveWorkspacePath(input.path);
-    if (path.key === "") return { resultKind: "file", ...directoryEntry(path.absolute, null) };
+    if (path.key === "") return directoryStat(path.absolute, null);
     const budget = this.objects.budget();
-    const metadata = await this.objects.head(path.key, budget);
+    const [metadata, directory] = await Promise.all([
+      this.objects.head(path.key, budget),
+      this.directoryListing(path, budget),
+    ]);
+    if (metadata !== null && input.path.endsWith("/")) throw notDirectory(path, true);
     if (metadata !== null)
       return {
         resultKind: "file",
         path: path.absolute,
-        kind: "object",
+        kind: "file",
         sizeBytes: metadata.sizeBytes,
         etag: metadata.etag,
-        contentType: metadata.contentType,
         lastModified: metadata.lastModified,
+        contentType: metadata.contentType,
       };
-    const marker = await this.objects.head(`${path.key}/`, budget);
-    if (marker !== null) return { resultKind: "file", ...directoryEntry(path.absolute, marker.lastModified) };
-    const children = await this.objects.list({ prefix: `${path.key}/`, delimiter: true, maxKeys: 1, budget });
-    if (children.objects.length > 0 || children.commonPrefixes.length > 0)
-      return { resultKind: "file", ...directoryEntry(path.absolute, null) };
+    if (directory !== null) return directoryStat(path.absolute, directory.lastModified);
     throw notFound(path);
   }
 
@@ -172,76 +283,19 @@ export class FileTools {
     path: string;
     recursive: boolean;
     limit: number;
-    continuationToken?: string;
+    exclude: readonly string[];
+    continuationToken?: string | undefined;
   }): Promise<Record<string, unknown>> {
     const path = resolveWorkspacePath(input.path);
-    const prefix = path.key === "" ? "" : `${path.key}/`;
-    const query = JSON.stringify([path.key, input.recursive, input.limit]);
-    const resumed =
-      input.continuationToken === undefined
-        ? undefined
-        : this.resume("list", "list_files", query, input.continuationToken);
-    const budget = this.objects.budget();
-    const entries: FileEntry[] = [];
-    const buffered = [...(resumed?.buffered ?? [])];
-    let providerToken = resumed?.providerToken ?? null;
-    let exhausted = resumed?.exhausted ?? false;
-    // A resumed query already proved the directory exists.
-    let sawAny = resumed !== undefined;
-    let usedBytes = 0;
-    while (entries.length < input.limit) {
-      const next = buffered[0];
-      if (next !== undefined) {
-        const cost = entryBytes(next);
-        // Keep the first omitted entry; always return at least one entry per page.
-        if (entries.length > 0 && usedBytes + cost > this.entryBytes) break;
-        buffered.shift();
-        entries.push(next);
-        usedBytes += cost;
-        continue;
-      }
-      if (exhausted) break;
-      if (entries.length > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
-      const page = await this.objects.list({
-        prefix,
-        delimiter: !input.recursive,
-        continuationToken: providerToken,
-        budget,
-      });
-      providerToken = page.nextContinuationToken;
-      exhausted = !page.isTruncated || page.nextContinuationToken === null;
-      for (const object of page.objects) {
-        sawAny = true;
-        if (object.key === prefix) continue;
-        if (object.key.endsWith("/")) {
-          if (!input.recursive) buffered.push(directoryEntry(absoluteFromKey(object.key), object.lastModified));
-          continue;
-        }
-        buffered.push(objectEntry(object));
-      }
-      for (const common of page.commonPrefixes) {
-        sawAny = true;
-        buffered.push(directoryEntry(absoluteFromKey(common), null));
-      }
-    }
-    if (!sawAny && path.key !== "") await this.requireDirectory(path, budget);
-    const more = buffered.length > 0 || !exhausted;
-    return {
-      resultKind: "files",
-      path: path.absolute,
-      recursive: input.recursive,
-      entries,
-      continuationToken: more
-        ? this.continuations.issue("list_files", query, { kind: "list", providerToken, buffered, exhausted })
-        : null,
-    };
+    return input.recursive ? this.listRecursive(path, input) : this.listImmediate(path, input);
   }
 
   async glob(input: {
     pattern: string;
     directory: string;
     limit: number;
-    continuationToken?: string;
+    exclude: readonly string[];
+    continuationToken?: string | undefined;
   }): Promise<Record<string, unknown>> {
     let pattern = input.pattern;
     let directory: WorkspacePath;
@@ -266,64 +320,56 @@ export class FileTools {
     } else {
       directory = resolveWorkspacePath(input.directory);
     }
-    const compiled = compileGlob(pattern, {
-      patternBytes: this.limits.globPatternBytes,
-      alternatives: this.limits.globAlternatives,
-    });
+    const globLimits = { patternBytes: this.limits.globPatternBytes, alternatives: this.limits.globAlternatives };
+    const compiled = compileGlob(pattern, globLimits);
+    const excludes = this.excludeMatcher(input.exclude);
     const base = directory.key === "" ? "" : `${directory.key}/`;
-    const prefix = `${base}${compiled.literalPrefix}`;
-    const query = JSON.stringify([directory.key, compiled.pattern, input.limit]);
+    const query = JSON.stringify([directory.key, compiled.pattern, input.limit, input.exclude]);
     const resumed =
       input.continuationToken === undefined ? undefined : this.resume("glob", "glob", query, input.continuationToken);
     const budget = this.objects.budget();
-    // The search root must exist as a directory; a resumed query already checked it.
-    if (resumed === undefined && directory.key !== "") await this.requireDirectory(directory, budget);
+    const scan = new TreeScan(
+      this.objects,
+      // Directories the pattern names literally are searched even when excluded.
+      { base, exemptDepth: compiled.literalPrefix.split("/").length - 1, excludes },
+      resumed === undefined ? startScan(`${base}${compiled.literalPrefix}`) : structuredClone(resumed.scan),
+    );
+    // The search root must exist as a directory. Any key found beneath it proves that,
+    // so it is only checked when a fresh scan finds none; a resumed query already passed.
+    let rootProven = resumed !== undefined || directory.key === "";
 
     const paths: string[] = [];
-    const buffered = [...(resumed?.buffered ?? [])];
-    let providerToken = resumed?.providerToken ?? null;
-    let exhausted = resumed?.exhausted ?? false;
     let scanned = 0;
     let scanLimitReached = false;
     let usedBytes = 0;
     while (paths.length < input.limit) {
-      const object = buffered[0];
-      if (object === undefined) {
-        if (exhausted) break;
-        if (scanned >= this.limits.globScanEntries) {
-          scanLimitReached = true;
-          break;
-        }
-        if (scanned > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
-        const page = await this.objects.list({
-          prefix,
-          delimiter: false,
-          continuationToken: providerToken,
-          maxKeys: Math.min(1000, this.limits.globScanEntries - scanned),
-          budget,
-        });
-        providerToken = page.nextContinuationToken;
-        exhausted = !page.isTruncated || page.nextContinuationToken === null;
-        buffered.push(...page.objects);
-        continue;
-      }
+      const object = scan.peek();
+      if (object === null) break;
       if (scanned >= this.limits.globScanEntries) {
         scanLimitReached = true;
         break;
       }
-      const match = !object.key.endsWith("/") && compiled.matches(object.key.slice(base.length));
-      if (match) {
+      if (object === undefined) {
+        if (scanned > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+        const received = await scan.fetch(budget, Math.min(1000, this.limits.globScanEntries - scanned));
+        if (!rootProven) {
+          if (received === 0) await this.requireDirectory(directory, budget);
+          rootProven = true;
+        }
+        continue;
+      }
+      if (!object.key.endsWith("/") && compiled.matches(object.key.slice(base.length))) {
         const matched = absoluteFromKey(object.key);
-        const cost = Buffer.byteLength(JSON.stringify(matched), "utf8") + 1;
+        const cost = pageItemBytes(matched);
         // Keep the first omitted match unscanned; always return at least one match per page.
         if (paths.length > 0 && usedBytes + cost > this.entryBytes) break;
         paths.push(matched);
         usedBytes += cost;
       }
-      buffered.shift();
+      scan.take();
       scanned++;
     }
-    const more = buffered.length > 0 || !exhausted;
+    const more = scan.peek() !== null;
     return {
       resultKind: "files",
       directory: directory.absolute,
@@ -331,18 +377,196 @@ export class FileTools {
       paths,
       scannedEntries: scanned,
       scanLimitReached,
+      ...excludedReport(scan.excluded),
+      continuationToken: more ? this.continuations.issue("glob", query, { kind: "glob", scan: scan.state }) : null,
+    };
+  }
+
+  private async readWhole(path: WorkspacePath, budget: OperationBudget): Promise<Record<string, unknown>> {
+    const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
+    if (read.kind === "notFound") throw await this.missingFile(path, budget);
+    if (read.kind === "tooLarge") throw tooLarge(path, this.limits.fileBytes, read.sizeBytes);
+    return {
+      resultKind: "file",
+      path: path.absolute,
+      encoding: "base64",
+      content: Buffer.from(read.bytes).toString("base64"),
+      sizeBytes: read.bytes.byteLength,
+      etag: read.metadata.etag,
+      lastModified: read.metadata.lastModified,
+    };
+  }
+
+  private async listImmediate(
+    path: WorkspacePath,
+    input: { limit: number; exclude: readonly string[]; continuationToken?: string | undefined },
+  ): Promise<Record<string, unknown>> {
+    const prefix = path.key === "" ? "" : `${path.key}/`;
+    const query = JSON.stringify([path.key, false, input.limit]);
+    const resumed =
+      input.continuationToken === undefined
+        ? undefined
+        : this.resume("list", "list_files", query, input.continuationToken);
+    const budget = this.objects.budget();
+    const entries: FileEntry[] = [];
+    const buffered = [...(resumed?.buffered ?? [])];
+    let providerToken = resumed?.providerToken ?? null;
+    let exhausted = resumed?.exhausted ?? false;
+    // A resumed query already proved the directory exists.
+    let sawAny = resumed !== undefined;
+    let usedBytes = 0;
+    while (entries.length < input.limit) {
+      const next = buffered[0];
+      if (next !== undefined) {
+        const cost = pageItemBytes(next);
+        // Keep the first omitted entry; always return at least one entry per page.
+        if (entries.length > 0 && usedBytes + cost > this.entryBytes) break;
+        buffered.shift();
+        entries.push(next);
+        usedBytes += cost;
+        continue;
+      }
+      if (exhausted) break;
+      if (entries.length > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+      const page = await this.objects.list({ prefix, delimiter: true, continuationToken: providerToken, budget });
+      providerToken = page.nextContinuationToken;
+      exhausted = !page.isTruncated || page.nextContinuationToken === null;
+      for (const object of page.objects) {
+        sawAny = true;
+        if (object.key === prefix) continue;
+        buffered.push(
+          object.key.endsWith("/")
+            ? directoryEntry(absoluteFromKey(object.key), object.lastModified)
+            : fileEntry(object),
+        );
+      }
+      for (const common of page.commonPrefixes) {
+        sawAny = true;
+        buffered.push(directoryEntry(absoluteFromKey(common), null));
+      }
+    }
+    if (!sawAny) await this.requireListable(path, budget);
+    const more = buffered.length > 0 || !exhausted;
+    return {
+      resultKind: "files",
+      path: path.absolute,
+      recursive: false,
+      entries,
       continuationToken: more
-        ? this.continuations.issue("glob", query, { kind: "glob", providerToken, buffered, exhausted })
+        ? this.continuations.issue("list_files", query, { kind: "list", providerToken, buffered, exhausted })
         : null,
     };
   }
 
-  private resume<K extends (PageState | GlobState)["kind"]>(
+  private async listRecursive(
+    path: WorkspacePath,
+    input: { limit: number; exclude: readonly string[]; continuationToken?: string | undefined },
+  ): Promise<Record<string, unknown>> {
+    const prefix = path.key === "" ? "" : `${path.key}/`;
+    const excludes = this.excludeMatcher(input.exclude);
+    const query = JSON.stringify([path.key, true, input.limit, input.exclude]);
+    const resumed =
+      input.continuationToken === undefined
+        ? undefined
+        : this.resume("tree", "list_files", query, input.continuationToken);
+    const budget = this.objects.budget();
+    const scan = new TreeScan(
+      this.objects,
+      { base: prefix, exemptDepth: 0, excludes },
+      resumed === undefined ? startScan(prefix) : structuredClone(resumed.scan),
+    );
+    // A resumed query already proved the directory exists.
+    let sawAny = resumed !== undefined;
+    const entries: FileEntry[] = [];
+    let usedBytes = 0;
+    while (entries.length < input.limit) {
+      const next = scan.peek();
+      if (next === null) break;
+      if (next === undefined) {
+        if (entries.length > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+        if ((await scan.fetch(budget)) > 0) sawAny = true;
+        continue;
+      }
+      // Directory markers are implied by the file paths of a recursive listing.
+      if (next.key.endsWith("/")) {
+        scan.take();
+        continue;
+      }
+      const entry = fileEntry(next);
+      const cost = pageItemBytes(entry);
+      // Keep the first omitted entry; always return at least one entry per page.
+      if (entries.length > 0 && usedBytes + cost > this.entryBytes) break;
+      scan.take();
+      entries.push(entry);
+      usedBytes += cost;
+    }
+    if (!sawAny) await this.requireListable(path, budget);
+    const more = scan.peek() !== null;
+    return {
+      resultKind: "files",
+      path: path.absolute,
+      recursive: true,
+      entries,
+      ...excludedReport(scan.excluded),
+      continuationToken: more
+        ? this.continuations.issue("list_files", query, { kind: "tree", scan: scan.state })
+        : null,
+    };
+  }
+
+  /**
+   * Compile exclusion names into one matcher.
+   *
+   * @param names - Directory names, each optionally a single-segment glob
+   * @returns Whether a directory name is excluded
+   * @throws {DomainError} INVALID_ARGUMENT for a name with a slash or a `.`/`..` name; INVALID_PATTERN for unsupported glob syntax
+   */
+  private excludeMatcher(names: readonly string[]): (name: string) => boolean {
+    const matchers = names.map((name) => {
+      if (name.includes("/") || name === "." || name === "..")
+        throw new DomainError(
+          "INVALID_ARGUMENT",
+          `exclude entry ${JSON.stringify(name)} is not a directory name; give single names such as node_modules, without slashes.`,
+        );
+      return compileGlob(name, {
+        patternBytes: this.limits.globPatternBytes,
+        alternatives: this.limits.globAlternatives,
+      });
+    });
+    return (name) => matchers.some((matcher) => matcher.matches(name));
+  }
+
+  /**
+   * After a listing found nothing at all beneath `path`: succeed for the root, otherwise report what is there instead.
+   *
+   * @param path - Directory that was listed
+   * @param budget - Operation budget for the check
+   * @throws {DomainError} NOT_DIRECTORY when the path is a file, NOT_FOUND when nothing is there
+   */
+  private async requireListable(path: WorkspacePath, budget: OperationBudget): Promise<void> {
+    if (path.key === "") return;
+    if ((await this.objects.head(path.key, budget)) !== null) throw notDirectory(path);
+    throw notFound(path);
+  }
+
+  /**
+   * The error for a file read that found no object: IS_DIRECTORY when a directory is there, else NOT_FOUND.
+   *
+   * @param path - Path that was read
+   * @param budget - Operation budget for the directory probe
+   * @returns The error to throw
+   */
+  private async missingFile(path: WorkspacePath, budget: OperationBudget): Promise<DomainError> {
+    // The read already showed there is no file here; only a directory remains possible.
+    return (await this.directoryListing(path, budget)) !== null ? isDirectory(path) : notFound(path);
+  }
+
+  private resume<K extends ContinuationState["kind"]>(
     kind: K,
     tool: string,
     query: string,
     token: string,
-  ): Extract<PageState | GlobState, { kind: K }> {
+  ): Extract<ContinuationState, { kind: K }> {
     const state = this.continuations.resolve(tool, query, token);
     if (!isKind(state, kind))
       throw new DomainError("CURSOR_INVALID", "The continuation token belongs to a different tool.", {
@@ -356,33 +580,37 @@ export class FileTools {
    *
    * @param path - Validated workspace path expected to be a directory
    * @param budget - Operation budget shared by the object requests made here
-   * @throws {DomainError} NOT_DIRECTORY when the path is an object, NOT_FOUND when nothing exists there
+   * @param trailingSlash - True when the caller wrote the path with a trailing slash, which the recovery text then names
+   * @throws {DomainError} NOT_DIRECTORY when the path is a file, NOT_FOUND when nothing exists there
    */
-  private async requireDirectory(path: WorkspacePath, budget: OperationBudget): Promise<void> {
-    const evidence = await this.directoryEvidence(path, budget);
-    if (evidence === "object")
-      throw new DomainError("NOT_DIRECTORY", `${path.absolute} is a file, not a directory.`, {
-        recovery: "Use stat_file or read_file for a file, or list its parent directory.",
-      });
-    if (evidence === "absent") throw notFound(path);
+  private async requireDirectory(path: WorkspacePath, budget: OperationBudget, trailingSlash = false): Promise<void> {
+    const [directory, file] = await Promise.all([
+      this.directoryListing(path, budget),
+      this.objects.head(path.key, budget),
+    ]);
+    if (directory !== null) return;
+    if (file !== null) throw notDirectory(path, trailingSlash);
+    throw notFound(path);
   }
 
   /**
-   * What the native API positively shows at `path`. Provider failures propagate rather than read as absence.
+   * Positive evidence that `path` is a directory, from one listing request: its
+   * marker key or any key beneath it. Provider failures propagate rather than
+   * read as absence.
    *
    * @param path - Validated workspace path to probe
-   * @param budget - Operation budget shared by the head and list requests made here
-   * @returns "directory" for a marker or any child key, "object" for an exact key, otherwise "absent"
+   * @param budget - Operation budget for the listing request
+   * @returns The marker's modification time (null for a directory implied by its children), or null when nothing is there
    */
-  private async directoryEvidence(
+  private async directoryListing(
     path: WorkspacePath,
     budget: OperationBudget,
-  ): Promise<"directory" | "object" | "absent"> {
-    if ((await this.objects.head(`${path.key}/`, budget)) !== null) return "directory";
-    const children = await this.objects.list({ prefix: `${path.key}/`, delimiter: true, maxKeys: 1, budget });
-    if (children.objects.length > 0 || children.commonPrefixes.length > 0) return "directory";
-    if ((await this.objects.head(path.key, budget)) !== null) return "object";
-    return "absent";
+  ): Promise<{ lastModified: string | null } | null> {
+    const marker = `${path.key}/`;
+    const page = await this.objects.list({ prefix: marker, delimiter: true, maxKeys: 1, budget });
+    const first = page.objects[0];
+    if (first !== undefined) return { lastModified: first.key === marker ? first.lastModified : null };
+    return page.commonPrefixes.length > 0 ? { lastModified: null } : null;
   }
 }
 
@@ -432,51 +660,106 @@ function hasUnpairedSurrogate(text: string): boolean {
   return false;
 }
 
-function isKind<K extends (PageState | GlobState)["kind"]>(
-  state: PageState | GlobState,
+function isKind<K extends ContinuationState["kind"]>(
+  state: ContinuationState,
   kind: K,
-): state is Extract<PageState | GlobState, { kind: K }> {
+): state is Extract<ContinuationState, { kind: K }> {
   return state.kind === kind;
 }
 
 /**
- * Serialized bytes one listing entry adds to a page, including its separator.
+ * Bytes one page item adds to the response across both of its forms: the
+ * structured JSON, and the text form in which that JSON is a string and so
+ * has its quotes and backslashes escaped again.
  *
- * @param entry - Entry as it will be serialized into the response
- * @returns UTF-8 length of the entry's JSON plus one byte for the separator
+ * @param item - Entry or path as it will be serialized into the response
+ * @returns UTF-8 length of both forms, each with one byte for its separator
  */
-function entryBytes(entry: FileEntry): number {
-  return Buffer.byteLength(JSON.stringify(entry), "utf8") + 1;
+export function pageItemBytes(item: unknown): number {
+  const structured = JSON.stringify(item);
+  return Buffer.byteLength(structured, "utf8") + 1 + (Buffer.byteLength(JSON.stringify(structured), "utf8") - 2) + 1;
 }
 
 /**
- * Serialized bytes available to a page's entries. The server sends each result
- * as both structured content and text, so the JSON appears twice beside the
- * transport framing; the envelope reserve covers the path, pattern and token.
+ * Serialized bytes available to a page's entries across both forms of the
+ * result. The server sends each result as structured content and as text, and
+ * `pageItemBytes` costs an item in both; the envelope reserve covers the path,
+ * pattern, exclusion report and token, once per form.
  *
  * @param outgoingMessageBytes - Bound on a whole outgoing message in bytes
- * @returns Bytes available to entries, never negative
+ * @returns Bytes available to the entries of both forms together, never negative
  */
 export function pageEntryBudget(outgoingMessageBytes: number): number {
-  return Math.max(0, Math.floor((outgoingMessageBytes - FRAMING_BYTES) / 2) - ENVELOPE_RESERVE_BYTES);
+  return Math.max(0, outgoingMessageBytes - FRAMING_BYTES - 2 * ENVELOPE_RESERVE_BYTES);
 }
 
-function objectEntry(object: ListedObject): FileEntry {
+/**
+ * The `excluded` field of a page: present only when exclusions left something out.
+ *
+ * @param prefixes - Key prefixes of the subtrees skipped during this call, possibly repeated
+ * @returns An object to spread into the result: `{excluded: {count, directories}}`, or nothing
+ */
+function excludedReport(prefixes: readonly string[]): { excluded?: { count: number; directories: string[] } } {
+  const unique = [...new Set(prefixes)];
+  if (unique.length === 0) return {};
+  return {
+    excluded: { count: unique.length, directories: unique.slice(0, EXCLUDED_REPORTED).map(absoluteFromKey) },
+  };
+}
+
+/**
+ * Validate a path that a write may target.
+ *
+ * @param raw - Path as the caller wrote it
+ * @returns The resolved path
+ * @throws {DomainError} IS_DIRECTORY for the root or a trailing slash, RESERVED_PATH for the `.archil` namespace, or a path-policy error
+ */
+function writablePath(raw: string): WorkspacePath {
+  const path = resolveWorkspacePath(raw);
+  if (path.key === "") throw isDirectory(path);
+  if (raw.endsWith("/"))
+    throw new DomainError("IS_DIRECTORY", `${raw} ends with a slash, which names a directory.`, {
+      recovery: "Give the path of the file, without a trailing slash.",
+    });
+  if (isReserved(path))
+    throw new DomainError("RESERVED_PATH", `${path.absolute} is in the provider's reserved .archil namespace.`);
+  return path;
+}
+
+function fileEntry(object: Pick<ScanEntry, "key" | "sizeBytes" | "lastModified">): FileEntry {
   return {
     path: absoluteFromKey(object.key),
-    kind: "object",
+    kind: "file",
     sizeBytes: object.sizeBytes,
-    etag: object.etag,
     lastModified: object.lastModified,
   };
 }
 
 function directoryEntry(path: string, lastModified: string | null): FileEntry {
-  return { path, kind: "directory", sizeBytes: null, etag: null, lastModified };
+  return { path, kind: "directory", sizeBytes: null, lastModified };
+}
+
+function directoryStat(path: string, lastModified: string | null): Record<string, unknown> {
+  return { resultKind: "file", path, kind: "directory", sizeBytes: null, etag: null, lastModified };
+}
+
+function tooLarge(path: WorkspacePath, limit: number, sizeBytes: number | null): DomainError {
+  return new DomainError(
+    "FILE_TOO_LARGE",
+    `${path.absolute} exceeds the ${limit}-byte limit${sizeBytes === null ? "" : ` (${sizeBytes} bytes)`}. No partial content was returned.`,
+  );
 }
 
 function isDirectory(path: WorkspacePath): DomainError {
   return new DomainError("IS_DIRECTORY", `${path.absolute} is a directory.`);
+}
+
+function notDirectory(path: WorkspacePath, trailingSlash = false): DomainError {
+  return new DomainError("NOT_DIRECTORY", `${path.absolute} is a file, not a directory.`, {
+    recovery: trailingSlash
+      ? "Address the file without the trailing slash."
+      : "Use stat_file or read_file for the file, or list its parent directory.",
+  });
 }
 
 function notFound(path: WorkspacePath): DomainError {

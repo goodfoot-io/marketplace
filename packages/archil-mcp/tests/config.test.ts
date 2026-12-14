@@ -5,7 +5,7 @@
  * @summary Unit tests for startup configuration parsing
  */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -48,9 +48,9 @@ describe("parseConfig", () => {
       toolsDir: "/mnt/archil/.tools",
       vcpuCount: 2,
       memSizeMib: 4096,
-      timeoutSeconds: 300,
+      timeoutSeconds: 120,
       maxConcurrentExecutions: 16,
-      maxWaitSeconds: 20,
+      maxWaitSeconds: 50,
     });
     expect(config.stateDir).toMatch(/\/\.local\/state\/archil-mcp\/dsk-abc123$/u);
     expect(config.logFile).toBeUndefined();
@@ -94,7 +94,7 @@ describe("parseConfig", () => {
       "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.",
     ],
     [[], env, "specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file."],
-    [["--disk-id=d", "--max-wait-seconds=21"], env, "--max-wait-seconds must be an integer from 0 to 20."],
+    [["--disk-id=d", "--max-wait-seconds=51"], env, "--max-wait-seconds must be an integer from 0 to 50."],
     [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],
     [["--disk-id=d", "--timeout-seconds=1.5"], env, "--timeout-seconds must be an integer from 1 to 86400."],
     [["--disk-id=d", "--disk-id=e"], env, "--disk-id was given more than once."],
@@ -243,6 +243,42 @@ describe("path setting", () => {
     expect(() => parseConfig(["--disk-id=d"], { ...env, ARCHIL_MCP_PATH: "/a::/b" })).toThrow(
       new ConfigError("ARCHIL_MCP_PATH contains an empty entry."),
     );
+  });
+});
+
+describe("file owner", () => {
+  it("is unset by default, so root owns files written through the object API", () => {
+    expect(parseConfig(["--disk-id=d"], env).fileOwner).toBeUndefined();
+  });
+
+  it("takes both IDs from options, the environment or a config file, for the server, shell and cp", () => {
+    expect(parseConfig(["--disk-id=d", "--file-uid=1000", "--file-gid=100"], env).fileOwner).toEqual({
+      uid: 1000,
+      gid: 100,
+    });
+    expect(
+      parseShellConfig(["--disk-id=d"], { ...env, ARCHIL_MCP_FILE_UID: "0", ARCHIL_MCP_FILE_GID: "65535" }).config
+        .fileOwner,
+    ).toEqual({ uid: 0, gid: 65_535 });
+    expect(
+      parseCopyConfig(["--disk-id=d", "--file-uid", "1000", "--file-gid=1000", "a", "archil:b"], env).connection
+        .fileOwner,
+    ).toEqual({ uid: 1000, gid: 1000 });
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-owner-"));
+    writeFileSync(join(directory, "archil-mcp.json"), JSON.stringify({ diskId: "d", fileUid: 501, fileGid: 20 }));
+    expect(parseConfig([], env, directory).fileOwner).toEqual({ uid: 501, gid: 20 });
+    // An option still overrides the file, one ID at a time.
+    expect(parseConfig(["--file-gid=21"], env, directory).fileOwner).toEqual({ uid: 501, gid: 21 });
+  });
+
+  it.each([
+    [["--file-uid=1000"], "--file-uid needs --file-gid as well: set both the owning user and group IDs, or neither."],
+    [["--file-gid=1000"], "--file-gid needs --file-uid as well: set both the owning user and group IDs, or neither."],
+    [["--file-uid=-1", "--file-gid=0"], "--file-uid must be an integer from 0 to 65535."],
+    [["--file-uid=65536", "--file-gid=0"], "--file-uid must be an integer from 0 to 65535."],
+    [["--file-uid=1000", "--file-gid=x"], "--file-gid must be an integer from 0 to 65535."],
+  ])("rejects %j", (flags, message) => {
+    expect(() => parseConfig(["--disk-id=d", ...flags], env)).toThrow(new ConfigError(message));
   });
 });
 

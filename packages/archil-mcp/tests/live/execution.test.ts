@@ -1,5 +1,5 @@
 /**
- * Live gates: route matrix (1), durability barrier (3), fresh execution (4),
+ * Live gates: route matrix (1), durability (3), fresh execution (4),
  * manager portability with the default image (5), stdin and terminal (9).
  *
  * @summary Live gates for routing, durability, fresh execution, portability and stdin against real sandboxes
@@ -73,11 +73,9 @@ describe.concurrent("gate 1: route matrix", () => {
   ])("%s runs serverless", async ([, extra], { expect }) => {
     const started = await server.call("exec_command", { command: "pwd; echo ok", ...extra });
     const { last, output } = await server.complete(started);
-    expect(started.canCancel).toBe(false);
     expect(last).toMatchObject({
       status: "exited",
       exitCode: 0,
-      canCancel: false,
       cleanup: { status: "notRequired" },
       completionConfirmed: true,
     });
@@ -86,17 +84,15 @@ describe.concurrent("gate 1: route matrix", () => {
 
   it.for<[string, Record<string, unknown>]>([
     ["301-second budget", { timeoutSeconds: 301 }],
-    ["cancellable", { cancellable: true }],
+    ["600-second budget", { timeoutSeconds: 600 }],
   ])("%s runs on a dedicated sandbox", async ([, extra], { expect }) => {
     const started = await server.call("exec_command", { command: "sleep 15; pwd; echo ok", ...extra });
-    expect(started.canCancel).toBe(true);
     const sandboxId = await sandboxIdFor(String(started.executionId));
     expect(sandboxId).toMatch(/\S+/u);
     const { last, output } = await server.complete(started);
     expect(last).toMatchObject({
       status: "exited",
       exitCode: 0,
-      canCancel: true,
       cleanup: { status: "confirmed" },
       completionConfirmed: true,
     });
@@ -104,9 +100,28 @@ describe.concurrent("gate 1: route matrix", () => {
     expect(await noSandboxFor(String(started.executionId))).toBe(true);
   });
 
-  it("stdin runs on a dedicated sandbox", async ({ expect }) => {
+  it("stdin runs serverless and ends at EOF", async ({ expect }) => {
     const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 120 });
-    expect(started).toMatchObject({ canCancel: true, stdinOpen: true, status: "starting" });
+    expect(started).toMatchObject({ stdinOpen: true, cleanup: { status: "notRequired" } });
+    const write = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "piped\n",
+      closeStdin: true,
+    });
+    expect(write.deliveryStatus).toBe("handedOff");
+    const { last, output } = await server.complete(started);
+    expect(output).toBe("piped\n");
+    expect(last).toMatchObject({
+      exitCode: 0,
+      cleanup: { status: "notRequired" },
+      durability: { status: "confirmed" },
+    });
+    expect(await noSandboxFor(String(started.executionId))).toBe(true);
+  });
+
+  it("stdin with a budget over 300 seconds runs on a dedicated sandbox", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 600 });
+    expect(started).toMatchObject({ stdinOpen: true, status: "starting" });
     await sandboxIdFor(String(started.executionId));
     const write = await server.call("write_stdin", {
       executionId: started.executionId,
@@ -119,32 +134,34 @@ describe.concurrent("gate 1: route matrix", () => {
     expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "confirmed" } });
   });
 
-  it("terminal runs on a dedicated sandbox", async ({ expect }) => {
+  it("terminal runs serverless", async ({ expect }) => {
     const started = await server.call("exec_command", {
       command: "tty; stty size",
       terminal: true,
       timeoutSeconds: 120,
     });
-    expect(started).toMatchObject({ canCancel: true, terminal: true });
-    await sandboxIdFor(String(started.executionId));
+    expect(started).toMatchObject({ terminal: true });
     const { last, output } = await server.complete(started);
     expect(output).toContain("/dev/pts/");
     expect(output).toContain("24 80");
-    expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "confirmed" } });
+    expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "notRequired" } });
+    expect(await noSandboxFor(String(started.executionId))).toBe(true);
     expect((last.output as { stream: string }[]).every((event) => event.stream === "terminal")).toBe(true);
   });
 });
 
-describe.concurrent("gate 3: durability barrier", () => {
+describe.concurrent("gate 3: durability", () => {
   async function markerAbsent(executionId: string): Promise<boolean> {
     const read = await server.call("read_file", { path: `.tools/.archil-mcp/barriers/${executionId}` });
     return read.isError && errorCode(read) === "NOT_FOUND";
   }
 
-  it("confirms serverless durability through the barrier and removes the marker", async ({ expect }) => {
+  it("confirms serverless durability from Archil's commit guarantee without a marker", async ({ expect }) => {
     const started = await server.call("exec_command", { command: "printf durable > durable-serverless.txt" });
     const { last } = await server.complete(started);
     expect(last.durability).toMatchObject({ status: "confirmed" });
+    expect(String((last.durability as { detail: string }).detail)).toMatch(/documented guarantee/u);
+    // No barrier is written for a serverless command, and its write is visible at once.
     expect(await markerAbsent(String(started.executionId))).toBe(true);
     const read = await server.call("read_file", { path: "durable-serverless.txt" });
     expect(read.content).toBe("durable");
@@ -153,7 +170,7 @@ describe.concurrent("gate 3: durability barrier", () => {
   it("confirms dedicated durability through a clean stop and removes the marker", async ({ expect }) => {
     const started = await server.call("exec_command", {
       command: "printf durable > durable-dedicated.txt",
-      cancellable: true,
+      timeoutSeconds: 600,
     });
     const { last } = await server.complete(started);
     expect(last.durability).toMatchObject({ status: "confirmed" });
@@ -187,7 +204,7 @@ describe.concurrent("gate 4: fresh execution", () => {
     const firstStart = await server.call("exec_command", {
       command: `${plant}; sleep 15`,
       env: { ROUTE: "dedicated" },
-      cancellable: true,
+      timeoutSeconds: 600,
     });
     const firstSandbox = await sandboxIdFor(String(firstStart.executionId));
     const first = await server.complete(firstStart);
@@ -195,7 +212,7 @@ describe.concurrent("gate 4: fresh execution", () => {
     const secondStart = await server.call("exec_command", {
       command: `${probe}; sleep 15`,
       env: { ROUTE: "dedicated" },
-      cancellable: true,
+      timeoutSeconds: 600,
     });
     const secondSandbox = await sandboxIdFor(String(secondStart.executionId));
     const second = await server.complete(secondStart);
@@ -219,11 +236,11 @@ describe("gate 5: shared npm tools with the default image", () => {
     const fromServerless = await server.complete(await server.call("exec_command", { command: "json --version" }));
     expect(fromServerless.output).toContain("json 11.0.0");
     const fromDedicated = await server.complete(
-      await server.call("exec_command", { command: "json --version", cancellable: true }),
+      await server.call("exec_command", { command: "json --version", timeoutSeconds: 600 }),
     );
     expect(fromDedicated.output).toContain("json 11.0.0");
 
-    const listing = await server.call("list_processes", {});
+    const listing = await server.call("list_processes", { includeServerInfo: true });
     expect(listing.capabilities).toMatchObject({
       tools: { bash: "available", npm: "available", uv: "unavailable", cargo: "unavailable" },
     });
@@ -286,6 +303,131 @@ describe.concurrent("gate 9: stdin and terminal", () => {
     expect(output).toContain("hello bob");
     expect(output).not.toContain("ignored");
     expect(last).toMatchObject({ exitCode: 0, terminal: true });
+  });
+
+  it("interrupts a terminal program with Ctrl-C sent as base64", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "trap 'echo caught; exit 7' INT; echo ready; while :; do sleep 0.2; done",
+      terminal: true,
+      timeoutSeconds: 120,
+    });
+    await server.until(started, (result) => textOf(result).includes("ready") || result.status === "exited");
+    const write = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "Aw==",
+      encoding: "base64",
+    });
+    expect(write.deliveryStatus).toBe("handedOff");
+    const { last, output } = await server.complete(started);
+    expect(output).toContain("caught");
+    expect(last).toMatchObject({ status: "exited", exitCode: 7, stopReason: null, cleanup: { status: "notRequired" } });
+  });
+});
+
+describe.concurrent("guest environment", () => {
+  // Bash indirect expansion, kept out of a template literal.
+  const value = "$" + "{!name-unset}";
+  const probe = `for name in PAGER GIT_PAGER GH_PAGER MANPAGER GIT_TERMINAL_PROMPT DEBIAN_FRONTEND PIP_PROGRESS_BAR TQDM_DISABLE NO_COLOR LANG; do printf "%s=%s\\n" "$name" "${value}"; done`;
+
+  it("sets the non-interactive defaults, which env overrides", async ({ expect }) => {
+    const plain = await server.complete(await server.call("exec_command", { command: probe }));
+    for (const line of [
+      "PAGER=cat",
+      "GIT_PAGER=cat",
+      "GH_PAGER=cat",
+      "MANPAGER=cat",
+      "GIT_TERMINAL_PROMPT=0",
+      "DEBIAN_FRONTEND=noninteractive",
+      "PIP_PROGRESS_BAR=off",
+      "TQDM_DISABLE=1",
+      "NO_COLOR=1",
+    ])
+      expect(plain.output).toContain(`${line}\n`);
+    // The image's own LANG is kept; C.UTF-8 fills in only when it sets none.
+    expect(plain.output).toMatch(/^LANG=\S+$/mu);
+    const overridden = await server.complete(
+      await server.call("exec_command", { command: probe, env: { PAGER: "less", NO_COLOR: "" } }),
+    );
+    expect(overridden.output).toContain("PAGER=less\n");
+    expect(overridden.output).toContain("\nNO_COLOR=\n");
+    expect(overridden.output).toContain("GIT_PAGER=cat\n");
+  });
+
+  it("leaves colour to a terminal program", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: probe, terminal: true, timeoutSeconds: 60 });
+    const { output } = await server.complete(started);
+    expect(output).toContain("PAGER=cat\n");
+    expect(output).toContain("NO_COLOR=unset\n");
+  });
+});
+
+describe.concurrent("model-facing results", () => {
+  it("returns a compact page and the end of long output", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "seq 1 20000; echo FAILED: the last line; exit 3",
+      verbose: false,
+    });
+    const { last } = await server.complete(started);
+    const tail = await server.call("read_process", {
+      executionId: started.executionId,
+      from: "end",
+      maxOutputBytes: 200,
+      verbose: false,
+    });
+    expect(last).toMatchObject({ status: "exited", exitCode: 3 });
+    expect(tail).toMatchObject({ status: "exited", exitCode: 3, hasMoreOutput: false });
+    expect(tail).not.toHaveProperty("serverInstanceId");
+    expect(Number(tail.skippedBytes)).toBeGreaterThan(100_000);
+    expect(textOf(tail)).toContain("FAILED: the last line\n");
+    expect(textOf(tail)).toMatch(/^\d+\n/u);
+  });
+
+  it("returns the program's reply from write_stdin", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "while read -r line; do echo got:$line; done",
+      stdin: true,
+      timeoutSeconds: 120,
+      verbose: false,
+    });
+    const reply = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "one\n",
+      waitSeconds: 10,
+      verbose: false,
+    });
+    expect(reply).toMatchObject({ resultKind: "input", deliveryStatus: "handedOff" });
+    expect(textOf(reply)).toBe("got:one\n");
+    await server.call("write_stdin", { executionId: started.executionId, closeStdin: true });
+    await server.complete(started);
+  });
+
+  it("delivers control characters written as JSON string escapes byte for byte", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "od -An -tx1 | tr -s ' '",
+      stdin: true,
+      timeoutSeconds: 120,
+    });
+    const write = await server.call("write_stdin", {
+      executionId: started.executionId,
+      data: "\u0003\u0004",
+      closeStdin: true,
+    });
+    expect(write.deliveryStatus).toBe("handedOff");
+    const { output, last } = await server.complete(started);
+    expect(output.trim()).toBe("03 04");
+    expect(last.exitCode).toBe(0);
+  });
+
+  it("cleans terminal output unless raw is requested", async ({ expect }) => {
+    const started = await server.call("exec_command", {
+      command: "printf '\\033[31mred\\033[0m\\n'; printf 'step 1\\rstep 2\\n'",
+      terminal: true,
+      timeoutSeconds: 60,
+    });
+    const { output } = await server.complete(started);
+    expect(output).toBe("red\nstep 2\n");
+    const raw = await server.call("read_process", { executionId: started.executionId, raw: true });
+    expect(textOf(raw)).toContain("\u001b[31mred");
   });
 });
 

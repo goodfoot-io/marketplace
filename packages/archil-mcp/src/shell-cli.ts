@@ -21,12 +21,9 @@ import {
 import { errorMessage, sanitize } from "./errors.js";
 import { toolPathDirectories } from "./runtime.js";
 import { DETACHED_STATUS, type LineOutcome, SHELL_BUILTINS, Shell } from "./shell.js";
-import { ShellCompleter } from "./shell-completion.js";
+import { type CompletionLister, ShellCompleter } from "./shell-completion.js";
 import type { Runtime } from "./startup.js";
 import { SERVER_VERSION } from "./version.js";
-
-const DETACH_NOTICE =
-  "archil-mcp: serverless commands cannot be stopped; it continues until it finishes or reaches its deadline. Press Ctrl-C again to return to the prompt.\n";
 
 export interface ShellProcess {
   stdin: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -80,7 +77,9 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
   const shell = new Shell({
     executor: {
       execCommand: async (input, signal) => (await runtime.backend()).manager.execCommand(input, signal),
-      readProcess: async (input, signal) => (await runtime.backend()).manager.readProcess(input, signal),
+      readProcess: async (input, signal, options) =>
+        (await runtime.backend()).manager.readProcess(input, signal, options),
+      terminateProcess: async (input, signal) => (await runtime.backend()).manager.terminateProcess(input, signal),
     },
     stdout: io.stdout,
     stderr: io.stderr,
@@ -104,26 +103,32 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
     })();
     return closing;
   };
-  const onTerminate = (): void => void close(shell.status).then((code) => process.exit(code));
-  process.once("SIGTERM", onTerminate);
+  // A signal ends the shell with the signal's own status, never the status of
+  // an earlier line: a killed run must not read as success.
+  const terminate = (signal: ShellSignal): void => {
+    io.stderr.write(`archil-mcp: stopped by ${signal}. A command still running is stopped as well.\n`);
+    void close(signalExitStatus(signal)).then((code) => process.exit(code));
+  };
+  const onSigterm = (): void => terminate("SIGTERM");
+  const onSigint = (): void => terminate("SIGINT");
+  process.once("SIGTERM", onSigterm);
 
   try {
     let status: number;
     if (command !== undefined) {
-      process.once("SIGINT", onTerminate);
+      process.once("SIGINT", onSigint);
       const outcome = await shell.runLine(command);
       status = outcome.kind === "exit" ? outcome.status : shell.status;
     } else if (io.stdin.isTTY === true) {
       const completer = new ShellCompleter({
-        // Completion waits for preparation like any command; its own time budget bounds the wait.
-        lister: { list: async (options) => (await runtime.backend()).objects.list(options) },
+        lister: preparedLister(async () => (await runtime.backend()).objects),
         mountRoot: WORKSPACE_ROOT,
         builtins: SHELL_BUILTINS,
         commandDirs: completionCommandDirs(config),
       });
       status = await interactive(shell, io, completer);
     } else {
-      process.once("SIGINT", onTerminate);
+      process.once("SIGINT", onSigint);
       status = await script(shell, io);
     }
     return await close(status);
@@ -131,9 +136,48 @@ export async function runShellCommand(argv: readonly string[], io: ShellProcess)
     io.stderr.write(`archil-mcp: ${sanitize(errorMessage(error))}\n`);
     return await close(1);
   } finally {
-    process.removeListener("SIGTERM", onTerminate);
-    process.removeListener("SIGINT", onTerminate);
+    process.removeListener("SIGTERM", onSigterm);
+    process.removeListener("SIGINT", onSigint);
   }
+}
+
+/** Longest wait for preparation when a completion carries no time budget of its own. */
+const UNBUDGETED_PREPARATION_MS = 300;
+
+/**
+ * A completion lister over a backend that may still be preparing. Waiting for
+ * preparation is charged to the completion's time budget, so a Tab pressed
+ * during a slow startup completes to nothing instead of holding the prompt.
+ *
+ * @param objects - Resolves with the object lister once the Archil checks have passed; rejects when they failed
+ * @returns A lister whose `list` rejects when preparation outlasts the budget or failed
+ */
+export function preparedLister(objects: () => Promise<CompletionLister>): CompletionLister {
+  return {
+    list: async (options) => {
+      let timer: NodeJS.Timeout | undefined;
+      const ready = await Promise.race([
+        objects(),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), options.budget?.remainingMs() ?? UNBUDGETED_PREPARATION_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (ready === null) throw new Error("completion timed out while the disk was being checked");
+      return ready.list(options);
+    },
+  };
+}
+
+export type ShellSignal = "SIGINT" | "SIGTERM";
+
+/**
+ * The exit status for a shell ended by a signal, by the usual 128 + signal number rule.
+ *
+ * @param signal - Signal that ended the shell
+ * @returns 130 for SIGINT, 143 for SIGTERM
+ */
+export function signalExitStatus(signal: ShellSignal): number {
+  return signal === "SIGINT" ? DETACHED_STATUS : 143;
 }
 
 /**
@@ -158,8 +202,7 @@ async function script(shell: Shell, io: ShellProcess): Promise<number> {
 
 /**
  * The interactive loop. Lines typed while a command runs are queued. Ctrl-C at
- * the prompt clears the line; while a command runs, the first Ctrl-C explains
- * that serverless work cannot be stopped and the second stops following it.
+ * the prompt clears the line; while a command runs, Ctrl-C stops the command.
  * Tab completes command, file and directory names from the disk.
  *
  * @param shell - Shell that runs each queued line
@@ -176,7 +219,7 @@ function interactive(shell: Shell, io: ShellProcess, completer: ShellCompleter):
     completer: completer.readlineCompleter(() => shell.cwd),
   });
   const queue: string[] = [];
-  let running: { detach: AbortController; interrupts: number } | null = null;
+  let running: { detach: AbortController } | null = null;
   let ended = false;
 
   return new Promise<number>((resolve) => {
@@ -201,7 +244,7 @@ function interactive(shell: Shell, io: ShellProcess, completer: ShellCompleter):
           return;
         }
         const detach = new AbortController();
-        running = { detach, interrupts: 0 };
+        running = { detach };
         let outcome: LineOutcome;
         try {
           outcome = await shell.runLine(line, detach.signal);
@@ -225,9 +268,7 @@ function interactive(shell: Shell, io: ShellProcess, completer: ShellCompleter):
     });
     rl.on("SIGINT", () => {
       if (running !== null) {
-        running.interrupts++;
-        if (running.interrupts === 1) io.stderr.write(`\n${DETACH_NOTICE}`);
-        else running.detach.abort();
+        running.detach.abort();
         return;
       }
       rl.write(null, { ctrl: true, name: "u" });

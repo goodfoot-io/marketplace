@@ -2,10 +2,10 @@
 
 `@goodfoot/archil-mcp` is an MCP server that gives an AI assistant a shell and a file system on one of your [Archil](https://docs.archil.com/) disks. The assistant runs commands in Archil's cloud compute with the disk mounted at `/mnt/archil`, and reads and writes files on the same disk directly. Nothing runs on your own machine except this small server, which your MCP client starts for you.
 
-It provides ten tools:
+It provides eleven tools:
 
 - **Shell:** `exec_command`, `read_process`, `write_stdin`, `terminate_process`, `list_processes`
-- **Files:** `read_file`, `write_file`, `list_files`, `stat_file`, `glob`
+- **Files:** `read_file`, `write_file`, `edit_file`, `list_files`, `stat_file`, `glob`
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
@@ -29,11 +29,11 @@ In your project directory, run the setup wizard:
 npx -y @goodfoot/archil-mcp init
 ```
 
-It asks for your API key (hidden as you type) and region, checks the key, then asks for a disk ID from the list it shows; leave it blank to create a new disk after confirming its name. It writes `./archil-mcp.json` and `./.env.archil` (the key only, mode 600), offers to add `.env.archil` to `.gitignore`, checks the result as the server would at startup, and prints the command that adds the server to Claude Code. Existing files are updated only after you confirm the changes. Details are in [docs/configuration.md](docs/configuration.md#setup-wizard).
+It asks for your API key (hidden as you type) and region, checks the key, then asks for a disk ID from the list it shows; leave it blank to create a new disk after confirming its name. In a directory that is already set up, Enter keeps the stored key and the configured disk. It writes `./archil-mcp.json` and `./.env.archil` (the key only, mode 600), offers to add `.env.archil` to `.gitignore`, checks the result as the server would at startup, and prints the command that adds the server to Claude Code. Existing files are updated only after you confirm the changes. Details are in [docs/configuration.md](docs/configuration.md#setup-wizard).
 
 ### Try it by hand
 
-Try it from a terminal first. The server talks MCP over stdin and stdout, so on success it waits silently; press Ctrl-C to stop it. A problem with the key, region or disk is reported on stderr with exit code 1.
+Try it from a terminal first. The server talks MCP over stdin and stdout, so on success it waits silently; press Ctrl-C to stop it. A problem with the key, region or disk is printed on stderr, but the server keeps running and returns that failure from each tool call, so an MCP client shows it. Only a local problem (configuration, the state lock, the log or the spool directory) ends the process, with exit code 2 for configuration and 1 for the others.
 
 ```bash
 export ARCHIL_API_KEY=key-...            # your API key
@@ -51,7 +51,7 @@ The server reads its settings from command-line options, environment variables, 
 | Disk | `--disk-id=<id>` or `ARCHIL_DISK_ID` | Required |
 | Region | `--region=<region>` or `ARCHIL_REGION` | `aws-us-east-1` |
 | Image | `--base-image=<ref>` or `--image-id=<id>` (or `ARCHIL_BASE_IMAGE` / `ARCHIL_IMAGE_ID`) | `node:24-bookworm`, pinned by digest |
-| Command size and budget | `--vcpu-count`, `--mem-size-mib`, `--timeout-seconds` | 2 vCPU, 4096 MiB, 300 s |
+| Command size and budget | `--vcpu-count`, `--mem-size-mib`, `--timeout-seconds` | 2 vCPU, 4096 MiB, 120 s |
 
 The API key is deliberately not accepted as a command-line option, because arguments are visible to other processes and are often saved in shared config files. Give it to the server through your client's `env` setting, or put it in the project's [`.env.archil`](#env-files). Where the client can, reference a variable from your own environment rather than pasting the key into a config file; each client section below shows how.
 
@@ -250,7 +250,7 @@ In ChatGPT, add a custom MCP server and select the tunnel. Custom MCP servers ar
 
 ### OpenAI Agents SDK
 
-The Python Agents SDK starts stdio servers with `MCPServerStdio`. Its default session timeout is 5 seconds. The server answers `initialize` without waiting for Archil, but a first tool call waits for the background checks and a command can take up to 20 seconds to return, so raise it:
+The Python Agents SDK starts stdio servers with `MCPServerStdio`. Its default session timeout is 5 seconds. The server answers `initialize` without waiting for Archil, but a first tool call waits for the background checks and a call can wait up to 50 seconds before it returns, so raise it:
 
 ```python
 from agents import Agent
@@ -268,15 +268,17 @@ Set `ARCHIL_API_KEY` and `ARCHIL_REGION` in the environment of the Python proces
 
 ### Other clients
 
-Any client that launches stdio MCP servers can use the same three parts: the command `npx -y @goodfoot/archil-mcp --disk-id=<id>`, `ARCHIL_API_KEY` in the server's environment, and optionally `ARCHIL_REGION`. Allow about 30 seconds for the first `npx` download. A tool call can wait up to 20 seconds before it returns.
+Any client that launches stdio MCP servers can use the same three parts: the command `npx -y @goodfoot/archil-mcp --disk-id=<id>`, `ARCHIL_API_KEY` in the server's environment, and optionally `ARCHIL_REGION`. Allow about 30 seconds for the first `npx` download. A tool call can wait up to 50 seconds before it returns.
 
 ## How commands run
 
-- **Where:** a command with a budget of at most 300 seconds, and no `stdin`, `terminal` or `cancellable`, runs as an Archil serverless execution at the requested size. Any other command gets its own dedicated sandbox, which is stopped and deleted when the command ends. No idle compute is kept running.
-- **What is shared:** the disk, mounted at `/mnt/archil`, which is also the default working directory. `/tmp`, background processes and shell state do not survive between commands.
+- **Where:** a command with a budget of at most 300 seconds runs as an Archil serverless execution at the requested size, including one that takes input or a terminal. A longer budget gets its own dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. No idle compute is kept running.
+- **What is shared:** the disk, mounted at `/mnt/archil`, which is also the default working directory. Every command starts in a fresh environment: the working directory, environment variables, `/tmp`, background processes and shell state do not survive between commands.
+- **Non-interactive by default:** pagers are set to `cat`, Git does not prompt for credentials, apt does not ask questions, pip and tqdm draw no progress bars, and colour is off outside a terminal. A command's `env` can replace any of these.
 - **Installed tools:** `npm install --global` installs under `/mnt/archil/.tools`, which is on `PATH` in every later command. uv and Cargo use the same directory when the image provides them; the default image does not. To put your own disk directories on `PATH`, set `"path": ["$PATH", "/mnt/archil/bin"]` in `archil-mcp.json` (see [configuration](docs/configuration.md)).
-- **Long commands:** `exec_command` waits up to 10 seconds, then returns a handle. Use `read_process` to follow the output, and `terminate_process` to stop a dedicated execution.
-- **Finished means saved:** a result reports `durability: confirmed` once the command's writes to the disk are known to be committed, and `cleanup: confirmed` once its sandbox is deleted.
+- **Long commands:** `exec_command` waits up to 10 seconds, then returns a handle. Use `read_process` to follow the output (`from: "end"` reads the last part, where failures usually are), and `terminate_process` to stop an execution.
+- **Small results:** execution results are compact by default and a page holds 24 KiB of output, which keeps a result within what MCP clients show inline. `verbose: true` returns the full record; terminal output is shown without escape sequences unless `raw: true` is set.
+- **Finished means saved:** the full record reports `durability: confirmed` once the command's writes to the disk are known to be committed (for a serverless command, Archil commits them before it returns the exit), and `cleanup: confirmed` once its sandbox is deleted. A compact result leaves both out when they reach that outcome and shows them whenever they have not.
 - **Cleanup after a crash:** the server records each sandbox it creates and, on its next start, deletes any it left behind. It only ever deletes sandboxes that it labelled itself.
 
 [docs/results.md](docs/results.md) explains every result field and error.
@@ -305,8 +307,8 @@ With a terminal on stdin you get a prompt such as `archil:/mnt/archil$ `, which 
 
 - **Built-in commands:** `cd [dir]` (checked on the disk; `cd -` returns to the previous directory), `pwd`, `export NAME=value` (with no arguments, lists your variables), `unset NAME`, `help`, and `exit [n]` or `quit`. Built-ins take values literally, so write `export P=/opt/bin` rather than `export P=$PATH`. A line that combines a built-in with other shell syntax, such as `cd dir && make`, runs remotely as one command and changes nothing locally.
 - **Tab completion:** Tab completes command names and file and directory names on the disk, relative to your working directory; after `cd` it offers directories only. Command names come from the built-ins, a fixed list of common commands, the programs in the shared tool directories (`npm/bin`, `uv/bin`, `uv/python-bin`, `cargo/bin`), and the programs in any directory on the disk named by the `path` setting. Completion reads the disk's file listing and never starts a command; each listing is reused for 5 seconds, and a listing that takes longer than 300 ms offers nothing. Programs that exist only in the image are offered only when they are among the common commands.
-- **Ctrl-C:** serverless commands cannot be stopped. The first Ctrl-C explains this; the second returns you to the prompt while the command finishes on its own. Ctrl-D at the prompt leaves the shell.
-- **Exit status:** the command's own exit code; 124 when it reached its deadline; 125 when it could not start; 130 after you stopped following it with Ctrl-C; 1 for a shell or service error.
+- **Ctrl-C:** stops the running command at once and returns you to the prompt. The command gets no signal it could handle, so it cannot clean up. Ctrl-D at the prompt leaves the shell.
+- **Exit status:** the command's own exit code; 124 when it reached its deadline; 125 when it could not start; 130 after you stopped it with Ctrl-C; 1 for a shell or service error. A signal that ends `--command` or script mode stops the running command and exits 130 (`SIGINT`) or 143 (`SIGTERM`), never the status of an earlier line.
 - **Beside an MCP server:** the shell takes the same options and runs the same Archil checks and cleanup as the server. The prompt appears without waiting for the checks; the first command that needs Archil waits for them. It keeps its own default state directory (`<state-base>/archil-mcp/<disk-id>-shell`), so it can run alongside a server for the same disk.
 
 Limitations:
@@ -314,7 +316,7 @@ Limitations:
 - **No interactive programs.** Commands get no terminal and their stdin is closed, so editors, pagers and programs that prompt for input do not work.
 - **stdout and stderr can arrive out of order.** Archil delivers each stream in separate chunks, so lines written to both in quick succession may print grouped by stream (for example `err1` before `out1`). Nothing is lost, and output spaced out in time keeps its order; add `2>&1` to a command when the exact interleaving matters.
 - **Only the disk persists.** `$?`, background jobs, `/tmp` and anything set inside a command (for example `cd` inside `cd a && ls`) are gone by the next line.
-- **Each line has a budget.** It is `--timeout-seconds`, 300 seconds by default. A budget over 300 seconds runs each line in a dedicated sandbox instead, which takes longer to start.
+- **Each line has a budget.** It is `--timeout-seconds`, 120 seconds by default. A budget over 300 seconds runs each line in a dedicated sandbox instead, which takes longer to start.
 - **Every line is a billed execution** with its own start-up time, usually around a second. The first command after the image changes can take much longer while Archil prepares it.
 
 The full help text, including every option, is in [docs/configuration.md](docs/configuration.md#shell).
@@ -351,15 +353,17 @@ This section is generated from the server's source with `yarn run docs`. Each to
 
 ### `exec_command`
 
-Runs a Bash command against the shared disk, which is mounted at `/mnt/archil` in every execution. Each call gets a fresh environment: nothing in `/tmp`, no background process and no shell state carries over to the next call. Only files on the shared disk persist.
+Runs a Bash command against the shared disk, which is mounted at `/mnt/archil` in every execution. Every command starts in a fresh environment: no working directory, exported variable, file in `/tmp` or background process carries over to the next call. Only files on the shared disk persist, so pass `cwd` and `env` with each command that needs them.
 
-The server chooses where the command runs. A command with a budget of at most 300 seconds and no `stdin`, `terminal` or `cancellable` runs as an Archil serverless execution at the requested size. Anything else gets a fresh dedicated sandbox, which is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish (not at all when `stdin` or `terminal` is set, so you can send input). A command still running after that returns its handle and output so far; follow it with `read_process`.
+Commands run non-interactively. Before the command, the server sets `PAGER`, `GIT_PAGER`, `GH_PAGER` and `MANPAGER` to `cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1` and, without a terminal, `NO_COLOR=1`, plus `LANG=C.UTF-8` when the image sets no `LANG`. Any of them can be replaced through `env`.
+
+The server chooses where the command runs. A command with a budget of at most 300 seconds runs as an Archil serverless execution at the requested size, whether or not it takes input or a terminal. A longer budget gets a fresh dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish; with `stdin` or `terminal` set it waits only about a second, for the program's first output, so you can send input. A command still running after that returns its handle and output so far; follow it with `read_process`. The default time budget is 120 seconds. Starting can itself be slow. Archil prepares an image the first time it is used, which has taken about 30 seconds; later commands usually start within half a second, or within about 10 seconds when the account is at capacity.
 
 Pass the same `operationId` when retrying after a lost reply: the server returns the original execution instead of running the command twice.
 
 **Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
-> Run a shell command in the shared workspace. Return its result or an execution handle for subsequent observation and input.
+> Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -369,125 +373,175 @@ Pass the same `operationId` when retrying after a lost reply: the server returns
 | `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved. |
 | `vcpuCount` | integer, 1–32 | server default, initially `2` | Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size. |
 | `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Allocated memory in MiB. Omission uses the startup default, initially 4096. The account and region must support the requested size. |
-| `timeoutSeconds` | integer, 1–86,400 | server default, initially `300` | Finite execution budget and host deadline from acceptance, including setup. Omission uses the startup default, initially 300. The provider receives the remaining runtime at submission; in-flight startup and network delays can extend actual remote completion. Polling never renews the budget. |
-| `stdin` | boolean | `false` | Keep standard input available for later writes. False closes nonterminal input before the command runs. |
-| `terminal` | boolean | `false` | Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input and combines output into a terminal channel. |
-| `cancellable` | boolean | `false` | Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation. |
+| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 300 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget. |
+| `stdin` | boolean | `false` | Keep standard input open so write_stdin can send text. The call then waits only about a second for the program's first output. False closes nonterminal input before the command runs. |
+| `terminal` | boolean | `false` | Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input, so the call waits only about a second for first output, and combines output into a terminal channel, which results show cleaned of escape sequences unless raw is set. A program ended by Ctrl-C usually reports exitCode -1, which means a signal ended it. |
 | `operationId` | string, 1–128 chars | — | Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted. |
-| `maxOutputBytes` | integer, 4–65,536 | `32768` | Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
+| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
+| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
 
 ### `read_process`
 
-Reports an execution's state and returns a page of its retained output. Reading never consumes output: pass `nextCursor` from the previous result to continue, or omit `cursor` to start again from the earliest retained byte.
+Reports an execution's state and returns a page of its retained output. Reading never consumes output: pass `nextCursor` from the previous result to continue, or omit `cursor` to start again from the earliest retained byte. With `from: "end"` it returns the last part of the output instead, starting at a whole line, which is where a failing build or test run usually says what went wrong; `skippedBytes` counts what came before.
 
-Use `waitSeconds` to wait for new output or a state change. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. `completionConfirmed` and `observationComplete` tell you when there is nothing more to wait for.
+Use `waitSeconds` (at most 50) to wait for new output or a state change. Once output arrives the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call returns a whole burst rather than its first line. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. After the command has ended, a read returns once cleanup and durability are final, not for each step on the way.
+
+Results are compact by default: the status, exit code, output and the few fields needed to continue, with cleanup and durability shown only when they are not the expected outcome. `verbose: true` returns the full record. Output from a terminal is shown without escape sequences and with each redrawn line in its final state; `raw: true` returns it as received.
 
 **Description** sent to the model, with title "Read output" (read-only, non-destructive, idempotent):
 
-> Observe an execution and retrieve retained output without consuming it.
+> Wait for output or a state change from an execution and return a page of its output. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response's nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. Once the command has ended, the call returns when cleanup and durability are final.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution handle returned by exec_command in this server instance. |
-| `cursor` | string, 1–4,096 chars | — | Output position returned by a previous execution response. Omission begins at the earliest retained output; any earlier output loss is reported explicitly. |
-| `waitSeconds` | integer, 0–60 | `10` | Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline. |
-| `maxOutputBytes` | integer, 4–65,536 | `32768` | Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor. |
-| `knownStateVersion` | integer, 0–9,007,199,254,740,991 | — | Last observed state version. Return immediately when a newer state is already known, even when there is no new output. |
+| `cursor` | string, 1–4,096 chars | — | Output position to read from, normally the nextCursor of the previous response for this execution. Omission begins at the earliest retained output, repeating output already returned; any earlier output loss is reported explicitly. |
+| `from` | `"start"` or `"end"` | — | Where to read when no cursor is given. "start", the default, begins at the earliest retained output. "end" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor. |
+| `waitSeconds` | integer, 0–50 | `10` | Longest time in seconds to wait for new output or a state change. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
+| `knownStateVersion` | integer, 0–9,007,199,254,740,991 | — | Last observed stateVersion, from a verbose result. Return immediately when a newer state is already known, even when there is no new output. |
+| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
+| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+
+Do not combine `cursor` and `from`.
 
 ### `write_stdin`
 
-Sends text to an execution started with `stdin: true` or `terminal: true`. Include any newline the program expects. Set `closeStdin` to signal end of input to a program reading a pipe; a terminal has no pipe to close, so send its own control characters instead (for example `\u0004` for Ctrl-D).
+Sends text to an execution started with `stdin: true` or `terminal: true`, then waits briefly (`waitSeconds`, 1 by default) and returns the output that follows, so one call covers one exchange with an interactive program. Include any newline the program expects. Control characters can be written as JSON string escapes, such as `\u0003` for Ctrl-C. Set `closeStdin` to signal end of input to a program reading a pipe; a terminal has no pipe to close, so send its own control characters instead (for example `\u0004` for Ctrl-D).
 
 Input written before the environment is ready is queued and delivered in order. Pass a `writeId` to make a retried write safe: the server reports the original delivery instead of sending the text again.
 
 **Description** sent to the model, with title "Send input" (changes state, destructive, not idempotent):
 
-> Send text to an active execution or finish its standard input.
+> Send text to an execution started with stdin or terminal, or close its standard input, then wait briefly and return the output that follows, so one call covers one exchange with an interactive program. Use read_process for output that comes later.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution handle whose standard input is still open. |
-| `data` | string, up to 65,536 chars | `""` | UTF-8 text to send, including any desired newline or terminal control characters. At most 65,536 encoded bytes. |
+| `data` | string, up to 87,384 chars | `""` | Text to send, including any newline the program expects. For terminal control characters such as Ctrl-C, prefer encoding base64: many clients strip or rewrite control characters in strings. At most 65,536 bytes after decoding. |
+| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | How data is encoded. Use base64 for terminal control characters and for bytes that are not valid UTF-8: Aw== is Ctrl-C and BA== is Ctrl-D. A control character that does arrive intact in a utf8 string, such as U+0003, is delivered as that byte. |
 | `closeStdin` | boolean | `false` | After sending the text, close nonterminal standard input. Closing a terminal this way is unsupported and rejects the whole write before any bytes are sent. |
 | `writeId` | string, 1–128 chars | — | Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write. |
+| `cursor` | string, 1–4,096 chars | — | Output position the returned page starts from, normally the nextCursor of the previous response for this execution. Omission begins at the output position when this input was accepted, so the page holds the program's response. |
+| `waitSeconds` | integer, 0–50 | `1` | Longest time in seconds to wait for the program's response after the input is handed off. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
+| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
+| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
 
 At least one must hold: `data` is non-empty, or `closeStdin` is `true`.
 
 ### `terminate_process`
 
-Stops a dedicated execution and its whole environment, then deletes the sandbox. The result reports whether the stop and the cleanup were confirmed.
+Stops a running execution and its whole environment; a dedicated sandbox is then deleted. The result reports whether the stop and any cleanup were confirmed, and carries a page of output as `read_process` returns it: from `cursor` when one is given, otherwise the end of the output (`from: "start"` reads from the beginning instead).
 
-Short serverless executions cannot be cancelled: for an active one this returns `CANCELLATION_UNSUPPORTED` and the command continues until it finishes or reaches its deadline. Start work with `cancellable: true` when you may need to stop it. Terminating an execution that has already finished changes nothing and returns its record.
+The stop is a hard one: the command receives no signal it could handle, so it cannot clean up, and writes it had not flushed may be lost (`durability` is `unverified`). A serverless execution reports `exitCode: null`, because Archil sends no exit status for a command it was asked to stop. Terminating an execution that has already finished changes nothing and returns its record.
 
 **Description** sent to the model, with title "Stop execution" (changes state, destructive, idempotent):
 
-> Request that an execution stop and report whether termination has been confirmed.
+> Stop a running execution and report whether the stop is confirmed. The stop is immediate, with no grace signal, so the command cannot clean up. Returns a page of output as read_process does: from cursor when one is given, otherwise the last part of the output. With waitSeconds 0 the result can still show running; stopRequested shows the stop was accepted.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution handle to terminate. A completed execution is an idempotent no-op. |
-| `waitSeconds` | integer, 0–60 | `10` | Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline. |
+| `cursor` | string, 1–4,096 chars | — | Output position to read from, normally the nextCursor of the previous response for this execution, so the result holds only output not yet seen. Omission returns the last part of the output; see from. |
+| `from` | `"start"` or `"end"` | — | Where to read when no cursor is given. "end", the default for a stop, returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one; skippedBytes reports the earlier output left out. "start" begins at the earliest retained output, repeating output already returned. Cannot be combined with cursor. |
+| `waitSeconds` | integer, 0–50 | `10` | Longest time in seconds to wait for the stop and any cleanup to be confirmed. Zero returns immediately after requesting the stop. A server started with a lower maximum uses that instead. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
+| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
+| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+
+Do not combine `cursor` and `from`.
 
 ### `list_processes`
 
-Lists this server's executions and reports its configuration: the shared workspace root, default resources and image, which shared tools (Bash, npm, uv, Cargo) the image provides, and the server's limits. It never starts compute, so it is a safe first call.
+Lists this server's executions. Each entry is compact by default: the execution handle, its label and the first line of its command, then its status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome. `verbose: true` returns full records instead. With `includeServerInfo` it also reports the server's configuration: the shared workspace root, default resources and image, which shared tools (Bash, npm, uv, Cargo) the image provides, and the server's limits. It never starts compute, so it is a safe first call.
 
 Pass an `operationId` to find out what happened to a start whose reply was lost.
 
 **Description** sent to the model, with title "List executions" (read-only, non-destructive, idempotent):
 
-> List active executions and inspect retained execution results.
+> List active executions and inspect retained execution results. Each entry gives the execution's status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome; set verbose for full records. Set includeServerInfo to also get the server's defaults, image capabilities and limits.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `includeCompleted` | boolean | `false` | Include recently completed executions in addition to active or unresolved executions. |
+| `includeCompleted` | boolean | `false` | Include recently completed executions in addition to active or unresolved executions. Executions are listed oldest first. |
+| `includeServerInfo` | boolean | `false` | Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image), terminal and image tool capabilities, and the server's limits. |
 | `operationId` | string, 1–128 chars | — | Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
+| `verbose` | boolean | `false` | Return each execution's full record: operationId, timestamps, directory, resources, deadline, retention, state version, and cleanup and durability detail. By default each entry keeps only what is needed to choose an execution and act on it. |
 
 Do not combine `operationId` and `continuationToken`.
 
 ### `read_file`
 
-Reads a whole file from the shared disk through Archil's object API, without starting any compute. Text must be valid UTF-8; use `encoding: "base64"` for binary files. Files larger than 1 MiB are refused rather than truncated; read an excerpt with a shell command instead.
+Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends early rather than exceed about 36,000 characters, so a default read stays small enough for any client to keep in the conversation. `truncated` and `nextOffset` say where to continue; `totalLines` gives the file's length when the read reached its end. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8.
+
+For binary data, `encoding: "base64"` returns the whole file instead, up to 1 MiB.
 
 **Description** sent to the model, with title "Read file" (read-only, non-destructive, idempotent):
 
-> Read the complete contents of a file in the shared workspace.
+> Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | File path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported. |
+| `path` | string, 1–4,096 chars | **required** | File path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Represent the complete file as strict UTF-8 text or standard padded base64. |
+| `offset` | integer, 1–100,000,000 | — | First line to return, counting from 1. Default 1. Text reads only. |
+| `limit` | integer, 1–100,000 | — | Most lines to return. Default 2,000. A page also ends before it would exceed about 36,000 characters. Text reads only. |
+| `lineNumbers` | boolean | — | Prefix each line with its number and a tab, as cat -n does. Default false. Text reads only. |
 
 ### `write_file`
 
-Creates or replaces a file on the shared disk without starting any compute. Missing parent directories are created. The write is all-or-nothing and is never retried automatically: if the outcome is uncertain the server says so (`OUTCOME_UNKNOWN`) instead of guessing.
+Creates or replaces a file on the shared disk without starting any compute. Missing parent directories are created. The file and any directories created for it are owned by root, or by the user and group set with `--file-uid` and `--file-gid`. The write is all-or-nothing and is never retried automatically: if the outcome is uncertain the server says so (`OUTCOME_UNKNOWN`) instead of guessing.
+
+The object API does not wait for commands that have the file open. A running command that keeps writing to the file through an already open descriptor never reaches the new file: its later writes are silently lost or fail with an I/O error.
 
 **Description** sent to the model, with title "Write file" (changes state, destructive, idempotent):
 
-> Create or replace a file in the shared workspace.
+> Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | Destination file path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported. |
+| `path` | string, 1–4,096 chars | **required** | Destination file path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
 | `content` | string, up to 1,398,104 chars | **required** | Complete replacement contents in the selected encoding. At most 1,048,576 decoded bytes; empty content creates an empty file. |
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Represent the complete file as strict UTF-8 text or standard padded base64. |
 | `mode` | integer, 0–511 | `420` | Unix permission bits as a decimal integer, such as 420 for 0644 or 493 for 0755. The replacement receives these permissions; existing permissions are not preserved. |
 
-### `list_files`
+### `edit_file`
 
-Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. Results are paged: pass `continuationToken` with otherwise identical arguments to continue.
+Changes part of a UTF-8 text file without sending the whole file back: each edit names the exact text to replace (`oldText`) and its replacement. The server reads the file, applies the edits in order in memory, and writes the result in one request, so either every edit lands or none does. `oldText` must match exactly, including whitespace and line endings, and must be unique unless `replaceAll` is set. When it is not found, the error quotes the nearest lines with their numbers; when it is ambiguous, the error lists the lines where it occurs. The result reports the new ETag and the changed line ranges.
 
-**Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
+Pass the ETag from `read_file` as `expectedEtag` to refuse the edit when the file changed since it was read (`FILE_CHANGED`). Archil's object API cannot make a write conditional on an ETag, so the check compares the ETag of the content that is edited, and a write landing in the moment between that read and the edit's write is overwritten. The object API also cannot report a file's permissions or owner: the edited file gets the configured file owner (root unless `--file-uid` and `--file-gid` are set) and is written with `mode`. Without `mode`, a file whose text begins with `#!` is written as 0755 and any other as 0644, so pass `mode: 493` to keep an executable that is not a script executable.
 
-> List files and directories in the shared workspace.
+**Description** sent to the model, with title "Edit file" (changes state, destructive, not idempotent):
+
+> Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \r\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since; the check and the write are separate requests, so a write that lands between them is overwritten. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | `"."` | Directory to list, relative to /mnt/archil or absolute within it. |
-| `recursive` | boolean | `false` | Include descendant entries. False returns immediate children. |
-| `limit` | integer, 1–1,000 | `1000` | Maximum returned entries, counting both object entries and directories. |
+| `path` | string, 1–4,096 chars | **required** | File to edit, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
+| `edits` | array | **required** | Replacements, applied in order, each to the text the previous ones produced. Either all apply or nothing is written. |
+| `expectedEtag` | string, 1–256 chars | — | ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs. |
+| `mode` | integer, 0–511 | — | Unix permission bits for the edited file as a decimal integer, such as 420 for 0644 or 493 for 0755. The file's current permissions cannot be read through the object API, so omission writes 493 (0755) when the edited text begins with #!, as a script does, and 420 (0644) otherwise. Pass 493 to keep any other executable file executable. |
+
+### `list_files`
+
+Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. A symbolic link or special file is listed as an empty file; `stat_file` and `read_file` report it as `UNSUPPORTED_FILE_TYPE`. Results are paged: pass `continuationToken` with otherwise identical arguments to continue.
+
+A recursive listing leaves out `.git` and `node_modules` directories at any depth unless `exclude` names other directories, or is empty to include everything. Excluded directories are skipped without being read, and the page's `excluded` field counts and names the ones it met, so their files are not mistaken for missing.
+
+**Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
+
+> List the files and directories directly inside a workspace directory, or every file beneath it with recursive. A recursive listing leaves out .git and node_modules directories unless exclude says otherwise, and its excluded field lists the directories it left out. A symbolic link or special file is listed as an empty file.
+
+| Parameter | Type | Required / default | Description |
+|---|---|---|---|
+| `path` | string, 1–4,096 chars | `"."` | Directory to list, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
+| `recursive` | boolean | `false` | List every file beneath the directory. A recursive listing holds files only; their paths imply the directories. False returns the immediate children, directories included. |
+| `limit` | integer, 1–1,000 | `200` | Maximum returned entries. |
+| `exclude` | array | `[".git","node_modules"]` | Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Applies only to a recursive listing. |
 | `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
 
 ### `stat_file`
@@ -496,25 +550,28 @@ Reports whether a path is a file or a directory, with its size, ETag and modific
 
 **Description** sent to the model, with title "Inspect file" (read-only, non-destructive, idempotent):
 
-> Inspect metadata for a file or directory in the shared workspace.
+> Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools; inspect them with exec_command.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | File or directory path, relative to /mnt/archil or absolute within it. |
+| `path` | string, 1–4,096 chars | **required** | File or directory path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
 
 ### `glob`
 
-Finds paths on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call; when it stops early it says so and returns a continuation token, even if nothing has matched yet.
+Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call; when it stops early it says so and returns a continuation token, even if nothing has matched yet. `scannedEntries` counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern.
+
+`.git` and `node_modules` directories are left out unless `exclude` says otherwise, except where the pattern names them in its literal leading part (`node_modules/react/**` searches that package). The `excluded` field names the directories that were skipped.
 
 **Description** sent to the model, with title "Find files" (read-only, non-destructive, idempotent):
 
-> Find paths matching a glob pattern in the shared workspace.
+> Find files matching a glob pattern in the shared workspace. .git and node_modules directories are not searched unless exclude says otherwise or the pattern names them in its literal leading part; the excluded field lists the directories that were skipped. Directories are never returned; a symbolic link is matched as if it were an empty file.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `pattern` | string, 1–4,096 chars | **required** | Relative glob pattern beneath directory. Supports *, **, ?, character classes, and brace alternatives. Absolute patterns are accepted only within /mnt/archil when directory is omitted or '.', and are anchored at that root. |
-| `directory` | string, 1–4,096 chars | `"."` | Search root relative to /mnt/archil, or an absolute directory within it. Absolute patterns require the default search root. |
-| `limit` | integer, 1–1,000 | `1000` | Maximum matching object paths to return. |
+| `pattern` | string, 1–4,096 chars | **required** | Glob pattern relative to directory, or an absolute pattern within /mnt/archil. Supports *, ** (whole path segments), ?, character classes and brace alternatives. Dotfiles match like any other name. |
+| `directory` | string, 1–4,096 chars | `"."` | Directory to search, relative to /mnt/archil or absolute within it; relative paths resolve from /mnt/archil, never from a command's cwd. Leave it out when the pattern is absolute. |
+| `limit` | integer, 1–1,000 | `200` | Maximum matching file paths to return. |
+| `exclude` | array | `[".git","node_modules"]` | Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Directories named in the pattern's literal leading part, such as node_modules in node_modules/**/*.js, are searched anyway. |
 | `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
 
 <!-- END GENERATED: tools -->
@@ -522,11 +579,13 @@ Finds paths on the shared disk that match a glob pattern, without starting any c
 ## Limitations
 
 - **The default image has no uv or Cargo.** It is `node:24-bookworm` with Bash, Node.js, npm, Python 3 and a C toolchain. Select another image with `--base-image` or `--image-id` if you need them; `list_processes` reports what the current image provides.
-- **Short serverless commands cannot be stopped.** Set `cancellable: true` on work you may need to stop.
+- **Stopping a command is abrupt.** `terminate_process` and the shell's Ctrl-C stop the command and its environment without a signal the command could handle. To interrupt a program gracefully, start it with `terminal: true` and send Ctrl-C with `write_stdin`.
 - **Sizes are not checked in advance.** A size your Archil plan does not allow is refused by Archil when the command starts.
 - **stdout and stderr can arrive grouped.** Archil buffers each stream, so lines a command writes to both in quick succession may not keep their interleaving. Nothing is lost; use `2>&1` inside the command when the order matters. This applies to the tools and the shell alike.
 - **One server per state directory.** Two servers for the same disk need different `--state-dir` values.
-- **Not yet verified live:** the exact response Archil gives when another client holds a file, and the ChatGPT tunnel route.
+- **File writes do not wait for open files.** `write_file` and `edit_file` replace a file even while a running command has it open for writing; that command's later writes through its open file are lost or fail with an I/O error. Stop the command first, or let it write the file itself.
+- **`edit_file` cannot keep permissions or make its check atomic.** Archil's object API reports neither a file's mode nor its owner, so an edited file gets the configured owner (root unless `--file-uid` and `--file-gid` are set; see [file owner](docs/configuration.md#file-owner)) and the `mode` you pass. Without one, a file that begins with `#!` is written as 0755 and any other as 0644. It also cannot make a write conditional on an ETag, so `expectedEtag` is checked against the content being edited, and a write landing in the moment before the edit's own write is overwritten.
+- **Not yet verified live:** the ChatGPT tunnel route.
 
 ## More documentation
 

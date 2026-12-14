@@ -27,7 +27,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `src/contracts.ts` | Tool names, descriptions, input and output schemas |
 | `src/errors.ts` | `ErrorCode`, `DomainError`, credential redaction (`sanitize`) |
 | `src/execution-manager.ts` (large; read by section) | Routing, admission, records, deadlines, input, cursors, termination, sandbox retirement, durability, retention |
-| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and the barrier marker |
+| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and, on the dedicated route only, the flush and barrier marker |
 | `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification |
 | `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and the unretried PUT |
 | `src/files.ts`, `src/paths.ts`, `src/glob.ts` | The five file tools, the `/mnt/archil` path policy and the glob compiler |
@@ -64,7 +64,7 @@ yarn workspace @goodfoot/archil-mcp run smoke:pack
 ## Load-bearing conventions
 
 - **Archil runs commands with `/bin/sh` (dash).** Any change to the launcher in `src/runtime.ts` must stay POSIX `sh` until the `exec bash` line. The `__ARCHIL_MCP_BOOTSTRAP_<nonce>__` sentinel and the exit codes 125 and 127 are matched in `src/execution-manager.ts`.
-- **Never manufacture outcomes.** Do not invent exit codes, `signal` values or confirmed durability or cleanup. Only provider evidence moves `cleanup` or `durability` to `confirmed`.
+- **Never manufacture outcomes.** Do not invent exit codes, `signal` values or confirmed durability or cleanup. Only provider evidence moves `cleanup` or `durability` to `confirmed`. For a serverless command that evidence is Archil's completed exit together with its documented commit-before-return guarantee, read with the commit-failure notice at the end of stderr (`COMMIT_FAILURE_NOTICE`); the detail says so, and the server makes no request of its own after the command.
 - **Mutations are not retried.** `ObjectClient.put` and command submission run once. An ambiguous result is `OUTCOME_UNKNOWN` or a `failedToStart`/`unknown` record, never a replay.
 - **Only delete what this server owns.** Sandbox cleanup requires the exact `goodfoot-archil-mcp-owner` and `goodfoot-archil-mcp-execution` labels together with a ledger entry. Never delete by disk or name.
 - **Keep credentials out of output.** The API key never reaches the guest, responses, transcripts, logs or the ledger. Pass any new error text through `sanitize`.

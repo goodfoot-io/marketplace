@@ -222,6 +222,27 @@ export class Transcript {
   }
 
   /**
+   * Where a read of the last `maxBytes` retained bytes should start: at the
+   * first line that begins inside that window, so the page holds whole lines;
+   * without one, at the window's first character boundary. All retained output fits when it is no
+   * larger than the window, and then the read starts at the earliest byte.
+   *
+   * @param maxBytes - Size of the window at the end of the retained output
+   * @returns Transcript position at which the tail read starts
+   */
+  tailStart(maxBytes: number): number {
+    if (this.stored - this.earliestPosition <= maxBytes) return this.earliestPosition;
+    // The byte before the window shows whether the window already begins a line.
+    const before = this.stored - maxBytes - 1;
+    const bytes = this.readBytes(before, maxBytes + 1);
+    const newline = bytes.indexOf(0x0a);
+    if (newline !== -1 && newline + 1 < bytes.byteLength) return before + newline + 1;
+    let offset = 1;
+    while (offset < bytes.byteLength && ((bytes[offset] ?? 0) & 0xc0) === 0x80) offset++;
+    return before + offset;
+  }
+
+  /**
    * Free the spool bytes; later reads start at the end and report the loss.
    *
    * @param reason - Loss reason recorded for any bytes still retained

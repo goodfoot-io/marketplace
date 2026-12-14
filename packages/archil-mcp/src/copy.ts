@@ -34,8 +34,9 @@ const MAX_PARTS = 10_000;
 export interface CopyTuning {
   multipartThreshold: number;
   partBytes: number;
+  /** A download that receives nothing from the service for this long is retried. */
+  idleMs: number;
 }
-/** A download that receives nothing for this long is retried. */
 const IDLE_MS = 60_000;
 /** An upload request gets this long plus PER_MIB_MS for each MiB it carries. */
 const REQUEST_BASE_MS = 60_000;
@@ -274,6 +275,13 @@ export class Copier {
   private readonly requests: Semaphore;
   private readonly tuning: CopyTuning;
 
+  /** Whether standard output has reported an error (its reader went away), shared by every download written to it. */
+  private readonly stdoutClosed: { listening: boolean; failed: boolean; wake: (() => void) | null } = {
+    listening: false,
+    failed: false,
+    wake: null,
+  };
+
   constructor(
     private readonly objects: ObjectClient,
     private readonly options: CopyOptions,
@@ -282,7 +290,7 @@ export class Copier {
     private readonly signal: AbortSignal,
     tuning: Partial<CopyTuning> = {},
   ) {
-    this.tuning = { multipartThreshold: MULTIPART_THRESHOLD, partBytes: PART_BYTES, ...tuning };
+    this.tuning = { multipartThreshold: MULTIPART_THRESHOLD, partBytes: PART_BYTES, idleMs: IDLE_MS, ...tuning };
     this.excluder = new Excluder(options.excludes);
     this.requests = new Semaphore(options.parallel);
   }
@@ -705,24 +713,41 @@ export class Copier {
       this.completed(task.from, task.to, task.size);
       return;
     }
-    const result = await this.retry(task.to, !this.options.noClobber, (signal) =>
-      this.requests.with(() =>
-        this.objects.putObject(
-          task.key,
-          {
-            length: task.size,
-            stream: () => fileStream(task.path, task.size, task.from, (bytes) => this.moved(bytes)),
-          },
-          { mode: task.mode, signal: requestSignal(signal, task.size), ifNoneMatch: this.options.noClobber },
-        ),
-      ),
-    );
+    // A failure reading the local file reaches fetch as a broken request body,
+    // which looks like a network error. It is kept here and reported as what it
+    // is, without the retries an ambiguous write would get.
+    const local: { failure: ItemError | null } = { failure: null };
+    const result = await this.retry(task.to, !this.options.noClobber, async (signal) => {
+      try {
+        return await this.requests.with(() =>
+          this.objects.putObject(
+            task.key,
+            {
+              length: task.size,
+              stream: () =>
+                fileStream(
+                  task.path,
+                  task.size,
+                  task.from,
+                  (bytes) => this.moved(bytes),
+                  (failure) => {
+                    local.failure = failure;
+                  },
+                ),
+            },
+            { mode: task.mode, signal: requestSignal(signal, task.size), ifNoneMatch: this.options.noClobber },
+          ),
+        );
+      } catch (error) {
+        throw local.failure ?? error;
+      }
+    });
     if (result.kind === "exists") throw new ItemSkipped(task.to, "already exists.");
     this.completed(task.from, task.to, task.size);
   }
 
   private async uploadStdin(task: Extract<Task, { kind: "uploadStdin" }>): Promise<void> {
-    const chunks = partChunks(this.io.stdin, this.tuning.partBytes);
+    const chunks = partChunks(this.io.stdin, this.tuning.partBytes, this.signal);
     const first = await chunks.next();
     const head = first.done === true ? new Uint8Array(0) : first.value;
     const second = first.done === true ? { done: true as const, value: undefined } : await chunks.next();
@@ -940,10 +965,34 @@ export class Copier {
   private async downloadToStdout(task: Extract<Task, { kind: "downloadStdout" }>): Promise<void> {
     const stdout = this.io.stdout;
     let emitted = 0;
+    // A reader that goes away (`| head`) surfaces as an error event on stdout,
+    // possibly after the write that caused it returned. One listener is installed
+    // for the whole run, so a late event is never an unhandled one and several
+    // sources written to standard output do not each add their own.
+    const closed = this.stdoutClosed;
+    if (!closed.listening) {
+      closed.listening = true;
+      stdout.on("error", () => {
+        closed.failed = true;
+        closed.wake?.();
+      });
+    }
+    const failure = (): ItemError => new ItemError(task.from, "standard output was closed before the copy finished.");
     const bytes = await this.receive(task.key, task.from, {
       write: async (chunk) => {
+        if (closed.failed) throw failure();
         emitted += chunk.byteLength;
-        if (!stdout.write(chunk)) await new Promise<void>((resolve) => stdout.once("drain", () => resolve()));
+        if (!stdout.write(chunk))
+          await new Promise<void>((resolve) => {
+            const finish = (): void => {
+              stdout.removeListener("drain", finish);
+              closed.wake = null;
+              resolve();
+            };
+            closed.wake = finish;
+            stdout.once("drain", finish);
+          });
+        if (closed.failed) throw failure();
       },
       restart: async () => {
         if (emitted > 0) throw new ItemError(task.from, "changed while it was being written to standard output.");
@@ -971,6 +1020,7 @@ export class Copier {
     let received = 0;
     let etag: string | null = null;
     for (let attempt = 1; ; attempt++) {
+      const receivedBefore = received;
       const watchdog = new AbortController();
       const signal = AbortSignal.any([this.signal, watchdog.signal]);
       await this.requests.acquire();
@@ -984,19 +1034,23 @@ export class Copier {
           received = 0;
         }
         const reader = opened.body.getReader();
-        let timer = setTimeout(() => watchdog.abort(timeoutReason()), IDLE_MS);
         try {
           for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            clearTimeout(timer);
-            timer = setTimeout(() => watchdog.abort(timeoutReason()), IDLE_MS);
-            await sink.write(value);
-            received += value.byteLength;
-            this.moved(value.byteLength);
+            // The idle limit covers only the wait for the service; time the
+            // consumer takes to accept a chunk (a paused pager) is not idleness.
+            const timer = setTimeout(() => watchdog.abort(timeoutReason()), this.tuning.idleMs);
+            let chunk: Awaited<ReturnType<typeof reader.read>>;
+            try {
+              chunk = await reader.read();
+            } finally {
+              clearTimeout(timer);
+            }
+            if (chunk.done) break;
+            await sink.write(chunk.value);
+            received += chunk.value.byteLength;
+            this.moved(chunk.value.byteLength);
           }
         } finally {
-          clearTimeout(timer);
           reader.releaseLock();
         }
         return received;
@@ -1006,6 +1060,8 @@ export class Copier {
           throw new ItemSkipped(shown, "is a symlink or special file, which the object API cannot read.");
         if (this.signal.aborted) throw new ItemError(shown, "interrupted.");
         const retryable = !(error instanceof DomainError) || error.context.retryable === true;
+        // An attempt that delivered bytes made progress, so the attempts start over.
+        if (received > receivedBefore) attempt = 0;
         if (!retryable || attempt >= ATTEMPTS) throw new ItemError(shown, errorMessage(error));
       } finally {
         this.requests.release();
@@ -1138,34 +1194,39 @@ async function readExactly(
  * @param length - Byte count promised to the consumer, taken from the earlier stat
  * @param shown - Path as written, used in the failure report
  * @param onChunk - Called with the size of each chunk read, for progress reporting
- * @returns A byte stream that errors if the file ends before `length` bytes
+ * @param onFailure - Called once with the local failure (cannot open, cannot read, became shorter) before the stream errors
+ * @returns A byte stream that errors if the file cannot be read or ends before `length` bytes
  */
 function fileStream(
   path: string,
   length: number,
   shown: string,
   onChunk: (bytes: number) => void,
+  onFailure: (failure: ItemError) => void,
 ): ReadableStream<Uint8Array> {
   let handle: Awaited<ReturnType<typeof open>> | null = null;
   let position = 0;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      handle ??= await open(path, "r");
-      if (position >= length) {
-        await handle.close();
-        controller.close();
-        return;
+      try {
+        handle ??= await open(path, "r");
+        if (position >= length) {
+          await handle.close();
+          controller.close();
+          return;
+        }
+        const buffer = new Uint8Array(Math.min(READ_CHUNK, length - position));
+        const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, position);
+        if (bytesRead === 0) throw new ItemError(shown, "became shorter while it was being copied.");
+        position += bytesRead;
+        onChunk(bytesRead);
+        controller.enqueue(buffer.subarray(0, bytesRead));
+      } catch (error) {
+        const failure = error instanceof ItemError ? error : new ItemError(shown, localReason(error));
+        await handle?.close().catch(() => undefined);
+        onFailure(failure);
+        controller.error(failure);
       }
-      const buffer = new Uint8Array(Math.min(READ_CHUNK, length - position));
-      const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, position);
-      if (bytesRead === 0) {
-        await handle.close();
-        controller.error(new ItemError(shown, "became shorter while it was being copied."));
-        return;
-      }
-      position += bytesRead;
-      onChunk(bytesRead);
-      controller.enqueue(buffer.subarray(0, bytesRead));
     },
     async cancel() {
       await handle?.close();
@@ -1174,16 +1235,52 @@ function fileStream(
 }
 
 /**
+ * Iterate `input`, stopping with an error as soon as `signal` aborts, even
+ * while a read is blocked (standard input from a terminal or an idle pipe).
+ *
+ * @param input - Source stream
+ * @param signal - Abort signal that ends the iteration
+ * @returns The stream's chunks in order
+ * @throws {Error} When `signal` aborts before the input ends
+ */
+async function* untilAborted(input: NodeJS.ReadableStream, signal: AbortSignal): AsyncGenerator<string | Buffer> {
+  const iterator = input[Symbol.asyncIterator]();
+  let abort: (() => void) | null = null;
+  const aborted = new Promise<never>((_, reject) => {
+    abort = () => reject(new Error("interrupted."));
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  // The read still pending at an abort settles later, with nobody waiting for it.
+  aborted.catch(() => undefined);
+  try {
+    for (;;) {
+      const next = await Promise.race([iterator.next(), aborted]);
+      if (next.done === true) return;
+      yield next.value;
+    }
+  } finally {
+    if (abort !== null) signal.removeEventListener("abort", abort);
+  }
+}
+
+/**
  * Regroup a byte stream into chunks of exactly `size` bytes (the last may be shorter).
  *
  * @param input - Source stream; string chunks are encoded as UTF-8
  * @param size - Chunk size in bytes, the multipart part size
+ * @param signal - Abort signal; aborting ends a read that is blocked waiting for input
  * @returns Chunks of `size` bytes, with a shorter final chunk when the input does not divide evenly
+ * @throws {Error} When `signal` aborts before the input ends
  */
-async function* partChunks(input: NodeJS.ReadableStream, size: number): AsyncGenerator<Uint8Array> {
+async function* partChunks(
+  input: NodeJS.ReadableStream,
+  size: number,
+  signal: AbortSignal,
+): AsyncGenerator<Uint8Array> {
   let buffer = new Uint8Array(size);
   let filled = 0;
-  for await (const chunk of input) {
+  for await (const chunk of untilAborted(input, signal)) {
     let data = typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk);
     while (data.byteLength > 0) {
       const take = Math.min(size - filled, data.byteLength);

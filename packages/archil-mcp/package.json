@@ -47,6 +47,7 @@
     "@goodfoot/vitest-cache": "workspace:*",
     "@modelcontextprotocol/client": "2.4.0",
     "@types/node": "^26.6.5",
+    "ajv": "8.17.1",
     "jsdoczoom": "2.0.0",
     "tsx": "^4.23.13",
     "typescript": "^7.0.0",

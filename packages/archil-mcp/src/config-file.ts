@@ -124,6 +124,28 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     projectFile: true,
   },
   {
+    key: "fileUid",
+    flag: "--file-uid",
+    env: "ARCHIL_MCP_FILE_UID",
+    type: "integer",
+    description:
+      "Owning user ID of the files and directories written through the object API: write_file, edit_file and cp uploads. Set together with fileGid; without both, they are owned by root.",
+    minimum: 0,
+    maximum: 65_535,
+    projectFile: true,
+  },
+  {
+    key: "fileGid",
+    flag: "--file-gid",
+    env: "ARCHIL_MCP_FILE_GID",
+    type: "integer",
+    description:
+      "Owning group ID of the files and directories written through the object API. Set together with fileUid.",
+    minimum: 0,
+    maximum: 65_535,
+    projectFile: true,
+  },
+  {
     key: "vcpuCount",
     flag: "--vcpu-count",
     env: "ARCHIL_MCP_VCPU_COUNT",
@@ -153,7 +175,7 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     description: "Default execution deadline in seconds.",
     minimum: 1,
     maximum: 86_400,
-    default: 300,
+    default: 120,
     projectFile: true,
   },
   {
@@ -174,8 +196,8 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     type: "integer",
     description: "Longest wait for an observation in seconds.",
     minimum: 0,
-    maximum: 20,
-    default: 20,
+    maximum: 50,
+    default: 50,
     projectFile: true,
   },
   {

@@ -42,6 +42,8 @@ export const FAKE_DISK_ID = "dsk-test";
 /** A remote process whose output, exit and input are scripted by the test. */
 export class FakeProcess implements RemoteProcess {
   readonly inputs: string[] = [];
+  /** Every input exactly as the provider received it. */
+  readonly rawInputs: Uint8Array[] = [];
   stdinClosed = false;
   killed = 0;
   disconnected = 0;
@@ -53,6 +55,17 @@ export class FakeProcess implements RemoteProcess {
    * @returns Nothing; replace it to simulate a process that ignores or delays termination
    */
   onKill: () => void = () => this.finish({ status: "cancelled", exitCode: null, reason: "process killed" });
+
+  /**
+   * Make kill behave as it does for a streamed serverless exec: the connection
+   * closes, so the output iterator and wait() fail and no exit frame follows.
+   *
+   * @returns This process, for chaining
+   */
+  killDisconnects(): this {
+    this.onKill = () => this.breakStream("Process is disconnected");
+    return this;
+  }
 
   private readonly queue: (RemoteOutput | { error: ProviderError })[] = [];
   private ended = false;
@@ -138,6 +151,7 @@ export class FakeProcess implements RemoteProcess {
 
   async sendInput(data: Uint8Array): Promise<void> {
     if (this.inputFailure !== null) throw this.inputFailure;
+    this.rawInputs.push(Uint8Array.from(data));
     this.inputs.push(new TextDecoder().decode(data));
   }
 
@@ -158,11 +172,11 @@ export class FakeProcess implements RemoteProcess {
 export class FakeServerless implements ServerlessBackend {
   readonly starts: LaunchSpec[] = [];
   /**
-   * Decide each start (the launch specification is recorded in `starts`): return a process or throw a ProviderError.
+   * Decide each start (the launch specification is recorded in `starts`): return a process, now or later, or throw a ProviderError.
    *
    * @returns The process the launch yields; the default prints "ok" and completes with exit code 0
    */
-  onStart: (spec: LaunchSpec) => FakeProcess = () =>
+  onStart: (spec: LaunchSpec) => FakeProcess | Promise<FakeProcess> = () =>
     new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
 
   async start(spec: LaunchSpec): Promise<RemoteProcess> {
@@ -358,6 +372,9 @@ export interface Harness {
  * @param options.limits - Partial limits, merged over the defaults
  * @param options.globalSpoolBytes - Spool byte budget shared by all executions
  * @param options.pollIntervalMs - Ceiling on sandbox poll waits (default 5)
+ * @param options.serverlessOverdueMs - Silence allowed past a serverless execution's expected end (default 30 s)
+ * @param options.killSettleMs - Time a killed command is given to report its end (default 5 s)
+ * @param options.outputQuietMs - Quiet period that ends a read collecting output (default 50 ms, to keep tests fast)
  * @param options.ready - Ledger-reconciliation promise new work waits for
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
@@ -367,6 +384,9 @@ export function createHarness(
     limits?: Partial<Limits>;
     globalSpoolBytes?: number;
     pollIntervalMs?: number;
+    serverlessOverdueMs?: number;
+    killSettleMs?: number;
+    outputQuietMs?: number;
     ready?: Promise<void>;
   } = {},
 ): Harness {
@@ -403,6 +423,9 @@ export function createHarness(
     logger,
     instanceId,
     pollIntervalMs: options.pollIntervalMs ?? 5,
+    ...(options.killSettleMs === undefined ? {} : { killSettleMs: options.killSettleMs }),
+    outputQuietMs: options.outputQuietMs ?? 50,
+    ...(options.serverlessOverdueMs === undefined ? {} : { serverlessOverdueMs: options.serverlessOverdueMs }),
     ...(options.ready === undefined ? {} : { ready: options.ready }),
   });
   return {
@@ -419,9 +442,11 @@ export function createHarness(
 }
 
 /**
- * Build a valid execution input for tests.
+ * Build a valid execution input for tests. Unlike the tool's default it asks
+ * for the verbose record, so lifecycle tests can see every field; tests of
+ * the compact form pass `verbose: false`.
  *
- * @param overrides - Fields replacing the defaults (`echo hi`, 2 vCPUs, 4096 MiB, 300 s timeout, no stdin)
+ * @param overrides - Fields replacing the defaults (`echo hi`, 2 vCPUs, 4096 MiB, 300 s timeout, no stdin, verbose)
  * @returns A complete execution input
  */
 export function execInput(overrides: Partial<ExecInput> = {}): ExecInput {
@@ -433,8 +458,9 @@ export function execInput(overrides: Partial<ExecInput> = {}): ExecInput {
     timeoutSeconds: 300,
     stdin: false,
     terminal: false,
-    cancellable: false,
-    maxOutputBytes: 32_768,
+    maxOutputBytes: DEFAULT_LIMITS.outputDefaultBytes,
+    raw: false,
+    verbose: true,
     ...overrides,
   };
 }

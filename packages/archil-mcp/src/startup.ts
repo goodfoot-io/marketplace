@@ -144,7 +144,12 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       ...(config.baseUrlOverride === undefined ? {} : { baseUrl: config.baseUrlOverride }),
       s3BaseUrl: config.s3BaseUrl,
     });
-    const objects = new ObjectClient({ baseUrl: config.s3BaseUrl, diskId: config.diskId, apiKey: config.apiKey });
+    const objects = new ObjectClient({
+      baseUrl: config.s3BaseUrl,
+      diskId: config.diskId,
+      apiKey: config.apiKey,
+      ...(config.fileOwner === undefined ? {} : { owner: config.fileOwner }),
+    });
     const verifying = Date.now();
     await verifyAccess(client, objects, config, adapters.classify);
     logger.event(`${role}.verified`, { elapsedMs: Date.now() - verifying, sinceStartMs: Date.now() - startedAt });
@@ -257,6 +262,7 @@ export async function openObjectAccess(connection: ArchilConnection): Promise<Ob
     baseUrl: connection.s3BaseUrl,
     diskId: connection.diskId,
     apiKey: connection.apiKey,
+    ...(connection.fileOwner === undefined ? {} : { owner: connection.fileOwner }),
   });
   await verifyAccess(client, objects, connection, classify);
   return objects;

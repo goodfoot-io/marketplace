@@ -16,6 +16,9 @@ export type ErrorCode =
   | "NOT_DIRECTORY"
   | "UNSUPPORTED_FILE_TYPE"
   | "FILE_TOO_LARGE"
+  | "FILE_CHANGED"
+  | "EDIT_NO_MATCH"
+  | "EDIT_AMBIGUOUS"
   | "EXECUTION_NOT_FOUND"
   | "STALE_HANDLE"
   | "OPERATION_CONFLICT"
@@ -25,7 +28,6 @@ export type ErrorCode =
   | "STDIN_UNAVAILABLE"
   | "STDIN_CLOSED"
   | "TERMINAL_EOF_UNSUPPORTED"
-  | "CANCELLATION_UNSUPPORTED"
   | "CAPACITY_EXCEEDED"
   | "RESOURCE_UNAVAILABLE"
   | "PROVIDER_REJECTED"
@@ -45,6 +47,11 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   NOT_DIRECTORY: "Address a directory path, or use read_file or stat_file for a file.",
   UNSUPPORTED_FILE_TYPE: "Run a shell command to inspect symlinks and special files.",
   FILE_TOO_LARGE: "Use a shell command to read or produce a selected excerpt.",
+  FILE_CHANGED: "Read the file again and redo the edit against its current content. Nothing was written.",
+  EDIT_NO_MATCH:
+    "Read the lines around the reported position and copy oldText exactly, including whitespace and line endings. Nothing was written.",
+  EDIT_AMBIGUOUS:
+    "Add surrounding lines to oldText so it matches once, or set replaceAll to change every occurrence. Nothing was written.",
   EXECUTION_NOT_FOUND: "Use list_processes to find retained executions. Do not restart the command automatically.",
   STALE_HANDLE: "This handle belongs to a different server instance. Use list_processes on this instance.",
   OPERATION_CONFLICT: "Use a new operationId for different execution arguments.",
@@ -54,8 +61,6 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   STDIN_UNAVAILABLE: "Start the command with stdin or terminal set to true to send input.",
   STDIN_CLOSED: "Standard input is closed; observe the execution with read_process.",
   TERMINAL_EOF_UNSUPPORTED: "Send the program's own terminal control characters, or use terminate_process.",
-  CANCELLATION_UNSUPPORTED:
-    "Use read_process to observe it. Set cancellable to true when starting future work that must support cancellation.",
   CAPACITY_EXCEEDED: "Wait for an active execution to finish, then retry.",
   RESOURCE_UNAVAILABLE: "Check the account, region, image and requested size, then retry.",
   PROVIDER_REJECTED: "Check the account permissions, region, image and requested size.",

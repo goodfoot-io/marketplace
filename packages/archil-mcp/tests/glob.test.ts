@@ -116,3 +116,31 @@ describe("compileGlob", () => {
     expect(compileGlob(pattern, limits).literalPrefix).toBe(prefix);
   });
 });
+
+describe("glob matching cost", () => {
+  const limits = { patternBytes: 4096, alternatives: 64 };
+
+  it.each([
+    [`${"*a".repeat(12)}*b`, "a".repeat(60), false],
+    ["*-*-*-*-*-*-*-*.min.js", "a-".repeat(40), false],
+    [`${"**/".repeat(8)}x`, `${"d/".repeat(40)}y`, false],
+    [`${"**/".repeat(8)}x`, `${"d/".repeat(40)}x`, true],
+    ["*a*b*c", "xxaxxbxxabc", true],
+  ])("matches %j against a long key without backtracking blow-up", (pattern, key, expected) => {
+    const compiled = compileGlob(pattern, limits);
+    const before = performance.now();
+    expect(compiled.matches(key)).toBe(expected);
+    expect(performance.now() - before).toBeLessThan(200);
+  });
+
+  it("treats a character outside the basic plane as one character", () => {
+    expect(compileGlob("?.txt", limits).matches("😀.txt")).toBe(true);
+    expect(compileGlob("[😀-😂].txt", limits).matches("😁.txt")).toBe(true);
+    expect(compileGlob("\\😀*.txt", limits).matches("😀a.txt")).toBe(true);
+  });
+
+  it("rejects a pattern that ends with a slash", () => {
+    expect(() => compileGlob("**/*.txt/", limits)).toThrow(DomainError);
+    expect(() => compileGlob("src/", limits)).toThrow("asks for directories");
+  });
+});

@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderError } from "../src/adapters/types.js";
-import type { ListInput, ReadInput, WriteInput } from "../src/contracts.js";
+import { type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
-import { EXECUTION_LABEL, OWNER_LABEL, reconcileLedger } from "../src/execution-manager.js";
+import {
+  COMMIT_FAILURE_NOTICE,
+  EXECUTION_LABEL,
+  OWNER_LABEL,
+  reconcileLedger,
+  SIGNALLED_EXIT_REASON,
+} from "../src/execution-manager.js";
 import {
   createHarness,
   execInput,
@@ -29,6 +35,16 @@ function harness(options?: Parameters<typeof createHarness>[0]): Harness {
   harnesses.push(created);
   return created;
 }
+/**
+ * A harness whose every execution takes the dedicated route, whatever its
+ * budget, so sandbox behaviour can be tested with short commands.
+ *
+ * @param options - Harness overrides; the serverless ceiling is forced to zero
+ * @returns The harness, registered for disposal
+ */
+function dedicatedHarness(options: Parameters<typeof createHarness>[0] = {}): Harness {
+  return harness({ ...options, limits: { ...options.limits, serverlessMaxSeconds: 0 } });
+}
 afterEach(async () => {
   for (const created of harnesses.splice(0)) {
     await created.manager.shutdown(2000);
@@ -36,14 +52,25 @@ afterEach(async () => {
   }
 });
 
+/* The read and write helpers ask for the verbose record, as `execInput` does; compact-form tests pass verbose: false. */
 function read(executionId: string, overrides: Partial<ReadInput> = {}): ReadInput {
-  return { executionId, waitSeconds: 0, maxOutputBytes: 32_768, ...overrides };
+  return { executionId, waitSeconds: 0, maxOutputBytes: 32_768, raw: false, verbose: true, ...overrides };
 }
 function write(executionId: string, overrides: Partial<WriteInput> = {}): WriteInput {
-  return { executionId, data: "", closeStdin: false, ...overrides };
+  return {
+    executionId,
+    data: "",
+    encoding: "utf8",
+    closeStdin: false,
+    waitSeconds: 0,
+    maxOutputBytes: 32_768,
+    raw: false,
+    verbose: true,
+    ...overrides,
+  };
 }
 function list(overrides: Partial<ListInput> = {}): ListInput {
-  return { includeCompleted: false, limit: 100, ...overrides };
+  return { includeCompleted: false, includeServerInfo: false, limit: 100, verbose: true, ...overrides };
 }
 async function rejection(promise: Promise<unknown>): Promise<DomainError> {
   try {
@@ -68,16 +95,15 @@ describe("routing", () => {
   it.each([
     ["a plain command within 300 seconds", execInput({ timeoutSeconds: 300 }), "serverless"],
     ["a 301-second budget", execInput({ timeoutSeconds: 301 }), "dedicated"],
-    ["stdin", execInput({ stdin: true }), "dedicated"],
-    ["a terminal", execInput({ terminal: true }), "dedicated"],
-    ["explicit cancellation", execInput({ cancellable: true }), "dedicated"],
+    ["stdin", execInput({ stdin: true }), "serverless"],
+    ["a terminal", execInput({ terminal: true }), "serverless"],
     ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 }), "serverless"],
   ])("routes %s to %s execution", async (_name, input, route) => {
     const h = harness();
     const result = (await h.manager.execCommand(input)) as Execution;
     await until(() => h.serverless.starts.length + h.dedicated.creates.length > 0);
     expect(h.serverless.starts.length > 0 ? "serverless" : "dedicated").toBe(route);
-    expect(result.canCancel).toBe(route === "dedicated");
+    expect(result).not.toHaveProperty("canCancel");
   });
 
   it("passes resources, image, environment and the remaining budget to serverless", async () => {
@@ -95,10 +121,8 @@ describe("routing", () => {
   });
 
   it("creates a labelled sandbox with a TTL covering the budget plus cleanup", async () => {
-    const h = harness();
-    const result = (await h.manager.execCommand(
-      execInput({ cancellable: true, timeoutSeconds: 600, vcpuCount: 3 }),
-    )) as Execution;
+    const h = dedicatedHarness();
+    const result = (await h.manager.execCommand(execInput({ timeoutSeconds: 600, vcpuCount: 3 }))) as Execution;
     await until(() => h.dedicated.creates.length === 1);
     const create = h.dedicated.creates[0];
     expect(create).toMatchObject({ vcpuCount: 3, memSizeMib: 4096 });
@@ -120,12 +144,11 @@ describe("admission", () => {
     expect(h.serverless.starts[0]).toMatchObject(shape);
     expect(h.dedicated.creates).toHaveLength(0);
     expect(result.resources).toEqual(shape);
-    expect(result.canCancel).toBe(false);
   });
 
   it("rejects a wrapped command above the provider's command limit before provisioning", async () => {
-    const h = harness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
-    const error = await rejection(h.manager.execCommand(execInput({ command: "x".repeat(65_536), cancellable: true })));
+    const h = dedicatedHarness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
+    const error = await rejection(h.manager.execCommand(execInput({ command: "x".repeat(65_536) })));
     expect(error.code).toBe("INVALID_ARGUMENT");
     expect(error.message).toContain("102400-byte command limit");
     expect(h.dedicated.creates).toHaveLength(0);
@@ -176,7 +199,7 @@ describe("admission", () => {
 });
 
 describe("serverless execution", () => {
-  it("confirms durability from the barrier marker and reports a nonzero exit as a result", async () => {
+  it("confirms durability from Archil's commit guarantee, makes no object request and reports a nonzero exit as a result", async () => {
     const h = harness();
     h.serverless.onStart = () =>
       new FakeProcess()
@@ -196,28 +219,70 @@ describe("serverless execution", () => {
       { sequence: 0, offset: 0, stream: "stdout", data: "out\n" },
       { sequence: 1, offset: 4, stream: "stderr", data: "err\n" },
     ]);
-    expect(h.markers.reads).toEqual([`.tools/.archil-mcp/barriers/${result.executionId}`]);
-    expect(h.markers.deletes).toEqual(h.markers.reads);
-    const listing = await h.manager.listProcesses(list());
+    expect(result.durability).toEqual({
+      status: "confirmed",
+      detail: expect.stringContaining("documented guarantee for serverless execution"),
+    });
+    expect(h.markers.reads).toEqual([]);
+    expect(h.markers.deletes).toEqual([]);
+    expect(h.serverless.starts[0]?.script).not.toContain("barriers");
+    // A serverless command shows that Bash ran but observes no package managers.
+    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
     expect((listing.capabilities as { tools: unknown }).tools).toEqual({
       bash: "available",
-      npm: "available",
-      uv: "unavailable",
-      cargo: "available",
+      npm: "unverified",
+      uv: "unverified",
+      cargo: "unverified",
     });
   });
 
-  it("reports durability unverified without a marker", async () => {
+  it.each([
+    ["at the end of stderr", [["stderr", `boom\n${COMMIT_FAILURE_NOTICE}\n`]], false, "failed"],
+    ["with trailing detail and CRLF", [["stderr", `${COMMIT_FAILURE_NOTICE}: io error\r\n\n`]], false, "failed"],
+    [
+      "after stdout that follows it",
+      [
+        ["stderr", `${COMMIT_FAILURE_NOTICE}\n`],
+        ["stdout", "later\n"],
+      ],
+      false,
+      "failed",
+    ],
+    [
+      "on a terminal, among escape sequences",
+      [["stdout", `\u001b[31m${COMMIT_FAILURE_NOTICE}\u001b[0m\r\n`]],
+      true,
+      "failed",
+    ],
+    ["quoted earlier in stderr only", [["stderr", `${COMMIT_FAILURE_NOTICE}\nthen more\n`]], false, "confirmed"],
+    ["printed on stdout only", [["stdout", `${COMMIT_FAILURE_NOTICE}\n`]], false, "confirmed"],
+    ["lost to Archil's stderr limit", [["stderr", "x\n[output truncated]"]], false, "unverified"],
+  ] as const)("reads Archil's commit-failure notice %s", async (_name, chunks, terminal, status) => {
     const h = harness();
-    h.markers.text = null;
-    const result = await h.manager.execCommand(execInput());
-    expect(result.durability).toMatchObject({ status: "unverified" });
-    expect(result.completionConfirmed).toBe(true);
+    h.serverless.onStart = () => {
+      const process = new FakeProcess();
+      for (const [stream, text] of chunks) process.emit(stream, text);
+      return process.finishLater({ status: "completed", exitCode: 1, reason: null });
+    };
+    const result = (await h.manager.execCommand(execInput({ terminal }))) as Execution;
+    const settled = await settledRead(h, result.executionId);
+    expect(settled.durability).toMatchObject({ status });
+    expect(h.markers.reads).toEqual([]);
+  });
+
+  it("confirms a successful command whose stderr was cut at Archil's limit", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", "x\n[output truncated]")
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = (await h.manager.execCommand(execInput())) as Execution;
+    expect(result.durability).toMatchObject({ status: "confirmed" });
   });
 
   it("starts custom-image capabilities as unverified", async () => {
     const h = harness();
-    const listing = await h.manager.listProcesses(list());
+    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
     expect((listing.capabilities as { tools: unknown }).tools).toEqual({
       bash: "unverified",
       npm: "unverified",
@@ -252,20 +317,170 @@ describe("serverless execution", () => {
     expect(result).toMatchObject({ status: "unknown", exitCode: null, completionConfirmed: false });
   });
 
-  it("refuses to cancel an active serverless execution and sends nothing", async () => {
+  it("stops a serverless command on request and reports no exit code", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects().emit("stdout", "partial\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const stopped = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(stopped).toMatchObject({
+      status: "exited",
+      exitCode: null,
+      signal: null,
+      stopRequested: "user",
+      stopReason: "user",
+      exitReason: "The command and its environment were stopped on request.",
+      durability: { status: "unverified" },
+      cleanup: { status: "notRequired" },
+      completionConfirmed: true,
+      stdinOpen: false,
+    });
+    expect(outputText(stopped)).toBe("partial\n");
+    expect(process.killed).toBe(1);
+    expect(h.markers.reads).toHaveLength(0);
+    // The slot is free again.
+    expect(
+      ((await h.manager.listProcesses(list({ includeServerInfo: true }))).limits as { activeExecutions: number })
+        .activeExecutions,
+    ).toBe(0);
+  });
+
+  it("reports the provider's exit when it arrives before the stop takes effect", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    process.onKill = () => process.finish({ status: "completed", exitCode: 3, reason: null });
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const stopped = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(stopped).toMatchObject({ status: "exited", exitCode: 3, stopRequested: "user", stopReason: null });
+  });
+
+  it("reports an unknown outcome when the stop cannot be sent", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    process.onKill = () => {
+      process.breakStream("Process is disconnected");
+      throw new ProviderError("transport", "socket closed");
+    };
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const stopped = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(stopped).toMatchObject({
+      status: "unknown",
+      exitCode: null,
+      stopRequested: "user",
+      stopReason: "interrupted",
+      durability: { status: "unverified" },
+      completionConfirmed: false,
+    });
+    expect(h.logger.events.some((event) => event.name === "execution.kill_failed")).toBe(true);
+  });
+
+  it("applies a stop requested before the provider returned the process", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects();
+    let release: (process: FakeProcess) => void = () => undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        release = resolve;
+      });
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const early = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 0,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(early).toMatchObject({ status: "starting", stopRequested: "user" });
+    expect(process.killed).toBe(0);
+    release(process);
+    const result = await settledRead(h, started.executionId);
+    expect(process.killed).toBe(1);
+    expect(result).toMatchObject({ status: "exited", exitCode: null, stopReason: "user" });
+  });
+
+  it("delivers queued input and EOF to a serverless command once it starts", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    let release: (process: FakeProcess) => void = () => undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        release = resolve;
+      });
+    const started = (await h.manager.execCommand(execInput({ command: "cat", stdin: true }))) as Execution;
+    expect(started).toMatchObject({ stdinOpen: true, effectiveWaitSeconds: 1 });
+    await until(() => h.serverless.starts.length === 1);
+    expect(h.dedicated.creates).toHaveLength(0);
+    const queued = h.manager.writeStdin(write(started.executionId, { data: "early\n" }));
+    release(process);
+    expect(await queued).toMatchObject({ deliveryStatus: "handedOff" });
+    const last = await h.manager.writeStdin(write(started.executionId, { data: "late\n", closeStdin: true }));
+    expect(last).toMatchObject({ deliveryStatus: "handedOff" });
+    expect(process.inputs).toEqual(["early\n", "late\n"]);
+    expect(process.stdinClosed).toBe(true);
+    process.emit("stdout", "early\nlate\n").finish({ status: "completed", exitCode: 0, reason: null });
+    const result = await settledRead(h, started.executionId);
+    expect(result).toMatchObject({ status: "exited", exitCode: 0, stdinOpen: false });
+    expect(outputText(result)).toBe("early\nlate\n");
+  });
+
+  it("sends terminal input to a serverless command and refuses to close a terminal", async () => {
     const h = harness();
     const process = new FakeProcess();
     h.serverless.onStart = () => process;
-    const result = (await h.manager.execCommand(execInput({ command: "sleep 30" }))) as Execution;
-    const error = await rejection(h.manager.terminateProcess({ executionId: result.executionId, waitSeconds: 0 }));
-    expect(error.code).toBe("CANCELLATION_UNSUPPORTED");
-    expect(error.context.observation).toMatchObject({ status: "running", canCancel: false });
-    expect(process.killed).toBe(0);
-    expect(process.disconnected).toBe(0);
+    const started = (await h.manager.execCommand(execInput({ command: "bash", terminal: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    expect(h.serverless.starts[0]).toMatchObject({ terminal: true });
+    const sent = await h.manager.writeStdin(write(started.executionId, { data: "Aw==", encoding: "base64" }));
+    expect(sent).toMatchObject({ deliveryStatus: "handedOff" });
+    expect(process.inputs).toEqual(["\u0003"]);
+    const refused = await rejection(h.manager.writeStdin(write(started.executionId, { closeStdin: true })));
+    expect(refused.code).toBe("TERMINAL_EOF_UNSUPPORTED");
+    expect(process.stdinClosed).toBe(false);
+    process.finish({ status: "completed", exitCode: 130, reason: null });
+    expect(await settledRead(h, started.executionId)).toMatchObject({ status: "exited", exitCode: 130 });
+  });
+
+  it("changes nothing when terminating a finished serverless execution", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const result = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
     process.finish({ status: "completed", exitCode: 0, reason: null });
     await settledRead(h, result.executionId);
-    const noop = await h.manager.terminateProcess({ executionId: result.executionId, waitSeconds: 0 });
-    expect(noop).toMatchObject({ status: "exited", exitCode: 0, output: [], outputBytes: 0 });
+    const noop = await h.manager.terminateProcess({
+      executionId: result.executionId,
+      waitSeconds: 0,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(noop).toMatchObject({ status: "exited", exitCode: 0, stopRequested: null, output: [], outputBytes: 0 });
+    expect(process.killed).toBe(0);
   });
 });
 
@@ -299,18 +514,35 @@ describe("dedicated execution", () => {
       `remove:${started.executionId}`,
     ]);
     expect(h.ledger.entries.size).toBe(0);
+    // The dedicated route keeps its barrier: the marker is read for the image's tools, then removed.
+    expect(sandbox?.runs[0]?.script).toContain("barriers");
+    expect(h.markers.reads).toEqual([`.tools/.archil-mcp/barriers/${started.executionId}`]);
+    await until(() => h.markers.deletes.length === 1);
+    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
+    expect((listing.capabilities as { tools: unknown }).tools).toEqual({
+      bash: "available",
+      npm: "available",
+      uv: "unavailable",
+      cargo: "available",
+    });
   });
 
   it("terminates a running command, reporting no invented exit code", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     process.onKill = () => undefined; // no exit frame ever arrives
     h.dedicated.onCreate = (created) => {
       created.onRun = () => process;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true, timeoutSeconds: 900 }))) as Execution;
+    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 900 }))) as Execution;
     await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
-    const result = await h.manager.terminateProcess({ executionId: started.executionId, waitSeconds: 2 });
+    const result = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
     let final = result;
     await until(async () => {
       final = await h.manager.readProcess(read(started.executionId));
@@ -327,14 +559,20 @@ describe("dedicated execution", () => {
   });
 
   it("reports a cancelled exit frame with the requesting stop reason", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     h.dedicated.onCreate = (created) => {
       created.onRun = () => process;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
-    const result = await h.manager.terminateProcess({ executionId: started.executionId, waitSeconds: 2 });
+    const result = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
     expect(result).toMatchObject({
       status: "exited",
       stopReason: "user",
@@ -344,15 +582,21 @@ describe("dedicated execution", () => {
   });
 
   it("never launches a command whose stop was requested while provisioning", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     let sandbox: FakeSandbox | undefined;
     h.dedicated.onCreate = (created) => {
       created.pendingRefreshes = -1;
       sandbox = created;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     await until(() => sandbox !== undefined);
-    const result = await h.manager.terminateProcess({ executionId: started.executionId, waitSeconds: 2 });
+    const result = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
     expect(result).toMatchObject({
       status: "failedToStart",
       startError: { code: "CANCELLED" },
@@ -364,7 +608,7 @@ describe("dedicated execution", () => {
   });
 
   it("does not launch after the budget expires while provisioning", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     let sandbox: FakeSandbox | undefined;
     h.dedicated.onCreate = (created) => {
       created.pendingRefreshes = -1;
@@ -382,13 +626,13 @@ describe("dedicated execution", () => {
   });
 
   it("launches a one-second budget and stops it at the deadline", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     h.dedicated.onCreate = (created) => {
       created.pendingRefreshes = 0;
       created.onRun = () => process;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true, timeoutSeconds: 1 }))) as Execution;
+    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 1 }))) as Execution;
     const result = await settledRead(h, started.executionId);
     expect(process.killed).toBe(1);
     expect(result).toMatchObject({
@@ -401,11 +645,11 @@ describe("dedicated execution", () => {
   });
 
   it("keeps the slot when deletion cannot be confirmed", async () => {
-    const h = harness({ config: { maxConcurrentExecutions: 1 } });
+    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
     h.dedicated.onCreate = (created) => {
       created.deleteIneffective = true;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     let result: Record<string, unknown> = {};
     await until(async () => {
       result = await h.manager.readProcess(read(started.executionId));
@@ -442,9 +686,9 @@ describe("dedicated execution", () => {
       "not a conditional read-write mount",
     ],
   ])("never launches into a sandbox whose %s differs, and retires it", async (_name, alter, detail) => {
-    const h = harness();
+    const h = dedicatedHarness();
     h.dedicated.onCreate = alter;
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     const result = await settledRead(h, started.executionId);
     expect(result).toMatchObject({
       status: "failedToStart",
@@ -457,11 +701,11 @@ describe("dedicated execution", () => {
   });
 
   it("leaves a sandbox without its ownership labels alone and keeps the slot", async () => {
-    const h = harness({ config: { maxConcurrentExecutions: 1 } });
+    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
     h.dedicated.onCreate = (sandbox) => {
       sandbox.labels = {};
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     let result: Record<string, unknown> = {};
     await until(async () => {
       result = await h.manager.readProcess(read(started.executionId));
@@ -476,13 +720,13 @@ describe("dedicated execution", () => {
   });
 
   it("confirms cleanup only after a deleting sandbox disappears", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     let sandbox: FakeSandbox | undefined;
     h.dedicated.onCreate = (created) => {
       created.deletingRefreshes = 3;
       sandbox = created;
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     const result = await settledRead(h, started.executionId);
     expect(result.cleanup).toEqual({
       status: "confirmed",
@@ -492,9 +736,9 @@ describe("dedicated execution", () => {
   });
 
   it("maps a rejected creation to failedToStart without cleanup", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     h.dedicated.createFailure = new ProviderError("rejected", "invalid image", 400);
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     const result = await settledRead(h, started.executionId);
     expect(result).toMatchObject({
       status: "failedToStart",
@@ -507,7 +751,7 @@ describe("dedicated execution", () => {
 
 describe("input", () => {
   it("queues input before start, then hands it off in order", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     let sandbox: FakeSandbox | undefined;
     h.dedicated.onCreate = (created) => {
@@ -515,7 +759,8 @@ describe("input", () => {
       created.onRun = () => process;
       sandbox = created;
     };
-    const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
+    // An aborted request skips the brief wait for first output, so the input is sent while the sandbox is pending.
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
     expect(started).toMatchObject({ status: "starting", stdinOpen: true });
     const ack = await h.manager.writeStdin(write(started.executionId, { data: "one\n", writeId: "w1" }));
     expect(ack).toMatchObject({ deliveryStatus: "handedOff", bytesAccepted: 4, replayed: false });
@@ -544,7 +789,7 @@ describe("input", () => {
   });
 
   it("rejects pipe EOF on a terminal before sending any bytes and labels terminal output", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     h.dedicated.onCreate = (created) => {
       created.onRun = () => process.emit("stdout", "prompt> ");
@@ -561,7 +806,7 @@ describe("input", () => {
   });
 
   it("reports an unconfirmed delivery as indeterminate and does not resend it", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     process.inputFailure = new ProviderError("transport", "socket closed");
     h.dedicated.onCreate = (created) => {
@@ -580,7 +825,7 @@ describe("input", () => {
 
 describe("output", () => {
   it("reattaches from the last contiguous provider offset and skips duplicate bytes", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const first = new FakeProcess("process_same");
     const second = new FakeProcess("process_same");
     h.dedicated.onCreate = (created) => {
@@ -629,7 +874,7 @@ describe("output", () => {
         .finishLater({ status: "completed", exitCode: 127, reason: null });
     const result = await h.manager.execCommand(execInput());
     expect(result).toMatchObject({ status: "failedToStart", startError: { code: "BOOTSTRAP_FAILED" }, output: [] });
-    const listing = await h.manager.listProcesses(list());
+    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
     expect((listing.capabilities as { tools: { bash: string } }).tools.bash).toBe("unavailable");
   });
 
@@ -759,10 +1004,19 @@ describe("listing", () => {
     const active = (await h.manager.execCommand(execInput({ command: "sleep 9" }))) as Execution;
     const listing = await h.manager.listProcesses(list());
     expect((listing.executions as Execution[]).map((execution) => execution.executionId)).toEqual([active.executionId]);
-    expect(listing).toMatchObject({
-      resultKind: "listing",
-      serverInstanceId: h.instanceId,
+    expect(Object.keys(listing)).toEqual([
+      "resultKind",
+      "serverInstanceId",
+      "executions",
+      "operation",
+      "continuationToken",
+    ]);
+    expect(listing).toMatchObject({ resultKind: "listing", serverInstanceId: h.instanceId });
+    expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       workspaceRoot: "/mnt/archil",
+      defaults: { cwd: "/mnt/archil", timeoutSeconds: 300 },
+      capabilities: { stdin: true },
+      limits: { outputDefaultBytes: 24_576, outputMaxBytes: 65_536, activeExecutions: 1 },
     });
     expect((listing.executions as Record<string, unknown>[])[0]).not.toHaveProperty("output");
 
@@ -794,16 +1048,91 @@ describe("listing", () => {
     const reused = (await h.manager.execCommand(execInput({ operationId: "op-0", command: "different" }))) as Execution;
     expect(reused.replayed).toBe(false);
   });
+
+  it("lists compact entries by default and full records with verbose", async () => {
+    const h = harness();
+    const running = new FakeProcess().emit("stdout", "working\n");
+    h.serverless.onStart = (spec) =>
+      spec.script.includes("sleep")
+        ? running
+        : new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const done = (await h.manager.execCommand(execInput({ command: "true\necho second line" }))) as Execution;
+    const active = (await h.manager.execCommand(
+      execInput({ command: "sleep 9", label: "waiting", stdin: true }),
+    )) as Execution;
+    const compact = await h.manager.listProcesses(list({ includeCompleted: true, verbose: false }));
+    const [first, second] = compact.executions as Record<string, unknown>[];
+    expect(first).toEqual({
+      executionId: done.executionId,
+      commandSummary: "true …",
+      status: "exited",
+      exitCode: 0,
+      elapsedSeconds: expect.any(Number),
+      totalOutputBytes: 3,
+    });
+    expect(second).toEqual({
+      executionId: active.executionId,
+      label: "waiting",
+      commandSummary: "sleep 9",
+      status: "running",
+      exitCode: null,
+      stdinOpen: true,
+      elapsedSeconds: expect.any(Number),
+      totalOutputBytes: 8,
+    });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(compact).success).toBe(true);
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse({ ...compact, executions: [{ ...first, cwd: "/" }] }).success).toBe(
+      false,
+    );
+
+    // A stopped execution shows its stop and its unconfirmed durability; the operation lookup is compact too.
+    await h.manager.terminateProcess({
+      executionId: active.executionId,
+      waitSeconds: 2,
+      maxOutputBytes: 1024,
+      raw: false,
+      verbose: false,
+    });
+    const lookup = await h.manager.listProcesses(list({ operationId: String(active.operationId), verbose: false }));
+    expect(lookup.operation).toEqual({
+      operationId: active.operationId,
+      status: "found",
+      execution: {
+        executionId: active.executionId,
+        label: "waiting",
+        commandSummary: "sleep 9",
+        status: "exited",
+        exitCode: null,
+        stopRequested: "user",
+        stopReason: "user",
+        stdinOpen: false,
+        elapsedSeconds: expect.any(Number),
+        durability: { status: "unverified", detail: expect.any(String) },
+        totalOutputBytes: 8,
+      },
+    });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(lookup).success).toBe(true);
+
+    const verbose = await h.manager.listProcesses(list({ includeCompleted: true, verbose: true }));
+    expect((verbose.executions as Record<string, unknown>[])[0]).toMatchObject({
+      resultKind: "execution",
+      executionId: done.executionId,
+      operationId: done.operationId,
+      cwd: "/mnt/archil",
+      durability: { status: "confirmed" },
+    });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(verbose).success).toBe(true);
+  });
 });
 
 describe("shutdown", () => {
   it("stops admission, retires dedicated work and reports unresolved cleanup", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     const process = new FakeProcess();
     h.dedicated.onCreate = (created) => {
       created.onRun = () => process;
     };
-    await h.manager.execCommand(execInput({ cancellable: true }));
+    await h.manager.execCommand(execInput());
     await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
     const result = await h.manager.shutdown(5000);
     expect(result).toEqual({ unresolved: 0 });
@@ -814,12 +1143,12 @@ describe("shutdown", () => {
   });
 
   it("counts environments whose deletion could not be confirmed", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     h.dedicated.onCreate = (created) => {
       created.deleteIneffective = true;
       created.onRun = () => new FakeProcess();
     };
-    await h.manager.execCommand(execInput({ cancellable: true }));
+    await h.manager.execCommand(execInput());
     await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
     expect(await h.manager.shutdown(5000)).toEqual({ unresolved: 1 });
   });
@@ -872,13 +1201,13 @@ describe("reconcileLedger", () => {
 
 describe("startup latency", () => {
   it("polls a provisioning sandbox quickly at first, then backs off to the interval", async () => {
-    const h = harness({ pollIntervalMs: 1000 });
+    const h = dedicatedHarness({ pollIntervalMs: 1000 });
     h.dedicated.onCreate = (created) => {
-      // Two pending refreshes: the first waits are 100 ms and 200 ms, not 1 s each.
-      created.pendingRefreshes = 2;
+      // Three pending refreshes: the early waits stay at 100 ms each, not 1 s.
+      created.pendingRefreshes = 3;
       created.onRun = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
     };
-    const started = (await h.manager.execCommand(execInput({ cancellable: true }))) as Execution;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
     await settledRead(h, started.executionId);
     const running = h.logger.events.find((event) => event.name === "execution.running");
     expect(running?.fields.route).toBe("dedicated");
@@ -916,5 +1245,604 @@ describe("startup latency", () => {
     reconciled();
     await expect(pending).resolves.toMatchObject({ status: "exited" });
     expect(h.serverless.starts).toHaveLength(1);
+  });
+});
+
+describe("observation and reporting", () => {
+  const TERMINATE = { waitSeconds: 2, maxOutputBytes: 32_768, raw: false, verbose: true };
+
+  it("reports a command that overruns a short budget once its stop is confirmed", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "timed_out", exitCode: null, reason: "deadline" }, 1300);
+    const result = await h.manager.execCommand(execInput({ command: "sleep 30", timeoutSeconds: 1 }));
+    expect(result).toMatchObject({ status: "exited", stopReason: "timeout", timeoutReached: true });
+  });
+
+  it("answers one read after the command ends with the final cleanup state", async () => {
+    const h = dedicatedHarness();
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    const running = await h.manager.readProcess(read(started.executionId));
+    process.emit("stdout", "done\n").finish({ status: "completed", exitCode: 0, reason: null });
+    const afterOutput = await h.manager.readProcess(
+      read(started.executionId, { waitSeconds: 5, cursor: running.nextCursor as string }),
+    );
+    const final =
+      afterOutput.completionConfirmed === true
+        ? afterOutput
+        : await h.manager.readProcess(
+            read(started.executionId, { waitSeconds: 5, cursor: afterOutput.nextCursor as string }),
+          );
+    // At most one read carries the output and one the end state; cleanup steps in between wake nobody.
+    expect(final).toMatchObject({
+      status: "exited",
+      completionConfirmed: true,
+      observationComplete: true,
+      cleanup: { status: "confirmed" },
+      durability: { status: "confirmed" },
+    });
+  });
+
+  it("does not hold a read on an execution whose outcome is unknown", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    const before = Date.now();
+    const result = await h.manager.readProcess(read(started.executionId, { waitSeconds: 5 }));
+    expect(result.status).toBe("unknown");
+    expect(Date.now() - before).toBeLessThan(1000);
+  });
+
+  it("never reports a deadline as reached for a command that did not start", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("rejected", "image not found", 400);
+    };
+    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 1 }))) as Execution;
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+      status: "failedToStart",
+      timeoutReached: false,
+    });
+  });
+
+  it("marks an operationId conflict as not accepted", async () => {
+    const h = harness();
+    await h.manager.execCommand(execInput({ command: "echo one", operationId: "op-same" }));
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo two", operationId: "op-same" })));
+    expect(error.code).toBe("OPERATION_CONFLICT");
+    expect(error.context.accepted).toBe(false);
+  });
+
+  it("returns output from terminate_process with a cursor that continues after it", async () => {
+    const h = dedicatedHarness();
+    const process = new FakeProcess().emit("stdout", "starting\n");
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "starting\n");
+    const stopped = await h.manager.terminateProcess({ executionId: started.executionId, ...TERMINATE });
+    expect(outputText(stopped)).toBe("starting\n");
+    expect(stopped).toMatchObject({ status: "exited", stopReason: "user", hasMoreOutput: false });
+    const rest = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      ...TERMINATE,
+      cursor: stopped.nextCursor as string,
+    });
+    expect(rest).toMatchObject({ output: [], observationComplete: true });
+  });
+
+  it("does not attribute a provider cancellation to the user", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "cancelled", exitCode: null, reason: "provider cancelled" });
+    const result = await h.manager.execCommand(execInput());
+    expect(result).toMatchObject({ status: "exited", stopReason: "interrupted", exitCode: null });
+  });
+
+  it("stops a serverless command that stays silent past its deadline", async () => {
+    const h = harness({ serverlessOverdueMs: 150 });
+    const silent = new FakeProcess().killDisconnects();
+    h.serverless.onStart = () => silent;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 1", timeoutSeconds: 1 }))) as Execution;
+    const final = await settledRead(h, started.executionId);
+    expect(final).toMatchObject({
+      status: "exited",
+      stopReason: "timeout",
+      exitCode: null,
+      durability: { status: "unverified" },
+      completionConfirmed: true,
+    });
+    expect(silent.killed).toBe(1);
+    expect(h.logger.events.some((event) => event.name === "execution.overdue")).toBe(true);
+  });
+
+  it("gives up on an overdue serverless command whose stop is not confirmed", async () => {
+    const h = harness({ serverlessOverdueMs: 150, killSettleMs: 50 });
+    const silent = new FakeProcess();
+    silent.onKill = () => undefined;
+    h.serverless.onStart = () => silent;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 1", timeoutSeconds: 1 }))) as Execution;
+    let final: Record<string, unknown> = {};
+    await until(async () => {
+      final = await h.manager.readProcess(read(started.executionId));
+      return final.status === "unknown";
+    }, 5000);
+    expect(final).toMatchObject({
+      status: "unknown",
+      stopReason: "timeout",
+      exitCode: null,
+      durability: { status: "unverified" },
+      completionConfirmed: false,
+    });
+    expect(silent.killed).toBe(1);
+    // Closing the connection is what stops a command the provider never reported on.
+    expect(silent.disconnected).toBe(1);
+  });
+
+  it("reports an overdue serverless command that never started as unknown", async () => {
+    const h = harness({ serverlessOverdueMs: 150 });
+    h.serverless.onStart = () => new Promise<FakeProcess>(() => undefined);
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 1", timeoutSeconds: 1 }))) as Execution;
+    let final: Record<string, unknown> = {};
+    await until(async () => {
+      final = await h.manager.readProcess(read(started.executionId));
+      return final.status === "unknown";
+    }, 5000);
+    expect(final).toMatchObject({ status: "unknown", stopReason: "timeout", exitCode: null });
+  });
+
+  it("leaves alone a serverless command that ends within the margin after its deadline", async () => {
+    const h = harness({ serverlessOverdueMs: 2000 });
+    const late = new FakeProcess().finishLater({ status: "timed_out", exitCode: null, reason: "deadline" }, 1300);
+    h.serverless.onStart = () => late;
+    const result = await h.manager.execCommand(execInput({ command: "sleep 9", timeoutSeconds: 1 }));
+    expect(result).toMatchObject({ status: "exited", stopReason: "timeout" });
+    expect(late.disconnected).toBe(0);
+  });
+
+  it("sends base64 input as raw bytes, so control characters reach a terminal", async () => {
+    const h = dedicatedHarness();
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    const started = (await h.manager.execCommand(execInput({ terminal: true }))) as Execution;
+    const sent = await h.manager.writeStdin(write(started.executionId, { data: "AwQ=", encoding: "base64" }));
+    expect(sent).toMatchObject({ bytesAccepted: 2, deliveryStatus: "handedOff" });
+    expect(process.inputs).toEqual(["\u0003\u0004"]);
+    const bad = await rejection(h.manager.writeStdin(write(started.executionId, { data: "A", encoding: "base64" })));
+    expect(bad.code).toBe("INVALID_ENCODING");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("treats a retry that differs only in its label as the same operation", async () => {
+    const h = harness();
+    const first = (await h.manager.execCommand(execInput({ operationId: "op-label", label: "first" }))) as Execution;
+    const again = await h.manager.execCommand(execInput({ operationId: "op-label", label: "second" }));
+    expect(again).toMatchObject({ executionId: first.executionId, replayed: true, label: "first" });
+  });
+
+  it("shows a recorded stop request before the stop is confirmed", async () => {
+    const h = dedicatedHarness();
+    const process = new FakeProcess();
+    process.onKill = () => undefined;
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ stopRequested: null });
+    const stopping = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      waitSeconds: 0,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    expect(stopping).toMatchObject({ stopRequested: "user" });
+  });
+
+  it("stops a running serverless command at shutdown", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 200", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const before = Date.now();
+    expect(await h.manager.shutdown(5000)).toEqual({ unresolved: 0 });
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(process.killed).toBe(1);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+      status: "exited",
+      stopReason: "shutdown",
+      exitCode: null,
+      completionConfirmed: true,
+    });
+  });
+
+  it("does not hold shutdown past its grace for a serverless command that ignores the stop", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    process.onKill = () => undefined;
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 200", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const before = Date.now();
+    expect(await h.manager.shutdown(200)).toEqual({ unresolved: 0 });
+    expect(Date.now() - before).toBeLessThan(1500);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+      status: "running",
+      stopRequested: "shutdown",
+    });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
+/** The page the compact form returns, as the model reads it. */
+type CompactPage = Record<string, unknown> & { output: { stream: string; data: string }[]; nextCursor: string };
+
+/**
+ * Emit `text` from `process` after `ms` milliseconds.
+ *
+ * @param process - Fake process that emits the output
+ * @param ms - Delay before the output
+ * @param text - Output text on stdout
+ */
+function emitLater(process: FakeProcess, ms: number, text: string): void {
+  setTimeout(() => process.emit("stdout", text), ms);
+}
+
+describe("collecting output", () => {
+  it("keeps collecting until the output has been quiet, then returns the whole burst", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    emitLater(process, 50, "one\n");
+    emitLater(process, 150, "two\n");
+    emitLater(process, 250, "three\n");
+    // Arrives after a quiet period longer than 200 ms, so it belongs to the next read.
+    emitLater(process, 800, "later\n");
+    const first = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    expect(outputText(first)).toBe("one\ntwo\nthree\n");
+    const second = await h.manager.readProcess(
+      read(started.executionId, { waitSeconds: 2, cursor: first.nextCursor as string }),
+    );
+    expect(outputText(second)).toBe("later\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("returns as soon as the page is full, without waiting for quiet", async () => {
+    const h = harness({ outputQuietMs: 5000 });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    emitLater(process, 20, "12345678");
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2, maxOutputBytes: 8 }));
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(outputText(page)).toBe("12345678");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("returns at the first output for the shell, which streams it", async () => {
+    const h = harness({ outputQuietMs: 5000 });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    emitLater(process, 20, "first\n");
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }), undefined, {
+      returnOnFirstOutput: true,
+    });
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(outputText(page)).toBe("first\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("returns at once when the output it would return went quiet before the call", async () => {
+    const h = harness({ outputQuietMs: 300 });
+    const process = new FakeProcess().emit("stdout", "old\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    expect(Date.now() - before).toBeLessThan(200);
+    expect(outputText(page)).toBe("old\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("waits briefly for an interactive program's first output in exec_command", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    emitLater(process, 100, "Python 3\n>>> ");
+    const before = Date.now();
+    const started = await h.manager.execCommand(execInput({ command: "python3 -i", stdin: true, verbose: false }));
+    expect(Date.now() - before).toBeLessThan(1500);
+    expect(started).toMatchObject({
+      status: "running",
+      stdinOpen: true,
+      output: [{ stream: "stdout", data: "Python 3\n>>> " }],
+    });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
+describe("tail reads", () => {
+  it("returns the end of the output from a line boundary and reports what it skipped", async () => {
+    const h = harness();
+    const lines = Array.from({ length: 100 }, (_, index) => `line ${String(index).padStart(3, "0")}\n`).join("");
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", lines).finishLater({ status: "completed", exitCode: 1, reason: null });
+    const started = (await h.manager.execCommand(execInput({ maxOutputBytes: 30 }))) as Execution;
+    expect(started).toMatchObject({ hasMoreOutput: true, totalOutputBytes: lines.length });
+    const tail = await h.manager.readProcess(
+      read(started.executionId, { from: "end", maxOutputBytes: 30, verbose: false }),
+    );
+    // The last 30 bytes start mid-line; the page starts at the next whole line.
+    expect(outputText(tail)).toBe("line 097\nline 098\nline 099\n");
+    expect(tail).toMatchObject({
+      skippedBytes: lines.length - 27,
+      totalOutputBytes: lines.length,
+      hasMoreOutput: false,
+    });
+    const after = await h.manager.readProcess(read(started.executionId, { cursor: tail.nextCursor as string }));
+    expect(after).toMatchObject({ output: [], hasMoreOutput: false });
+  });
+
+  it("reads the whole output when it fits, and starts at a character boundary without a newline", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "ééééé").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    expect(outputText(await h.manager.readProcess(read(started.executionId, { from: "end" })))).toBe("ééééé");
+    const tail = await h.manager.readProcess(read(started.executionId, { from: "end", maxOutputBytes: 5 }));
+    expect(outputText(tail)).toBe("éé");
+    expect(tail).toMatchObject({ skippedBytes: 6 });
+  });
+
+  it("refuses a cursor combined with from, and reads the tail when terminating", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects().emit("stdout", "a\nb\nc\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
+    const refused = await rejection(
+      h.manager.readProcess(read(started.executionId, { from: "end", cursor: started.nextCursor as string })),
+    );
+    expect(refused.code).toBe("INVALID_ARGUMENT");
+    const stopped = await h.manager.terminateProcess({
+      executionId: started.executionId,
+      from: "end",
+      waitSeconds: 2,
+      maxOutputBytes: 4,
+      raw: false,
+      verbose: false,
+    });
+    expect(stopped).toMatchObject({ status: "exited", stopReason: "user", skippedBytes: 2 });
+    expect(outputText(stopped)).toBe("b\nc\n");
+  });
+
+  it("reads the end of the output when terminating without a cursor, and the start only when asked", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects().emit("stdout", "a\nb\nc\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
+    const page = { executionId: started.executionId, waitSeconds: 2, maxOutputBytes: 4, raw: false, verbose: false };
+    const stopped = await h.manager.terminateProcess(page);
+    expect(stopped).toMatchObject({ status: "exited", skippedBytes: 2 });
+    expect(outputText(stopped)).toBe("b\nc\n");
+    const fromStart = await h.manager.terminateProcess({ ...page, from: "start" });
+    expect(fromStart).not.toHaveProperty("skippedBytes");
+    expect(outputText(fromStart)).toBe("a\nb\n");
+    const fromCursor = await h.manager.terminateProcess({ ...page, cursor: fromStart.nextCursor as string });
+    expect(fromCursor).not.toHaveProperty("skippedBytes");
+    expect(outputText(fromCursor)).toBe("c\n");
+  });
+});
+
+describe("compact results", () => {
+  it("keeps only what a caller acts on, state first and output last, and matches the published schema", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", "out\n")
+        .emit("stderr", "err\n")
+        .finishLater({ status: "completed", exitCode: 2, reason: null });
+    const result = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(Object.keys(result)).toEqual([
+      "resultKind",
+      "executionId",
+      "status",
+      "exitCode",
+      "elapsedSeconds",
+      "totalOutputBytes",
+      "hasMoreOutput",
+      "nextCursor",
+      "output",
+    ]);
+    expect(result).toMatchObject({
+      status: "exited",
+      exitCode: 2,
+      totalOutputBytes: 8,
+      hasMoreOutput: false,
+      output: [
+        { stream: "stdout", data: "out\n" },
+        { stream: "stderr", data: "err\n" },
+      ],
+    });
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(result).success).toBe(true);
+    const verbose = await h.manager.readProcess(read(String(result.executionId)));
+    expect(verbose).toMatchObject({ operationId: expect.any(String), retention: { expired: false } });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+    expect(OUTPUT_SCHEMAS.read_process.safeParse({ ...result, unexpected: 1 }).success).toBe(false);
+  });
+
+  it("shows durability and stop fields when they are not the expected outcome", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true, verbose: false }))) as CompactPage;
+    expect(started).toMatchObject({ status: "running", stdinOpen: true });
+    expect(started).not.toHaveProperty("durability");
+    expect(started).not.toHaveProperty("cleanup");
+    const stopped = await h.manager.terminateProcess({
+      executionId: String(started.executionId),
+      waitSeconds: 2,
+      maxOutputBytes: 1024,
+      raw: false,
+      verbose: false,
+    });
+    expect(stopped).toMatchObject({
+      status: "exited",
+      exitCode: null,
+      stopRequested: "user",
+      stopReason: "user",
+      stdinOpen: false,
+      durability: { status: "unverified" },
+    });
+    expect(stopped).not.toHaveProperty("cleanup");
+    expect(OUTPUT_SCHEMAS.terminate_process.safeParse(stopped).success).toBe(true);
+  });
+
+  it("says that a signal ended a command the provider reports with exit code -1", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      const process = new FakeProcess();
+      process.finish({ status: "completed", exitCode: -1, reason: null });
+      return process;
+    };
+    const compact = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(compact).toMatchObject({ status: "exited", exitCode: -1, exitReason: SIGNALLED_EXIT_REASON });
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(compact).success).toBe(true);
+    // An ordinary exit carries no reason in the compact form.
+    h.serverless.onStart = () => {
+      const process = new FakeProcess();
+      process.finish({ status: "completed", exitCode: 1, reason: null });
+      return process;
+    };
+    expect(await h.manager.execCommand(execInput({ verbose: false }))).not.toHaveProperty("exitReason");
+  });
+
+  it("reports a start failure and a reached deadline", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("rejected", "bad image");
+    };
+    const failed = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(failed).toMatchObject({ status: "failedToStart", startError: { code: "PROVIDER_REJECTED" } });
+    expect(failed).not.toHaveProperty("durability");
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(failed).success).toBe(true);
+  });
+});
+
+describe("write_stdin responses", () => {
+  it("returns the output that follows the input, and earlier output only from a cursor", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", ">>> ");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "python3 -i", stdin: true, verbose: false }),
+    )) as CompactPage;
+    expect(outputText(started)).toBe(">>> ");
+    const answer = process.sendInput.bind(process);
+    process.sendInput = async (data) => {
+      await answer(data);
+      emitLater(process, 30, "42\n>>> ");
+    };
+    const reply = await h.manager.writeStdin(
+      write(String(started.executionId), { data: "6*7\n", waitSeconds: 2, verbose: false }),
+    );
+    expect(reply).toMatchObject({ resultKind: "input", deliveryStatus: "handedOff", status: "running" });
+    expect(reply).not.toHaveProperty("detail");
+    expect(outputText(reply)).toBe("42\n>>> ");
+    expect(OUTPUT_SCHEMAS.write_stdin.safeParse(reply).success).toBe(true);
+    const fromCursor = await h.manager.writeStdin(
+      write(String(started.executionId), { data: "\n", cursor: started.nextCursor, waitSeconds: 0, verbose: false }),
+    );
+    expect(outputText(fromCursor).startsWith("42\n>>> ")).toBe(true);
+    const verbose = await h.manager.writeStdin(write(String(started.executionId), { data: "x\n" }));
+    expect(verbose).toMatchObject({
+      resultKind: "input",
+      bytesAccepted: 2,
+      replayed: false,
+      operationId: expect.any(String),
+    });
+    expect(OUTPUT_SCHEMAS.write_stdin.safeParse(verbose).success).toBe(true);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("delivers control characters written as plain JSON string escapes byte for byte", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    await h.manager.writeStdin(write(started.executionId, { data: "\u0003" }));
+    await h.manager.writeStdin(write(started.executionId, { data: "\u0004" }));
+    expect(process.rawInputs.map((bytes) => [...bytes])).toEqual([[3], [4]]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
+describe("terminal output", () => {
+  it("removes escape sequences and redraws unless raw is requested", async () => {
+    const h = harness();
+    const raw = "\u001b[31mred\u001b[0m\r\nprogress 10%\rprogress 100%\r\n\u001b]0;title\u0007done\r\n";
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", raw).finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
+    await settledRead(h, started.executionId);
+    const cleaned = await h.manager.readProcess(read(started.executionId, { verbose: false }));
+    expect(cleaned.output).toEqual([{ stream: "terminal", data: "red\nprogress 100%\ndone\n" }]);
+    expect(cleaned).toMatchObject({ totalOutputBytes: Buffer.byteLength(raw), hasMoreOutput: false });
+    expect(outputText(await h.manager.readProcess(read(started.executionId, { raw: true })))).toBe(raw);
+  });
+
+  it("leaves an escape sequence cut by the page end for the next page", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", "abc\u001b[3");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { raw: true }))).length === 6,
+    );
+    const first = await h.manager.readProcess(read(started.executionId));
+    expect(outputText(first)).toBe("abc");
+    expect(first).toMatchObject({ outputBytes: 3, hasMoreOutput: true });
+    process.emit("stdout", "1mdef\r\n").finish({ status: "completed", exitCode: 0, reason: null });
+    await settledRead(h, started.executionId);
+    const second = await h.manager.readProcess(read(started.executionId, { cursor: first.nextCursor as string }));
+    expect(outputText(second)).toBe("def\n");
+    // A page too small to hold the whole sequence drops it instead of stalling.
+    const tiny = await h.manager.readProcess(
+      read(started.executionId, { cursor: first.nextCursor as string, maxOutputBytes: 4 }),
+    );
+    expect(outputText(tiny)).toBe("");
+    expect(tiny.outputBytes).toBe(4);
+  });
+
+  it("leaves output without a terminal untouched", async () => {
+    const h = harness();
+    const text = "\u001b[1mbold\u001b[0m\r\n";
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", text).finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await h.manager.execCommand(execInput());
+    expect(outputText(result)).toBe(text);
   });
 });

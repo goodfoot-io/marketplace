@@ -8,16 +8,20 @@
  *
  * 1. verifies the tools directory resolves physically under /mnt/archil and
  *    creates the npm/uv/Cargo prefixes;
- * 2. exports the shared-tool defaults;
+ * 2. exports the shared-tool defaults and the non-interactive defaults
+ *    ({@link NONINTERACTIVE_ENVIRONMENT}: pagers that print, no prompts or
+ *    progress bars, a UTF-8 locale when none is set, and, without a terminal,
+ *    no colour);
  * 3. enters the working directory;
  * 4. runs the caller's Bash source once, in a fresh non-login Bash, with
  *    standard input closed unless input was requested. Only that shell
  *    receives the configured PATH (the `path` setting, with "$PATH" expanded
  *    to the default PATH of step 2) and then the caller's environment
  *    overrides, so a caller's PATH still wins;
- * 5. flushes the shared mount and writes a barrier marker recording the
- *    flush result and observed package managers, then exits with the
- *    command's status.
+ * 5. exits with the command's status. On the dedicated route it first
+ *    flushes the shared mount and writes a barrier marker recording the
+ *    flush result and observed package managers. A serverless command has
+ *    no barrier: Archil commits its writes before reporting it finished.
  *
  * Bootstrap failures go to stderr behind a per-execution sentinel and exit
  * before the caller's source runs, so they are never mistaken for, or
@@ -50,7 +54,15 @@ export interface BootstrapInput {
   envOverrides: Readonly<Record<string, string>>;
   /** Keep the command's standard input open (input requested or terminal). */
   stdinOpen: boolean;
+  /** The command runs on a pseudo-terminal; colour is then left to the program. */
+  terminal: boolean;
   toolsDir: string;
+  /**
+   * Flush the mount and write the barrier marker after the command (the
+   * dedicated route). Serverless commands need neither: Archil commits a
+   * finished serverless command's writes before it returns the result.
+   */
+  barrier: boolean;
   /**
    * The configured `path` entries, in search order. `"$PATH"` stands for the
    * default PATH: the shared tool directories, then the image's PATH. Undefined
@@ -65,8 +77,8 @@ export interface Bootstrap {
   script: string;
   /** Prefix of a bootstrap failure line on stderr. */
   sentinel: string;
-  /** Object key of the barrier marker on the shared disk. */
-  markerKey: string;
+  /** Object key of the barrier marker on the shared disk; null without a barrier. */
+  markerKey: string | null;
   /** The complete provider environment for the launch: caller overrides under their inert transport names. */
   env: Record<string, string>;
 }
@@ -84,6 +96,32 @@ export const TOOL_ENVIRONMENT: ReadonlyArray<readonly [string, string]> = Object
 ] as const);
 
 const PATH_ENTRIES = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"] as const;
+
+/**
+ * Defaults that keep commands from waiting on a person or filling output
+ * with decoration: pagers print instead of paging, Git does not prompt for
+ * credentials, apt and debconf do not ask questions, pip and tqdm draw no
+ * progress bars, and colour is off. Exported before the command, so the
+ * caller's `env` replaces any of them.
+ *
+ * A terminal execution keeps everything except `NO_COLOR`: its output is
+ * cleaned of escape sequences before a model reads it, and an interactive
+ * program may use colour to mark what is selected.
+ */
+export const NONINTERACTIVE_ENVIRONMENT: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ["PAGER", "cat"],
+  ["GIT_PAGER", "cat"],
+  ["GH_PAGER", "cat"],
+  ["MANPAGER", "cat"],
+  ["GIT_TERMINAL_PROMPT", "0"],
+  ["DEBIAN_FRONTEND", "noninteractive"],
+  ["PIP_PROGRESS_BAR", "off"],
+  ["TQDM_DISABLE", "1"],
+  ["NO_COLOR", "1"],
+] as const);
+
+/** Locale exported only when the image sets no LANG, so text tools handle UTF-8. */
+export const DEFAULT_LANG = "C.UTF-8";
 
 /**
  * The shared tool directories the bootstrap puts on PATH, as guest paths.
@@ -115,7 +153,7 @@ export function markerKeyFor(toolsDir: string, executionId: string, mountRoot: s
  *
  * @param input - Execution identity, command, working directory, environment overrides and tools directory
  * @param nonce - Unguessable token in the here-document delimiters and sentinel; random by default, fixed in tests
- * @returns The script, failure sentinel, barrier marker key and the full provider environment
+ * @returns The script, failure sentinel, barrier marker key (null without a barrier) and the full provider environment
  * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name or uses the reserved prefix
  */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
@@ -142,6 +180,9 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
   const exports = TOOL_ENVIRONMENT.map(([name, relative]) => `export ${name}=${shellQuote(`${tools}/${relative}`)}`);
   const pathEntries = PATH_ENTRIES.map((entry) => `${tools}/${entry}`).join(":");
   exports.push(`export PATH=${shellQuote(pathEntries)}"\${PATH:+:$PATH}"`);
+  for (const [name, value] of NONINTERACTIVE_ENVIRONMENT)
+    if (!(input.terminal && name === "NO_COLOR")) exports.push(`export ${name}=${shellQuote(value)}`);
+  exports.push(`[ -n "\${LANG:-}" ] || export LANG=${shellQuote(DEFAULT_LANG)}`);
   const directories = [...TOOL_ENVIRONMENT.map(([, relative]) => relative), ...PATH_ENTRIES]
     .map((relative) => shellQuote(`${tools}/${relative}`))
     .join(" ");
@@ -181,12 +222,16 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `  exec "$__amcp_envbin"${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
     `)${redirect}`,
     `__amcp_status=$?`,
-    `sync -f ${shellQuote(mount)} >/dev/null 2>&1`,
-    `__amcp_sync=$?`,
-    `__amcp_has() { if command -v "$1" >/dev/null 2>&1; then printf 1; else printf 0; fi; }`,
-    `if mkdir -p -- ${shellQuote(`${tools}/.archil-mcp/barriers`)} 2>/dev/null; then`,
-    `  printf 'sync=%s npm=%s uv=%s cargo=%s\\n' "$__amcp_sync" "$(__amcp_has npm)" "$(__amcp_has uv)" "$(__amcp_has cargo)" > ${shellQuote(marker)} 2>/dev/null && sync -f ${shellQuote(marker)} >/dev/null 2>&1`,
-    `fi`,
+    ...(input.barrier
+      ? [
+          `sync -f ${shellQuote(mount)} >/dev/null 2>&1`,
+          `__amcp_sync=$?`,
+          `__amcp_has() { if command -v "$1" >/dev/null 2>&1; then printf 1; else printf 0; fi; }`,
+          `if mkdir -p -- ${shellQuote(`${tools}/.archil-mcp/barriers`)} 2>/dev/null; then`,
+          `  printf 'sync=%s npm=%s uv=%s cargo=%s\\n' "$__amcp_sync" "$(__amcp_has npm)" "$(__amcp_has uv)" "$(__amcp_has cargo)" > ${shellQuote(marker)} 2>/dev/null && sync -f ${shellQuote(marker)} >/dev/null 2>&1`,
+          `fi`,
+        ]
+      : []),
     `exit "$__amcp_status"`,
   ].join("\n");
 
@@ -198,7 +243,12 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `)" archil-mcp`,
   ].join("\n");
 
-  return { script, sentinel, markerKey: markerKeyFor(tools, input.executionId, mount), env };
+  return {
+    script,
+    sentinel,
+    markerKey: input.barrier ? markerKeyFor(tools, input.executionId, mount) : null,
+    env,
+  };
 }
 
 export interface BarrierMarker {

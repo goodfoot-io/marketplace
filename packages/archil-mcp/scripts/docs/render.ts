@@ -18,7 +18,7 @@ import {
 } from "../../src/contracts.js";
 import { API_KEY_ENV } from "../../src/env-file.js";
 import { DEFAULT_RECOVERY, type ErrorCode } from "../../src/errors.js";
-import { ANNOTATIONS } from "../../src/server.js";
+import { ANNOTATIONS, MAX_RESULT_SIZE_CHARS } from "../../src/server.js";
 import { ERROR_MEANINGS, TOOL_EXPLANATIONS } from "./guide.js";
 
 type JsonObject = Record<string, unknown>;
@@ -317,6 +317,7 @@ export function renderErrors(): string {
 export function renderToolsJson(): string {
   const tools = TOOL_NAMES.map((name) => {
     const annotation = ANNOTATIONS[name];
+    const maxResultSizeChars = MAX_RESULT_SIZE_CHARS[name];
     return {
       name,
       title: annotation.title,
@@ -328,6 +329,7 @@ export function renderToolsJson(): string {
         openWorldHint: true,
       },
       inputSchema: publishedInputSchema(name),
+      ...(maxResultSizeChars === undefined ? {} : { _meta: { "anthropic/maxResultSizeChars": maxResultSizeChars } }),
     };
   });
   return `${JSON.stringify({ tools }, null, 2)}\n`;

@@ -5,8 +5,10 @@
  * `!`/`^` negation, backslash escapes, and brace alternatives (nestable, at
  * most `limits.alternatives` after expansion; no numeric sequences). Hidden
  * entries match like any other. Leading negation and extglob are rejected. No
- * shell or regular expression supplied by the caller is ever evaluated: the
- * pattern is translated into an anchored, escaped expression here.
+ * shell or regular expression supplied by the caller is ever evaluated, and
+ * no regular expression is built from one: each alternative becomes a list of
+ * segment matchers that are run with bounded two-pointer matching, so a
+ * pattern with many wildcards cannot stall the server.
  *
  * @summary Compile native glob patterns into anchored matchers with a literal key prefix
  */
@@ -41,21 +43,30 @@ export function compileGlob(pattern: string, limits: GlobLimits): CompiledGlob {
   if (pattern.includes("\0")) throw invalid("Patterns must not contain NUL characters.");
   if (pattern.startsWith("!")) throw invalid("Leading negation is not supported.");
   if (/[?*+@!]\(/u.test(pattern)) throw invalid("Extglob syntax is not supported.");
+  if (pattern.endsWith("/"))
+    throw new DomainError(
+      "INVALID_PATTERN",
+      "A pattern ending in '/' asks for directories, which glob never returns.",
+      {
+        recovery: "Remove the trailing slash to match files.",
+      },
+    );
 
   const alternatives = expandBraces(pattern, limits.alternatives);
-  const expressions: RegExp[] = [];
+  const matchers: PathElement[][] = [];
   const prefixes: string[] = [];
   for (const alternative of alternatives) {
     const segments = splitSegments(alternative);
     if (segments.length === 0) throw invalid("The pattern matches no file path.");
-    const parts: string[] = [];
+    const elements: PathElement[] = [];
     const literal: string[] = [];
     let literalOpen = true;
     for (const [index, segment] of segments.entries()) {
-      const last = index === segments.length - 1;
       if (segment === "**") {
         literalOpen = false;
-        parts.push(last ? ".*" : "(?:[^/]*/)*");
+        // A final `**` needs at least one segment to match: `a/**` matches below `a`, never `a` itself.
+        if (index === segments.length - 1) elements.push(ANY_SEGMENT);
+        if (elements.at(-1) !== GLOBSTAR) elements.push(GLOBSTAR);
         continue;
       }
       const translated = translateSegment(segment);
@@ -66,9 +77,9 @@ export function compileGlob(pattern: string, limits: GlobLimits): CompiledGlob {
       } else {
         literalOpen = false;
       }
-      parts.push(last ? translated.source : `${translated.source}/`);
+      elements.push(translated.tokens);
     }
-    expressions.push(new RegExp(`^${parts.join("")}$`, "su"));
+    matchers.push(elements);
     // A fully literal alternative contributes its own path; drop the final
     // segment so the listing prefix stays a directory boundary.
     const directoryLiteral = literalOpen ? literal.slice(0, -1) : literal;
@@ -78,8 +89,104 @@ export function compileGlob(pattern: string, limits: GlobLimits): CompiledGlob {
   return {
     pattern,
     literalPrefix,
-    matches: (relativeKey) => expressions.some((expression) => expression.test(relativeKey)),
+    matches: (relativeKey) => {
+      const segments = relativeKey.split("/").map((segment) => Array.from(segment, codePoint));
+      return matchers.some((elements) => matchPath(elements, segments));
+    },
   };
+}
+
+/** One step of a segment pattern: a literal code point, `?`, a character class or `*`. */
+type SegmentToken =
+  | { kind: "literal"; codePoint: number }
+  | { kind: "any" }
+  | { kind: "class"; test: (codePoint: number) => boolean }
+  | { kind: "star" };
+
+/** `**` between segments: zero or more whole path segments. */
+const GLOBSTAR = Symbol("globstar");
+/** Exactly one path segment of any content. */
+const ANY_SEGMENT: readonly SegmentToken[] = Object.freeze([{ kind: "star" }]);
+
+type PathElement = readonly SegmentToken[] | typeof GLOBSTAR;
+
+function codePoint(character: string): number {
+  return character.codePointAt(0) ?? 0;
+}
+
+/**
+ * Whether the path elements match every key segment. `**` is tried shortest
+ * first and extended one segment at a time; only the most recent `**` is ever
+ * revisited, so the work is bounded by elements times segments.
+ *
+ * @param elements - Segment matchers and `**` markers of one alternative, with no two `**` adjacent
+ * @param segments - Key segments as code points, split on `/`
+ * @returns True when the whole key matches
+ */
+function matchPath(elements: readonly PathElement[], segments: readonly (readonly number[])[]): boolean {
+  let element = 0;
+  let segment = 0;
+  let starElement = -1;
+  let starSegment = 0;
+  while (segment < segments.length) {
+    const current = elements[element];
+    if (current === GLOBSTAR) {
+      starElement = element;
+      starSegment = segment;
+      element++;
+    } else if (current !== undefined && matchSegment(current, segments[segment] ?? [])) {
+      element++;
+      segment++;
+    } else if (starElement >= 0) {
+      element = starElement + 1;
+      starSegment++;
+      segment = starSegment;
+    } else {
+      return false;
+    }
+  }
+  while (elements[element] === GLOBSTAR) element++;
+  return element === elements.length;
+}
+
+/**
+ * Whether a segment pattern matches one whole key segment, by the same
+ * shortest-first walk as `matchPath` with `*` in the place of `**`.
+ *
+ * @param tokens - Tokens of one pattern segment
+ * @param text - Code points of one key segment
+ * @returns True when the tokens consume the whole segment
+ */
+function matchSegment(tokens: readonly SegmentToken[], text: readonly number[]): boolean {
+  let token = 0;
+  let position = 0;
+  let starToken = -1;
+  let starPosition = 0;
+  while (position < text.length) {
+    const current = tokens[token];
+    if (current?.kind === "star") {
+      starToken = token;
+      starPosition = position;
+      token++;
+    } else if (current !== undefined && matchToken(current, text[position] ?? 0)) {
+      token++;
+      position++;
+    } else if (starToken >= 0) {
+      token = starToken + 1;
+      starPosition++;
+      position = starPosition;
+    } else {
+      return false;
+    }
+  }
+  while (tokens[token]?.kind === "star") token++;
+  return token === tokens.length;
+}
+
+function matchToken(token: Exclude<SegmentToken, { kind: "star" }>, value: number): boolean {
+  if (token.kind === "literal") return token.codePoint === value;
+  if (token.kind === "class") return token.test(value);
+  return true;
 }
 
 function splitSegments(pattern: string): string[] {
@@ -92,48 +199,53 @@ function splitSegments(pattern: string): string[] {
 }
 
 interface TranslatedSegment {
-  source: string;
+  tokens: SegmentToken[];
   /** The unescaped literal text when the segment has no wildcard. */
   literal?: string;
 }
 
 function translateSegment(segment: string): TranslatedSegment {
-  let source = "";
+  const tokens: SegmentToken[] = [];
   let literal = "";
   let wildcard = false;
+  const pushLiteral = (text: string): void => {
+    literal += text;
+    for (const character of text) tokens.push({ kind: "literal", codePoint: codePoint(character) });
+  };
   for (let index = 0; index < segment.length; index++) {
     const character = segment.charAt(index);
     if (character === "\\") {
-      const next = segment.charAt(index + 1);
-      if (next === "") throw invalid("A pattern cannot end with a backslash.");
-      source += escapeRegExp(next);
-      literal += next;
-      index++;
+      const escaped = segment.codePointAt(index + 1);
+      if (escaped === undefined) throw invalid("A pattern cannot end with a backslash.");
+      const next = String.fromCodePoint(escaped);
+      pushLiteral(next);
+      index += next.length;
       continue;
     }
     if (character === "*") {
       wildcard = true;
       if (segment.charAt(index + 1) === "*") throw invalid("'**' must be a whole path segment.");
-      source += "[^/]*";
+      tokens.push({ kind: "star" });
       continue;
     }
     if (character === "?") {
       wildcard = true;
-      source += "[^/]";
+      tokens.push({ kind: "any" });
       continue;
     }
     if (character === "[") {
       const end = classEnd(segment, index);
       wildcard = true;
-      source += translateClass(segment.slice(index + 1, end));
+      tokens.push({ kind: "class", test: translateClass(segment.slice(index + 1, end)) });
       index = end;
       continue;
     }
     if (character === "]") throw invalid("Unmatched ']' in pattern.");
-    source += escapeRegExp(character);
-    literal += character;
+    const whole = String.fromCodePoint(segment.codePointAt(index) ?? 0);
+    pushLiteral(whole);
+    index += whole.length - 1;
   }
-  return wildcard ? { source } : { source, literal };
+  return wildcard ? { tokens } : { tokens, literal };
 }
 
 /**
@@ -161,39 +273,42 @@ function classEnd(segment: string, start: number): number {
   throw invalid("Unterminated character class in pattern.");
 }
 
-function translateClass(body: string): string {
+function translateClass(body: string): (codePoint: number) => boolean {
+  const characters = Array.from(body);
   let negated = false;
   let index = 0;
-  if (body.charAt(0) === "!" || body.charAt(0) === "^") {
+  if (characters[0] === "!" || characters[0] === "^") {
     negated = true;
     index = 1;
   }
-  const members: string[] = [];
-  const characters: string[] = [];
-  for (; index < body.length; index++) {
-    let character = body.charAt(index);
+  const members: number[] = [];
+  for (; index < characters.length; index++) {
+    let character = characters[index] ?? "";
     if (character === "\\") {
       index++;
-      character = body.charAt(index);
+      character = characters[index] ?? "";
     }
-    characters.push(character);
+    members.push(codePoint(character));
   }
-  if (characters.length === 0) throw invalid("Empty character class in pattern.");
-  for (let index2 = 0; index2 < characters.length; index2++) {
-    const low = characters[index2] ?? "";
-    const dash = characters[index2 + 1];
-    const high = characters[index2 + 2];
-    if (dash === "-" && high !== undefined) {
-      if (low > high) throw invalid(`Invalid range ${low}-${high} in character class.`);
-      members.push(`${escapeClass(low)}-${escapeClass(high)}`);
-      index2 += 2;
+  if (members.length === 0) throw invalid("Empty character class in pattern.");
+  const ranges: (readonly [number, number])[] = [];
+  for (let member = 0; member < members.length; member++) {
+    const low = members[member] ?? 0;
+    const high = members[member + 2];
+    if (members[member + 1] === DASH && high !== undefined) {
+      if (low > high)
+        throw invalid(`Invalid range ${String.fromCodePoint(low)}-${String.fromCodePoint(high)} in character class.`);
+      ranges.push([low, high]);
+      member += 2;
       continue;
     }
-    members.push(escapeClass(low));
+    ranges.push([low, low]);
   }
-  // A class never matches the segment separator.
-  return negated ? `[^/${members.join("")}]` : `(?:(?!/)[${members.join("")}])`;
+  // Key segments never hold the separator, so a negated class cannot match it either.
+  return (value) => ranges.some(([low, high]) => value >= low && value <= high) !== negated;
 }
+
+const DASH = codePoint("-");
 
 /**
  * Expand brace alternatives. A group without a top-level comma is literal, as
@@ -296,15 +411,6 @@ function commonSegmentPrefix(prefixes: readonly string[]): string {
     common = common.slice(0, length);
   }
   return common.length === 0 ? "" : `${common.join("/")}/`;
-}
-
-function escapeRegExp(value: string): string {
-  // Only syntax characters may be escaped in a Unicode-mode expression.
-  return value.replace(/[.*+?^${}()|[\]\\/]/gu, "\\$&");
-}
-
-function escapeClass(value: string): string {
-  return value.replace(/[\\\]^-]/gu, "\\$&");
 }
 
 function invalid(message: string): DomainError {

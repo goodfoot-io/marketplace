@@ -352,7 +352,7 @@ describe("archil-mcp config", () => {
     expect(line("region")).toMatch(new RegExp(`aws-us-west-2\\s+${userFile()}$`, "u"));
     expect(line("vcpuCount")).toMatch(/4\s+--vcpu-count$/u);
     expect(line("memSizeMib")).toMatch(/1024\s+environment ARCHIL_MCP_MEM_SIZE_MIB$/u);
-    expect(line("timeoutSeconds")).toMatch(/300\s+default$/u);
+    expect(line("timeoutSeconds")).toMatch(/120\s+default$/u);
     expect(line("baseUrl")).toMatch(/default \(regional\)$/u);
     expect(line("imageId")).toMatch(/not set\s+-$/u);
     expect(line("cp.exclude")).toMatch(new RegExp(`\\*\\.log\\s+${projectFile()}$`, "u"));

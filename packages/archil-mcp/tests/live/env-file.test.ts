@@ -133,7 +133,8 @@ async function execOverMcp(
     let result = { ...(response.structuredContent ?? {}), isError: response.isError === true } as Result;
     let output = textOf(result);
     const deadline = Date.now() + 120_000;
-    while (result.observationComplete !== true) {
+    // The default result is compact: the command is done once it has ended and its output is read.
+    while (!(result.status === "exited" && result.hasMoreOutput === false)) {
       if (Date.now() > deadline) throw new Error(`exec_command did not finish: ${JSON.stringify(result)}`);
       const next = await client.callTool(
         {

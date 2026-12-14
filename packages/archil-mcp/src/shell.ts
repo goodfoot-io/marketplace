@@ -10,14 +10,16 @@
  */
 
 import { posix } from "node:path";
-import type { ExecInput, ReadInput } from "./contracts.js";
+import type { ExecInput, ReadInput, TerminateInput } from "./contracts.js";
 import { DomainError, errorMessage, sanitize } from "./errors.js";
+import type { ReadOptions } from "./execution-manager.js";
 import { shellQuote } from "./runtime.js";
 
 /** The part of the execution manager the shell drives. */
 export interface ShellExecutor {
   execCommand(input: ExecInput, signal?: AbortSignal): Promise<Record<string, unknown>>;
-  readProcess(input: ReadInput, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  readProcess(input: ReadInput, signal?: AbortSignal, options?: ReadOptions): Promise<Record<string, unknown>>;
+  terminateProcess(input: TerminateInput, signal?: AbortSignal): Promise<Record<string, unknown>>;
 }
 
 /** A sink for raw command output and shell messages. */
@@ -41,14 +43,28 @@ export interface ShellOptions {
 /** What a line asked the shell to do next. */
 export type LineOutcome = { kind: "continue" } | { kind: "exit"; status: number };
 
-/** Exit status when the user stops following a command with Ctrl-C. */
+/** Exit status when the user stops a command with Ctrl-C. */
 export const DETACHED_STATUS = 130;
+/** Longest wait for a stop to be confirmed after Ctrl-C. */
+const STOP_WAIT_SECONDS = 5;
 /** Exit status of a command that reached its deadline. */
 export const TIMEOUT_STATUS = 124;
 /** Exit status of a command that could not start. */
 export const FAILED_TO_START_STATUS = 125;
 
 const READ_PAGE_BYTES = 65_536;
+/**
+ * The shell reads full records: it follows `stateVersion`, `observationComplete`
+ * and `completionConfirmed`, and reports durability and exit details, which the
+ * compact form leaves out. Output is passed through as received.
+ */
+const RECORD_FORM = { raw: true, verbose: true } as const;
+/**
+ * Pause between reads when the configured wait is zero. A zero wait makes
+ * every read return at once, so without a real timer the follow loop would
+ * spin without ever yielding to I/O.
+ */
+export const ZERO_WAIT_POLL_MS = 100;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
 /** Commands the shell runs itself instead of sending to the disk. */
@@ -172,11 +188,11 @@ export class Shell {
   }
 
   /**
-   * Run one input line. `detach` aborts following a running command (the
-   * command itself continues); the line then ends with status 130.
+   * Run one input line. `detach` stops a running command; the line then ends
+   * with status 130.
    *
    * @param line - Raw input line; blank lines and `#` comments are ignored
-   * @param detach - Signal that stops following a running command without terminating it
+   * @param detach - Signal that stops a running command
    * @returns `exit` with a status when the line asked to leave the shell, otherwise `continue`
    */
   async runLine(line: string, detach?: AbortSignal): Promise<LineOutcome> {
@@ -314,7 +330,7 @@ export class Shell {
    *
    * @param command - Bash command text to execute remotely
    * @param cwd - Working directory on the disk in which the command starts
-   * @param detach - Signal that stops following the command without terminating it
+   * @param detach - Signal that stops the command
    * @param capture - When true, output is collected in the result instead of written to the terminal
    * @returns Exit status mapped for the shell plus the collected stdout and stderr
    */
@@ -348,8 +364,8 @@ export class Shell {
           timeoutSeconds: this.options.timeoutSeconds,
           stdin: false,
           terminal: false,
-          cancellable: false,
           maxOutputBytes: READ_PAGE_BYTES,
+          ...RECORD_FORM,
         },
         AbortSignal.abort(),
       );
@@ -367,9 +383,11 @@ export class Shell {
       }
       if (isFinished(record)) break;
       if (detach?.aborted === true) {
+        await this.stop(executionId, capture);
         collected.status = DETACHED_STATUS;
         return collected;
       }
+      if (this.options.maxWaitSeconds <= 0) await pause(ZERO_WAIT_POLL_MS, detach);
       try {
         record = await this.options.executor.readProcess(
           {
@@ -378,8 +396,11 @@ export class Shell {
             waitSeconds: this.options.maxWaitSeconds,
             maxOutputBytes: READ_PAGE_BYTES,
             ...(typeof record.stateVersion === "number" ? { knownStateVersion: record.stateVersion } : {}),
+            ...RECORD_FORM,
           },
           detach,
+          // Output is written while it arrives, not once it has gone quiet.
+          { returnOnFirstOutput: true },
         );
       } catch (error) {
         return this.failed(collected, error, capture);
@@ -389,11 +410,35 @@ export class Shell {
     return collected;
   }
 
+  /**
+   * Stop a command the user interrupted. A stop that cannot be confirmed is
+   * reported, since the command may then still be running.
+   *
+   * @param executionId - Execution to stop
+   * @param capture - True for an internal command, whose messages are not shown
+   */
+  private async stop(executionId: string, capture: boolean): Promise<void> {
+    try {
+      const stopped = await this.options.executor.terminateProcess({
+        executionId,
+        waitSeconds: Math.min(STOP_WAIT_SECONDS, this.options.maxWaitSeconds),
+        maxOutputBytes: READ_PAGE_BYTES,
+        ...RECORD_FORM,
+      });
+      if (!capture && stopped.completionConfirmed !== true && stopped.status !== "unknown")
+        this.warn("the stop was requested but is not confirmed yet; the command may still be running.");
+    } catch (error) {
+      if (!capture) this.warn(`the command could not be stopped: ${sanitize(errorMessage(error))}`);
+    }
+  }
+
   private statusOf(record: Record<string, unknown>, capture: boolean): number {
     const status = record.status;
     const durability = record.durability as { status?: unknown; detail?: unknown } | undefined;
     if (!capture && (durability?.status === "unverified" || durability?.status === "failed"))
       this.warn(String(durability.detail));
+    if (!capture && cleanupUnconfirmed(record))
+      this.warn("the command's environment may still be running; the server keeps trying to remove it.");
     if (status === "failedToStart") {
       const startError = record.startError as { message?: unknown } | null | undefined;
       this.options.stderr.write(
@@ -425,6 +470,28 @@ export class Shell {
   }
 }
 
+/**
+ * Wait on a real timer, ending early when `signal` aborts.
+ *
+ * @param ms - Milliseconds to wait
+ * @param signal - Optional signal whose abort ends the wait at once
+ */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted === true) {
+      resolve();
+      return;
+    }
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
 function eventsOf(record: Record<string, unknown>): { stream: unknown; data: string }[] {
   const output = record.output;
   if (!Array.isArray(output)) return [];
@@ -435,13 +502,24 @@ function eventsOf(record: Record<string, unknown>): { stream: unknown; data: str
 }
 
 /**
- * Decide whether following a command can stop: output is fully read and the outcome is settled.
+ * Decide whether following a command can stop: output is fully read and the
+ * outcome is settled, or the command has ended and its environment's cleanup
+ * has stopped short of confirmation. In that last state a read returns at
+ * once, because nothing changes until the server retries the cleanup, so
+ * following on would only spin.
  *
  * @param record - Latest execution record returned by the manager
- * @returns True when the record is `unknown` or fully observed with durability no longer pending
+ * @returns True when the record is `unknown`, fully observed with durability no longer pending, or ended with its output read and its cleanup unconfirmed
  */
 function isFinished(record: Record<string, unknown>): boolean {
   if (record.status === "unknown") return true;
   const durability = record.durability as { status?: unknown } | undefined;
-  return record.observationComplete === true && durability?.status !== "pending";
+  if (record.observationComplete === true && durability?.status !== "pending") return true;
+  const ended = record.status === "exited" || record.status === "failedToStart";
+  return ended && record.hasMoreOutput === false && cleanupUnconfirmed(record);
+}
+
+function cleanupUnconfirmed(record: Record<string, unknown>): boolean {
+  const cleanup = record.cleanup as { status?: unknown } | undefined;
+  return cleanup?.status === "unverified" || cleanup?.status === "failed";
 }

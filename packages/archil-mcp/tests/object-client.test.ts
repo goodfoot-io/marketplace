@@ -40,7 +40,7 @@ describe("ObjectClient transfers", () => {
   it("puts bytes or a stream with mode and length, and honours If-None-Match", async () => {
     expect(await client.putObject("a", Buffer.from("abc"), { mode: 0o750, signal: signal() })).toEqual({
       kind: "written",
-      etag: "put-3",
+      etag: "etag-3",
     });
     expect(s3.objects.get("a")?.mode).toBe("750");
     const parts = [Buffer.from("de"), Buffer.from("f")];
@@ -65,7 +65,11 @@ describe("ObjectClient transfers", () => {
     s3.put("f", "x");
     const error = await failure(client.put("f/child", Buffer.from("y"), 0o644));
     expect(error.code).toBe("NOT_DIRECTORY");
-    expect(error.message).toContain("blocks the path");
+    // The provider's own text names a key relative to the wrong root, so it is not repeated.
+    expect(error.message).toBe(
+      "A file or symbolic link already exists where /mnt/archil/f/child needs a parent directory.",
+    );
+    expect(error.recovery).toContain("remove what blocks it");
   });
 
   it("marks transport failures of a stream put as retryable unknown outcomes", async () => {
@@ -76,6 +80,42 @@ describe("ObjectClient transfers", () => {
     const error = await failure(client.putObject("a", Buffer.from("x"), { mode: 0o644, signal: signal() }));
     expect(error.code).toBe("OUTCOME_UNKNOWN");
     expect(error.context.retryable).toBe(true);
+  });
+
+  it("sends the configured owner on every request that creates a file, and no owner by default", async () => {
+    const owned = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      owner: { uid: 1000, gid: 1001 },
+    });
+    await owned.put("own/file.txt", Buffer.from("x"), 0o640);
+    await owned.putObject("own/dir/", new Uint8Array(0), { mode: 0o755, signal: signal() });
+    const id = await owned.createMultipartUpload("own/big", 0o600, signal());
+    const etag = await owned.uploadPart("own/big", id, 1, Buffer.from("part"), signal());
+    await owned.completeMultipartUpload("own/big", id, [{ partNumber: 1, etag }], { signal: signal() });
+    const creating = [...s3.requestsFor("PUT").filter((request) => !request.query.has("partNumber"))];
+    creating.push(...s3.requestsFor("POST").filter((request) => request.query.has("uploads")));
+    expect(creating).toHaveLength(3);
+    for (const request of creating)
+      expect(request.headers).toMatchObject({ "x-archil-uid": "1000", "x-archil-gid": "1001" });
+    // Parts and the completion carry no owner: Archil takes it from CreateMultipartUpload.
+    const others = [
+      ...s3.requestsFor("PUT").filter((request) => request.query.has("partNumber")),
+      ...s3.requestsFor("POST").filter((request) => request.query.has("uploadId")),
+    ];
+    expect(others).toHaveLength(2);
+    for (const request of others) expect(request.headers).not.toHaveProperty("x-archil-uid");
+
+    s3.requests.length = 0;
+    await client.put("plain.txt", Buffer.from("x"), 0o644);
+    await client.createMultipartUpload("plain-big", 0o644, signal());
+    expect(s3.requests).toHaveLength(2);
+    for (const request of s3.requests) {
+      expect(request.headers).not.toHaveProperty("x-archil-uid");
+      expect(request.headers).not.toHaveProperty("x-archil-gid");
+      expect(request.headers).toHaveProperty("x-archil-mode");
+    }
   });
 
   it("runs the multipart protocol: create with mode, parts, complete, abort", async () => {
@@ -198,6 +238,81 @@ describe("ObjectClient", () => {
       return true;
     };
     expect(await client.getBounded("chunked", 100)).toEqual({ kind: "tooLarge", sizeBytes: null });
+  });
+
+  it("streams a body into a sink that may stop early, with the declared size", async () => {
+    s3.put("lines", "a\nb\nc\n");
+    const seen: string[] = [];
+    const whole = await client.readStream("lines", client.budget(), (declared) => ({
+      write: (chunk) => {
+        seen.push(Buffer.from(chunk).toString());
+        return true;
+      },
+      finish: (complete) => ({ declared, complete }),
+    }));
+    expect(whole).toMatchObject({
+      kind: "ok",
+      value: { declared: 6, complete: true },
+      sizeBytes: 6,
+      complete: true,
+      metadata: { etag: "etag-6" },
+    });
+    expect(seen.join("")).toBe("a\nb\nc\n");
+    const stopped = await client.readStream("lines", client.budget(), () => ({
+      write: () => false,
+      finish: (complete) => complete,
+    }));
+    expect(stopped).toMatchObject({ kind: "ok", value: false, complete: false, sizeBytes: 6 });
+    expect(await client.readStream("missing", client.budget(), () => ({ write: () => true, finish: () => 0 }))).toEqual(
+      { kind: "notFound" },
+    );
+  });
+
+  it("reports no size for an undeclared body that was not read to the end", async () => {
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "GET") return false;
+      response.writeHead(200, { "content-type": "application/octet-stream", etag: '"e"' });
+      response.write(Buffer.alloc(64, 1));
+      response.end(Buffer.alloc(64, 1));
+      return true;
+    };
+    const stopped = await client.readStream("chunked", client.budget(), () => ({
+      write: () => false,
+      finish: () => null,
+    }));
+    expect(stopped).toMatchObject({ kind: "ok", sizeBytes: null, complete: false });
+    const whole = await client.readStream("chunked", client.budget(), () => ({
+      write: () => true,
+      finish: () => null,
+    }));
+    expect(whole).toMatchObject({ kind: "ok", sizeBytes: 128, complete: true });
+  });
+
+  it("retries a stream from the start with a fresh sink", async () => {
+    s3.put("flaky", "abc");
+    let failures = 1;
+    s3.intercept = (_request, response) => {
+      if (failures === 0) return false;
+      failures--;
+      response.writeHead(503);
+      response.end();
+      return true;
+    };
+    let sinks = 0;
+    const read = await client.readStream("flaky", client.budget(), () => {
+      sinks++;
+      let text = "";
+      return {
+        write: (chunk) => {
+          text += Buffer.from(chunk).toString();
+          return true;
+        },
+        finish: () => text,
+      };
+    });
+    expect(read).toMatchObject({ kind: "ok", value: "abc" });
+    expect(sinks).toBe(1);
+    expect(s3.requestsFor("GET")).toHaveLength(2);
   });
 
   it("never follows a redirect with the credential", async () => {

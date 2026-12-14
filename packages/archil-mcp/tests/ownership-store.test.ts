@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -60,6 +60,8 @@ describe("OwnershipStore", () => {
       pid: process.pid,
       instanceId: "srv-2",
     });
+    // The stale lock is moved aside to be checked before it is discarded; nothing of that remains.
+    expect(readdirSync(state).filter((name) => name.startsWith("lock."))).toEqual([]);
     store.release();
   });
 

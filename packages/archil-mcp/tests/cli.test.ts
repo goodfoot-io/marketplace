@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -110,9 +111,9 @@ describe("configuration errors exit 2", () => {
       "archil-mcp: specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file.\n",
     ],
     [
-      ["--disk-id=dsk-abc123", "--max-wait-seconds=21"],
+      ["--disk-id=dsk-abc123", "--max-wait-seconds=51"],
       { ARCHIL_API_KEY: SECRET },
-      "archil-mcp: --max-wait-seconds must be an integer from 0 to 20.\n",
+      "archil-mcp: --max-wait-seconds must be an integer from 0 to 50.\n",
     ],
     [
       ["--disk-id=dsk-abc123", "--region=gcp-us-central1"],
@@ -337,6 +338,89 @@ describe("archil-mcp shell", () => {
       stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
     });
   });
+});
+
+describe("archil-mcp shell signals", () => {
+  let server: Server | undefined;
+  afterEach(async () => {
+    await new Promise<void>((resolve) => (server === undefined ? resolve() : server.close(() => resolve())));
+    server = undefined;
+  });
+
+  /**
+   * Run `shell --command` against a local endpoint that accepts connections
+   * and never answers, and send `signal` once the shell's first connection has
+   * arrived, when its signal handlers are installed and a command is waiting.
+   * The connections are then dropped so the pending check fails and the shell
+   * can finish closing.
+   *
+   * @param signal - Signal sent to the shell process
+   * @returns The exit code (null if the signal killed the process) and stderr
+   */
+  async function signalled(signal: NodeJS.Signals): Promise<{ code: number | null; stderr: string }> {
+    let onConnection: () => void = () => undefined;
+    const connected = new Promise<void>((resolve) => {
+      onConnection = resolve;
+    });
+    const sockets = new Set<Socket>();
+    let dropping = false;
+    const listening = createServer((socket) => {
+      socket.on("error", () => undefined);
+      if (dropping) socket.destroy();
+      else sockets.add(socket);
+      onConnection();
+    });
+    server = listening;
+    await new Promise<void>((resolve) => listening.listen(0, "127.0.0.1", resolve));
+    const address = listening.address();
+    const url = `https://127.0.0.1:${typeof address === "object" && address !== null ? address.port : 0}`;
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        import.meta.resolve("tsx/esm"),
+        join(PACKAGE, "src/main.ts"),
+        "shell",
+        "--disk-id=dsk-abc123",
+        `--base-url=${url}`,
+        `--s3-base-url=${url}`,
+        "--command=true",
+      ],
+      {
+        cwd: scratch(),
+        env: { PATH: process.env.PATH ?? "", HOME: scratch(), ARCHIL_API_KEY: SECRET },
+        stdio: ["ignore", "ignore", "pipe"],
+      },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+    });
+    const closed = new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", (code) => resolve(code));
+    });
+    await connected;
+    child.kill(signal);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    dropping = true;
+    for (const socket of sockets) socket.destroy();
+    return { code: await closed, stderr };
+  }
+
+  it.each([
+    ["SIGTERM", 143],
+    ["SIGINT", 130],
+  ] as const)(
+    "%s ends --command with status %i, not the status of earlier lines",
+    async (signal, status) => {
+      const outcome = await signalled(signal);
+      expect(outcome.code).toBe(status);
+      expect(outcome.stderr).toContain(`archil-mcp: stopped by ${signal}.`);
+      expect(outcome.stderr).not.toContain(SECRET);
+    },
+    30_000,
+  );
 });
 
 describe("archil-mcp cp", () => {

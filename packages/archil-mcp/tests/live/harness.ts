@@ -128,6 +128,9 @@ export function ownerIdOf(stateDir: string): string {
 
 export type Result = Record<string, unknown> & { isError: boolean };
 
+/** Tools whose results the live gates read in their verbose form by default. */
+const VERBOSE_BY_DEFAULT = new Set(["exec_command", "read_process", "write_stdin", "terminate_process"]);
+
 /** One MCP session over the built server's stdio, via the SDK client transport. */
 export class LiveServer {
   readonly stateDir: string;
@@ -179,8 +182,19 @@ export class LiveServer {
     return ownerIdOf(this.stateDir);
   }
 
+  /**
+   * Call a tool. Execution tools return the verbose record unless the
+   * arguments say otherwise, because the live gates assert on cleanup,
+   * durability, cursors and state versions that the compact form omits when
+   * they are as expected.
+   *
+   * @param name - Tool to call
+   * @param args - Tool arguments
+   * @returns The structured result with its isError flag
+   */
   async call(name: string, args: Record<string, unknown>): Promise<Result> {
-    const response = await this.client.callTool({ name, arguments: args }, { timeout: 120_000 });
+    const verbose = VERBOSE_BY_DEFAULT.has(name) && !("verbose" in args) ? { verbose: true } : {};
+    const response = await this.client.callTool({ name, arguments: { ...args, ...verbose } }, { timeout: 120_000 });
     const structured = (response.structuredContent ?? {}) as Record<string, unknown>;
     return { ...structured, isError: response.isError === true };
   }

@@ -23,18 +23,30 @@ import { DomainError } from "../src/errors.js";
 import {
   type BootstrapInput,
   buildBootstrap,
+  DEFAULT_LANG,
   markerKeyFor,
+  NONINTERACTIVE_ENVIRONMENT,
   parseMarker,
   shellQuote,
   TOOL_ENVIRONMENT,
 } from "../src/runtime.js";
 
 const HOST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/**
+ * The stand-in mount lives on tmpfs where the host has one. With a barrier (the dedicated route) the
+ * bootstrap runs `sync -f` on the mount and on the marker, which flushes the whole filesystem holding them;
+ * on a disk-backed temporary directory that waits for every other process's
+ * dirty pages and took over 30 seconds under a full parallel test run. On
+ * tmpfs the flush has nothing to write.
+ */
+const MOUNT_PARENT = existsSync("/dev/shm") ? "/dev/shm" : tmpdir();
+/** Longest a bootstrap run may take before the test fails instead of hanging the run. */
+const RUN_TIMEOUT_MS = 15_000;
 
 let mount: string;
 let outside: string;
 beforeEach(() => {
-  mount = realpathSync(mkdtempSync(join(tmpdir(), "archil-mount-")));
+  mount = realpathSync(mkdtempSync(join(MOUNT_PARENT, "archil-mount-")));
   outside = realpathSync(mkdtempSync(join(tmpdir(), "archil-outside-")));
 });
 afterEach(() => {
@@ -47,27 +59,37 @@ interface Run {
   stdout: string;
   stderr: string;
   sentinel: string;
-  markerKey: string;
+  markerKey: string | null;
 }
 
-function run(command: string, overrides: Partial<BootstrapInput> = {}, input?: string): Run {
+function run(
+  command: string,
+  overrides: Partial<BootstrapInput> = {},
+  input?: string,
+  imageEnv: Record<string, string> = {},
+): Run {
   const bootstrap = buildBootstrap({
     executionId: "exe-test",
     command,
     cwd: mount,
     envOverrides: {},
     stdinOpen: false,
+    terminal: false,
     toolsDir: `${mount}/.tools`,
+    barrier: false,
     mountRoot: mount,
     ...overrides,
   });
   // The provider launches with the image environment plus the bootstrap's own launch map.
-  const env = { PATH: HOST_PATH, ...bootstrap.env };
+  const env = { PATH: HOST_PATH, ...imageEnv, ...bootstrap.env };
   const result = spawnSync("/usr/bin/dash", ["-c", bootstrap.script], {
     env,
     input: input ?? "piped-input\n",
     encoding: "utf8",
+    timeout: RUN_TIMEOUT_MS,
+    killSignal: "SIGKILL",
   });
+  if (result.error !== undefined) throw result.error;
   return {
     status: result.status,
     stdout: result.stdout,
@@ -99,6 +121,27 @@ describe("buildBootstrap", () => {
     expect(result.status).toBe(0);
   });
 
+  it("exports the non-interactive defaults and a UTF-8 locale", () => {
+    const result = run("env");
+    for (const [name, value] of NONINTERACTIVE_ENVIRONMENT) expect(result.stdout).toContain(`\n${name}=${value}\n`);
+    expect(result.stdout).toContain(`\nLANG=${DEFAULT_LANG}\n`);
+    expect(result.status).toBe(0);
+  });
+
+  it("keeps the image's LANG and leaves colour to a terminal program", () => {
+    // Shell parameter syntax, kept out of a template literal.
+    const noColor = "$" + "{NO_COLOR-unset}";
+    const result = run(`printf "%s|%s|%s\\n" "$LANG" "${noColor}" "$PAGER"`, { terminal: true }, undefined, {
+      LANG: "en_US.UTF-8",
+    });
+    expect(result.stdout).toBe("en_US.UTF-8|unset|cat\n");
+  });
+
+  it("lets the caller's environment replace a non-interactive default", () => {
+    const result = run('printf "%s|%s\\n" "$PAGER" "$NO_COLOR"', { envOverrides: { PAGER: "less", NO_COLOR: "" } });
+    expect(result.stdout).toBe("less|\n");
+  });
+
   it("lets explicit overrides replace defaults, including PATH", () => {
     const result = run('printf "%s|%s|%s\\n" "$NPM_CONFIG_PREFIX" "$PATH" "$UV_CACHE_DIR"', {
       envOverrides: { NPM_CONFIG_PREFIX: "/custom", PATH: "/only/here:/usr/bin:/bin" },
@@ -116,7 +159,8 @@ describe("buildBootstrap", () => {
   });
 
   it("runs a program from a configured directory by name", () => {
-    const bin = join(mount, "bin");
+    // tmpfs at /dev/shm is mounted noexec, so the program lives outside the stand-in mount.
+    const bin = join(outside, "bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "hello-archil"), "#!/bin/sh\necho hello from bin\n", { mode: 0o755 });
     const result = run("hello-archil", { path: ["$PATH", bin] });
@@ -125,7 +169,7 @@ describe("buildBootstrap", () => {
   });
 
   it("replaces PATH without $PATH but keeps the bootstrap's own utilities working", () => {
-    const result = run('printf "%s\\n" "$PATH"', { path: ["/only", "/here"] });
+    const result = run('printf "%s\\n" "$PATH"', { path: ["/only", "/here"], barrier: true });
     expect(result.stdout).toBe("/only:/here\n");
     expect(result.status).toBe(0);
     // The barrier still ran: mkdir, sync and the marker use the default PATH.
@@ -150,6 +194,7 @@ describe("buildBootstrap", () => {
     const leaked = "$" + "{!ARCHIL_MCP_INTERNAL_*}";
     const result = run(`printf "%s|%s|[%s]\\n" "$PATH" "$FOO" "${leaked}"`, {
       envOverrides: { PATH: "/nowhere", BASH_ENV: hook, ENV: hook, SHELLOPTS: "xtrace", FOO: "a b\nc" },
+      barrier: true,
     });
     // The user shell honours its own BASH_ENV and xtrace; the bootstrap and barrier did not.
     expect(result.status).toBe(0);
@@ -166,7 +211,9 @@ describe("buildBootstrap", () => {
       cwd: "/mnt/archil",
       envOverrides: { PATH: "/x", BASH_ENV: "/y" },
       stdinOpen: false,
+      terminal: false,
       toolsDir: "/mnt/archil/.tools",
+      barrier: false,
     });
     expect(bootstrap.env).toEqual({ ARCHIL_MCP_INTERNAL_ENV_PATH: "/x", ARCHIL_MCP_INTERNAL_ENV_BASH_ENV: "/y" });
   });
@@ -179,7 +226,9 @@ describe("buildBootstrap", () => {
         cwd: "/mnt/archil",
         envOverrides: { [name]: "v" },
         stdinOpen: false,
+        terminal: false,
         toolsDir: "/mnt/archil/.tools",
+        barrier: false,
       }),
     ).toThrow(DomainError);
   });
@@ -235,13 +284,33 @@ describe("buildBootstrap", () => {
     expect(existsSync(join(mount, "ran"))).toBe(false);
   });
 
-  it("writes a barrier marker after the command and exposes its object key", () => {
-    const result = run("exit 3");
+  it("with a barrier, writes a marker after the command and exposes its object key", () => {
+    const result = run("exit 3", { barrier: true });
     expect(result.status).toBe(3);
     expect(result.markerKey).toBe(".tools/.archil-mcp/barriers/exe-test");
-    const marker = readFileSync(join(mount, result.markerKey), "utf8");
+    const marker = readFileSync(join(mount, result.markerKey ?? ""), "utf8");
     expect(marker).toMatch(/^sync=\d+ npm=[01] uv=[01] cargo=[01]\n$/u);
     expect(parseMarker(marker)).toBeDefined();
+  });
+
+  it("without a barrier, neither flushes nor writes a marker", () => {
+    const result = run("echo done; exit 4");
+    expect(result.status).toBe(4);
+    expect(result.stdout).toBe("done\n");
+    expect(result.markerKey).toBeNull();
+    expect(existsSync(join(mount, ".tools/.archil-mcp"))).toBe(false);
+    const { script } = buildBootstrap({
+      executionId: "e",
+      command: "true",
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      barrier: false,
+    });
+    expect(script).not.toContain("sync");
+    expect(script).not.toContain("barriers");
   });
 
   it("uses unguessable per-execution delimiters", () => {
@@ -251,7 +320,9 @@ describe("buildBootstrap", () => {
       cwd: "/mnt/archil",
       envOverrides: {},
       stdinOpen: false,
+      terminal: false,
       toolsDir: "/mnt/archil/.tools",
+      barrier: false,
     });
     const second = buildBootstrap({
       executionId: "e",
@@ -259,7 +330,9 @@ describe("buildBootstrap", () => {
       cwd: "/mnt/archil",
       envOverrides: {},
       stdinOpen: false,
+      terminal: false,
       toolsDir: "/mnt/archil/.tools",
+      barrier: false,
     });
     expect(first.sentinel).not.toBe(second.sentinel);
     expect(first.sentinel).toMatch(/^__ARCHIL_MCP_BOOTSTRAP_[0-9a-f]{32}__$/u);

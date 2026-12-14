@@ -61,6 +61,18 @@
         "minLength": 1
       }
     },
+    "fileUid": {
+      "description": "Owning user ID of the files and directories written through the object API: write_file, edit_file and cp uploads. Set together with fileGid; without both, they are owned by root. Same as --file-uid or ARCHIL_MCP_FILE_UID.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "fileGid": {
+      "description": "Owning group ID of the files and directories written through the object API. Set together with fileUid. Same as --file-gid or ARCHIL_MCP_FILE_GID.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
     "vcpuCount": {
       "description": "Virtual CPUs per execution. Same as --vcpu-count or ARCHIL_MCP_VCPU_COUNT.",
       "type": "integer",
@@ -80,7 +92,7 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 86400,
-      "default": 300
+      "default": 120
     },
     "maxConcurrentExecutions": {
       "description": "Active executions at once. Same as --max-concurrent-executions or ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS.",
@@ -93,8 +105,8 @@
       "description": "Longest wait for an observation in seconds. Same as --max-wait-seconds or ARCHIL_MCP_MAX_WAIT_SECONDS.",
       "type": "integer",
       "minimum": 0,
-      "maximum": 20,
-      "default": 20
+      "maximum": 50,
+      "default": 50
     },
     "stateDir": {
       "description": "Local directory for the cleanup owner and orphan ledger. Same as --state-dir or ARCHIL_MCP_STATE_DIR.",

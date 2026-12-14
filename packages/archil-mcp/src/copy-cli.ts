@@ -87,7 +87,9 @@ export async function runCopyCommand(argv: readonly string[], io: CopyProcess): 
     });
   const remove = install(() => controller.abort());
 
-  const reporter = new ConsoleReporter(io, options.quiet, options.verbose || options.dryRun);
+  // With file bytes going to standard output, listing lines move to stderr so they cannot mix into the data.
+  const listTo = plan.dest.kind === "stdio" ? io.stderr : io.stdout;
+  const reporter = new ConsoleReporter(io, options.quiet, options.verbose || options.dryRun, listTo);
   const started = Date.now();
   let stats: CopyStats;
   try {
@@ -137,6 +139,7 @@ class ConsoleReporter implements CopyReporter {
     private readonly io: CopyProcess,
     private readonly quiet: boolean,
     private readonly listing: boolean,
+    private readonly listTo: NodeJS.WritableStream,
   ) {}
 
   totals(files: number, bytes: number): void {
@@ -148,11 +151,11 @@ class ConsoleReporter implements CopyReporter {
 
   copied(from: string, to: string, bytes: number): void {
     this.doneFiles++;
-    if (this.listing) this.line(this.io.stdout, `${from} -> ${to} (${formatBytes(bytes)})`);
+    if (this.listing) this.line(this.listTo, `${from} -> ${to} (${formatBytes(bytes)})`);
   }
 
   createdDirectory(to: string): void {
-    if (this.listing) this.line(this.io.stdout, `mkdir ${to}`);
+    if (this.listing) this.line(this.listTo, `mkdir ${to}`);
   }
 
   skipped(subject: string, reason: string): void {
@@ -164,7 +167,7 @@ class ConsoleReporter implements CopyReporter {
   }
 
   planned(line: string): void {
-    this.line(this.io.stdout, line);
+    this.line(this.listTo, line);
   }
 
   progress(bytes: number): void {

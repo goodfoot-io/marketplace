@@ -210,6 +210,14 @@ describe("resolution", () => {
     expect(parseConfig([], env, project)).toMatchObject({ apiKey: "key-dotenv", diskId: "dsk-dotenv" });
   });
 
+  it("a blank ARCHIL_API_KEY in the environment falls through to the file, and the key is trimmed", () => {
+    writeEnv(envArchil(), ['ARCHIL_API_KEY=" key-from-file "', "ARCHIL_DISK_ID=dsk-1"]);
+    const config = parseConfig([], { ...env, ARCHIL_API_KEY: "  " }, project);
+    expect(config.apiKey).toBe("key-from-file");
+    expect(config.apiKeyFile).toBe(envArchil());
+    expect(parseConfig([], { ...env, ARCHIL_API_KEY: " key-real\n" }, project).apiKey).toBe("key-real");
+  });
+
   it("names the file and line in a value error", () => {
     writeEnv(envArchil(), ["ARCHIL_API_KEY=key-x", "ARCHIL_DISK_ID=dsk-1", "ARCHIL_MCP_VCPU_COUNT=99"]);
     expect(failure(() => parseConfig([], env, project))).toBe(

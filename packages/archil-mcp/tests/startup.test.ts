@@ -166,7 +166,8 @@ describe("openRuntime preparation gate", () => {
       expect(server.requests).toHaveLength(0);
       runtime.prepare();
       const deadline = Date.now() + 5000;
-      while (!timeline.includes("objects:start") && Date.now() < deadline)
+      // The two checks start together in either order, so wait for both.
+      while (!(timeline.includes("objects:start") && timeline.includes("control:start")) && Date.now() < deadline)
         await new Promise((resolve) => setTimeout(resolve, 10));
       expect(timeline).toEqual(expect.arrayContaining(["control:start", "objects:start"]));
       const { manager, files } = await runtime.backend();

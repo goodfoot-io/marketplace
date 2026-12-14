@@ -98,6 +98,8 @@ export interface Limits {
   globPatternBytes: number;
   globAlternatives: number;
   initialObservationSeconds: number;
+  /** Longest budget run as a serverless execution, Archil's limit for one; a longer budget gets a dedicated sandbox. */
+  serverlessMaxSeconds: number;
   shutdownGraceSeconds: number;
   incomingMessageBytes: number;
   outgoingMessageBytes: number;
@@ -110,7 +112,8 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   commandBytes: 65_536,
   envEntries: 128,
   envBytes: 65_536,
-  outputDefaultBytes: 32_768,
+  // A default page of ordinary text serializes to well under the ~40,000 characters MCP clients show inline.
+  outputDefaultBytes: 24_576,
   outputMaxBytes: 65_536,
   outputEventsPerPage: 256,
   transcriptBytesPerExecution: 256 * 1024 * 1024,
@@ -125,11 +128,18 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   globPatternBytes: 4096,
   globAlternatives: 256,
   initialObservationSeconds: 10,
+  serverlessMaxSeconds: 300,
   shutdownGraceSeconds: 30,
   incomingMessageBytes: 8 * 1024 * 1024,
   outgoingMessageBytes: 16 * 1024 * 1024,
   continuationTokens: 4096,
 });
+
+/** The owner given to files and directories written through the object API. */
+export interface FileOwner {
+  uid: number;
+  gid: number;
+}
 
 /** Where and how to reach one Archil disk: shared by the server, the shell and `cp`. */
 export interface ArchilConnection {
@@ -140,6 +150,11 @@ export interface ArchilConnection {
   /** Explicit control URL override; undefined uses the SDK's regional default. */
   baseUrlOverride?: string;
   s3BaseUrl: string;
+  /**
+   * Owner of the files and directories this process writes through the object
+   * API (`fileUid` and `fileGid`); undefined leaves Archil's default, root.
+   */
+  fileOwner?: FileOwner;
   /** The env file ARCHIL_API_KEY came from, when not the environment. */
   apiKeyFile?: string;
   /** Warnings about env files other users can read; printed once at startup. */
@@ -229,12 +244,19 @@ Guest runtime
                                 PATH. Without it the list replaces PATH.
                                 Environment ARCHIL_MCP_PATH, with entries
                                 separated by ":".
+  --file-uid=<n>                Owning user ID (0–65535) of files and
+                                directories written through the object API:
+                                write_file, edit_file and cp uploads. Give it
+                                with --file-gid, or neither for root.
+                                Environment ARCHIL_MCP_FILE_UID.
+  --file-gid=<n>                Owning group ID (0–65535) of those files.
+                                Environment ARCHIL_MCP_FILE_GID.
   --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
                                 Environment ARCHIL_MCP_VCPU_COUNT.
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
                                 Environment ARCHIL_MCP_MEM_SIZE_MIB.
   --timeout-seconds=<n>         Default execution deadline in seconds
-                                (default 300, 1–86400).
+                                (default 120, 1–86400).
                                 Environment ARCHIL_MCP_TIMEOUT_SECONDS.
 
   Choose one image selector. A CLI selection replaces both environment image
@@ -251,8 +273,8 @@ Execution and local storage
                                 Active executions (default 16, 1–256).
                                 Starts at capacity receive CAPACITY_EXCEEDED.
                                 Environment ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS.
-  --max-wait-seconds=<n>        Longest wait for an observation (default 20,
-                                0–20). Zero requests an immediate snapshot.
+  --max-wait-seconds=<n>        Longest wait for an observation (default 50,
+                                0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
   --state-dir=<path>            Local directory for the cleanup owner and
                                 orphan ledger. One live server per directory.
@@ -342,9 +364,11 @@ Built-in commands
 
 Exit status
   A command's own exit code; 124 when it reached its deadline; 125 when it
-  could not start; 130 when you stopped following it with Ctrl-C; 1 for a
-  shell or service error. Serverless commands cannot be stopped: Ctrl-C once
-  explains this, twice returns to the prompt while the command finishes.
+  could not start; 130 when you stopped it with Ctrl-C; 1 for a shell or
+  service error. Ctrl-C stops the running command at once, with no grace
+  signal, and returns to the prompt.
+  A signal that ends --command or script mode stops the running command and
+  exits 130 (SIGINT) or 143 (SIGTERM), whatever the lines before it returned.
 
 Examples
   archil-mcp shell --disk-id=dsk-abc123
@@ -391,10 +415,12 @@ Copy options
   -v, --verbose                 Print each file as it is copied.
 
 Archil connection
-  --disk-id, --region, --base-url, --s3-base-url, --config, --env-file and
-  --no-env-file work as for the MCP server (values may also follow as the
-  next argument), with the same environment variables, env files and
-  archil-mcp.json files; ARCHIL_API_KEY is required. A file's
+  --disk-id, --region, --base-url, --s3-base-url, --file-uid, --file-gid,
+  --config, --env-file and --no-env-file work as for the MCP server (values
+  may also follow as the next argument), with the same environment
+  variables, env files and archil-mcp.json files; ARCHIL_API_KEY is
+  required. With --file-uid and --file-gid, uploaded files and the
+  directories created for them get that owner; otherwise root owns them. A file's
   "cp" section sets the --parallel default and exclude patterns, which apply
   before any --exclude options. Run \`archil-mcp config --help\` for details.
 
@@ -486,6 +512,10 @@ your Archil API key (the input is hidden) and the region, and checks the key
 by listing the region's disks. It then asks for a disk ID, listing the
 region's disks as a hint; leave it blank to create a new disk, named
 archil-mcp-<directory> unless you give another name, after you confirm.
+
+Run again in a directory that is already set up, init offers what is there:
+Enter keeps the key in .env.archil (or the one in ARCHIL_API_KEY) and the
+disk in archil-mcp.json, and typing "new" at the disk prompt creates a disk.
 
 Files written in the working directory
   archil-mcp.json    $schema, region and diskId.
@@ -588,17 +618,20 @@ class Settings {
    * An environment variable: the real environment first, then each env file. Records no source.
    *
    * @param name - Environment variable name, such as `ARCHIL_API_KEY`
+   * @param trim - Strip surrounding whitespace and treat a blank value as unset, so it cannot hide a value from a later source
    * @returns The value with its origin, or undefined when unset or empty everywhere
    */
-  variable(name: string): Setting | undefined {
-    const fromEnv = nonEmpty(this.env[name]);
+  variable(name: string, trim = false): Setting | undefined {
+    const clean = (value: string | undefined): string | undefined => nonEmpty(trim ? value?.trim() : value);
+    const fromEnv = clean(this.env[name]);
     if (fromEnv !== undefined)
       return { value: fromEnv, label: name, source: { kind: "env", variable: name }, base: this.cwd };
     for (const layer of this.envFiles) {
       const entry = layer.values.get(name);
-      if (entry === undefined || entry.value === "") continue;
+      const value = clean(entry?.value);
+      if (entry === undefined || value === undefined) continue;
       return {
-        value: entry.value,
+        value,
         label: `${name} (from ${layer.path}:${entry.line})`,
         source: { kind: "envFile", variable: name, path: layer.path },
         base: dirname(layer.path),
@@ -737,7 +770,14 @@ export interface CopyConfig {
   operands: string[];
 }
 
-const CONNECTION_OPTIONS = new Set(["--disk-id", "--region", "--base-url", "--s3-base-url"]);
+const CONNECTION_OPTIONS = new Set([
+  "--disk-id",
+  "--region",
+  "--base-url",
+  "--s3-base-url",
+  "--file-uid",
+  "--file-gid",
+]);
 const COPY_FLAGS: Readonly<Record<string, keyof CopyOptions>> = Object.freeze({
   "--recursive": "recursive",
   "--preserve": "preserve",
@@ -938,6 +978,8 @@ export function explainConfig(
     workdir: config.workdir,
     toolsDir: config.toolsDir,
     path: config.path === undefined ? "default ($PATH)" : config.path.join(", "),
+    fileUid: config.fileOwner === undefined ? "not set (root)" : String(config.fileOwner.uid),
+    fileGid: config.fileOwner === undefined ? "not set (root)" : String(config.fileOwner.gid),
     vcpuCount: String(config.vcpuCount),
     memSizeMib: String(config.memSizeMib),
     timeoutSeconds: String(config.timeoutSeconds),
@@ -1230,12 +1272,11 @@ export function validatePath(label: string, entries: readonly string[]): readonl
  * @throws {ConfigError} When a required setting is missing in strict mode or the region or endpoint is invalid
  */
 function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings: readonly string[]): ArchilConnection {
-  const keySetting = settings.variable(API_KEY_ENV);
-  const apiKey = keySetting?.value.trim() === "" ? undefined : keySetting?.value;
-  settings.sources.set(
-    API_KEY_ENV,
-    apiKey === undefined || keySetting === undefined ? { kind: "default" } : keySetting.source,
-  );
+  // The key is trimmed, and a blank one counts as unset, so a stray
+  // `ARCHIL_API_KEY=" "` in the environment cannot hide the key in an env file.
+  const keySetting = settings.variable(API_KEY_ENV, true);
+  const apiKey = keySetting?.value;
+  settings.sources.set(API_KEY_ENV, keySetting === undefined ? { kind: "default" } : keySetting.source);
   if (apiKey === undefined && !lenient)
     throw new ConfigError(
       "ARCHIL_API_KEY is required: set it in the environment or in a .env.archil or .env file, or run archil-mcp init.",
@@ -1272,6 +1313,7 @@ function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings
     );
   const controlBaseUrl = stripTrailingSlash(baseUrlOverride ?? regional ?? "");
   const s3BaseUrl = stripTrailingSlash(s3Override ?? controlBaseUrl.replace(/^https:\/\/control\./u, "https://s3."));
+  const fileOwner = resolveFileOwner(settings);
 
   return {
     apiKey: apiKey ?? "",
@@ -1282,7 +1324,30 @@ function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings
     controlBaseUrl,
     ...(baseUrlOverride === undefined ? {} : { baseUrlOverride: stripTrailingSlash(baseUrlOverride) }),
     s3BaseUrl,
+    ...(fileOwner === undefined ? {} : { fileOwner }),
   };
+}
+
+/**
+ * The owner for files written through the object API: both IDs, or neither.
+ *
+ * @param settings - Settings accessor used to look up and record sources
+ * @returns The configured user and group IDs, or undefined when neither is set
+ * @throws {ConfigError} When only one of the two is set or a value is not an integer from 0 to 65535
+ */
+function resolveFileOwner(settings: Settings): FileOwner | undefined {
+  const uid = settings.get("fileUid");
+  const gid = settings.get("fileGid");
+  if (uid === undefined && gid === undefined) return undefined;
+  if (uid === undefined || gid === undefined)
+    throw new ConfigError(
+      `${uid?.label ?? gid?.label} needs ${uid === undefined ? "--file-uid" : "--file-gid"} as well: set both the owning user and group IDs, or neither.`,
+    );
+  const id = (key: string, setting: Setting): number => {
+    const spec = configKey(key);
+    return integer(setting.label, setting.value, 0, spec.minimum ?? 0, spec.maximum ?? 0);
+  };
+  return { uid: id("fileUid", uid), gid: id("fileGid", gid) };
 }
 
 /**

@@ -26,8 +26,8 @@ function published(name: ToolName, defaults = DEFAULTS): JsonObject {
 }
 
 describe("tool inventory", () => {
-  it("publishes ten tools, each with a description", () => {
-    expect(TOOL_NAMES).toHaveLength(10);
+  it("publishes eleven tools, each with a description", () => {
+    expect(TOOL_NAMES).toHaveLength(11);
     for (const name of TOOL_NAMES) expect(TOOL_DESCRIPTIONS[name].length).toBeGreaterThan(20);
   });
 });
@@ -66,7 +66,9 @@ describe("startup defaults", () => {
       timeoutSeconds: 900,
       env: {},
       stdin: false,
-      maxOutputBytes: 32_768,
+      maxOutputBytes: 24_576,
+      raw: false,
+      verbose: false,
     });
   });
 });
@@ -109,9 +111,41 @@ describe("runtime-enforced constructs", () => {
     ["write_file", { path: "a", content: "", encoding: "hex" }],
     ["list_processes", { limit: 101 }],
     ["list_files", { limit: 1001 }],
+    ["read_file", { path: "a", encoding: "base64", offset: 1 }],
+    ["read_file", { path: "a", encoding: "base64", lineNumbers: false }],
+    ["read_file", { path: "a", offset: 0 }],
+    ["edit_file", { path: "a", edits: [] }],
+    ["edit_file", { path: "a", edits: [{ oldText: "", newText: "x" }] }],
+    ["edit_file", { path: "a", edits: [{ oldText: "x", newText: "y", extra: 1 }] }],
+    ["list_files", { exclude: "node_modules" }],
     ["glob", { pattern: "*", limit: 0 }],
   ] as const)("%s rejects %j", (name, input) => {
     expect(schemas[name].safeParse(input).success).toBe(false);
+  });
+});
+
+describe("file tool defaults", () => {
+  it("page listings at 200 entries and exclude .git and node_modules", () => {
+    expect(schemas.list_files.parse({})).toMatchObject({ limit: 200, exclude: [".git", "node_modules"] });
+    expect(schemas.glob.parse({ pattern: "*" })).toMatchObject({ limit: 200, exclude: [".git", "node_modules"] });
+    expect(schemas.glob.parse({ pattern: "*", exclude: [] }).exclude).toEqual([]);
+  });
+
+  it("leave read_file's line range and edit_file's mode to the handlers, which choose them from the file", () => {
+    expect(schemas.read_file.parse({ path: "a" })).toEqual({ path: "a", encoding: "utf8" });
+    expect(schemas.edit_file.parse({ path: "a", edits: [{ oldText: "x", newText: "" }] })).toEqual({
+      path: "a",
+      edits: [{ oldText: "x", newText: "", replaceAll: false }],
+    });
+  });
+
+  it("say in every file path description that paths resolve from /mnt/archil, not a command's cwd", () => {
+    for (const name of ["read_file", "write_file", "edit_file", "list_files", "stat_file"] as const) {
+      const path = (published(name).properties as Record<string, JsonObject>).path;
+      expect(String(path?.description), name).toContain("never from a command's cwd");
+    }
+    const directory = (published("glob").properties as Record<string, JsonObject>).directory;
+    expect(String(directory?.description)).toContain("never from a command's cwd");
   });
 });
 

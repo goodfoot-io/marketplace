@@ -3,7 +3,7 @@
     {
       "name": "exec_command",
       "title": "Shell",
-      "description": "Run a shell command in the shared workspace. Return its result or an execution handle for subsequent observation and input.",
+      "description": "Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from \"end\" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -60,25 +60,20 @@
             "maximum": 65536
           },
           "timeoutSeconds": {
-            "default": 300,
-            "description": "Finite execution budget and host deadline from acceptance, including setup. Omission uses the startup default, initially 300. The provider receives the remaining runtime at submission; in-flight startup and network delays can extend actual remote completion. Polling never renews the budget.",
+            "default": 120,
+            "description": "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 300 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
             "type": "integer",
             "minimum": 1,
             "maximum": 86400
           },
           "stdin": {
             "default": false,
-            "description": "Keep standard input available for later writes. False closes nonterminal input before the command runs.",
+            "description": "Keep standard input open so write_stdin can send text. The call then waits only about a second for the program's first output. False closes nonterminal input before the command runs.",
             "type": "boolean"
           },
           "terminal": {
             "default": false,
-            "description": "Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input and combines output into a terminal channel.",
-            "type": "boolean"
-          },
-          "cancellable": {
-            "default": false,
-            "description": "Guarantee that explicit cancellation can be requested while the command is running. Actual termination is reported only after confirmation.",
+            "description": "Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input, so the call waits only about a second for first output, and combines output into a terminal channel, which results show cleaned of escape sequences unless raw is set. A program ended by Ctrl-C usually reports exitCode -1, which means a signal ended it.",
             "type": "boolean"
           },
           "operationId": {
@@ -88,23 +83,36 @@
             "description": "Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted."
           },
           "maxOutputBytes": {
-            "default": 32768,
-            "description": "Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor.",
+            "default": 24576,
+            "description": "Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor.",
             "type": "integer",
             "minimum": 4,
             "maximum": 65536
+          },
+          "raw": {
+            "default": false,
+            "description": "For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered.",
+            "type": "boolean"
+          },
+          "verbose": {
+            "default": false,
+            "description": "Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it.",
+            "type": "boolean"
           }
         },
         "required": [
           "command"
         ],
         "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 442368
       }
     },
     {
       "name": "read_process",
       "title": "Read output",
-      "description": "Observe an execution and retrieve retained output without consuming it.",
+      "description": "Wait for output or a state change from an execution and return a page of its output. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response's nextCursor to receive only what is new, or from \"end\" to read the last part of the output, where failures and summaries usually are. Once the command has ended, the call returns when cleanup and durability are final.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -122,42 +130,74 @@
             "description": "Execution handle returned by exec_command in this server instance."
           },
           "cursor": {
-            "description": "Output position returned by a previous execution response. Omission begins at the earliest retained output; any earlier output loss is reported explicitly.",
+            "description": "Output position to read from, normally the nextCursor of the previous response for this execution. Omission begins at the earliest retained output, repeating output already returned; any earlier output loss is reported explicitly.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
           },
+          "from": {
+            "description": "Where to read when no cursor is given. \"start\", the default, begins at the earliest retained output. \"end\" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.",
+            "type": "string",
+            "enum": [
+              "start",
+              "end"
+            ]
+          },
           "waitSeconds": {
             "default": 10,
-            "description": "Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline.",
+            "description": "Longest time in seconds to wait for new output or a state change. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 60
+            "maximum": 50
           },
           "maxOutputBytes": {
-            "default": 32768,
-            "description": "Maximum UTF-8 output bytes returned in this response. Retained output remains available through a cursor.",
+            "default": 24576,
+            "description": "Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor.",
             "type": "integer",
             "minimum": 4,
             "maximum": 65536
           },
           "knownStateVersion": {
-            "description": "Last observed state version. Return immediately when a newer state is already known, even when there is no new output.",
+            "description": "Last observed stateVersion, from a verbose result. Return immediately when a newer state is already known, even when there is no new output.",
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "raw": {
+            "default": false,
+            "description": "For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered.",
+            "type": "boolean"
+          },
+          "verbose": {
+            "default": false,
+            "description": "Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it.",
+            "type": "boolean"
           }
         },
         "required": [
           "executionId"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "cursor",
+            "from"
+          ],
+          "type": "object",
+          "properties": {
+            "cursor": {},
+            "from": {}
+          }
+        }
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 442368
       }
     },
     {
       "name": "write_stdin",
       "title": "Send input",
-      "description": "Send text to an active execution or finish its standard input.",
+      "description": "Send text to an execution started with stdin or terminal, or close its standard input, then wait briefly and return the output that follows, so one call covers one exchange with an interactive program. Use read_process for output that comes later.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -176,9 +216,18 @@
           },
           "data": {
             "default": "",
-            "description": "UTF-8 text to send, including any desired newline or terminal control characters. At most 65,536 encoded bytes.",
+            "description": "Text to send, including any newline the program expects. For terminal control characters such as Ctrl-C, prefer encoding base64: many clients strip or rewrite control characters in strings. At most 65,536 bytes after decoding.",
             "type": "string",
-            "maxLength": 65536
+            "maxLength": 87384
+          },
+          "encoding": {
+            "default": "utf8",
+            "description": "How data is encoded. Use base64 for terminal control characters and for bytes that are not valid UTF-8: Aw== is Ctrl-C and BA== is Ctrl-D. A control character that does arrive intact in a utf8 string, such as U+0003, is delivered as that byte.",
+            "type": "string",
+            "enum": [
+              "utf8",
+              "base64"
+            ]
           },
           "closeStdin": {
             "default": false,
@@ -190,6 +239,36 @@
             "minLength": 1,
             "maxLength": 128,
             "description": "Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write."
+          },
+          "cursor": {
+            "description": "Output position the returned page starts from, normally the nextCursor of the previous response for this execution. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "waitSeconds": {
+            "default": 1,
+            "description": "Longest time in seconds to wait for the program's response after the input is handed off. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
+          },
+          "maxOutputBytes": {
+            "default": 24576,
+            "description": "Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor.",
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 65536
+          },
+          "raw": {
+            "default": false,
+            "description": "For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered.",
+            "type": "boolean"
+          },
+          "verbose": {
+            "default": false,
+            "description": "Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -222,12 +301,15 @@
             "type": "object"
           }
         ]
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 442368
       }
     },
     {
       "name": "terminate_process",
       "title": "Stop execution",
-      "description": "Request that an execution stop and report whether termination has been confirmed.",
+      "description": "Stop a running execution and report whether the stop is confirmed. The stop is immediate, with no grace signal, so the command cannot clean up. Returns a page of output as read_process does: from cursor when one is given, otherwise the last part of the output. With waitSeconds 0 the result can still show running; stopRequested shows the stop was accepted.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -244,24 +326,69 @@
             "maxLength": 128,
             "description": "Execution handle to terminate. A completed execution is an idempotent no-op."
           },
+          "cursor": {
+            "description": "Output position to read from, normally the nextCursor of the previous response for this execution, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "from": {
+            "description": "Where to read when no cursor is given. \"end\", the default for a stop, returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one; skippedBytes reports the earlier output left out. \"start\" begins at the earliest retained output, repeating output already returned. Cannot be combined with cursor.",
+            "type": "string",
+            "enum": [
+              "start",
+              "end"
+            ]
+          },
           "waitSeconds": {
             "default": 10,
-            "description": "Maximum seconds to wait for a relevant state change. Zero returns immediately. Clamped to the startup maximum; does not extend the execution deadline.",
+            "description": "Longest time in seconds to wait for the stop and any cleanup to be confirmed. Zero returns immediately after requesting the stop. A server started with a lower maximum uses that instead.",
             "type": "integer",
             "minimum": 0,
-            "maximum": 60
+            "maximum": 50
+          },
+          "maxOutputBytes": {
+            "default": 24576,
+            "description": "Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor.",
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 65536
+          },
+          "raw": {
+            "default": false,
+            "description": "For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered.",
+            "type": "boolean"
+          },
+          "verbose": {
+            "default": false,
+            "description": "Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it.",
+            "type": "boolean"
           }
         },
         "required": [
           "executionId"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "cursor",
+            "from"
+          ],
+          "type": "object",
+          "properties": {
+            "cursor": {},
+            "from": {}
+          }
+        }
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 442368
       }
     },
     {
       "name": "list_processes",
       "title": "List executions",
-      "description": "List active executions and inspect retained execution results.",
+      "description": "List active executions and inspect retained execution results. Each entry gives the execution's status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome; set verbose for full records. Set includeServerInfo to also get the server's defaults, image capabilities and limits.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -274,7 +401,12 @@
         "properties": {
           "includeCompleted": {
             "default": false,
-            "description": "Include recently completed executions in addition to active or unresolved executions.",
+            "description": "Include recently completed executions in addition to active or unresolved executions. Executions are listed oldest first.",
+            "type": "boolean"
+          },
+          "includeServerInfo": {
+            "default": false,
+            "description": "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image), terminal and image tool capabilities, and the server's limits.",
             "type": "boolean"
           },
           "operationId": {
@@ -295,6 +427,11 @@
             "minLength": 1,
             "maxLength": 4096,
             "description": "Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance."
+          },
+          "verbose": {
+            "default": false,
+            "description": "Return each execution's full record: operationId, timestamps, directory, resources, deadline, retention, state version, and cleanup and durability detail. By default each entry keeps only what is needed to choose an execution and act on it.",
+            "type": "boolean"
           }
         },
         "additionalProperties": false,
@@ -314,7 +451,7 @@
     {
       "name": "read_file",
       "title": "Read file",
-      "description": "Read the complete contents of a file in the shared workspace.",
+      "description": "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -329,7 +466,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096,
-            "description": "File path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported."
+            "description": "File path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported."
           },
           "encoding": {
             "default": "utf8",
@@ -339,18 +476,37 @@
               "utf8",
               "base64"
             ]
+          },
+          "offset": {
+            "description": "First line to return, counting from 1. Default 1. Text reads only.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000000
+          },
+          "limit": {
+            "description": "Most lines to return. Default 2,000. A page also ends before it would exceed about 36,000 characters. Text reads only.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100000
+          },
+          "lineNumbers": {
+            "description": "Prefix each line with its number and a tab, as cat -n does. Default false. Text reads only.",
+            "type": "boolean"
           }
         },
         "required": [
           "path"
         ],
         "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 500000
       }
     },
     {
       "name": "write_file",
       "title": "Write file",
-      "description": "Create or replace a file in the shared workspace.",
+      "description": "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -365,7 +521,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096,
-            "description": "Destination file path, relative to /mnt/archil or absolute within /mnt/archil. Paths outside the shared workspace are unsupported."
+            "description": "Destination file path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported."
           },
           "content": {
             "type": "string",
@@ -397,9 +553,84 @@
       }
     },
     {
+      "name": "edit_file",
+      "title": "Edit file",
+      "description": "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since; the check and the write are separate requests, so a write that lands between them is overwritten. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "File to edit, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported."
+          },
+          "edits": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "oldText": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1048576,
+                  "description": "Exact text to replace, matched byte for byte, including whitespace and line endings. It must occur exactly once unless replaceAll is true."
+                },
+                "newText": {
+                  "type": "string",
+                  "maxLength": 1048576,
+                  "description": "Replacement text. Empty deletes oldText."
+                },
+                "replaceAll": {
+                  "default": false,
+                  "description": "Replace every occurrence of oldText instead of requiring exactly one.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "oldText",
+                "newText"
+              ],
+              "additionalProperties": false
+            },
+            "description": "Replacements, applied in order, each to the text the previous ones produced. Either all apply or nothing is written."
+          },
+          "expectedEtag": {
+            "description": "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "mode": {
+            "description": "Unix permission bits for the edited file as a decimal integer, such as 420 for 0644 or 493 for 0755. The file's current permissions cannot be read through the object API, so omission writes 493 (0755) when the edited text begins with #!, as a script does, and 420 (0644) otherwise. Pass 493 to keep any other executable file executable.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 511
+          }
+        },
+        "required": [
+          "path",
+          "edits"
+        ],
+        "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 50000
+      }
+    },
+    {
       "name": "list_files",
       "title": "List files",
-      "description": "List files and directories in the shared workspace.",
+      "description": "List the files and directories directly inside a workspace directory, or every file beneath it with recursive. A recursive listing leaves out .git and node_modules directories unless exclude says otherwise, and its excluded field lists the directories it left out. A symbolic link or special file is listed as an empty file.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -412,22 +643,36 @@
         "properties": {
           "path": {
             "default": ".",
-            "description": "Directory to list, relative to /mnt/archil or absolute within it.",
             "type": "string",
             "minLength": 1,
-            "maxLength": 4096
+            "maxLength": 4096,
+            "description": "Directory to list, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported."
           },
           "recursive": {
             "default": false,
-            "description": "Include descendant entries. False returns immediate children.",
+            "description": "List every file beneath the directory. A recursive listing holds files only; their paths imply the directories. False returns the immediate children, directories included.",
             "type": "boolean"
           },
           "limit": {
-            "default": 1000,
-            "description": "Maximum returned entries, counting both object entries and directories.",
+            "default": 200,
+            "description": "Maximum returned entries.",
             "type": "integer",
             "minimum": 1,
             "maximum": 1000
+          },
+          "exclude": {
+            "default": [
+              ".git",
+              "node_modules"
+            ],
+            "description": "Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Applies only to a recursive listing.",
+            "maxItems": 64,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
           },
           "continuationToken": {
             "type": "string",
@@ -437,12 +682,15 @@
           }
         },
         "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 500000
       }
     },
     {
       "name": "stat_file",
       "title": "Inspect file",
-      "description": "Inspect metadata for a file or directory in the shared workspace.",
+      "description": "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools; inspect them with exec_command.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -457,7 +705,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096,
-            "description": "File or directory path, relative to /mnt/archil or absolute within it."
+            "description": "File or directory path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported."
           }
         },
         "required": [
@@ -469,7 +717,7 @@
     {
       "name": "glob",
       "title": "Find files",
-      "description": "Find paths matching a glob pattern in the shared workspace.",
+      "description": "Find files matching a glob pattern in the shared workspace. .git and node_modules directories are not searched unless exclude says otherwise or the pattern names them in its literal leading part; the excluded field lists the directories that were skipped. Directories are never returned; a symbolic link is matched as if it were an empty file.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -484,21 +732,35 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 4096,
-            "description": "Relative glob pattern beneath directory. Supports *, **, ?, character classes, and brace alternatives. Absolute patterns are accepted only within /mnt/archil when directory is omitted or '.', and are anchored at that root."
+            "description": "Glob pattern relative to directory, or an absolute pattern within /mnt/archil. Supports *, ** (whole path segments), ?, character classes and brace alternatives. Dotfiles match like any other name."
           },
           "directory": {
             "default": ".",
-            "description": "Search root relative to /mnt/archil, or an absolute directory within it. Absolute patterns require the default search root.",
+            "description": "Directory to search, relative to /mnt/archil or absolute within it; relative paths resolve from /mnt/archil, never from a command's cwd. Leave it out when the pattern is absolute.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
           },
           "limit": {
-            "default": 1000,
-            "description": "Maximum matching object paths to return.",
+            "default": 200,
+            "description": "Maximum matching file paths to return.",
             "type": "integer",
             "minimum": 1,
             "maximum": 1000
+          },
+          "exclude": {
+            "default": [
+              ".git",
+              "node_modules"
+            ],
+            "description": "Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Directories named in the pattern's literal leading part, such as node_modules in node_modules/**/*.js, are searched anyway.",
+            "maxItems": 64,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
           },
           "continuationToken": {
             "type": "string",
@@ -511,6 +773,9 @@
           "pattern"
         ],
         "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 500000
       }
     }
   ]

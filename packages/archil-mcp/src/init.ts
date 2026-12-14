@@ -16,8 +16,6 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { Archil } from "disk";
-import { classify } from "./adapters/archil.js";
 import {
   type ArchilConnection,
   ConfigError,
@@ -30,7 +28,6 @@ import { CONFIG_FILE_NAME, parseConfigFile } from "./config-file.js";
 import { API_KEY_ENV, parseEnvFile } from "./env-file.js";
 import { errorMessage, sanitize } from "./errors.js";
 import { PromptEnded, Prompter, PromptInterrupted } from "./prompt.js";
-import { openObjectAccess, StartupError } from "./startup.js";
 
 /** Where `$schema` in a written config file points. */
 export const SCHEMA_URL = "https://unpkg.com/@goodfoot/archil-mcp/archil-mcp.schema.json";
@@ -76,10 +73,18 @@ export interface InitProcess {
 /** The API key was refused; the wizard asks for it again. */
 class KeyRejected extends Error {}
 
-/** The default effects: the `disk` SDK, the startup checks and `git check-ignore`. */
+/**
+ * The default effects: the `disk` SDK, the startup checks and `git check-ignore`.
+ * The SDK and the startup module are loaded when first used, so `init --help`
+ * and a usage error print without them.
+ */
 export const defaultInitDependencies: InitDependencies = {
   account(apiKey, region) {
-    const client = new Archil({ apiKey, region });
+    let loading: Promise<import("disk").Archil> | null = null;
+    const client = (): Promise<import("disk").Archil> => {
+      loading ??= import("disk").then(({ Archil }) => new Archil({ apiKey, region }));
+      return loading;
+    };
     const summary = (disk: { id: string; name: string; status: string }): DiskSummary => ({
       id: disk.id,
       name: disk.name,
@@ -87,26 +92,27 @@ export const defaultInitDependencies: InitDependencies = {
     });
     return {
       async listDisks() {
-        return (await client.disks.list()).map(summary);
+        return (await (await client()).disks.list()).map(summary);
       },
       async getDisk(id) {
         try {
-          return summary(await client.disks.get(id));
+          return summary(await (await client()).disks.get(id));
         } catch (error) {
           // The service answers 400 for an ID it cannot parse and 404 for one it does not have.
+          const { classify } = await import("./adapters/archil.js");
           const failure = classify(error);
           if (failure.kind === "notFound" || failure.status === 400) return null;
           throw error;
         }
       },
       async createDisk(name) {
-        const { disk } = await client.disks.create({ name });
+        const { disk } = await (await client()).disks.create({ name });
         return summary(disk);
       },
     };
   },
   async verify(connection) {
-    await openObjectAccess(connection);
+    await (await import("./startup.js")).openObjectAccess(connection);
   },
   gitIgnoreStatus(cwd, name) {
     const result = spawnSync("git", ["check-ignore", "-q", "--", name], { cwd, stdio: "ignore" });
@@ -182,7 +188,10 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
 
   // Read both files first, so a broken file stops the wizard before anything is asked or created.
   const existingEnv = readExisting(envPath);
-  if (existingEnv !== null) parseEnvFile(existingEnv, envPath, "strict", "discovered");
+  const storedKey =
+    existingEnv === null
+      ? ""
+      : (parseEnvFile(existingEnv, envPath, "strict", "discovered").get(API_KEY_ENV)?.value.trim() ?? "");
   const existingConfig = readExisting(configPath);
   const configObject = existingConfig === null ? null : parseConfigObject(existingConfig, configPath);
 
@@ -192,14 +201,22 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
   const preferredRegion = [envRegion, configRegion].find(
     (region): region is string => region !== undefined && regions.includes(region),
   );
+  // Enter keeps the key already in effect: the environment's, which outranks the file, or else the stored one.
   const environmentKey = io.env[API_KEY_ENV]?.trim() ?? "";
+  const keptKey: KeptKey | null =
+    environmentKey !== ""
+      ? { value: environmentKey, hint: `Enter uses ${API_KEY_ENV} from the environment` }
+      : storedKey !== ""
+        ? { value: storedKey, hint: `Enter keeps the key in ${INIT_ENV_FILE}` }
+        : null;
+  const configuredDisk = typeof configObject?.diskId === "string" ? configObject.diskId : undefined;
 
   let apiKey = "";
   let region = "";
   let disks: DiskSummary[] = [];
   let account: InitAccount | null = null;
   while (account === null) {
-    apiKey = await askKey(prompter, out, environmentKey);
+    apiKey = await askKey(prompter, out, keptKey);
     const regionIndex = await prompter.choose(
       "Region:",
       regions,
@@ -217,7 +234,7 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
     }
   }
 
-  const disk = await chooseDisk(prompter, out, account, disks, region, io.cwd);
+  const disk = await chooseDisk(prompter, out, account, disks, region, io.cwd, configuredDisk);
 
   const changes: string[] = [];
   const envText = updatedEnvText(existingEnv, apiKey);
@@ -269,6 +286,7 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
   try {
     await prompter.race(deps.verify(connection));
   } catch (error) {
+    const { StartupError } = await import("./startup.js");
     if (error instanceof StartupError) {
       io.stderr.write(`archil-mcp init: the files were written, but the check failed: ${sanitize(error.message)}\n`);
       return 1;
@@ -284,14 +302,19 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
   return 0;
 }
 
-async function askKey(prompter: Prompter, out: (text: string) => void, environmentKey: string): Promise<string> {
+/** A key already available, offered when the user just presses Enter. */
+interface KeptKey {
+  value: string;
+  /** What Enter does, shown inside the prompt. */
+  hint: string;
+}
+
+async function askKey(prompter: Prompter, out: (text: string) => void, kept: KeptKey | null): Promise<string> {
   for (;;) {
     const key = await prompter.secret(
-      environmentKey === ""
-        ? `Archil API key (input is hidden): `
-        : `Archil API key (input is hidden; Enter uses ${API_KEY_ENV} from the environment): `,
+      kept === null ? `Archil API key (input is hidden): ` : `Archil API key (input is hidden; ${kept.hint}): `,
     );
-    const chosen = key === "" ? environmentKey : key;
+    const chosen = key === "" ? (kept?.value ?? "") : key;
     if (chosen === "") {
       out("Enter the API key from the Archil console.\n");
       continue;
@@ -304,6 +327,9 @@ async function askKey(prompter: Prompter, out: (text: string) => void, environme
   }
 }
 
+/** Typed at the disk prompt to create a disk when a configured disk is the default. */
+const NEW_DISK_ANSWER = "new";
+
 async function chooseDisk(
   prompter: Prompter,
   out: (text: string) => void,
@@ -311,6 +337,7 @@ async function chooseDisk(
   disks: readonly DiskSummary[],
   region: string,
   cwd: string,
+  configured: string | undefined,
 ): Promise<DiskSummary> {
   out("\n");
   if (disks.length === 0) out(`The account has no disks in ${region}.\n`);
@@ -321,8 +348,14 @@ async function chooseDisk(
       out(`  ${disk.id.padEnd(width)}  ${disk.name}${disk.status === undefined ? "" : `  (${disk.status})`}\n`);
   }
   const fallbackName = defaultDiskName(cwd);
+  // The disk already in archil-mcp.json is the default, so re-running init never creates a disk by accident.
+  let kept = configured;
   for (;;) {
-    const id = await prompter.ask("Disk ID (leave blank to create a new disk): ");
+    const answer =
+      kept === undefined
+        ? await prompter.ask("Disk ID (leave blank to create a new disk): ")
+        : await prompter.ask(`Disk ID (Enter keeps ${kept}; type "new" to create a disk): `, kept);
+    const id = kept !== undefined && answer === NEW_DISK_ANSWER ? "" : answer;
     if (id !== "") {
       if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(id)) {
         out("A disk ID is letters, digits, '-' and '_'.\n");
@@ -331,6 +364,7 @@ async function chooseDisk(
       const found = await prompter.race(accountCall(() => account.getDisk(id), region));
       if (found === null) {
         out(`No disk ${id} was found in ${region}.\n`);
+        if (id === kept) kept = undefined;
         continue;
       }
       return found;
@@ -377,6 +411,7 @@ async function accountCall<T>(call: () => Promise<T>, region: string): Promise<T
   try {
     return await call();
   } catch (error) {
+    const { classify } = await import("./adapters/archil.js");
     const failure = classify(error);
     if (failure.status === 401 || failure.status === 403)
       throw new KeyRejected(`The Archil control service rejected the API key in ${region}. Check the key and region.`);

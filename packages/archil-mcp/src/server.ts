@@ -1,9 +1,9 @@
 /**
- * Registers the ten tools on an MCP server, attaching annotations, structured
+ * Registers the eleven tools on an MCP server, attaching annotations, structured
  * and text results, and the bound on outgoing result size. Domain failures are
  * returned as error results rather than thrown to the protocol layer.
  *
- * @summary MCP registration for the ten-tool Archil surface
+ * @summary MCP registration for the eleven-tool Archil surface
  */
 
 import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
@@ -42,10 +42,56 @@ export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze
   list_processes: { title: "List executions", readOnly: true, destructive: false, idempotent: true },
   read_file: { title: "Read file", readOnly: true, destructive: false, idempotent: true },
   write_file: { title: "Write file", readOnly: false, destructive: true, idempotent: true },
+  edit_file: { title: "Edit file", readOnly: false, destructive: true, idempotent: false },
   list_files: { title: "List files", readOnly: true, destructive: false, idempotent: true },
   stat_file: { title: "Inspect file", readOnly: true, destructive: false, idempotent: true },
   glob: { title: "Find files", readOnly: true, destructive: false, idempotent: true },
 });
+
+/** Largest client-side result threshold Claude Code accepts in `anthropic/maxResultSizeChars`. */
+export const RESULT_SIZE_CEILING = 500_000;
+
+/**
+ * Characters of the largest execution page: 64 KiB of output in which every
+ * byte may need a six-character JSON escape, up to 256 events with their
+ * framing, and the record's other fields.
+ */
+const EXECUTION_PAGE_CHARS = 6 * 65_536 + 256 * 128 + 16_384;
+
+/**
+ * Per-tool `anthropic/maxResultSizeChars`, published in each tool's `_meta`.
+ * Claude Code moves a result larger than this many characters out of the
+ * conversation into a file, so each value covers the largest page the tool can
+ * be asked for, up to the client's ceiling. Tools whose results are always
+ * small keep the client default.
+ */
+export const MAX_RESULT_SIZE_CHARS: Readonly<Partial<Record<ToolName, number>>> = Object.freeze({
+  exec_command: EXECUTION_PAGE_CHARS,
+  read_process: EXECUTION_PAGE_CHARS,
+  write_stdin: EXECUTION_PAGE_CHARS,
+  terminate_process: EXECUTION_PAGE_CHARS,
+  // A base64 read of a 1 MiB file is about 1.4 million characters.
+  read_file: RESULT_SIZE_CEILING,
+  // An edit result or its no-match error quotes at most a few kilobytes.
+  edit_file: 50_000,
+  // Up to 1,000 entries whose paths may each be 4 KiB long.
+  list_files: RESULT_SIZE_CEILING,
+  glob: RESULT_SIZE_CEILING,
+});
+
+/**
+ * Server instructions sent at initialization. Clients that search their tools
+ * match against these words, so the ones a search would use come first.
+ * Kept under the 4,096 characters Claude Code accepts.
+ */
+export const SERVER_INSTRUCTIONS = [
+  "Shell and files on a remote Archil disk: run commands (Bash) in a cloud sandbox, and read, write, edit, list and search files at /mnt/archil.",
+  "Run a command with exec_command. Each command starts in a fresh environment, so only files under /mnt/archil persist between commands; follow a command that is still running with read_process.",
+  "The file tools (read_file, edit_file, write_file, list_files, glob, stat_file) start no compute. Their relative paths resolve from /mnt/archil, never from a command's cwd.",
+  "read_file returns a page of lines: continue from nextOffset when truncated is true. Change part of a file with edit_file rather than rewriting it with write_file.",
+  "Recursive list_files and glob skip .git and node_modules unless exclude says otherwise, and report skipped directories in excluded.",
+  "Reuse operationId, writeId and cursors exactly when recovering a lost response.",
+].join(" ");
 
 /** The services tool calls need; obtained per call, so the server can answer before Archil is checked. */
 export interface ToolBackend {
@@ -78,8 +124,7 @@ export function createServer(deps: ServerDependencies): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
-      instructions:
-        "Shell and file access to one shared Archil workspace at /mnt/archil. Each exec_command runs in a fresh environment; files on the workspace persist between commands. Reuse operationId, writeId and cursors exactly when recovering a lost response.",
+      instructions: SERVER_INSTRUCTIONS,
     },
   );
   const schemas = buildInputSchemas(deps.defaults);
@@ -96,9 +141,9 @@ export function createServer(deps: ServerDependencies): McpServer {
       const parsed = schemas.read_process.parse(input);
       return (await manager()).readProcess(parsed, signal);
     },
-    write_stdin: async (input) => {
+    write_stdin: async (input, signal) => {
       const parsed = schemas.write_stdin.parse(input);
-      return (await manager()).writeStdin(parsed);
+      return (await manager()).writeStdin(parsed, signal);
     },
     terminate_process: async (input, signal) => {
       const parsed = schemas.terminate_process.parse(input);
@@ -115,6 +160,10 @@ export function createServer(deps: ServerDependencies): McpServer {
     write_file: async (input) => {
       const parsed = schemas.write_file.parse(input);
       return (await files()).writeFile(parsed);
+    },
+    edit_file: async (input) => {
+      const parsed = schemas.edit_file.parse(input);
+      return (await files()).editFile(parsed);
     },
     list_files: async (input) => {
       const parsed = schemas.list_files.parse(input);
@@ -133,6 +182,7 @@ export function createServer(deps: ServerDependencies): McpServer {
   for (const name of Object.keys(handlers) as ToolName[]) {
     const annotation = ANNOTATIONS[name];
     const handler = handlers[name];
+    const maxResultSizeChars = MAX_RESULT_SIZE_CHARS[name];
     server.registerTool(
       name,
       {
@@ -147,6 +197,7 @@ export function createServer(deps: ServerDependencies): McpServer {
           idempotentHint: annotation.idempotent,
           openWorldHint: true,
         },
+        ...(maxResultSizeChars === undefined ? {} : { _meta: { "anthropic/maxResultSizeChars": maxResultSizeChars } }),
       },
       async (input: unknown, ctx) => {
         const started = Date.now();
@@ -175,7 +226,12 @@ export function createServer(deps: ServerDependencies): McpServer {
         }
         let text = JSON.stringify(result);
         // Structured and text forms carry the same JSON; bound the whole serialized response.
-        if (serializedBytes(text, result) > deps.outgoingMessageBytes) {
+        // A UTF-16 unit is at most three UTF-8 bytes, and the text form at most doubles in escaping:
+        // a small result is far under the bound without being serialized again to measure it.
+        if (
+          text.length * 9 + ENVELOPE_BYTES > deps.outgoingMessageBytes &&
+          serializedBytes(text, result) > deps.outgoingMessageBytes
+        ) {
           isError = true;
           result = new DomainError(
             "RESOURCE_UNAVAILABLE",
@@ -282,6 +338,8 @@ export function progressMessage(name: ToolName, input: unknown): string {
       return `Reading ${text("path") ?? "a file"}`;
     case "write_file":
       return `Writing ${text("path") ?? "a file"}`;
+    case "edit_file":
+      return `Editing ${text("path") ?? "a file"}`;
     case "list_files":
       return `Listing ${text("path") ?? "files"}`;
     case "stat_file":

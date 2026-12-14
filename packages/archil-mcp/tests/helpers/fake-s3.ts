@@ -3,7 +3,8 @@
  * behaviour observed against the live service: directory markers as `dir/`
  * keys, implicit parent directories on PUT, 501 for special files, 400 for
  * the reserved `.archil` namespace, 409 when a PUT targets a directory or a
- * file blocks its path, `If-None-Match: *` and `If-Match` preconditions,
+ * file blocks its path, `If-None-Match: *` and `If-Match` preconditions (and
+ * 501 for `If-Match` on PUT), the same size-derived ETag from PUT, GET and HEAD,
  * ranged reads, multipart uploads, and ListObjectsV2 with prefix, delimiter,
  * max-keys and continuation tokens.
  *
@@ -208,6 +209,14 @@ export class FakeS3 {
       return;
     }
     if (method === "PUT") {
+      // The live service honours If-Match on reads only.
+      if (request.headers["if-match"] !== undefined)
+        return error(
+          response,
+          501,
+          "NotImplemented",
+          "The If-Match precondition is not implemented for this operation.",
+        );
       if (key.split("/")[0] === ".archil")
         return error(
           response,
@@ -237,7 +246,7 @@ export class FakeS3 {
       }
       const mode = request.headers["x-archil-mode"];
       this.put(key, body, typeof mode === "string" ? mode : null);
-      response.writeHead(200, { etag: `"put-${body.byteLength}"`, "content-length": "0" });
+      response.writeHead(200, { etag: `"etag-${body.byteLength}"`, "content-length": "0" });
       response.end();
       return;
     }

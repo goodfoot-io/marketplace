@@ -7,8 +7,9 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { ExecInput, ReadInput } from "../src/contracts.js";
+import type { ExecInput, ReadInput, TerminateInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
+import type { ReadOptions } from "../src/execution-manager.js";
 import {
   DETACHED_STATUS,
   FAILED_TO_START_STATUS,
@@ -17,6 +18,7 @@ import {
   type ShellExecutor,
   splitWords,
   TIMEOUT_STATUS,
+  ZERO_WAIT_POLL_MS,
 } from "../src/shell.js";
 
 type Event = { stream: "stdout" | "stderr"; data: string };
@@ -34,6 +36,20 @@ interface Script {
 class FakeExecutor implements ShellExecutor {
   readonly execs: ExecInput[] = [];
   readonly reads: ReadInput[] = [];
+  readonly readOptions: (ReadOptions | undefined)[] = [];
+  readonly terminations: TerminateInput[] = [];
+  /**
+   * What terminateProcess reports; replace it to simulate an unconfirmed or failing stop.
+   *
+   * @param input - The termination the shell requested
+   * @returns The record the stop yields; by default a confirmed stop
+   */
+  onTerminate: (input: TerminateInput) => Record<string, unknown> = (input) => ({
+    executionId: input.executionId,
+    status: "exited",
+    stopReason: "user",
+    completionConfirmed: true,
+  });
   private readonly runs = new Map<string, { script: Script; page: number }>();
   constructor(private readonly respond: (input: ExecInput) => Script) {}
 
@@ -47,8 +63,9 @@ class FakeExecutor implements ShellExecutor {
     return this.record(executionId, [], false, 1);
   }
 
-  async readProcess(input: ReadInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+  async readProcess(input: ReadInput, signal?: AbortSignal, options?: ReadOptions): Promise<Record<string, unknown>> {
     this.reads.push(input);
+    this.readOptions.push(options);
     const run = this.runs.get(input.executionId);
     if (run === undefined) throw new DomainError("EXECUTION_NOT_FOUND", "gone");
     if (run.script.hang === true) {
@@ -63,6 +80,11 @@ class FakeExecutor implements ShellExecutor {
     run.page++;
     const done = run.page >= pages.length;
     return { ...this.record(input.executionId, events, done, run.page + 1), ...(done ? run.script.final : {}) };
+  }
+
+  async terminateProcess(input: TerminateInput): Promise<Record<string, unknown>> {
+    this.terminations.push(input);
+    return this.onTerminate(input);
   }
 
   private record(executionId: string, events: Event[], done: boolean, version: number): Record<string, unknown> {
@@ -83,7 +105,7 @@ class FakeExecutor implements ShellExecutor {
   }
 }
 
-function harness(respond: (input: ExecInput) => Script = () => ({ pages: [[]] })) {
+function harness(respond: (input: ExecInput) => Script = () => ({ pages: [[]] }), maxWaitSeconds = 20) {
   const executor = new FakeExecutor(respond);
   const out: string[] = [];
   const err: string[] = [];
@@ -95,7 +117,7 @@ function harness(respond: (input: ExecInput) => Script = () => ({ pages: [[]] })
     vcpuCount: 2,
     memSizeMib: 4096,
     timeoutSeconds: 300,
-    maxWaitSeconds: 20,
+    maxWaitSeconds,
   });
   return { shell, executor, stdout: () => out.join(""), stderr: () => err.join("") };
 }
@@ -160,10 +182,19 @@ describe("remote lines", () => {
       timeoutSeconds: 300,
       stdin: false,
       terminal: false,
-      cancellable: false,
       maxOutputBytes: 65_536,
+      raw: true,
+      verbose: true,
     });
-    expect(h.executor.reads[0]).toMatchObject({ waitSeconds: 20, maxOutputBytes: 65_536, cursor: "cursor-1" });
+    expect(h.executor.reads[0]).toMatchObject({
+      waitSeconds: 20,
+      maxOutputBytes: 65_536,
+      cursor: "cursor-1",
+      raw: true,
+      verbose: true,
+    });
+    // The shell writes output while it arrives, so each read returns at the first new output.
+    expect(h.executor.readOptions[0]).toEqual({ returnOnFirstOutput: true });
   });
 
   it("routes stdout and stderr events as they arrive and follows cursors", async () => {
@@ -236,13 +267,32 @@ describe("remote lines", () => {
     const h = harness(() => ({
       pages: [[]],
       final: {
-        durability: { status: "unverified", detail: "The barrier marker was not visible." },
+        durability: { status: "unverified", detail: "The command was stopped before completing." },
         outputLoss: { reason: "transcriptLimit", droppedBytes: 10, exact: true },
       },
     }));
     await h.shell.runLine("ls");
     expect(h.stderr()).toBe(
-      "archil-mcp: warning: some output was lost (transcriptLimit).\narchil-mcp: warning: The barrier marker was not visible.\n",
+      "archil-mcp: warning: some output was lost (transcriptLimit).\narchil-mcp: warning: The command was stopped before completing.\n",
+    );
+    expect(h.shell.status).toBe(0);
+  });
+
+  it("stops following a finished command whose environment cleanup is unconfirmed", async () => {
+    // The manager answers such a record at once on every read, so following on would never return.
+    const h = harness(() => ({
+      pages: [[{ stream: "stdout", data: "done\n" }]],
+      final: {
+        observationComplete: false,
+        hasMoreOutput: false,
+        cleanup: { status: "unverified", detail: "The sandbox could not be confirmed deleted." },
+      },
+    }));
+    await h.shell.runLine("ls");
+    expect(h.executor.reads).toHaveLength(1);
+    expect(h.stdout()).toBe("done\n");
+    expect(h.stderr()).toBe(
+      "archil-mcp: warning: the command's environment may still be running; the server keeps trying to remove it.\n",
     );
     expect(h.shell.status).toBe(0);
   });
@@ -263,7 +313,18 @@ describe("remote lines", () => {
     expect(h.stderr()).not.toContain("key-abcdef0123456789");
   });
 
-  it("stops following when detached and reports status 130", async () => {
+  it("pauses on a real timer between reads when the wait is zero", async () => {
+    const h = harness(() => ({ pages: [[], [], [{ stream: "stdout", data: "done\n" }]] }), 0);
+    const started = Date.now();
+    await h.shell.runLine("sleep 1");
+    expect(h.executor.reads).toHaveLength(3);
+    expect(h.executor.reads.every((read) => read.waitSeconds === 0)).toBe(true);
+    // Three reads, each preceded by a timer: the loop yields instead of spinning.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3 * ZERO_WAIT_POLL_MS - 20);
+    expect(h.stdout()).toBe("done\n");
+  });
+
+  it("stops the command when interrupted and reports status 130", async () => {
     const h = harness(() => ({ hang: true }));
     const detach = new AbortController();
     const running = h.shell.runLine("sleep 100", detach.signal);
@@ -271,6 +332,40 @@ describe("remote lines", () => {
     detach.abort();
     await running;
     expect(h.shell.status).toBe(DETACHED_STATUS);
+    expect(h.executor.terminations).toEqual([
+      { executionId: "exe-1", waitSeconds: 5, maxOutputBytes: 65_536, raw: true, verbose: true },
+    ]);
+    expect(h.stderr()).toBe("");
+  });
+
+  it("says so when an interrupted command's stop is not confirmed", async () => {
+    const h = harness(() => ({ hang: true }));
+    h.executor.onTerminate = (input) => ({
+      executionId: input.executionId,
+      status: "running",
+      completionConfirmed: false,
+    });
+    const detach = new AbortController();
+    const running = h.shell.runLine("sleep 100", detach.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    detach.abort();
+    await running;
+    expect(h.shell.status).toBe(DETACHED_STATUS);
+    expect(h.stderr()).toContain("not confirmed yet");
+  });
+
+  it("reports a stop that fails", async () => {
+    const h = harness(() => ({ hang: true }));
+    h.executor.onTerminate = () => {
+      throw new DomainError("EXECUTION_NOT_FOUND", "gone");
+    };
+    const detach = new AbortController();
+    const running = h.shell.runLine("sleep 100", detach.signal);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    detach.abort();
+    await running;
+    expect(h.shell.status).toBe(DETACHED_STATUS);
+    expect(h.stderr()).toContain("could not be stopped: gone");
   });
 });
 

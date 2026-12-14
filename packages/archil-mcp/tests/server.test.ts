@@ -12,7 +12,15 @@ import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
-import { createServer, PROGRESS_DELAY_MS, progressMessage, SERVER_NAME } from "../src/server.js";
+import {
+  createServer,
+  MAX_RESULT_SIZE_CHARS,
+  PROGRESS_DELAY_MS,
+  progressMessage,
+  RESULT_SIZE_CEILING,
+  SERVER_INSTRUCTIONS,
+  SERVER_NAME,
+} from "../src/server.js";
 import { TokenCodec } from "../src/tokens.js";
 import { SERVER_VERSION } from "../src/version.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
@@ -144,8 +152,49 @@ describe("preparation gate", () => {
   });
 });
 
+describe("initialize instructions", () => {
+  it("fit Claude Code's 4,096-character limit and lead with the words a tool search matches", async () => {
+    const { client } = await connect();
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions).toBe(SERVER_INSTRUCTIONS);
+    expect(instructions.length).toBeLessThan(4096);
+    const opening = instructions.slice(0, 160).toLowerCase();
+    for (const word of ["shell", "run commands", "remote", "sandbox", "files", "/mnt/archil"])
+      expect(opening, word).toContain(word);
+  });
+});
+
 describe("tools/list", () => {
-  it("lists the ten tools with documented descriptions, annotations and startup defaults", async () => {
+  it("publishes a result-size threshold for every tool that returns output, content or listings", async () => {
+    const { client } = await connect();
+    const { tools } = await client.listTools();
+    const published = Object.fromEntries(
+      tools.map((tool) => [
+        tool.name,
+        (tool._meta as Record<string, unknown> | undefined)?.["anthropic/maxResultSizeChars"],
+      ]),
+    );
+    for (const name of [
+      "exec_command",
+      "read_process",
+      "write_stdin",
+      "terminate_process",
+      "read_file",
+      "list_files",
+      "glob",
+      "edit_file",
+    ]) {
+      expect(published[name], name).toBe(MAX_RESULT_SIZE_CHARS[name as keyof typeof MAX_RESULT_SIZE_CHARS]);
+      expect(published[name], name).toBeLessThanOrEqual(RESULT_SIZE_CEILING);
+    }
+    // A base64 read of a 1 MiB file is larger than the ceiling, so read_file asks for the ceiling itself.
+    expect(published.read_file).toBe(RESULT_SIZE_CEILING);
+    // The largest execution page: 64 KiB of output, every byte escaped, plus event framing.
+    expect(Number(published.exec_command)).toBeGreaterThan(6 * 65_536);
+    expect(published.stat_file).toBeUndefined();
+  });
+
+  it("lists the eleven tools with documented descriptions, annotations and startup defaults", async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
@@ -168,6 +217,7 @@ describe("tools/list", () => {
       list_processes: [true, false, true],
       read_file: [true, false, true],
       write_file: [false, true, true],
+      edit_file: [false, true, false],
       list_files: [true, false, true],
       stat_file: [true, false, true],
       glob: [true, false, true],
@@ -181,6 +231,7 @@ describe("tools/list", () => {
       list_processes: "List executions",
       read_file: "Read file",
       write_file: "Write file",
+      edit_file: "Edit file",
       list_files: "List files",
       stat_file: "Inspect file",
       glob: "Find files",
@@ -218,19 +269,82 @@ describe("tools/call", () => {
     expect(typeof (error.error as { recovery: unknown }).recovery).toBe("string");
   });
 
-  it("carries error context such as the active observation", async () => {
+  it("carries error context such as the execution an error is about", async () => {
     const { client, harness } = await connect();
-    harness.serverless.onStart = () => new FakeProcess();
+    const process = new FakeProcess();
+    harness.serverless.onStart = () => process;
     const started = expectMirrored(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
-    const result = await call(client, "terminate_process", { executionId: started.executionId, waitSeconds: 0 });
+    const result = await call(client, "write_stdin", { executionId: started.executionId, data: "x" });
     expect(result.isError).toBe(true);
     expect(expectMirrored(result)).toMatchObject({
       resultKind: "error",
-      error: { code: "CANCELLATION_UNSUPPORTED" },
+      error: { code: "STDIN_UNAVAILABLE" },
       executionId: started.executionId,
-      accepted: true,
-      observation: { status: "running" },
     });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("stops a serverless command through terminate_process", async () => {
+    const { client, harness } = await connect();
+    const process = new FakeProcess().killDisconnects();
+    harness.serverless.onStart = () => process;
+    const started = expectMirrored(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
+    const result = await call(client, "terminate_process", { executionId: started.executionId, waitSeconds: 2 });
+    expect(result.isError).not.toBe(true);
+    // A stopped command's writes are unconfirmed, which the compact result shows; cleanup was not required.
+    expect(expectMirrored(result)).toMatchObject({
+      status: "exited",
+      stopReason: "user",
+      exitCode: null,
+      durability: { status: "unverified" },
+    });
+    expect(expectMirrored(result)).not.toHaveProperty("cleanup");
+    expect(process.killed).toBe(1);
+  });
+
+  it("returns compact execution pages by default and the full record with verbose", async () => {
+    const { client, harness } = await connect();
+    harness.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "hi\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const compact = expectMirrored(await call(client, "exec_command", { command: "echo hi", timeoutSeconds: 60 }));
+    expect(compact).toMatchObject({ status: "exited", exitCode: 0, output: [{ stream: "stdout", data: "hi\n" }] });
+    expect(compact).not.toHaveProperty("serverInstanceId");
+    const verbose = expectMirrored(
+      await call(client, "read_process", { executionId: compact.executionId, verbose: true }),
+    );
+    expect(verbose).toMatchObject({ serverInstanceId: harness.instanceId, completionConfirmed: true });
+    const refused = await call(client, "read_process", {
+      executionId: compact.executionId,
+      cursor: compact.nextCursor,
+      from: "end",
+    });
+    expect(expectMirrored(refused)).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+  });
+
+  it("serializes a default page of ordinary text to well under 40,000 characters", async () => {
+    const { client, harness } = await connect();
+    // Typical test-runner output: quotes, paths and newlines, which JSON escaping lengthens.
+    const line = '  ✓ tests/server.test.ts > tools/call > returns "an execution" record (12 ms)\n';
+    harness.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", line.repeat(2000))
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await call(client, "exec_command", { command: "npm test", timeoutSeconds: 60 });
+    expect(expectMirrored(result).hasMoreOutput).toBe(true);
+    expect(result.content[0]?.text.length).toBeLessThan(40_000);
+  });
+
+  it("delivers control characters sent as JSON string escapes byte for byte", async () => {
+    const { client, harness } = await connect();
+    const process = new FakeProcess();
+    harness.serverless.onStart = () => process;
+    const started = expectMirrored(
+      await call(client, "exec_command", { command: "cat", terminal: true, timeoutSeconds: 60 }),
+    );
+    const sent = await call(client, "write_stdin", { executionId: started.executionId, data: "\u0003\u0004" });
+    expect(expectMirrored(sent)).toMatchObject({ resultKind: "input", deliveryStatus: "handedOff" });
+    expect(process.rawInputs.map((bytes) => [...bytes])).toEqual([[3, 4]]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
   it.each([
@@ -328,6 +442,7 @@ describe("progressMessage", () => {
   it("names the execution or path for the other tools", () => {
     expect(progressMessage("read_process", { executionId: "exe-1" })).toBe("Waiting for exe-1");
     expect(progressMessage("read_file", { path: "notes.txt" })).toBe("Reading notes.txt");
+    expect(progressMessage("edit_file", { path: "src/app.ts" })).toBe("Editing src/app.ts");
     expect(progressMessage("glob", { pattern: "**/*.ts" })).toBe("Matching **/*.ts");
     expect(progressMessage("list_files", null)).toBe("Listing files");
   });
