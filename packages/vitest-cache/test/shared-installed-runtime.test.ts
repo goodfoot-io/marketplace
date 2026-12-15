@@ -106,12 +106,20 @@ test('shared installed implementation publishes, reuses across worktrees, and ha
       }
       await run(${JSON.stringify(repository)},1);
       await run(${JSON.stringify(worktree)},0);
+      // Replace files the way package managers do: a new file renamed over the old one. The addon is
+      // loaded in this process, and rewriting a loaded shared library in place would corrupt its mapping.
+      const replace = async (filename, bytes) => {
+        const temporary = filename + '.probe';
+        await fs.writeFile(temporary, bytes);
+        await fs.chmod(temporary, (await fs.stat(filename)).mode);
+        await fs.rename(temporary, filename);
+      };
       for (const asset of ['dist/test-verbose.mjs','native/metadata.c','build/Release/metadata.node']) {
         const filename = path.join(${JSON.stringify(installed)},asset);
         const contents = await fs.readFile(filename);
-        await fs.writeFile(filename,Buffer.concat([contents,Buffer.from('\\n/* installed-byte probe */\\n')]));
+        await replace(filename,Buffer.concat([contents,Buffer.from('\\n/* installed-byte probe */\\n')]));
         try { await run(${JSON.stringify(worktree)},1); }
-        finally { await fs.writeFile(filename,contents); }
+        finally { await replace(filename,contents); }
         await run(${JSON.stringify(worktree)},0);
       }
       console.log('shared installed results reused and provider bytes invalidated');

@@ -10,6 +10,7 @@
     "packages/vitest-cache/test/host-graph-contract-data-loaders.test.ts": [],
     "packages/vitest-cache/test/host-graph-import-aliases.test.ts": [],
     "packages/vitest-cache/test/host-graph-type-exports.test.ts": [],
+    "packages/vitest-cache/test/host-records.test.ts": [],
     "packages/vitest-cache/test/ignored-install-input.test.ts": [],
     "packages/vitest-cache/test/key-change.test.ts": [],
     "packages/vitest-cache/test/native-metadata.test.ts": [],
@@ -18,6 +19,7 @@
     "packages/vitest-cache/test/sequence.test.ts": [],
     "packages/vitest-cache/test/tree-root-mode.test.ts": [],
     "packages/vitest-cache/test/tree-framing.test.ts": [],
+    "packages/vitest-cache/test/tree-pack.test.ts": [],
     "packages/vitest-cache/test/workspace-peer-contexts.test.ts": [],
     "packages/vitest-cache/test/worktree-path.test.ts": []
   }

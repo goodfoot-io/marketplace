@@ -195,3 +195,28 @@ test('verifies members spanning many native batches and reports a change in any 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('coalesced partial batches attribute each tree its own fresh outcome', async () => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'native-coalesce-'));
+  try {
+    const trees = Array.from({ length: 12 }, (_, index) => {
+      const directory = path.join(root, `tree-${index}`);
+      fs.mkdirSync(directory);
+      for (const name of ['a', 'b', 'c']) fs.writeFileSync(path.join(directory, name), `${index}${name}`);
+      return { directory, members: ['.', 'a', 'b', 'c'].map((name) => observe(directory, name)) };
+    });
+    const verify = () => Promise.all(trees.map(({ directory, members }) => verifyNativeMetadata(directory, members)));
+    expect(await verify()).toEqual(trees.map(() => ({ matches: true, checked: 4 })));
+    // Same-size edit in one tree and a removed member in another; the trees share combined native calls.
+    fs.writeFileSync(path.join(trees[3]?.directory ?? '', 'b'), '3x');
+    fs.unlinkSync(path.join(trees[8]?.directory ?? '', 'c'));
+    const results = await verify();
+    for (const [index, result] of results.entries()) {
+      if (index === 3) expect(result).toEqual({ matches: false, checked: 4 });
+      else if (index === 8) expect(result.matches).toBe(false);
+      else expect(result).toEqual({ matches: true, checked: 4 });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -4,13 +4,15 @@
  * @summary Fingerprint installed package bytes and resolved dependency closure per phase.
  */
 import { createHash, hash } from 'node:crypto';
+import type fs from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import type { DigestStore } from './digest-store.ts';
+import { type DigestStore, nowNs, racyWindowNs } from './digest-store.ts';
 import { errnoCode } from './errors.ts';
 import { batchedMap, lstatMetadata, physicalPath } from './filesystem-batch.ts';
 import { readText } from './filesystem-content.ts';
+import { profileCount, profileSpan, profileSpanSync } from './profile.ts';
 
 const builtins = new Set(builtinModules.map((name) => name.replace(/^node:/, '')));
 
@@ -28,8 +30,11 @@ type PackageNode = { locator: string; lock: string; content: string; edges: Edge
 // resolves physical locations and dependency edges, and validates package trees.
 const metadataCacheLimit = 16;
 const manifestCacheLimit = 4096;
-const stateDescriptions = new Map<string, { source: string; value: Map<string, string> }>();
-const lockDescriptions = new Map<string, { source: string; value: Map<string, LockEntry> }>();
+// Installation files are reused without rereading only while their metadata is unchanged and
+// at least the racy window older than the read, under the digest store's timestamp rule.
+type Described<T> = { source: string; metadata: string | null; recordedAtNs: bigint; value: T };
+const stateDescriptions = new Map<string, Described<Map<string, string>>>();
+const lockDescriptions = new Map<string, Described<Map<string, LockEntry>>>();
 const manifestDescriptions = new Map<string, { source: string; value: Map<string, string> }>();
 
 function remember<T>(cache: Map<string, T>, key: string, value: T, limit = metadataCacheLimit) {
@@ -39,6 +44,46 @@ function remember<T>(cache: Map<string, T>, key: string, value: T, limit = metad
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
+}
+
+function metadataSignature(stat: fs.BigIntStats) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+/**
+ * Parse an installation file, reusing an earlier parse when the file is provably unchanged.
+ * @param cache - Per-file descriptions.
+ * @param file - Absolute file path.
+ * @param counter - Profile counter for bytes read.
+ * @param parse - Pure parser; its validation errors propagate.
+ * @returns The parsed description.
+ * @throws For read failures and invalid installation files.
+ */
+async function described<T>(
+  cache: Map<string, Described<T>>,
+  file: string,
+  counter: string,
+  parse: (source: string) => T
+): Promise<T> {
+  const cached = cache.get(file);
+  const before = await lstatMetadata(file);
+  // Only a regular file's own metadata describes its bytes; a symlink's target can change silently.
+  const metadata = before.isFile() ? metadataSignature(before) : null;
+  if (cached && metadata !== null && cached.metadata === metadata) {
+    const newest = before.mtimeNs > before.ctimeNs ? before.mtimeNs : before.ctimeNs;
+    if (newest <= cached.recordedAtNs - racyWindowNs) {
+      profileCount(`${counter}.reused`);
+      return cached.value;
+    }
+  }
+  const source = await readText(file);
+  const recordedAtNs = nowNs();
+  profileCount(counter, source.length);
+  const after = await lstatMetadata(file);
+  const stable = metadata !== null && after.isFile() && metadataSignature(after) === metadata ? metadata : null;
+  const value = cached?.source === source ? cached.value : parse(source);
+  remember(cache, file, { source, metadata: stable, recordedAtNs, value });
+  return value;
 }
 
 function digest(value: string) {
@@ -78,11 +123,13 @@ function captured(match: RegExpExecArray, index: number, context: string): strin
   return value;
 }
 
-async function installedState(root: string): Promise<Map<string, string>> {
-  const file = path.join(root, 'node_modules/.yarn-state.yml');
-  const source = await readText(file);
-  const cached = stateDescriptions.get(root);
-  if (cached?.source === source) return cached.value;
+function installedState(root: string): Promise<Map<string, string>> {
+  return described(stateDescriptions, path.join(root, 'node_modules/.yarn-state.yml'), 'bytes.yarnState', (source) =>
+    parseInstalledState(root, source)
+  );
+}
+
+function parseInstalledState(root: string, source: string): Map<string, string> {
   const locations = new Map<string, string>();
   let locator: string | undefined;
   let inLocations = false;
@@ -112,14 +159,14 @@ async function installedState(root: string): Promise<Map<string, string>> {
     locations.set(absolute, locator);
   }
   if (!locations.size) throw new Error('empty Yarn installed package state');
-  remember(stateDescriptions, root, { source, value: locations });
   return locations;
 }
 
-async function lockEntries(root: string): Promise<Map<string, LockEntry>> {
-  const source = await readText(path.join(root, 'yarn.lock'));
-  const cached = lockDescriptions.get(root);
-  if (cached?.source === source) return cached.value;
+function lockEntries(root: string): Promise<Map<string, LockEntry>> {
+  return described(lockDescriptions, path.join(root, 'yarn.lock'), 'bytes.yarnLock', parseLockEntries);
+}
+
+function parseLockEntries(source: string): Map<string, LockEntry> {
   const entries = new Map<string, LockEntry>();
   const blocks = source.split(/(?=^\S.*:\s*$)/m);
   for (const block of blocks) {
@@ -145,7 +192,6 @@ async function lockEntries(root: string): Promise<Map<string, LockEntry>> {
     entries.set(locator, { source: block.trimEnd(), dependencies });
   }
   if (!entries.size) throw new Error('empty Yarn lockfile');
-  remember(lockDescriptions, root, { source, value: entries });
   return entries;
 }
 
@@ -158,9 +204,10 @@ function lockDigest(source: string) {
   return digest(withoutHeader);
 }
 
-async function manifestDeclarations(directory: string): Promise<Map<string, string>> {
-  const source = await readText(path.join(directory, 'package.json'));
-  const cached = manifestDescriptions.get(directory);
+async function manifestDeclarations(file: string): Promise<Map<string, string>> {
+  const source = await readText(file);
+  profileCount('bytes.manifests', source.length);
+  const cached = manifestDescriptions.get(file);
   if (cached?.source === source) return new Map(cached.value);
   const manifest = JSON.parse(source);
   const declarations = new Map<string, string>();
@@ -169,7 +216,7 @@ async function manifestDeclarations(directory: string): Promise<Map<string, stri
   for (const name of Object.keys(manifest.peerDependencies ?? {})) {
     declarations.set(name, manifest.peerDependenciesMeta?.[name]?.optional ? 'optional-peer' : 'peer');
   }
-  remember(manifestDescriptions, directory, { source, value: declarations }, manifestCacheLimit);
+  remember(manifestDescriptions, file, { source, value: declarations }, manifestCacheLimit);
   return new Map(declarations);
 }
 
@@ -219,6 +266,7 @@ function resolveInstalledPackage(from: string, name: string, locations: Map<stri
   for (const folder of candidates) {
     const candidate = path.join(folder, name);
     if (locations.has(candidate)) return candidate;
+    profileCount('closure.missingCandidates');
   }
   return null;
 }
@@ -244,10 +292,12 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
   async function initializeState() {
     if (!installation) {
       root = await physicalPath(root);
-      const locations = await installedState(root);
+      const locations = await profileSpan('closure.state.yarnState', () => installedState(root));
       const physicalLocations = new Map<string, string>();
       const directories = [...locations.keys()];
-      const physicalPaths = await batchedMap(directories, physicalPath);
+      profileCount('closure.installedLocations', directories.length);
+      const physicalPaths = await profileSpan('closure.state.locations', () => batchedMap(directories, physicalPath));
+      store.installedTrees(physicalPaths);
       for (const [index, directory] of directories.entries()) {
         const physical = physicalPaths[index];
         if (physical === undefined) throw new Error(`missing physical Yarn package location: ${directory}`);
@@ -269,7 +319,11 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
         }
         physicalLocations.set(physical, directory);
       }
-      installation = { locations, physicalLocations, entries: await lockEntries(root) };
+      installation = {
+        locations,
+        physicalLocations,
+        entries: await profileSpan('closure.state.lock', () => lockEntries(root))
+      };
     }
     return installation;
   }
@@ -291,6 +345,7 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       const { locations, physicalLocations } = await state();
       value = await packageRoot(root, filename, locations, physicalLocations);
       roots.set(filename, value);
+      profileCount('closure.physicalRoots');
     }
     return value;
   }
@@ -318,7 +373,13 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
     const underlying = canonicalLocator(locator);
     const lock = entries.get(locator) ?? entries.get(underlying);
     if (!lock) throw new Error(`installed package missing exact Yarn lock entry: ${directory}`);
-    const declarations = await manifestDeclarations(directory);
+    // The tree is verified first so its fresh `package.json` observation can authorize stored declarations.
+    const content = await profileSpan('closure.tree', () => store.treeDigest(directory), 'concurrent');
+    const declarations = await profileSpan(
+      'closure.manifest',
+      () => store.manifestDeclarations(directory, manifestDeclarations),
+      'concurrent'
+    );
     // Yarn packageExtensions and virtual peer contexts are represented in the
     // lock entry, even when the published manifest omits the added dependency.
     for (const dependency of lock.dependencies) {
@@ -343,11 +404,12 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
     record = {
       locator: underlying,
       lock: lock.description,
-      content: await store.treeDigest(directory),
+      content,
       edges,
       dependsOn
     };
     nodes.set(directory, record);
+    profileCount('closure.packages');
     return record;
   }
 
@@ -362,8 +424,8 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
    */
   async function closure(resolvedPaths: string[], toolchainSpecifiers: string[], toolchainRoot: string) {
     if (!Array.isArray(toolchainSpecifiers)) throw new Error('toolchainSpecifiers must be an array');
-    const { locations } = await state();
-    const starts = new Set(await packageRoots(resolvedPaths));
+    const { locations } = await profileSpan('closure.state', () => state());
+    const starts = new Set(await profileSpan('closure.packageRoots', () => packageRoots(resolvedPaths)));
     for (const name of toolchainSpecifiers) {
       const directory = resolveInstalledPackage(toolchainRoot, name, locations);
       if (!directory) throw new Error(`missing test toolchain package: ${name}`);
@@ -371,39 +433,62 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
     }
     const key = `${[...starts].sort().join('\0')}\u0001${[...toolchainSpecifiers].sort().join('\0')}`;
     let value = closures.get(key);
-    if (value) return value;
-    const visited = new Set<string>();
-    const items: string[] = [];
-    // Expand the dependency graph a frontier at a time: independent packages verify concurrently,
-    // bounded by the shared filesystem permits, and the sorted item list keeps the digest order-free.
-    let frontier = [...starts];
-    while (frontier.length) {
-      const next: string[] = [];
-      const fresh = frontier.filter((directory) => !visited.has(directory) && visited.add(directory));
-      // Fresh installed-package hashes can block worker stop acknowledgements.
-      // Let their IPC callbacks run between frontiers.
-      await setImmediate();
-      const settled = await Promise.allSettled(fresh.map((directory) => node(directory)));
-      for (const result of settled) {
-        if (result.status === 'rejected') throw result.reason;
-        const record = result.value;
-        items.push(
-          JSON.stringify({ locator: record.locator, lock: record.lock, content: record.content, edges: record.edges })
-        );
-        next.push(...record.dependsOn);
+    profileCount('closure.calls');
+    if (value) {
+      profileCount('closure.memoized');
+      return value;
+    }
+    profileCount('closure.logicalRoots', starts.size);
+    let expanded = new Set<string>();
+    const expanding = profileSpan('closure.expand', async () => {
+      const visited = new Set<string>();
+      expanded = visited;
+      const items: string[] = [];
+      // Expand the dependency graph a frontier at a time: independent packages verify concurrently,
+      // bounded by the shared filesystem limits, and the sorted item list keeps the digest order-free.
+      let frontier = [...starts];
+      while (frontier.length) {
+        const next: string[] = [];
+        const fresh = frontier.filter((directory) => !visited.has(directory) && visited.add(directory));
+        // Fresh installed-package hashes can delay Vitest's pool worker stop acknowledgements.
+        // Let their IPC callbacks run between frontiers.
+        await setImmediate();
+        const settled = await Promise.allSettled(fresh.map((directory) => node(directory)));
+        for (const result of settled) {
+          if (result.status === 'rejected') throw result.reason;
+          const record = result.value;
+          items.push(
+            JSON.stringify({ locator: record.locator, lock: record.lock, content: record.content, edges: record.edges })
+          );
+          next.push(...record.dependsOn);
+        }
+        frontier = next;
       }
-      frontier = next;
-    }
-    const hash = createHash('sha256');
-    hash.update('vitest-installed-package-closure-v2\0');
-    for (const item of items.sort()) {
-      hash.update(item);
-      hash.update('\0');
-    }
-    value = hash.digest('hex');
+      return items;
+    });
+    const items = await expanding;
+    store.reachTrees(expanded);
+    value = profileSpanSync('closure.finalHash', () => {
+      const hash = createHash('sha256');
+      hash.update('vitest-installed-package-closure-v2\0');
+      for (const item of items.sort()) {
+        hash.update(item);
+        hash.update('\0');
+      }
+      return hash.digest('hex');
+    });
     closures.set(key, value);
     return value;
   }
 
-  return { closure, packageRoots };
+  /**
+   * Begin reading installation state, so callers can overlap it with other preparation.
+   * @returns Completion of the shared state initialization.
+   * @throws For invalid or ambiguous installation state.
+   */
+  async function prepare() {
+    await state();
+  }
+
+  return { closure, packageRoots, prepare };
 }

@@ -20,6 +20,7 @@ import {
 } from './filesystem-batch.ts';
 import { readContent } from './filesystem-content.ts';
 import { createPackagePhase } from './package-closure.ts';
+import { profileCount, profileParentDensity, profileSpan } from './profile.ts';
 
 const executeFile = promisify(execFile);
 
@@ -303,13 +304,23 @@ export class FingerprintPhase {
    * @throws For unsafe paths, unsupported members or fingerprint failures.
    */
   async inputDigests(files: string[], declarations: string[] = []): Promise<Map<string, string>> {
-    const declared = await this.expand(declarations);
+    const declared = await profileSpan('local.expand', () => this.expand(declarations));
     // Values stay `string`: each is a local cache key outside the owner payload digest rules, so none is a `CanonicalSha256Digest`. The forms are the file content hash (SHA-256 lowercase hex), the markers `missing` and `directory`, and the symlink tokens `link\0<target>\0missing`, `link\0<target>\0directory` and `link\0<target>\0<hex>`, which are hash-preimage text, not digests.
     const leaves = [...new Set([...files, ...declared])].sort();
-    const entries = await batchedMap(leaves, async (file): Promise<[string, string]> => {
-      if (path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) throw new Error(`unsafe test input: ${file}`);
-      return [file, await this.fileDigest(file)];
-    });
+    profileCount('local.leaves', leaves.length);
+    profileParentDensity('local.leavesPerParent', leaves);
+    const entries = await profileSpan('local.digests', () =>
+      batchedMap(leaves, async (file): Promise<[string, string]> => {
+        if (path.isAbsolute(file) || file.split(/[\\/]/).includes('..')) throw new Error(`unsafe test input: ${file}`);
+        return [file, await this.fileDigest(file)];
+      })
+    );
+    for (const [, value] of entries) {
+      if (value === 'missing') profileCount('local.leaves.missing');
+      else if (value === 'directory') profileCount('local.leaves.directory');
+      else if (value.startsWith('link\0')) profileCount('local.leaves.link');
+      else profileCount('local.leaves.file');
+    }
     return new Map(entries);
   }
 
@@ -337,7 +348,7 @@ export class FingerprintPhase {
     const pending = this.pendingExecutables.get(name);
     if (pending) return pending;
     this.counters.executables++;
-    const operation = this.computeExecutableDigest(name);
+    const operation = profileSpan('local.executable', () => this.computeExecutableDigest(name), 'concurrent');
     this.pendingExecutables.set(name, operation);
     try {
       const value = await operation;
@@ -422,6 +433,16 @@ export class FingerprintPhase {
       ...this.store.stats
     };
   }
+}
+
+/**
+ * Hash a canonical JSON description: the invocation, an execution description or a file's key components.
+ * Result keys depend on these exact bytes: SHA-256 of `JSON.stringify(value)`, as lowercase hex.
+ * @param value - JSON-serializable description.
+ * @returns SHA-256 hex digest.
+ */
+export function canonicalDigest(value: unknown): string {
+  return hash('sha256', JSON.stringify(value), 'hex');
 }
 
 /**

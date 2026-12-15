@@ -1,6 +1,6 @@
 /**
- * Exercise worker lifecycle and shared resource budgets using real processes and I/O.
- * @summary Verify cancellation, fatal failures, idle exit and permit ownership recovery.
+ * Exercise the in-process fingerprint runtime's filesystem limits and large-file hashing with real I/O.
+ * @summary Verify shared metadata and descriptor limits, drain on close and hash parity under load.
  */
 
 import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
@@ -9,13 +9,17 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, test } from 'vitest';
-import { filesystemBudget, filesystemMetadata, withFilesystemStream } from '../src/filesystem-batch.ts';
-import { FingerprintPool } from '../src/fingerprint-pool.ts';
+import {
+  filesystemBatchSize,
+  filesystemMetadata,
+  filesystemStreamLimit,
+  filesystemUsage,
+  withFilesystemStream
+} from '../src/filesystem-batch.ts';
 import { FingerprintRuntime } from '../src/fingerprint-runtime.ts';
 import { integrationTestTimeout, runScript } from '../test/child-process.ts';
 
 const roots: string[] = [];
-const pools: FingerprintPool[] = [];
 const runtimes: FingerprintRuntime[] = [];
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'vc-'));
@@ -38,27 +42,20 @@ function installed(root: string, size: number) {
   );
   writeFileSync(path.join(root, 'yarn.lock'), '"tool@npm:1.0.0":\n  resolution: "tool@npm:1.0.0"\n');
 }
-function child(source: string, args: string[] = [], expectedCode = 0): Promise<string> {
-  return runScript(source, args, expectedCode);
-}
 afterEach(async () => {
-  await Promise.all([
-    ...pools.splice(0).map((pool) => pool.dispose()),
-    ...runtimes.splice(0).map((runtime) => runtime.dispose())
-  ]);
+  await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-test('shared slots enforce host and actual worker bounds and drain started streams on close', {
+test('host and fingerprint work share the metadata and descriptor limits, and close drains started work', {
   timeout: integrationTestTimeout
 }, async () => {
   const root = fixture();
   installed(root, 64 * 1024 * 1024);
-  const slots = new Int32Array(filesystemBudget);
   const metadataHeld: (() => void)[] = [];
   const streamsHeld: (() => void)[] = [];
   const host = [
-    ...Array.from({ length: 32 }, () =>
+    ...Array.from({ length: filesystemBatchSize }, () =>
       filesystemMetadata(async () => {
         await lstat(path.join(root, 'node_modules/tool/large'));
         await new Promise<void>((resolve) => {
@@ -66,7 +63,7 @@ test('shared slots enforce host and actual worker bounds and drain started strea
         });
       })
     ),
-    ...Array.from({ length: 3 }, () =>
+    ...Array.from({ length: filesystemStreamLimit - 1 }, () =>
       withFilesystemStream(async () => {
         const handle = await open(path.join(root, 'node_modules/tool/large'), 'r');
         try {
@@ -80,99 +77,74 @@ test('shared slots enforce host and actual worker bounds and drain started strea
       })
     )
   ];
-  const pool = new FingerprintPool();
-  pools.push(pool);
-  const phase = { kind: 'closure', phase: 1, root, folder: null, paths: [], toolchain: ['tool'], toolchainRoot: root };
-  const started = pool.run('closure', { ...phase, kind: 'closure' });
-  const queued = pool.run('closure', { ...phase, kind: 'closure', phase: 2 });
+  const runtime = new FingerprintRuntime(root, null);
+  runtimes.push(runtime);
+  const started = runtime.closure(runtime.phase(), [], ['tool'], root);
+  const queued = runtime.closure(runtime.phase(), [], ['tool'], root);
   const settled = Promise.allSettled([started, queued]);
   let maximumMetadata = 0;
   let maximumStreams = 0;
   let observedStream = false;
+  let blockedWhileHeld = false;
   const deadline = Date.now() + 45000;
   try {
     while (!observedStream && Date.now() < deadline) {
-      maximumMetadata = Math.max(maximumMetadata, Array.from(slots.slice(0, 32)).filter(Boolean).length);
-      maximumStreams = Math.max(maximumStreams, Array.from(slots.slice(32, 36)).filter(Boolean).length);
-      // Release host metadata after proving the closure is blocked by the same budget.
-      if (metadataHeld.length === 32 && streamsHeld.length === 3) {
-        const metadata = metadataHeld.splice(0);
-        for (const release of metadata) release();
+      const usage = filesystemUsage();
+      maximumMetadata = Math.max(maximumMetadata, usage.metadata);
+      maximumStreams = Math.max(maximumStreams, usage.streams);
+      // Release host metadata only after proving the closure waits on the same limit.
+      if (metadataHeld.length === filesystemBatchSize && streamsHeld.length === filesystemStreamLimit - 1) {
+        await setImmediate();
+        blockedWhileHeld = filesystemUsage().metadata === filesystemBatchSize;
+        for (const release of metadataHeld.splice(0)) release();
       }
-      observedStream = Array.from(slots.slice(32, 36)).some((owner) => owner > 1);
+      // The closure's large-file hash takes the last descriptor slot.
+      observedStream = streamsHeld.length === filesystemStreamLimit - 1 && usage.streams === filesystemStreamLimit;
       await setImmediate();
     }
+    expect(blockedWhileHeld).toBe(true);
     expect(observedStream).toBe(true);
-    expect(maximumMetadata).toBe(32);
-    expect(maximumStreams).toBeLessThanOrEqual(4);
-    await pool.dispose();
-    expect((await settled).every((result) => result.status === 'rejected')).toBe(true);
-    expect(Array.from(slots.slice(0, 36)).every((owner) => owner === 0 || owner === 1)).toBe(true);
+    expect(maximumMetadata).toBe(filesystemBatchSize);
+    expect(maximumStreams).toBe(filesystemStreamLimit);
+    // Close lets the started command finish and rejects the queued one.
+    await runtime.dispose();
+    const [first, second] = await settled;
+    expect(first?.status).toBe('fulfilled');
+    expect(second?.status).toBe('rejected');
   } finally {
     for (const release of [...metadataHeld.splice(0), ...streamsHeld.splice(0)]) release();
     await Promise.all(host);
   }
-  expect(Array.from(slots.slice(0, 36)).every((owner) => owner === 0)).toBe(true);
-  const restored = new FingerprintRuntime(root, null);
-  runtimes.push(restored);
-  await expect(restored.closure(restored.phase(), [], ['tool'], root)).resolves.toMatch(/^[a-f0-9]{64}$/);
+  expect(filesystemUsage()).toEqual({ metadata: 0, streams: 0 });
 });
 
-test('pooled large-file hashing keeps the main event loop responsive and shifts thread CPU', async () => {
+test('large-file hashing matches a direct phase and keeps the event loop running', async () => {
   const root = fixture();
   installed(root, 64 * 1024 * 1024);
   const runtimeSource = new URL('../src/fingerprint-runtime.ts', import.meta.url).href;
   const originalSource = new URL('../src/fingerprint.ts', import.meta.url).href;
   const storeSource = new URL('../src/digest-store.ts', import.meta.url).href;
-  const measurement: {
-    equal: boolean;
-    baseline: { mainCpu: number; totalCpu: number; beats: number; maximumGap: number };
-    worker: { mainCpu: number; totalCpu: number; beats: number; maximumGap: number };
-  } = JSON.parse(
-    await child(`
+  const measurement: { equal: boolean; beats: number } = JSON.parse(
+    await runScript(`
     import { FingerprintRuntime } from ${JSON.stringify(runtimeSource)};
     import { FingerprintPhase } from ${JSON.stringify(originalSource)};
     import { DigestStore } from ${JSON.stringify(storeSource)};
-    import { setTimeout as pause } from 'node:timers/promises';
     const root = ${JSON.stringify(root)};
-    const runtime = new FingerprintRuntime(root, null);
-    await runtime.local(runtime.phase(), [], [], [], {});
-    async function measure(operation) {
-      let beats = 0;
-      let maximumGap = 0;
-      let previous = performance.now();
-      const timer = setInterval(() => {
-        const current = performance.now();
-        maximumGap = Math.max(maximumGap, current - previous);
-        previous = current;
-        beats++;
-      }, 1);
-      await pause(10);
-      beats = 0;
-      maximumGap = 0;
-      previous = performance.now();
-      const main = process.threadCpuUsage();
-      const total = process.cpuUsage();
-      const digest = await operation();
-      const mainUsed = process.threadCpuUsage(main);
-      const totalUsed = process.cpuUsage(total);
-      const activeBeats = beats;
-      await pause(3);
-      clearInterval(timer);
-      return {digest, mainCpu:mainUsed.user+mainUsed.system, totalCpu:totalUsed.user+totalUsed.system, beats:activeBeats, maximumGap};
-    }
     const files = ['node_modules/tool/large'];
-    smokeCheckpoint('baseline hash');const baseline = await measure(() => new FingerprintPhase(root, {store:new DigestStore(null)}).graphDigest(files));
-    smokeCheckpoint('worker hash');const worker = await measure(async () => (await runtime.local(runtime.phase(), files, [], [], {})).inputDigest);
-    smokeCheckpoint('disposing workers');await runtime.dispose();smokeCheckpoint('workers disposed');
-    console.log(JSON.stringify({equal:baseline.digest===worker.digest, baseline, worker}));
+    const direct = await new FingerprintPhase(root, {store:new DigestStore(null)}).graphDigest(files);
+    const runtime = new FingerprintRuntime(root, null);
+    let beats = 0;
+    const timer = setInterval(() => { beats++; }, 1);
+    smokeCheckpoint('runtime hash');
+    const phase = runtime.phase();
+    const digest = (await runtime.local(phase, files, [], [], {})).inputDigest;
+    clearInterval(timer);
+    await runtime.release(phase);
+    await runtime.dispose();
+    console.log(JSON.stringify({equal:direct===digest, beats}));
   `)
   );
   expect(measurement.equal).toBe(true);
-  expect(measurement.baseline.beats).toBeGreaterThan(0);
-  expect(measurement.worker.beats).toBeGreaterThan(0);
-  expect(measurement.worker.mainCpu).toBeLessThan(measurement.baseline.mainCpu / 2);
-  expect(measurement.worker.totalCpu).toBeGreaterThan(measurement.worker.mainCpu);
-  expect(measurement.baseline.maximumGap).toBeGreaterThan(0);
-  expect(measurement.worker.maximumGap).toBeGreaterThan(0);
+  // Streamed hashing yields between 1 MiB reads, so timers keep firing while a 64 MiB file hashes.
+  expect(measurement.beats).toBeGreaterThan(0);
 });

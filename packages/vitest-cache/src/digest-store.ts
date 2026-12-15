@@ -28,12 +28,15 @@ import {
   withFilesystemStream
 } from './filesystem-batch.ts';
 import { readContent } from './filesystem-content.ts';
-import { verifyNativeMetadata } from './native-metadata.ts';
+import { checkPreparedMetadata, type PreparedMetadata, prepareNativeMetadata } from './native-metadata.ts';
+import { activeProfile, profileCount, profileParentDensity, profileSpan, profileSpanSync } from './profile.ts';
 import { currentUid } from './publication.ts';
+import type { ManifestObservation, TreeIndex, TreePack } from './tree-index.ts';
 
 const schemaVersion = 5;
 const statEntryFields = ['relative', 'type', 'dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'mode'];
-const racyWindowNs = 2_000_000_000n;
+/** Git-style racily-clean window: metadata this close to a recording time is re-read rather than trusted. */
+export const racyWindowNs = 2_000_000_000n;
 
 /** Canonical observed physical metadata strings used for stat signature/racy-window verification; not a filesystem immutability lock. */
 export type StatEntry = {
@@ -47,7 +50,7 @@ export type StatEntry = {
   mode: string;
 };
 /** One persisted path record; `digest` is a local cache key (SHA-256 lowercase hex of the file content), outside the owner payload digest rules. */
-type DigestRecord = {
+export type DigestRecord = {
   schema: number;
   path: string;
   signature: string;
@@ -76,7 +79,12 @@ function isTimestamp(value: unknown): value is string {
   return typeof value === 'string' && /^-?\d+$/.test(value);
 }
 
-function isStatEntry(value: unknown): value is StatEntry {
+/**
+ * Validate one stored metadata entry's exact shape and safe relative path.
+ * @param value - Untrusted parsed value.
+ * @returns Whether it is a canonical stat entry.
+ */
+export function isStatEntry(value: unknown): value is StatEntry {
   if (!isObject(value) || typeof value.relative !== 'string') return false;
   const fields = Object.keys(value);
   if (fields.length !== statEntryFields.length || !fields.every((field, index) => field === statEntryFields[index]))
@@ -104,7 +112,12 @@ function isTreeSnapshot(value: unknown): value is TreeSnapshot {
   );
 }
 
-function isDigestRecord(value: unknown): value is DigestRecord {
+/**
+ * Validate a stored digest record's schema, digests, timestamps and optional inventory.
+ * @param value - Untrusted parsed value.
+ * @returns Whether it is a current-schema digest record.
+ */
+export function isDigestRecord(value: unknown): value is DigestRecord {
   return (
     isObject(value) &&
     value.schema === schemaVersion &&
@@ -216,6 +229,7 @@ async function hashFileAsyncReserved(filename: string, observed: fs.BigIntStats,
       const { bytesRead: count } = await descriptor.read(buffer, 0, buffer.length, null);
       if (count === 0) break;
       counters.bytesRead += count;
+      profileCount('bytes.content', count);
       total += BigInt(count);
       hash.update(buffer.subarray(0, count));
       if (total > observed.size) throw new Error(`digest input changed while hashing: ${filename}`);
@@ -228,7 +242,33 @@ async function hashFileAsyncReserved(filename: string, observed: fs.BigIntStats,
   }
 }
 
-function nowNs() {
+// Native inputs and signatures derived from immutable stored snapshots, reused across passes.
+const preparedSnapshots = new WeakMap<TreeSnapshot, Map<string, PreparedMetadata>>();
+const snapshotSignatures = new WeakMap<TreeSnapshot, string>();
+
+function sameStat(left: StatEntry, right: StatEntry) {
+  return (
+    left.type === right.type &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.size === right.size &&
+    left.mode === right.mode &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
+  );
+}
+
+function newest(entry: StatEntry) {
+  const mtime = BigInt(entry.mtimeNs);
+  const ctime = BigInt(entry.ctimeNs);
+  return mtime > ctime ? mtime : ctime;
+}
+
+/**
+ * Wall-clock recording time in nanoseconds, comparable with file timestamps.
+ * @returns Current time.
+ */
+export function nowNs() {
   return BigInt(Date.now()) * 1_000_000n;
 }
 
@@ -259,6 +299,14 @@ async function verifyTreeSnapshot(
   if (!snapshot) return null;
   const threshold = BigInt(snapshot.recordedAtNs) - racyWindowNs;
   const members = [snapshot.root, ...snapshot.members];
+  if (activeProfile()) {
+    profileCount('tree.members', snapshot.members.length);
+    for (const member of snapshot.members) profileCount(`tree.members.${member.type}`);
+    profileParentDensity(
+      'tree.membersPerParent',
+      snapshot.members.map((member) => member.relative)
+    );
+  }
   if (
     members.some(
       (member) =>
@@ -266,7 +314,18 @@ async function verifyTreeSnapshot(
     )
   )
     return null;
-  const observed = await verifyNativeMetadata(directory, members);
+  // Prepared buffers are pure inputs derived from the stored snapshot; every call still checks the filesystem.
+  let byDirectory = preparedSnapshots.get(snapshot);
+  if (!byDirectory) {
+    byDirectory = new Map();
+    preparedSnapshots.set(snapshot, byDirectory);
+  }
+  let prepared = byDirectory.get(directory);
+  if (!prepared) {
+    prepared = prepareNativeMetadata(directory, members);
+    byDirectory.set(directory, prepared);
+  } else profileCount('native.preparedReused');
+  const observed = await checkPreparedMetadata(prepared);
   counters.filesStatted += observed.checked;
   return observed.matches ? snapshot : null;
 }
@@ -367,20 +426,35 @@ export class DigestStore {
   readonly pendingTrees = new Map<string, Promise<string>>();
   readonly treeSnapshots: Map<string, TreeSnapshot>;
   readonly stats = { reused: 0, computed: 0, bytesRead: 0, filesStatted: 0, directoriesRead: 0 };
+  /** Runtime-retained tree records and project packs; null keeps individual records only. */
+  readonly index: TreeIndex | null;
+  /** The pack of the project whose closure command is running; set by the runtime per command. */
+  activePack: TreePack | null = null;
+  /** Logical installed directories resolved to physical ones in this phase. */
+  private readonly physical = new Map<string, string>();
+  /** Physical package directories of this phase's installation state, once read. */
+  private installed: readonly string[] | null = null;
+  /** Members freshly observed in this phase, by physical tree directory. */
+  private readonly observedTrees = new Map<string, readonly StatEntry[]>();
 
   /**
    * Create phase-scoped digest observations with optional persistent records.
    * @param folder - Persistent record folder, or null for memory-only records.
    * @param root0 - Optional shared tree metadata snapshots requiring verification.
    * @param root0.treeSnapshots - Earlier phase snapshots, revalidated before reuse.
+   * @param root0.index - Runtime-retained tree records and packs for this persistent folder.
    */
   constructor(
     folder: string | null,
-    { treeSnapshots = new Map() }: { treeSnapshots?: Map<string, TreeSnapshot> } = {}
+    {
+      treeSnapshots = new Map(),
+      index = null
+    }: { treeSnapshots?: Map<string, TreeSnapshot>; index?: TreeIndex | null } = {}
   ) {
     this.folder = folder ?? null;
     this.memory = this.folder === null ? new Map() : null;
     this.treeSnapshots = treeSnapshots;
+    this.index = this.folder === null ? null : index;
   }
 
   /**
@@ -421,7 +495,10 @@ export class DigestStore {
       throw error;
     }
     if (!stat.isFile() || stat.uid !== BigInt(currentUid()) || (stat.mode & 0o022n) !== 0n) return null;
-    return parseRecord(file, await readContent(file));
+    const source = await readContent(file);
+    profileCount('records.digest.reads');
+    profileCount('bytes.digestRecords', source.length);
+    return profileSpanSync('records.digest.parse', () => parseRecord(file, source));
   }
 
   /**
@@ -437,6 +514,7 @@ export class DigestStore {
       return;
     }
     const folder = await this.readyFolder();
+    profileCount('writes.digestRecords');
     const file = path.join(folder, `${id}.json`);
     const temporary = path.join(folder, `.${randomUUID()}.tmp`);
     try {
@@ -487,7 +565,7 @@ export class DigestStore {
     if (!finalStat.isFile()) throw new Error(`unsupported digest input: ${key}`);
     const signature = digest(JSON.stringify(members));
     const id = recordId('file', key);
-    const record = await this.readRecord(id);
+    const record = await profileSpan('file.recordRead', () => this.readRecord(id), 'concurrent');
     if (reusable(record, members, signature)) {
       this.stats.reused++;
       this.fileMemo.set(key, record.digest);
@@ -522,6 +600,7 @@ export class DigestStore {
   async treeDigest(directoryPath: string, { skip }: { skip?: Skip } = {}) {
     const directory = await physicalPath(directoryPath);
     if (skip) return this.computeTreeDigest(directory, skip);
+    this.physical.set(path.resolve(directoryPath), directory);
     const pending = this.pendingTrees.get(directory);
     if (pending) return pending;
     const operation = this.computeTreeDigest(directory);
@@ -544,12 +623,15 @@ export class DigestStore {
     const memoized = skip ? undefined : this.treeMemo.get(directory);
     if (memoized !== undefined) return memoized;
     const id = recordId('tree', directory);
-    const candidate = skip ? null : await this.readRecord(id);
-    const record = candidate?.path === directory ? candidate : null;
+    const record = skip ? null : await this.treeRecord(directory, id);
     if (record) {
       const counters = { filesStatted: 0, bytesRead: 0, directoriesRead: 0 };
       const snapshot = this.treeSnapshots.get(directory) ?? record.inventory;
-      const verified = await verifyTreeSnapshot(directory, snapshot, counters);
+      const verified = await profileSpan(
+        'tree.verify',
+        () => verifyTreeSnapshot(directory, snapshot, counters),
+        'concurrent'
+      );
       let members: StatEntry[];
       let observedRoot: StatEntry;
       if (verified) {
@@ -564,14 +646,22 @@ export class DigestStore {
       this.stats.filesStatted += counters.filesStatted;
       this.stats.directoriesRead += counters.directoriesRead;
       const observed = [observedRoot, ...members];
-      const signature = digest(JSON.stringify(observed));
+      // A verified snapshot is immutable, so its signature is computed once.
+      let signature = verified ? snapshotSignatures.get(verified) : undefined;
+      if (signature === undefined) {
+        signature = profileSpanSync('tree.signature', () => digest(JSON.stringify(observed)));
+        if (verified) snapshotSignatures.set(verified, signature);
+      }
       if (reusable(record, observed, signature)) {
         this.stats.reused++;
         this.treeMemo.set(directory, record.digest);
+        this.observedTrees.set(directory, members);
         if (!skip && members !== snapshot?.members) await this.rememberTree(directory, members, observedRoot);
+        profileCount('tree.reused');
         return record.digest;
       }
     }
+    profileCount('tree.walked');
     const hash = createHash('sha256');
     hash.update('vitest-tree-digest-v4\0');
     const freshMembers: StatEntry[] = [];
@@ -588,17 +678,104 @@ export class DigestStore {
     const freshSignature = digest(JSON.stringify([freshRoot, ...freshMembers]));
     if (!skip) {
       const inventory = await this.rememberTree(directory, freshMembers, freshRoot);
-      await this.writeRecord(id, {
+      const fresh: DigestRecord = {
         schema: schemaVersion,
         path: directory,
         signature: freshSignature,
         digest: value,
         recordedAtNs: String(nowNs()),
         inventory
-      });
+      };
+      await this.writeRecord(id, fresh);
+      this.index?.remember(directory, fresh);
+      this.observedTrees.set(directory, freshMembers);
     }
     if (!skip) this.treeMemo.set(directory, value);
     return value;
+  }
+
+  /**
+   * The stored record for a tree: retained by this runtime, else read from its individual record file.
+   * @param directory - Physical package directory.
+   * @param id - Individual record identifier.
+   * @returns Candidate record for this exact directory, or null; callers still verify it.
+   * @throws For unsafe persistent folder or unexpected filesystem failure.
+   */
+  private async treeRecord(directory: string, id: string): Promise<DigestRecord | null> {
+    const known = this.index?.get(directory);
+    if (known) {
+      profileCount('tree.indexHits');
+      return known.record;
+    }
+    const candidate = await profileSpan('tree.recordRead', () => this.readRecord(id), 'concurrent');
+    const record = candidate?.path === directory ? candidate : null;
+    if (record?.inventory) this.index?.remember(directory, record);
+    return record;
+  }
+
+  /**
+   * Dependency declarations from an installed tree's `package.json`. Reuses stored declarations only when this
+   * phase freshly observed `package.json` with exactly the metadata it was read under, and that metadata is older
+   * than the record time by the racy window; otherwise reads the file.
+   * @param directoryPath - Installed package directory whose tree was digested in this phase.
+   * @param read - Reads and parses declarations from a `package.json` path.
+   * @returns A fresh copy of the declarations map.
+   * @throws For manifest read or parse failures.
+   */
+  async manifestDeclarations(
+    directoryPath: string,
+    read: (file: string) => Promise<Map<string, string>>
+  ): Promise<Map<string, string>> {
+    const directory = this.physical.get(path.resolve(directoryPath)) ?? (await physicalPath(directoryPath));
+    const observed = this.observedTrees.get(directory)?.find((member) => member.relative === 'package.json');
+    const stored = this.index?.get(directory)?.manifest;
+    if (
+      observed &&
+      stored &&
+      observed.type === 'file' &&
+      sameStat(observed, stored.stat) &&
+      newest(observed) <= BigInt(stored.recordedAtNs) - racyWindowNs
+    ) {
+      profileCount('manifest.reused');
+      return new Map(stored.declarations);
+    }
+    const file = path.join(directory, 'package.json');
+    const before = await lstatMetadata(file);
+    const declarations = await read(file);
+    const after = await lstatMetadata(file);
+    const entry = statEntry('package.json', after);
+    if (this.index && observed && after.isFile() && sameStat(statEntry('package.json', before), entry)) {
+      const manifest: ManifestObservation = {
+        stat: entry,
+        recordedAtNs: String(nowNs()),
+        declarations: [...declarations]
+      };
+      this.index.rememberManifest(directory, manifest);
+    }
+    return new Map(declarations);
+  }
+
+  /**
+   * Record which trees the active project's closure reached, for its pack.
+   * @param directoryPaths - Logical installed directories digested in this phase.
+   */
+  reachTrees(directoryPaths: Iterable<string>) {
+    const index = this.index;
+    const pack = this.activePack;
+    if (!index || !pack) return;
+    if (this.installed) index.setInstalled(pack, this.installed);
+    for (const logical of directoryPaths) {
+      const directory = this.physical.get(path.resolve(logical));
+      if (directory) index.reach(pack, directory);
+    }
+  }
+
+  /**
+   * Record the installation's current physical package directories; packs reached in this phase drop other trees.
+   * @param directories - Physical locations from the installation state.
+   */
+  installedTrees(directories: Iterable<string>) {
+    if (this.index) this.installed = [...directories];
   }
 
   /**

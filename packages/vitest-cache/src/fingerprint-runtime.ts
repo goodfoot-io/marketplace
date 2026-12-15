@@ -1,33 +1,94 @@
 /**
- * Validate asynchronous worker observations for host cache-key orchestration.
- * @summary Keep phase-affine filesystem work and every asynchronous key hash off the main thread.
+ * Run the fingerprint backend in the host process: local inputs and installed closures.
+ *
+ * Measured fingerprint worker threads slowed fully reused runs and saved no consistent
+ * time on cold ones, while costing startup, message handling, CPU and memory, so both
+ * roles run in-process. Each role keeps its own phase-local state and admits one
+ * command at a time, in order, as the workers did.
+ *
+ * @summary Run phase-affine local and installed-closure fingerprints in-process.
  */
+import { writeFile } from 'node:fs/promises';
+import inspector from 'node:inspector/promises';
 import path from 'node:path';
-import { FingerprintPool } from './fingerprint-pool.ts';
-import {
-  emptyFingerprintStatistics,
-  type FingerprintStatistics,
-  fingerprintStatisticNames
-} from './fingerprint-protocol.ts';
+import { DigestStore, type TreeSnapshot } from './digest-store.ts';
+import { physicalPath } from './filesystem-batch.ts';
+import { canonicalDigest, FingerprintPhase, inputsDigest } from './fingerprint.ts';
+import { profileCount, profileSpan } from './profile.ts';
+import { TreeIndex } from './tree-index.ts';
 
-/** Context-owned asynchronous fingerprint backend and its bounded reused worker resources. */
+/** Profiling requested for this run; present only while `GOODFOOT_VITEST_PROFILE` was set at session creation. */
+export type FingerprintProfiling = { cpuDirectory: string | null } | null;
+
+/** Cumulative completed-phase counters from the digest backend. */
+export type FingerprintStatistics = {
+  filesRead: number;
+  globs: number;
+  executables: number;
+  reused: number;
+  computed: number;
+  bytesRead: number;
+  filesStatted: number;
+  directoriesRead: number;
+};
+const statisticNames: (keyof FingerprintStatistics)[] = [
+  'filesRead',
+  'globs',
+  'executables',
+  'reused',
+  'computed',
+  'bytesRead',
+  'filesStatted',
+  'directoriesRead'
+];
+
+/** Local inputs, executables and execution description of one keyed file. */
+export type LocalFingerprint = {
+  inputs: Map<string, string>;
+  inputDigest: string;
+  execution: string;
+  executables: string | null;
+};
+
+type Role = 'local' | 'closure';
+
+/** One role's phases, plus the completed tree metadata and installed-tree records it keeps across phases. */
+class RoleState {
+  readonly phases = new Map<number, FingerprintPhase>();
+  readonly snapshots = new Map<string, TreeSnapshot>();
+  readonly indexes = new Map<string, TreeIndex>();
+  tail: Promise<void> = Promise.resolve();
+
+  async phase(serial: number, root: string, folder: string | null): Promise<FingerprintPhase> {
+    let phase = this.phases.get(serial);
+    if (!phase) {
+      let index: TreeIndex | null = null;
+      if (folder !== null) {
+        index = this.indexes.get(folder) ?? new TreeIndex(folder);
+        this.indexes.set(folder, index);
+      }
+      phase = new FingerprintPhase(await physicalPath(root), {
+        store: new DigestStore(folder, { treeSnapshots: this.snapshots, index })
+      });
+      this.phases.set(serial, phase);
+    }
+    return phase;
+  }
+}
+
+/** Context-owned fingerprint backend, retained across serialized runs of one Vitest context. */
 export class FingerprintRuntime {
-  private readonly pool = new FingerprintPool();
+  private readonly roles: Record<Role, RoleState> = { local: new RoleState(), closure: new RoleState() };
+  // Roles each open phase has used; a release touches only those.
+  private readonly used = new Map<number, Set<Role>>();
   private serial = 0;
-  private readonly observations = emptyFingerprintStatistics();
+  private closed = false;
+  private readonly observations = FingerprintRuntime.emptyStatistics();
+  private cpuSession: inspector.Session | null = null;
   readonly root: string;
   readonly folder: string | null;
-
-  private invalid(message: string): never {
-    const error = new Error(message);
-    this.pool.invalidate(error);
-    throw error;
-  }
-
-  private digest(value: unknown): string {
-    if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) this.invalid('invalid fingerprint worker digest');
-    return value;
-  }
+  /** Profiling for the current run; set once at session creation and never derived from later environment changes. */
+  profiling: FingerprintProfiling = null;
 
   /**
    * Bind filesystem jobs to one repository and stat-validated store.
@@ -39,171 +100,198 @@ export class FingerprintRuntime {
     this.folder = folder;
   }
 
+  private static emptyStatistics(): FingerprintStatistics {
+    return {
+      filesRead: 0,
+      globs: 0,
+      executables: 0,
+      reused: 0,
+      computed: 0,
+      bytesRead: 0,
+      filesStatted: 0,
+      directoriesRead: 0
+    };
+  }
+
+  // Admit one command at a time per role, in call order; a closed runtime starts no further commands.
+  private admit<T>(role: Role, phase: number, operation: (state: RoleState) => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('fingerprint runtime is closed'));
+    let roles = this.used.get(phase);
+    if (!roles) {
+      roles = new Set();
+      this.used.set(phase, roles);
+    }
+    roles.add(role);
+    const state = this.roles[role];
+    const result = state.tail.then(async () => {
+      if (this.closed) throw new Error('fingerprint runtime is closed');
+      await this.startCpuProfile();
+      return operation(state);
+    });
+    state.tail = result.then(
+      () => undefined,
+      () => undefined
+    );
+    return result;
+  }
+
+  private async startCpuProfile() {
+    const directory = this.profiling?.cpuDirectory;
+    if (!directory || this.cpuSession) return;
+    const session = new inspector.Session();
+    session.connect();
+    this.cpuSession = session;
+    await session.post('Profiler.enable');
+    await session.post('Profiler.start');
+  }
+
+  private async stopCpuProfile(phase: number) {
+    const session = this.cpuSession;
+    const directory = this.profiling?.cpuDirectory;
+    this.cpuSession = null;
+    if (!session) return;
+    try {
+      const { profile } = await session.post('Profiler.stop');
+      if (directory)
+        await writeFile(
+          path.join(directory, `fingerprint-${process.pid}-phase${phase}.cpuprofile`),
+          JSON.stringify(profile),
+          { mode: 0o600 }
+        );
+    } finally {
+      session.disconnect();
+    }
+  }
+
   /**
    * Allocate a fresh phase identifier without sharing stat observations across phases.
-   * @returns Worker-affine phase identifier.
+   * @returns Phase identifier.
    */
   phase(): number {
     return ++this.serial;
   }
 
   /**
-   * Hash canonical JSON descriptions as one queued command, including tiny key preimages.
-   * @param values - Canonical descriptions in result order.
-   * @returns SHA-256 digests in input order.
-   * @throws Worker, protocol or serialization errors.
+   * Hash a canonical description: the invocation, or a file's completed key components.
+   * @param value - JSON-serializable description.
+   * @returns SHA-256 of its JSON text.
    */
-  async json(values: unknown[]): Promise<string[]> {
-    const result = await this.pool.run('local', { kind: 'json', values });
-    if (!Array.isArray(result) || result.length !== values.length)
-      this.invalid('invalid fingerprint worker JSON result');
-    return result.map((value: unknown) => this.digest(value));
+  digestJson(value: unknown): string {
+    return canonicalDigest(value);
   }
 
   /**
-   * Hash one dependent key description and require its sole worker result.
-   * @param value - Canonical invocation or completed component description.
-   * @returns Checked SHA-256 digest.
-   * @throws Worker, protocol or serialization errors.
-   */
-  async jsonOne(value: unknown): Promise<string> {
-    const results = await this.json([value]);
-    const result = results[0];
-    if (result === undefined) this.invalid('missing fingerprint worker JSON result');
-    return result;
-  }
-
-  /**
-   * Observe local leaves, executable bytes and execution description inside one worker command.
+   * Observe local leaves, executable bytes and the execution description of one keyed file.
    * @param phase - Fresh phase identifier.
    * @param files - Local graph leaves.
    * @param declarations - Canonical declared globs.
-   * @param executables - Executable basenames resolved against the live shared environment.
+   * @param executables - Executable basenames resolved against the live environment.
    * @param execution - Canonical execution description.
-   * @returns Checked input map and input/executable/execution component digests.
-   * @throws Backend guards, worker or protocol errors.
+   * @returns Input map and input, executable and execution component digests.
+   * @throws Filesystem guards.
    */
-  async local(phase: number, files: string[], declarations: string[], executables: string[], execution: unknown) {
-    const result = await this.pool.run('local', {
-      kind: 'local',
-      phase,
-      root: this.root,
-      folder: this.folder,
-      files,
-      declarations,
-      executables,
-      execution
+  local(
+    phase: number,
+    files: string[],
+    declarations: string[],
+    executables: string[],
+    execution: unknown
+  ): Promise<LocalFingerprint> {
+    return this.admit('local', phase, async (state) => {
+      const observed = await state.phase(phase, this.root, this.folder);
+      const inputs = await observed.inputDigests(files, declarations);
+      return {
+        inputs,
+        inputDigest: inputsDigest(inputs, declarations),
+        executables: executables.length ? await observed.executablesDigest(executables) : null,
+        execution: canonicalDigest(execution)
+      };
     });
-    if (
-      !result ||
-      typeof result !== 'object' ||
-      !('inputs' in result) ||
-      !Array.isArray(result.inputs) ||
-      !('inputDigest' in result) ||
-      !('execution' in result) ||
-      !('executables' in result)
-    )
-      this.invalid('invalid fingerprint worker local result');
-    const inputs = new Map<string, string>();
-    let previous: string | null = null;
-    for (const entry of result.inputs) {
-      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'string')
-        this.invalid('invalid fingerprint worker input');
-      const [file, value] = entry;
-      if (
-        !file ||
-        path.isAbsolute(file) ||
-        file.split(/[\\/]/).includes('..') ||
-        (previous !== null && file <= previous) ||
-        !/^(?:[a-f0-9]{64}|missing|directory|link\0[^\0]+\0(?:[a-f0-9]{64}|missing|directory))$/.test(value)
-      )
-        this.invalid('invalid fingerprint worker input token');
-      inputs.set(file, value);
-      previous = file;
-    }
-    return {
-      inputs,
-      inputDigest: this.digest(result.inputDigest),
-      execution: this.digest(result.execution),
-      executables: result.executables === null ? null : this.digest(result.executables)
-    };
   }
 
   /**
-   * Fingerprint installed closure with fresh phase guards and retained completed tree snapshots.
+   * Fingerprint the installed closure with fresh phase guards and retained completed tree snapshots.
    * @param phase - Fresh phase identifier.
    * @param paths - Resolved external imported paths.
    * @param toolchain - Required installed package specifiers.
    * @param toolchainRoot - Project directory for package resolution.
    * @returns Canonical installed closure component.
-   * @throws Invalid installations, filesystem guards, worker or protocol errors.
+   * @throws Invalid installations or filesystem guards.
    */
-  async closure(phase: number, paths: string[], toolchain: string[], toolchainRoot: string): Promise<string> {
-    return this.digest(
-      await this.pool.run('closure', {
-        kind: 'closure',
-        phase,
-        root: this.root,
-        folder: this.folder,
-        paths,
-        toolchain,
-        toolchainRoot
-      })
-    );
+  closure(phase: number, paths: string[], toolchain: string[], toolchainRoot: string): Promise<string> {
+    return this.admit('closure', phase, async (state) => {
+      const observed = await state.phase(phase, this.root, this.folder);
+      const index = observed.store.index;
+      const packages = observed.packages();
+      // Installation state is mostly filesystem work and the pack mostly parsing: overlap them.
+      const [pack] = await Promise.all([index ? index.usePack(toolchainRoot) : null, packages.prepare()]);
+      observed.store.activePack = pack;
+      try {
+        return await packages.closure(paths, toolchain, toolchainRoot);
+      } finally {
+        observed.store.activePack = null;
+      }
+    });
   }
 
   /**
-   * Release both workers' phase maps and drain outstanding role commands.
+   * Release a phase's observations in the roles it used, after their earlier commands, and flush changed packs.
    * @param phase - Completed phase identifier.
    * @returns Logical local-file digest count for diagnostics.
-   * @throws Worker failure after both releases have settled.
+   * @throws Pack write failures, after every used role has released.
    */
   async release(phase: number): Promise<number> {
+    const roles = [...(this.used.get(phase) ?? [])];
+    this.used.delete(phase);
+    profileCount('fingerprint.releasedRoles', roles.length);
     const results = await Promise.allSettled(
-      ['local', 'closure'].map((role) =>
-        this.pool.run(role === 'local' ? 'local' : 'closure', { kind: 'release', phase })
-      )
+      roles.map((role) => {
+        const state = this.roles[role];
+        const result = state.tail.then(async () => {
+          const observed = state.phases.get(phase);
+          state.phases.delete(phase);
+          // Packs record only verified records; a pack write failure fails the release like a record write would.
+          const index = observed?.store.index;
+          if (index) await profileSpan('pack.flush', () => index.flush());
+          return observed?.stats ?? null;
+        });
+        state.tail = result.then(
+          () => undefined,
+          () => undefined
+        );
+        return result;
+      })
     );
-    const statistics = emptyFingerprintStatistics();
+    try {
+      await this.stopCpuProfile(phase);
+    } catch {
+      // A diagnostic profile that cannot be written never fails a run.
+    }
+    const statistics = FingerprintRuntime.emptyStatistics();
     for (const result of results) {
       if (result.status === 'rejected') throw result.reason;
-      const value: unknown = result.value;
-      if (!value || typeof value !== 'object') this.invalid('invalid fingerprint worker statistics');
-      const fields = new Map<string, unknown>(Object.entries(value));
-      for (const name of fingerprintStatisticNames) {
-        const count = fields.get(name);
-        if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0)
-          this.invalid('invalid fingerprint worker statistics');
-        statistics[name] += count;
-      }
+      if (!result.value) continue;
+      for (const name of statisticNames) statistics[name] += result.value[name];
     }
-    for (const name of fingerprintStatisticNames) this.observations[name] += statistics[name];
+    for (const name of statisticNames) this.observations[name] += statistics[name];
     return statistics.filesRead;
   }
 
   /**
-   * Whether a serialized runner invocation can retain these workers.
-   * @returns Whether the pool is open and healthy.
+   * Whether a serialized runner invocation can retain this runtime.
+   * @returns Whether it is still open.
    */
   get reusable(): boolean {
-    return this.pool.reusable;
+    return !this.closed;
   }
 
-  /** Clear diagnostic totals for a fresh serialized run; phase observations remain separately released. */
+  /** Clear diagnostic totals for a fresh serialized run; phase observations are released separately. */
   resetStatistics(): void {
-    for (const name of fingerprintStatisticNames) this.observations[name] = 0;
+    for (const name of statisticNames) this.observations[name] = 0;
   }
 
   /**
-   * Discard a superseded runtime without attempting positive publication.
-   * @returns Complete drain and resource cleanup, including after fatal failure.
-   */
-  retire(): Promise<void> {
-    return this.pool.dispose();
-  }
-
-  /**
-   * Original backend counters accumulated only after complete phase release.
+   * Counters accumulated only after complete phase release.
    * @returns Independent completed-phase statistics, including fresh physical observations and byte reads.
    */
   get stats(): FingerprintStatistics {
@@ -211,11 +299,24 @@ export class FingerprintRuntime {
   }
 
   /**
-   * Stop workers and recover resources before the host publishes positive results.
-   * @returns Complete worker cleanup, rejecting fatal worker failures.
+   * Refuse new commands, reject queued ones and wait for started ones, before the host publishes results.
+   * @returns Completion of every started command.
    */
   async dispose(): Promise<void> {
-    await this.pool.dispose();
-    this.pool.assertHealthy();
+    this.closed = true;
+    await Promise.all(Object.values(this.roles).map((state) => state.tail));
+    try {
+      await this.stopCpuProfile(this.serial);
+    } catch {
+      // A diagnostic profile that cannot be written never fails a run.
+    }
+  }
+
+  /**
+   * Discard a superseded runtime without positive publication.
+   * @returns Completion of every started command.
+   */
+  retire(): Promise<void> {
+    return this.dispose();
   }
 }

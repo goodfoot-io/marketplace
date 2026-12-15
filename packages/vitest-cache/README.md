@@ -13,8 +13,8 @@ selected by `CC`) and enabled package install scripts. The install script builds
 the required Node-API metadata checker locally using bundled, licensed Node
 headers; Python, make and downloaded Node headers are unnecessary. Install fails
 if compilation fails; fresh installations with scripts disabled leave the checker
-unavailable; fingerprint worker startup fails and the run proceeds without cache
-reuse or publication. macOS requires the Xcode command line tools.
+unavailable; fingerprinting fails and the run proceeds without cache reuse or
+publication. macOS requires the Xcode command line tools.
 Vitest and Vite are required peers; supported ranges are in
 [package.json](./package.json). Install the published package with:
 
@@ -189,57 +189,78 @@ existing digest records cold.
 
 ## Fingerprinting resources
 
-Each Vitest context lazily starts two queued workers: one for local inputs,
-executables and key descriptions, and one for installed package closures. Small
-in-memory hashes and warm stat-validated reuse also run there. Each worker admits
-one active command and at most 32 waiting commands. Only paths and canonical
-metadata cross the worker boundary; file bytes stay in the worker that reads them.
+Fingerprinting runs in the Vitest process, in two roles: one for local inputs and
+executables, one for installed package closures. Each role admits one command at
+a time, in call order, and keeps its own phase-local observations. Key
+descriptions (the invocation and each file's components) are hashed directly.
+Earlier versions ran the two roles in worker threads. Measured on this
+repository, the threads slowed fully reused runs and saved no consistent time on
+runs that hash everything. They cost startup, message handling, CPU and memory,
+so they were removed.
 
-Healthy serialized runs in the same context retain workers when the physical
+Healthy serialized runs in the same context keep the runtime, and with it
+completed tree snapshots and installed-tree records, when the physical
 repository and digest directory match. Every run creates a fresh session and
 phases, resets diagnostics and reobserves inputs. Completed tree snapshots and
 pure parsing caches can persist; selections, publication stages and filesystem
-observations from a phase cannot. Incompatible, empty, uncached or disabled runs,
-discovery failures and fatal worker failures retire the runtime. Final close drains
-active work and stops workers before publication. Separate CLI invocations still
-pay worker startup.
+observations from a phase cannot. Incompatible, empty, uncached or disabled runs
+and discovery failures retire the runtime. Closing refuses new commands, rejects
+queued ones and waits for started ones before publication.
 
 Explicit runtime filesystem APIs are asynchronous, including graph discovery,
-records, locks, configuration loading and diagnostic artifacts. Node's module
-loader and package-resolution internals can still perform synchronous filesystem
-calls. Fingerprint observations
-share a process-wide limit of 32 metadata operations and four content descriptors
-across the host and workers; streamed hash buffers are at most 1 MiB each. The
-native metadata checker performs its OS calls on libuv workers. Metadata and
-content each have a FIFO waiter queue per thread with separate wake notifications.
-The [libuv pool](https://docs.libuv.org/en/v1.x/threadpool.html) is shared by
-filesystem and native work across all JavaScript workers and defaults to four
-threads. Build, audit and test utilities can still use synchronous filesystem APIs.
+records, configuration loading and diagnostic artifacts. Node's module loader
+and package-resolution internals can still perform synchronous filesystem
+calls. Fingerprint observations share a process-wide, first-in first-out limit
+of 32 metadata operations and four content descriptors; streamed hash buffers
+are at most 1 MiB each, and hashing yields between reads. The native metadata
+checker performs its OS calls on the
+[libuv thread pool](https://docs.libuv.org/en/v1.x/threadpool.html), which is
+shared with filesystem work and defaults to four threads. Build, audit and test
+utilities can still use synchronous filesystem APIs.
 
 Each phase reobserves filesystem state before reuse; completed tree snapshots
-carry no permission to skip those checks. Workers share the current environment,
-so executable selection can change during setup. Idle workers do not keep the CLI
-alive. Closing drains active work and stops the workers before positive records
-are published; worker or protocol failure blocks publication. Worker startup and
-message handling add overhead, so offloading improves main-thread availability
-without guaranteeing lower total CPU or elapsed time.
+carry no permission to skip those checks. The runtime reads the live
+environment, so executable selection can change during setup.
 
-When profiling, measure main-thread CPU with `process.threadCpuUsage()` and total
-process CPU with `process.cpuUsage()`; record timer gaps and whether worker
-startup is included. For internal backend measurements, collect
-`FingerprintRuntime.stats` after phase release. Confirm warm reuse still performs
-fresh metadata checks with zero computed content digests and zero backend content
-bytes read. Graph discovery and digest-record descriptions have separate reads;
-zero backend bytes does not mean zero filesystem reads.
+Passing records for a pass's keys are read eight at a time, each distinct key
+once and fresh from disk, and decisions are then made in specification order.
+A revoked record is deleted immediately, so a later read cannot return it.
+
+When profiling, measure total process CPU with `process.cpuUsage()` and record
+timer gaps. For internal backend measurements, collect `FingerprintRuntime.stats`
+after phase release. Confirm warm reuse still performs fresh metadata checks with
+zero computed content digests and zero backend content bytes read. Graph
+discovery and digest-record descriptions have separate reads; zero backend bytes
+does not mean zero filesystem reads.
 
 For unclear timings, alternate matched runs and record system CPU pressure,
-thread scheduling waits and `UV_THREADPOOL_SIZE`. Separate worker startup, RPC
-admission, semaphore waits, native libuv queue time, metadata service elapsed/CPU
-time and callback delay. Compare detailed probes with probes disabled; overlapping
-spans are not additive elapsed time. Include both tight warm loops and delayed
-runs: [VirtioFS metadata policies](https://virtio-fs.gitlab.io/virtiofsd/doc/virtiofsd/passthrough/enum.CachePolicy.html)
+thread scheduling waits and `UV_THREADPOOL_SIZE`. Separate limit waits, native
+libuv queue time, metadata service elapsed/CPU time and callback delay. Compare
+detailed probes with probes disabled; overlapping spans are not additive elapsed
+time. Include both tight warm loops and delayed runs:
+[VirtioFS metadata policies](https://virtio-fs.gitlab.io/virtiofsd/doc/virtiofsd/passthrough/enum.CachePolicy.html)
 can expire cached metadata, and guest pressure measurements do not expose host
-daemon scheduling. Reduced main-thread CPU alone does not prove less total work.
+daemon scheduling.
+
+### Network filesystems
+
+On a network-mounted checkout or installation, metadata lookups wait on round
+trips, and four libuv threads allow only four at a time. Measured on a network
+filesystem with a real installed tree of 9,070 files in 749 directories, a cold
+check took 402 ms with the default four threads and 281 ms with
+`UV_THREADPOOL_SIZE=16`. With warm metadata the two were equal (6–7 ms). Set the
+variable in the environment that launches Vitest:
+
+```sh
+UV_THREADPOOL_SIZE=16 yarn vitest run
+```
+
+`UV_THREADPOOL_SIZE` is an ordinary environment variable, so it is part of
+result keys: the first run after setting or changing it misses once. Listing
+directories before checking their files was also measured. It helped cold
+network checks less than more threads did (322 ms), cost 45–62 ms once metadata
+was warm and 19–36 ms on a local disk, so the cache always checks files
+directly.
 
 ## Keys
 
@@ -323,6 +344,12 @@ Non-literal dynamic imports and `require`/`createRequire` calls without a
 declared domain make that file run uncached. An empty domain (`[]`) declares
 that the targets are not repository files, such as `data:` URLs.
 
+A literal `require()` target, including one loaded through
+`createRequire(import.meta.url)`, is an input of the module that loads it, in
+the test graph as in the host graph. A required data file (`.json`, `.txt` and
+the other data extensions) or native addon (`.node`) is digested as a file
+without being parsed for further imports.
+
 ## Scheduling
 
 `ContentCacheSequencer.sort` follows Vitest's `BaseSequencer.sort`: group
@@ -342,8 +369,8 @@ dispatch order only, not which files run or their cache keys.
 
 ## Phases
 
-1. Before global setup, the reporter takes the package test lock, keys every
-   selected file (after sharding), and publishes the execution plan.
+1. Before global setup, the reporter keys every selected file (after
+   sharding) and publishes the execution plan.
    Global setup functions call `setupNeeded(project, predicate)` from
    `@goodfoot/vitest-cache/plan` and skip work no pending file needs.
 2. After global setup, the sequencer re-keys every file. Only a record for
@@ -363,6 +390,55 @@ with its byte length, so file contents cannot imitate member boundaries. Changed
 timestamps require hashing the bytes again; older persistent record schemas are
 rejected and rehashed. This does not guarantee one physical read or stat per path
 across every kind of request.
+
+Installed-package tree records are also packed into one file per configured
+project and worktree, `packs/` in the digest folder, which the closure role
+reads once per run instead of one record per package, and keeps for later
+phases. A pack only supplies candidate records: every phase still checks the
+current metadata of every member of every reached package and applies the same
+two-second rule before reusing a digest. A package's `package.json` dependency
+declarations are reused only when that phase's check found the file unchanged
+and older than two seconds before the declarations were read. `yarn.lock` and
+`node_modules/.yarn-state.yml` are re-read when their metadata changes or is
+recent. A missing, truncated or corrupt pack is ignored, and the individual
+records and full hashing remain. Packs are replaced by writing a private
+temporary file and renaming it; concurrent runs can overwrite each other's pack,
+which loses only reuse, never correctness.
+
+The host graph is reused the same way. A walk records every observation it
+depends on: the kind of every candidate path it tried, including absent ones;
+the physical path of every path it resolved; Node's `node_modules` search
+directories for each bare import; and the metadata of every file it parsed or
+read, of the cache package's own code and of Vite. Each pass, including the
+post-setup pass of the same process, re-observes all of them. The recorded
+graph is used only when every observation still matches and every read file is
+older than the record by two seconds; otherwise the graph is walked again. A
+new file that would take over an import, a retargeted link, a new nearer
+`package.json` or `node_modules`, an edited host module or alias target
+therefore all walk again. Records live in `hosts/` in the run folder, one per
+root set, aliases and dynamic-import declarations, and follow the pack rules
+above: ignored when missing, truncated, corrupt or unsafe, and replaced through
+a private temporary file and rename. Nearest `package.json` and `tsconfig.json`
+chains and declared globs are still observed fresh in every pass.
+
+The Vite graph resolves every import afresh in every process. What it keeps
+between processes is the import specifiers of each module, packed per transform
+environment in `specifiers/` in the run folder, read once per run and written
+after each pass. An entry is used only when the module's metadata is unchanged
+and older than the entry by two seconds, and then only to skip the transform;
+its specifiers are resolved again. Vite's transformed output names imports
+already resolved, so an entry holds the module's own source specifiers, and is
+written only when resolving them reached exactly the transformed module's
+imports. A module whose plugins add, remove or rewrite imports is transformed
+in every process.
+
+Within a process, passes share resolved imports only while nothing that can
+create files has run between them. Global setup functions always run
+(`setupNeeded` only lets them skip their own work), so when any project
+configures global setup, the post-setup pass resolves every import again; the
+post-run pass always does, because tests ran. A module whose source specifiers
+were not proven equivalent is transformed again in such a pass, so Vite
+resolves its imports against the files present then.
 
 ## Publication
 
@@ -411,6 +487,71 @@ another run left shared state (fixtures, ports, databases, output files) in a
 favorable condition records a pass that later runs reuse until its inputs
 change. Concurrent runs also both miss the cache and execute the same files.
 Run one test command per package at a time where that matters.
+
+## Profiling
+
+Set `GOODFOOT_VITEST_PROFILE` to an absolute file path to measure where cache
+work goes. Each run appends one JSON line to that file when it closes:
+
+```sh
+GOODFOOT_VITEST_PROFILE=/tmp/vitest-cache-profile.jsonl yarn vitest run
+```
+
+The line holds aggregate timings and counts only, never environment values,
+file paths or file contents:
+
+- `outcome`: cached, executed and uncacheable file counts, and fingerprint time.
+- `resources`: process CPU, main-thread CPU, peak RSS and event-loop delay.
+- `marks`: `callback.first`, the time from process start to the first cache
+  callback.
+- `spans`: count, total and maximum milliseconds per named step. Session
+  creation (`session.*`), each pass (`pass.pre-setup`, `pass.post-setup`,
+  `pass.post-run`) and its parts (`<pass>.hostGraph`, `<pass>.inputGraph`,
+  `<pass>.local`, `<pass>.closure`, `<pass>.readRecords`, `<pass>.release`),
+  the local and installed-package work inside them (`local.*`, `closure.*`,
+  `tree.*`, `native.*`, `pack.*`), the Vite graph walk (`graph.*`),
+  publication (`close.*`) and the cache callbacks (`callback.*`). A span whose
+  `mode` is `concurrent` overlaps its siblings, so its total can exceed the
+  wall time around it.
+- `counters`: packages, roots, tree members by type, missing candidates,
+  local leaves by kind, bytes read by category, record writes and Git
+  subprocesses; for installed packages, also pack loads and writes (`pack.*`,
+  `writes.treePacks`), records served from the runtime's index
+  (`tree.indexHits`), and reused declarations, native inputs and Yarn
+  files (`manifest.reused`, `native.preparedReused`, `bytes.yarnState.reused`,
+  `bytes.yarnLock.reused`); for the host graph, walks and reused, stale,
+  invalid, unsafe and too-recent records (`host.*`, `writes.hostRecords`); for
+  the Vite graph, specifier pack loads and writes and reused or unprovable
+  entries (`graph.specifierPacks.*`, `graph.specifiers.*`,
+  `writes.specifierPacks`).
+- `samples`: count, sum, minimum, median, 90th percentile and maximum of
+  native batch wait and service times, and selected entries per parent
+  directory.
+
+The variable is read once, when a run starts, and the run writes its profile
+to that path even if a test or global setup clears the variable. Like other
+`GOODFOOT_VITEST_` variables it is excluded from result keys, so profiling
+never changes what is reused. With the variable unset, nothing is collected.
+
+Set `GOODFOOT_VITEST_PROFILE_CPU` to an absolute directory as well to write a
+V8 CPU profile of the Vitest process for each pass, from its first fingerprint
+command to its release, as `fingerprint-<pid>-phase<n>.cpuprofile`. Node's
+`--cpu-prof` disables the cache, as every preload does, so profile passes this
+way.
+
+`scripts/benchmark.ts --mode fresh` uses this output to measure fully reused
+runs in new CLI processes. It seeds a private cache, checks the reused,
+executed and uncacheable counts of each run, and reports CLI wall time,
+startup to the first cache callback and summed cache-callback time
+separately:
+
+```sh
+node packages/vitest-cache/scripts/benchmark.ts --mode fresh --package packages/<name> --runs 10
+node packages/vitest-cache/scripts/benchmark.ts --mode fresh --package packages/<name> --runs 10 --cacheable-only
+```
+
+`--cacheable-only` selects only the files the package's `vitest.cache.json`
+lists. `--mode forced`, the default, measures two forced passes in-process.
 
 ## Module cache
 

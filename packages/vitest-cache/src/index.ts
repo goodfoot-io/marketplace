@@ -16,22 +16,20 @@ import { errnoCode, errorMessage } from './errors.ts';
 import { lstatMetadata, physicalPath } from './filesystem-batch.ts';
 import { readText } from './filesystem-content.ts';
 import { FingerprintRuntime } from './fingerprint-runtime.ts';
-import {
-  collectHostGraph,
-  createResolutionCache,
-  type ResolutionCache,
-  resolutionInputsForFile
-} from './host-graph.ts';
+import { createResolutionCache, type ResolutionCache, resolutionInputsForFile } from './host-graph.ts';
+import { HostRecordStore } from './host-records.ts';
 import type { InputGraph, WalkCache } from './input-graph.ts';
-import { collectInputGraph, createWalkCache } from './input-graph.ts';
+import { collectInputGraph, createWalkCache, newResolution } from './input-graph.ts';
 import type { KeyEntry } from './key-change.ts';
 import { COMPONENTS, describeKeyChange } from './key-change.ts';
 import type { Plan } from './plan.ts';
 import { publishPlan } from './plan.ts';
+import { activeProfile, profileCount, profileSettings, profileSpan, RunProfile, setActiveProfile } from './profile.ts';
 import type { Components, StagedRecord } from './publication.ts';
-import { commitRecords, readIndex, readRecord, revokeRecord, writeStage } from './publication.ts';
+import { commitRecords, type ResultRecord, readIndex, readRecords, revokeRecord, writeStage } from './publication.ts';
 import { compareByDeclaredRank, declaredRank } from './sequence.ts';
 import { sharedCacheFolder } from './shared-digest-root.ts';
+import { SpecifierPacks } from './specifier-pack.ts';
 
 export { validateContract } from './contract.ts';
 export { environmentValue, stripSessionEnvironment } from './environment.ts';
@@ -47,7 +45,7 @@ export type GraphOptions = {
   dynamicImports: Record<string, string[]>;
   opaqueImports: string[];
   cache: WalkCache;
-  persist: { folder: string; environmentKey: string };
+  persist: { packs: SpecifierPacks; environmentKey: string };
 };
 /** Original configured Vitest run cache journal for planned/executed identities, staged positive records, diagnostic counters and teardown veto. */
 export type Session = {
@@ -57,6 +55,17 @@ export type Session = {
   /** Directory of the digest store, under the run folder; it holds digest records and is not itself a digest. */
   digestFolder: string;
   fingerprint: FingerprintRuntime;
+  /** Host graph records, retained across this process's passes and persisted per root set. */
+  hostRecords: HostRecordStore;
+  /**
+   * Resolution window the next phase shares resolved Vite imports within. A new one opens whenever code that can
+   * create files ran since the last phase: global setup before the post-setup pass, tests before the post-run pass.
+   */
+  resolution: number;
+  /** Vite specifier packs, read once per session and flushed after each pass. */
+  specifierPacks: SpecifierPacks;
+  /** Opt-in aggregate profile for this run, captured once when the session is created. */
+  profile: RunProfile | null;
   invocation: string;
   policy: Policy;
   selection: Map<string, string[]>;
@@ -141,14 +150,20 @@ const ENVIRONMENT_PACKAGES: Record<string, string | undefined> = {
 
 const executeFile = promisify(execFile);
 
-async function git(root: string, ...args: string[]) {
-  return (await executeFile('git', args, { cwd: root, encoding: 'utf8' })).stdout.trim();
-}
-
 async function repository(root: string) {
-  const top = await physicalPath(await git(root, 'rev-parse', '--show-toplevel'));
-  const common = await physicalPath(path.resolve(root, await git(root, 'rev-parse', '--git-common-dir')));
-  return { top, common };
+  profileCount('subprocesses.git');
+  // One invocation for both: the worktree root and the shared (common) Git directory, as absolute paths.
+  const { stdout } = await executeFile(
+    'git',
+    ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir'],
+    { cwd: root, encoding: 'utf8' }
+  );
+  const lines = stdout.endsWith('\n') ? stdout.slice(0, -1).split('\n') : null;
+  const [top, common] = lines ?? [];
+  if (lines?.length !== 2 || !top || !common || !path.isAbsolute(top) || !path.isAbsolute(common))
+    throw new Error(`unexpected git rev-parse output for ${root}`);
+  const [physicalTop, physicalCommon] = await Promise.all([physicalPath(top), physicalPath(common)]);
+  return { top: physicalTop, common: physicalCommon };
 }
 
 async function relativeInput(top: string, filename: string, allowRoot: boolean = false) {
@@ -331,9 +346,14 @@ function normalizedOptions(top: string) {
   );
 }
 
-async function createSession(ctx: Vitest, policy: Policy, retained: FingerprintRuntime | null): Promise<Session> {
-  const { top, common } = await repository(ctx.config.root);
-  const folder = await sharedCacheFolder(common, top);
+async function createSession(
+  ctx: Vitest,
+  policy: Policy,
+  retained: FingerprintRuntime | null,
+  profile: RunProfile | null
+): Promise<Session> {
+  const { top, common } = await profileSpan('session.repository', () => repository(ctx.config.root));
+  const folder = await profileSpan('session.cacheFolder', () => sharedCacheFolder(common, top));
   const rootConfig = ctx.vite?.config?.configFile ?? ctx.config.config;
   const digestFolder = path.join(folder, 'digests');
   if (retained && (!retained.reusable || retained.root !== top || retained.folder !== digestFolder)) {
@@ -342,19 +362,22 @@ async function createSession(ctx: Vitest, policy: Policy, retained: FingerprintR
   }
   const fingerprint = retained ?? new FingerprintRuntime(top, digestFolder);
   fingerprint.resetStatistics();
+  fingerprint.profiling = profile ? { cpuDirectory: profile.settings.cpuDirectory } : null;
   let invocation: string;
   try {
-    invocation = await fingerprint.jsonOne({
-      node: process.version,
-      vitest: vitestVersion,
-      platform: process.platform,
-      arch: process.arch,
-      execArgv: process.execArgv.map((arg) => arg.replaceAll(top, '<repo>')),
-      options: normalizedOptions(top),
-      config: typeof rootConfig === 'string' ? await relativeInput(top, rootConfig) : null,
-      root: await relativeInput(top, ctx.config.root, true),
-      env: keyedEnvironment(process.env, top)
-    });
+    invocation = await profileSpan('session.invocation', async () =>
+      fingerprint.digestJson({
+        node: process.version,
+        vitest: vitestVersion,
+        platform: process.platform,
+        arch: process.arch,
+        execArgv: process.execArgv.map((arg) => arg.replaceAll(top, '<repo>')),
+        options: normalizedOptions(top),
+        config: typeof rootConfig === 'string' ? await relativeInput(top, rootConfig) : null,
+        root: await relativeInput(top, ctx.config.root, true),
+        env: keyedEnvironment(process.env, top)
+      })
+    );
   } catch (error) {
     await fingerprint.dispose();
     throw error;
@@ -365,6 +388,10 @@ async function createSession(ctx: Vitest, policy: Policy, retained: FingerprintR
     folder,
     digestFolder: path.join(folder, 'digests'),
     fingerprint,
+    hostRecords: new HostRecordStore(path.join(folder, 'hosts')),
+    specifierPacks: new SpecifierPacks(path.join(folder, 'specifiers')),
+    resolution: newResolution(),
+    profile,
     invocation,
     policy,
     selection: new Map(),
@@ -387,6 +414,8 @@ async function createSession(ctx: Vitest, policy: Policy, retained: FingerprintR
 class Phase {
   readonly session: Session;
   readonly fingerprint: number;
+  /** Profile name of this pass: `pre-setup`, `post-setup` or `post-run`. */
+  readonly pass: string;
   readonly hostGraphs = new Map<string, Promise<InputGraph>>();
   readonly setupGraphs = new Map<TestProject, Promise<InputGraph>>();
   readonly edgeKeys = new Map<TestProject, Promise<string>>();
@@ -394,22 +423,27 @@ class Phase {
   // Fresh phase observations shared by keyed files: classification, signature
   // and nearest-file lookups reuse their specific memo entries. Separate host,
   // input and digest operations may still stat the same physical path.
-  readonly walkCache = createWalkCache();
+  readonly walkCache: WalkCache;
   readonly resolutionCache: Promise<ResolutionCache>;
   readonly started = performance.now();
 
-  constructor(session: Session) {
+  constructor(session: Session, pass: string) {
     this.session = session;
-    // Worker phase maps reobserve filesystem inputs; only completed tree metadata persists.
+    this.pass = pass;
+    // Runtime phase maps reobserve filesystem inputs; only completed tree metadata persists.
     this.fingerprint = session.fingerprint.phase();
+    this.walkCache = createWalkCache(session.resolution);
     this.resolutionCache = Promise.resolve(createResolutionCache(session.top));
   }
 
   hostGraph(roots: string[], dynamicImports: Record<string, string[]>, importAliases: HostImportAlias[]) {
-    const key = `${[...new Set(roots)].sort().join('\0')}\0${JSON.stringify(importAliases)}`;
+    const sorted = [...new Set(roots)].sort();
+    // Share a walk only between equivalent contexts: the same roots, redirects and dynamic domains.
+    const key = JSON.stringify([sorted, importAliases, dynamicImports]);
     let graph = this.hostGraphs.get(key);
     if (!graph) {
-      graph = collectHostGraph(this.session.top, [...new Set(roots)].sort(), { dynamicImports, importAliases });
+      // Each pass re-observes the stored record's evidence; setup may have changed host files.
+      graph = this.session.hostRecords.graph(this.session.top, sorted, { dynamicImports, importAliases });
       this.hostGraphs.set(key, graph);
     }
     return graph;
@@ -493,11 +527,19 @@ class Phase {
 
   async finish() {
     try {
-      this.session.filesRead += await this.session.fingerprint.release(this.fingerprint);
+      this.session.filesRead += await profileSpan(`${this.pass}.release`, () =>
+        this.session.fingerprint.release(this.fingerprint)
+      );
     } catch (error) {
-      this.session.veto ??= `fingerprint worker cleanup failed: ${errorMessage(error)}`;
+      this.session.veto ??= `fingerprint release failed: ${errorMessage(error)}`;
+    }
+    try {
+      await profileSpan(`${this.pass}.specifierFlush`, () => this.session.specifierPacks.flush());
+    } catch (error) {
+      this.session.veto ??= `specifier pack write failed: ${errorMessage(error)}`;
     } finally {
       this.session.fingerprintMs += performance.now() - this.started;
+      this.session.profile?.record(`pass.${this.pass}`, performance.now() - this.started);
     }
   }
 }
@@ -602,24 +644,36 @@ async function keyFor(phase: Phase, specification: TestSpecification): Promise<K
     if (real.split(path.sep).includes('node_modules')) externals.push(real);
     else hostRoots.push(real);
   }
-  const host = await phase.hostGraph(
-    [...BASELINE_HOST_ROOTS, ...(await Promise.all(hostRoots.map((file) => relativeInput(top, file))))],
-    dynamicImports,
-    contract.hostImportAliases ?? []
+  const host = await profileSpan(`${phase.pass}.hostGraph`, async () =>
+    phase.hostGraph(
+      [...BASELINE_HOST_ROOTS, ...(await Promise.all(hostRoots.map((file) => relativeInput(top, file))))],
+      dynamicImports,
+      contract.hostImportAliases ?? []
+    )
   );
   const graphOptions: GraphOptions = {
     dynamicImports,
     opaqueImports: contract.opaqueImports ?? [],
     cache: phase.walkCache,
-    persist: { folder: path.join(session.folder, 'edges'), environmentKey: await phase.edgeEnvironmentKey(project) }
+    persist: {
+      packs: session.specifierPacks,
+      environmentKey: await profileSpan(`${phase.pass}.edgeKey`, () => phase.edgeEnvironmentKey(project))
+    }
   };
-  const setup = await phase.setupGraph(specification, graphOptions);
-  const test = await collectInputGraph(specification, top, {
-    ...graphOptions,
-    roots: [specification.moduleId, ...pick(contract.roots).map((file) => path.join(top, file))]
-  });
+  const setup = await profileSpan(`${phase.pass}.setupGraph`, () => phase.setupGraph(specification, graphOptions));
+  const test = await profileSpan(`${phase.pass}.inputGraph`, () =>
+    collectInputGraph(specification, top, {
+      ...graphOptions,
+      roots: [specification.moduleId, ...pick(contract.roots).map((file) => path.join(top, file))]
+    })
+  );
   const files = [...new Set([...host.files, ...setup.files, ...test.files])].sort();
-  declared.push(...host.declared, ...setup.declared, ...test.declared, ...(await phase.resolutionInputs(files)));
+  declared.push(
+    ...host.declared,
+    ...setup.declared,
+    ...test.declared,
+    ...(await profileSpan(`${phase.pass}.resolutionInputs`, () => phase.resolutionInputs(files)))
+  );
 
   const toolchain = new Set(['vitest', 'vite', ...session.policy.toolchain, ...pick(contract.toolchain)]);
   if (isCloudflare(specification)) toolchain.add('@cloudflare/vitest-plugin');
@@ -645,12 +699,21 @@ async function keyFor(phase: Phase, specification: TestSpecification): Promise<K
   };
   const declarations = [...new Set(declared)].sort();
   const [local, packages] = await Promise.all([
-    session.fingerprint.local(phase.fingerprint, files, declarations, executables, execution),
-    session.fingerprint.closure(
-      phase.fingerprint,
-      [...externals, ...host.externalPaths, ...setup.externalPaths, ...test.externalPaths],
-      [...toolchain].sort(),
-      project.config.root
+    profileSpan(
+      `${phase.pass}.local`,
+      () => session.fingerprint.local(phase.fingerprint, files, declarations, executables, execution),
+      'concurrent'
+    ),
+    profileSpan(
+      `${phase.pass}.closure`,
+      () =>
+        session.fingerprint.closure(
+          phase.fingerprint,
+          [...externals, ...host.externalPaths, ...setup.externalPaths, ...test.externalPaths],
+          [...toolchain].sort(),
+          project.config.root
+        ),
+      'concurrent'
     )
   ]);
   const inputs = local.inputs;
@@ -661,7 +724,7 @@ async function keyFor(phase: Phase, specification: TestSpecification): Promise<K
     packages,
     executables: local.executables
   };
-  const key = await session.fingerprint.jsonOne(COMPONENTS.map((name) => components[name]));
+  const key = session.fingerprint.digestJson(COMPONENTS.map((name) => components[name]));
   return {
     key,
     identity: identityOf(project.name, relative),
@@ -692,6 +755,21 @@ export class ContentCacheSequencer extends BaseSequencer {
    * @returns Ordered pending test files; reused passing files are excluded.
    */
   async sort(specifications: TestSpecification[]) {
+    const started = performance.now();
+    try {
+      return await this.#sort(specifications);
+    } finally {
+      sessions.get(this.ctx)?.profile?.record('callback.sort', performance.now() - started);
+    }
+  }
+
+  /**
+   * Order and filter the selected files; `sort` adds only profiling around this.
+   *
+   * @param specifications - Selected original Vitest specifications.
+   * @returns Ordered pending test files.
+   */
+  async #sort(specifications: TestSpecification[]) {
     const session = sessions.get(this.ctx);
     // Without a session (caching disabled) the repository root is resolved
     // here, and only when a project declares a sequence.
@@ -702,26 +780,50 @@ export class ContentCacheSequencer extends BaseSequencer {
     if (!session) return sorted;
     // Global setup has run. Re-fingerprint so a hit reflects the state tests
     // would observe; the pre-setup decision only chose which setups to run.
-    const phase = new Phase(session);
+    // Global setup functions always run, and setupNeeded() only lets them skip their own work, so any configured
+    // global setup may have created a file that takes over an import: resolve every import again.
+    if (this.ctx.projects.some((project) => globalSetups(this.ctx, project).length))
+      session.resolution = newResolution();
+    const phase = new Phase(session, 'post-setup');
     session.selection = await selectionFor(session, sorted);
     const pending: TestSpecification[] = [];
     try {
+      const keyed: { specification: TestSpecification; identity: string; entry: KeyEntry | null }[] = [];
       for (const specification of sorted) {
         const identity = identityOf(
           specification.project.name,
           await relativeInput(session.top, specification.moduleId)
         );
-        let entry: KeyEntry;
         try {
-          entry = await keyFor(phase, specification);
+          keyed.push({
+            specification,
+            identity,
+            entry: await profileSpan('post-setup.keyFor', () => keyFor(phase, specification))
+          });
         } catch (error) {
           console.warn(`vitest cache: ${errorMessage(error)}; running ${describe(identity)} without a reusable result`);
           session.uncacheable++;
           session.uncacheableIdentities.add(identity);
+          keyed.push({ specification, identity, entry: null });
+        }
+      }
+      // Fresh reads of this pass's keys; revocation removes a record file, so a revoked result is never read back.
+      const records = session.policy.reuse
+        ? await profileSpan('post-setup.readRecords', () =>
+            readRecords(
+              session.folder,
+              keyed.flatMap(({ entry }) => (entry ? [entry.key] : []))
+            )
+          )
+        : new Map<string, PromiseSettledResult<ResultRecord | null>>();
+      for (const { specification, identity, entry } of keyed) {
+        if (!entry) {
           pending.push(specification);
           continue;
         }
-        const record = session.policy.reuse ? await readRecord(session.folder, entry.key) : null;
+        const read = records.get(entry.key);
+        if (read?.status === 'rejected') throw read.reason;
+        const record = read?.value ?? null;
         if (record) {
           session.cached++;
           session.cachedTests += record.tests;
@@ -757,6 +859,7 @@ export class ContentCacheSequencer extends BaseSequencer {
 export class ContentCacheReporter implements Reporter {
   ctx: Vitest | undefined = undefined;
   #runtime: FingerprintRuntime | null = null;
+  #profile: RunProfile | null = null;
 
   /**
    * The Vitest instance from `onInit`; every other hook runs after it.
@@ -795,6 +898,22 @@ export class ContentCacheReporter implements Reporter {
    * @throws For discovery failures not handled by cache-miss paths.
    */
   async onTestRunStart(specifications: readonly TestSpecification[]) {
+    const started = performance.now();
+    try {
+      await this.#planRun(specifications, started);
+    } finally {
+      this.#profile?.record('callback.onTestRunStart', performance.now() - started);
+    }
+  }
+
+  /**
+   * Plan reuse for one run; `onTestRunStart` adds only profiling around this.
+   *
+   * @param specifications - Original selected test specifications.
+   * @param started - When the callback began, for the profile's first-callback mark.
+   * @throws For discovery failures not handled by cache-miss paths.
+   */
+  async #planRun(specifications: readonly TestSpecification[], started: number) {
     const ctx = this.vitest;
     publishPlan(null);
     sessions.delete(ctx);
@@ -814,8 +933,14 @@ export class ContentCacheReporter implements Reporter {
       return;
     }
     let session: Session;
+    // The profile variable is read once here; clearing it later in the run changes nothing.
+    this.#flushProfile();
+    const settings = profileSettings();
+    this.#profile = settings ? new RunProfile(settings) : null;
+    this.#profile?.markAt('callback.first', started);
+    setActiveProfile(this.#profile);
     try {
-      session = await createSession(ctx, policy, this.#runtime);
+      session = await profileSpan('session.create', () => createSession(ctx, policy, this.#runtime, this.#profile));
       this.#runtime = session.fingerprint;
     } catch (error) {
       await this.#retireRuntime();
@@ -827,20 +952,43 @@ export class ContentCacheReporter implements Reporter {
     const selected = await shardOf(ctx, [...specifications]);
     session.selection = await selectionFor(session, selected);
     const plan: Plan = { all: [], projects: new Map() };
-    const phase = new Phase(session);
+    const phase = new Phase(session, 'pre-setup');
     try {
+      const keyed: { specification: TestSpecification; identity: string; entry: KeyEntry | null }[] = [];
       for (const specification of selected) {
+        const identity = identityOf(
+          specification.project.name,
+          await relativeInput(session.top, specification.moduleId)
+        );
+        let entry: KeyEntry | null = null;
+        try {
+          entry = await profileSpan('pre-setup.keyFor', () => keyFor(phase, specification));
+        } catch {
+          // The sequencer phase reports the reason when it keys this file again.
+        }
+        keyed.push({ specification, identity, entry });
+      }
+      const records = policy.reuse
+        ? await profileSpan('pre-setup.readRecords', () =>
+            readRecords(
+              session.folder,
+              keyed.flatMap(({ entry }) => (entry ? [entry.key] : []))
+            )
+          )
+        : new Map<string, PromiseSettledResult<ResultRecord | null>>();
+      for (const { specification, identity, entry } of keyed) {
         const project = specification.project.name;
         let projectFiles = plan.projects.get(project);
         if (!projectFiles) {
           projectFiles = [];
           plan.projects.set(project, projectFiles);
         }
-        const identity = identityOf(project, await relativeInput(session.top, specification.moduleId));
         let hit = false;
         try {
-          const entry = await keyFor(phase, specification);
-          hit = Boolean(policy.reuse && (await readRecord(session.folder, entry.key)));
+          if (!entry) throw new Error('uncacheable');
+          const read = records.get(entry.key);
+          if (read?.status === 'rejected') throw read.reason;
+          hit = Boolean(read?.value);
           if (!hit) session.misses.set(identity, await missReason(session, entry));
         } catch {
           // The sequencer phase reports the reason when it keys this file again.
@@ -867,12 +1015,30 @@ export class ContentCacheReporter implements Reporter {
    * @param reason - Completed/interrupted run reason.
    */
   async onTestRunEnd(modules: readonly TestModule[], errors: readonly unknown[], reason: TestRunEndReason) {
+    const started = performance.now();
+    try {
+      await this.#endRun(modules, errors, reason);
+    } finally {
+      this.#profile?.record('callback.onTestRunEnd', performance.now() - started);
+    }
+  }
+
+  /**
+   * Revalidate and stage passing results; `onTestRunEnd` adds only profiling around this.
+   *
+   * @param modules - Executed module outcomes.
+   * @param errors - Unhandled run errors.
+   * @param reason - Completed/interrupted run reason.
+   */
+  async #endRun(modules: readonly TestModule[], errors: readonly unknown[], reason: TestRunEndReason) {
     const session = sessions.get(this.vitest);
     if (!session) return;
     session.veto =
       reason === 'interrupted' ? 'the run was interrupted' : errors.length ? 'the run had unhandled errors' : null;
     const stage: StagedRecord[] = [];
-    const phase = new Phase(session);
+    // Tests ran since the post-setup pass and may have created files that take over imports.
+    session.resolution = newResolution();
+    const phase = new Phase(session, 'post-run');
     try {
       for (const module of modules) {
         const identity = identityOf(module.project.name, await relativeInput(session.top, module.moduleId));
@@ -898,7 +1064,7 @@ export class ContentCacheReporter implements Reporter {
         if (session.veto) continue;
         let fresh: KeyEntry;
         try {
-          fresh = await keyFor(phase, executed.specification);
+          fresh = await profileSpan('post-run.keyFor', () => keyFor(phase, executed.specification));
         } catch (error) {
           console.warn(`vitest cache: ${errorMessage(error)}; ${describe(identity)} not recorded`);
           continue;
@@ -984,22 +1150,61 @@ export class ContentCacheReporter implements Reporter {
   }
 
   async #close() {
+    const started = performance.now();
+    try {
+      await this.#closeRun();
+    } finally {
+      this.#profile?.record('callback.close', performance.now() - started);
+      this.#flushProfile();
+    }
+  }
+
+  /**
+   * Write and release the run profile, if any. Profiling never fails a run.
+   */
+  #flushProfile() {
+    const profile = this.#profile;
+    this.#profile = null;
+    if (!profile) return;
+    if (activeProfile() === profile) setActiveProfile(null);
+    const session = this.ctx ? sessions.get(this.ctx) : undefined;
+    try {
+      profile.flush({
+        cachedFiles: session?.cached ?? null,
+        cachedTests: session?.cachedTests ?? null,
+        executedFiles: session?.executed.size ?? null,
+        uncacheableFiles: session?.uncacheable ?? null,
+        fingerprintMs: session?.fingerprintMs ?? null,
+        filesRead: session?.filesRead ?? null
+      });
+    } catch (error) {
+      console.warn(`vitest cache: profile not written: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Stop workers and publish accepted results; `#close` adds only profiling around this.
+   */
+  async #closeRun() {
     try {
       const session = sessions.get(this.vitest);
       const runtime = this.#runtime ?? session?.fingerprint;
       this.#runtime = null;
-      await runtime?.dispose();
+      await profileSpan('close.dispose', async () => runtime?.dispose());
       if (!session) return;
       if (!session.stage?.length) return;
-      const workerVeto = await this.#workerTeardownVeto();
+      const workerVeto = await profileSpan('close.workerTeardown', () => this.#workerTeardownVeto());
       if (workerVeto) session.veto ??= workerVeto;
       if (session.veto) {
         console.warn(`vitest cache: results not recorded because ${session.veto}`);
         return;
       }
       const acknowledgement = process.env[ACK_VARIABLE];
-      if (acknowledgement) await writeStage(acknowledgement, session.folder, session.stage);
-      else await commitRecords(session.folder, session.stage);
+      const stage = session.stage;
+      await profileSpan('close.publish', async () => {
+        if (acknowledgement) await writeStage(acknowledgement, session.folder, stage);
+        else await commitRecords(session.folder, stage);
+      });
     } catch (error) {
       console.warn(`vitest cache: results not recorded: ${errorMessage(error)}`);
     }

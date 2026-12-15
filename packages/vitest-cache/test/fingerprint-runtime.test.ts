@@ -1,6 +1,6 @@
 /**
- * Exercise the production fingerprint proxy against real files and persistent workers.
- * @summary Verify byte parity, phase freshness, admission bounds and failure reuse.
+ * Exercise the production fingerprint runtime against real files.
+ * @summary Verify byte parity, pinned key hashes, phase freshness, admission order and failure reuse.
  */
 import { hash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -9,13 +9,11 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { afterEach, expect, test } from 'vitest';
 import { DigestStore } from '../src/digest-store.ts';
-import { FingerprintPhase, inputsDigest } from '../src/fingerprint.ts';
-import { FingerprintPool, fingerprintQueueLimit } from '../src/fingerprint-pool.ts';
+import { canonicalDigest, FingerprintPhase, inputsDigest } from '../src/fingerprint.ts';
 import { FingerprintRuntime } from '../src/fingerprint-runtime.ts';
 
 const roots: string[] = [];
 const runtimes: FingerprintRuntime[] = [];
-const pools: FingerprintPool[] = [];
 function fixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'vc-'));
   roots.push(root);
@@ -39,14 +37,11 @@ function installed(root: string) {
   return directory;
 }
 afterEach(async () => {
-  await Promise.all([
-    ...runtimes.splice(0).map((value) => value.dispose()),
-    ...pools.splice(0).map((value) => value.dispose())
-  ]);
+  await Promise.all(runtimes.splice(0).map((value) => value.dispose()));
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-test('pooled local and installed jobs preserve exact binary, Unicode, mode and symlink framing', async () => {
+test('local and installed jobs preserve exact binary, Unicode, mode and symlink framing', async () => {
   const root = fixture();
   const directory = installed(root);
   mkdirSync(path.join(root, 'inputs'));
@@ -70,7 +65,7 @@ test('pooled local and installed jobs preserve exact binary, Unicode, mode and s
   expect(local.execution).toBe(hash('sha256', JSON.stringify(execution), 'hex'));
   expect(closure).toBe(await original.packages().closure([], ['tool'], root));
   const key = [local.execution, local.inputDigest, closure, null];
-  expect(await proxy.json([execution, key])).toEqual(
+  expect([execution, key].map((value) => proxy.digestJson(value))).toEqual(
     [execution, key].map((value) => hash('sha256', JSON.stringify(value), 'hex'))
   );
   expect(await proxy.release(phase)).toBe(local.inputs.size);
@@ -164,7 +159,7 @@ test.each(['bytes', 'mode', 'membership', 'link', 'lock', 'manifest', 'state', '
   }
 );
 
-test('workers observe real executable bytes and live PATH changes between phases', async () => {
+test('local phases observe real executable bytes and live PATH changes between phases', async () => {
   const root = fixture();
   const savedPath = process.env.PATH;
   for (const [name, bytes] of [
@@ -195,27 +190,89 @@ test('workers observe real executable bytes and live PATH changes between phases
   }
 });
 
-test('bounded FIFO admission batches small hashes and continues after operation errors', async () => {
-  const pool = new FingerprintPool();
-  pools.push(pool);
+// Values computed by the worker-thread backend before it was removed (plan-v3 section 6). The in-process
+// backend must reproduce them byte for byte, or every stored result key would change silently.
+test('in-process key hashing reproduces the former worker hashes byte for byte', async () => {
+  const invocation = {
+    node: 'v24.0.0',
+    vitest: '4.0.0',
+    platform: 'linux',
+    arch: 'arm64',
+    execArgv: ['--conditions=<repo>'],
+    options: { run: true, reporter: ['default'] },
+    config: 'vitest.config.ts',
+    root: 'packages/a',
+    env: [
+      ['CI', '1'],
+      ['<cache directory>', '/tmp']
+    ]
+  };
+  const execution = {
+    project: 'unit',
+    root: 'packages/a',
+    file: 'packages/a/x.test.ts',
+    pool: 'forks',
+    isolate: true,
+    env: [['A', 'é雪\u0000']],
+    lines: null,
+    name: ['^a$', 'u'],
+    ids: null,
+    tags: null,
+    selection: null
+  };
+  const components = ['a'.repeat(64), 'b'.repeat(64), 'c'.repeat(64), 'd'.repeat(64), null];
+  const proxy = runtime(fixture());
+  const phase = proxy.phase();
+  const local = await proxy.local(phase, [], [], [], execution);
+  await proxy.release(phase);
+  expect(proxy.digestJson(invocation)).toBe('f6785596d24ff5227eccab5d6c5e050ab60a34780c5e3c3cc72b2aef93437d78');
+  expect(local.execution).toBe('3a0bc6934e6d51b0f0fedf35f7675d1da88e8d98ee46df8f1fa68695b99a8327');
+  expect(local.inputDigest).toBe('33cf525d4656f837e4a2ee84993aedbe4497a9153c1fa9c40f3e6bf5689a17df');
+  expect(proxy.digestJson(components)).toBe('f26809da1b306303331832570b2e0fedb232f4f2b3de9343ec299e2c495bd60d');
+  expect(canonicalDigest(components)).toBe(proxy.digestJson(components));
+});
+
+test('each role runs commands in call order, continues after operation errors and stops at disposal', async () => {
+  const root = fixture();
+  mkdirSync(path.join(root, 'inputs'));
+  writeFileSync(path.join(root, 'inputs/file'), 'file');
+  const proxy = runtime(root);
+  const phase = proxy.phase();
   const completed: number[] = [];
-  const requests = Array.from({ length: fingerprintQueueLimit + 1 }, (_, index) =>
-    pool.run('local', { kind: 'json', values: [index, `small-${index}`] }).then((value) => {
+  const requests = Array.from({ length: 8 }, (_, index) =>
+    proxy.local(phase, ['inputs/file'], [], [], { index }).then((value) => {
       completed.push(index);
-      return value;
+      return value.execution;
     })
   );
-  await expect(pool.run('local', { kind: 'json', values: ['overflow'] })).rejects.toThrow('queue is full');
-  expect(await Promise.all(requests)).toEqual(
-    Array.from({ length: fingerprintQueueLimit + 1 }, (_, index) =>
-      [index, `small-${index}`].map((value) => hash('sha256', JSON.stringify(value), 'hex'))
-    )
-  );
-  expect(completed).toEqual(Array.from({ length: fingerprintQueueLimit + 1 }, (_, index) => index));
-  await expect(pool.run('local', { kind: 'json', values: [1n] })).rejects.toThrow('BigInt');
-  await expect(pool.run('local', { kind: 'json', values: ['restored'] })).resolves.toEqual([
-    hash('sha256', JSON.stringify('restored'), 'hex')
-  ]);
+  expect(await Promise.all(requests)).toEqual(Array.from({ length: 8 }, (_, index) => canonicalDigest({ index })));
+  expect(completed).toEqual(Array.from({ length: 8 }, (_, index) => index));
+  await expect(proxy.local(phase, [], [], [], { value: 1n })).rejects.toThrow('BigInt');
+  expect((await proxy.local(phase, [], [], [], 'restored')).execution).toBe(canonicalDigest('restored'));
+  await proxy.release(phase);
+  const pending = proxy.local(proxy.phase(), ['inputs/file'], [], [], {});
+  const queued = proxy.local(proxy.phase(), ['inputs/file'], [], [], {});
+  const disposed = proxy.dispose();
+  expect(proxy.reusable).toBe(false);
+  await expect(pending).rejects.toThrow('closed');
+  await expect(queued).rejects.toThrow('closed');
+  await disposed;
+  await expect(proxy.closure(proxy.phase(), [], [], root)).rejects.toThrow('closed');
+});
+
+test('a release touches only the roles its phase used', async () => {
+  const root = fixture();
+  installed(root);
+  writeFileSync(path.join(root, 'input'), 'input');
+  const proxy = runtime(root);
+  const local = proxy.phase();
+  await proxy.local(local, ['input'], [], [], {});
+  expect(await proxy.release(local)).toBe(1);
+  const closure = proxy.phase();
+  await proxy.closure(closure, [], ['tool'], root);
+  expect(await proxy.release(closure)).toBe(0);
+  expect(await proxy.release(proxy.phase())).toBe(0);
+  expect(proxy.stats.filesRead).toBe(1);
 });
 
 test('failed local observations do not memoize rejection or stale positive results', async () => {
@@ -233,7 +290,7 @@ test('failed local observations do not memoize rejection or stale positive resul
   expect(await proxy.release(phase)).toBe(1);
 });
 
-test('warm pooled closure rereads metadata while reusing completed digests without reading file bytes', async () => {
+test('warm closure rereads metadata while reusing completed digests without reading file bytes', async () => {
   const root = fixture();
   installed(root);
   const proxy = runtime(root);

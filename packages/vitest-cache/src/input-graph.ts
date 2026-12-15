@@ -3,7 +3,6 @@
  *
  * @summary Walk the transformed Vite input graph with phase-scoped observations.
  */
-import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
@@ -11,7 +10,9 @@ import { parseAst } from 'vite';
 import type { TestProject } from 'vitest/node';
 import { errorMessage } from './errors.ts';
 import { filesystemMetadata, physicalPath } from './filesystem-batch.ts';
-import { moduleEdges } from './host-graph.ts';
+import { moduleEdges, sourceEdges } from './host-graph.ts';
+import { profileCount, profileSpan } from './profile.ts';
+import type { SpecifierPacks } from './specifier-pack.ts';
 
 /** The Vite server Vitest runs on. */
 type ViteDevServer = TestProject['vite'];
@@ -22,13 +23,45 @@ type GraphSpecification = { moduleId: string; project: { vite: Pick<ViteDevServe
 export type LocalClassification =
   | { external: string; relative: null; outside: false }
   | { external: null; relative: string | null; outside: boolean };
-/** Fresh-phase physical classification/stat observations; cached observations never freeze filesystem contents. */
-export type WalkCache = { classify: Map<string, LocalClassification>; signature: Map<string, string> };
+/**
+ * Fresh-phase physical classification/stat observations; cached observations never freeze filesystem contents.
+ * `resolution` names the window in which resolved imports may be shared: a phase that follows code which could
+ * have created files (global setup, tests, an earlier run) uses a new one, so every import is resolved again.
+ */
+export type WalkCache = {
+  classify: Map<string, LocalClassification>;
+  signature: Map<string, string>;
+  resolution: number;
+};
 type ModuleEdges = { dependencies: (string | null)[]; declaredGlobs: string[] };
+/**
+ * A module's import specifiers for one stat signature. `specifiers` are what its transform named (resolved IDs, valid only
+ * in `resolution`) or a pack entry's source specifiers; `source` is the source specifiers proven equivalent, or null;
+ * `dependencies` are the resolutions made in `resolution`, when already made.
+ */
+type ModuleSpecifiers = {
+  specifiers: string[];
+  unresolved: boolean;
+  source: string[] | null;
+  resolution: number;
+  dependencies: (string | null)[] | null;
+};
 /** Discovered repository-local inputs, installed external members and explicit dynamic-domain globs. */
 export type InputGraph = { files: string[]; externalPaths: string[]; declared: string[] };
 
-const resolvedEdges = new WeakMap<DevEnvironment, Map<string, Promise<ModuleEdges>>>();
+const moduleSpecifiers = new WeakMap<DevEnvironment, Map<string, Promise<ModuleSpecifiers>>>();
+const resolvedEdges = new WeakMap<DevEnvironment, { resolution: number; edges: Map<string, Promise<ModuleEdges>> }>();
+let lastResolution = 0;
+
+/**
+ * Open a new resolution window: phases created with it resolve every import again rather than reuse earlier resolutions.
+ *
+ * @returns Resolution window identifier, unique in this process.
+ */
+export function newResolution(): number {
+  lastResolution++;
+  return lastResolution;
+}
 const resolvedSignatures = new WeakMap<DevEnvironment, Map<string, string>>();
 
 /**
@@ -45,10 +78,11 @@ function testEnvironment(specification: GraphSpecification) {
 /**
  * Create fresh phase-scoped observation maps. Cached realpath/lstat observations do not prevent concurrent filesystem changes; later phases revalidate.
  *
+ * @param resolution - Resolution window the phase shares resolved imports within; defaults to a new one.
  * @returns Empty path-classification and stat-signature maps.
  */
-export function createWalkCache(): WalkCache {
-  return { classify: new Map(), signature: new Map() };
+export function createWalkCache(resolution: number = newResolution()): WalkCache {
+  return { classify: new Map(), signature: new Map(), resolution };
 }
 
 /**
@@ -140,14 +174,14 @@ async function resolveImport(
 }
 
 /**
- * Raw assets and data files are inputs, not modules with further imports. Vite can hand back their source text for transformRequest, which is not JavaScript. Any other request must transform and parse, or the walk throws.
+ * Raw assets, data files and native addons are inputs, not modules with further imports. Vite can hand back their source text for transformRequest, which is not JavaScript. Any other request must transform and parse, or the walk throws.
  *
  * @param id - Resolved request ID retaining query semantics.
  * @param relative - Repository-relative physical file path.
  * @returns Whether request query or file extension is a non-module leaf input.
  */
 function leafRequest(id: string, relative: string) {
-  return /[?&](?:raw|url|inline)(?:[&=]|$)/.test(id) || /\.(?:sql|json|md|txt|wasm|css|html|svg)$/.test(relative);
+  return /[?&](?:raw|url|inline)(?:[&=]|$)/.test(id) || /\.(?:sql|json|md|txt|wasm|css|html|svg|node)$/.test(relative);
 }
 
 async function statSignature(file: string) {
@@ -172,72 +206,19 @@ async function cachedStatSignature(file: string, cache: Map<string, string>) {
   return signature;
 }
 
-/** Persisted pre-resolution import specifiers of one transformed module; resolution is always redone. */
-type PersistedSpecifiers = {
-  schema: 1;
-  signature: string;
-  recordedAtNs: string;
-  specifiers: string[];
-  unresolved: boolean;
-};
-const racyWindowNs = 2_000_000_000n;
-
-function specifierRecordPath(folder: string, environmentKey: string, absolute: string) {
-  const id = createHash('sha256').update(`${environmentKey}\0${absolute}`).digest('hex');
-  return path.join(folder, `${id}.json`);
-}
-
-/**
- * Read previously derived import specifiers for an unchanged module under an identical transform environment.
- * A record is trusted only when the file's signature is unchanged and its newest timestamp predates the record by the racy window.
- *
- * @param folder - Persistent specifier record folder.
- * @param environmentKey - Digest of the transform environment the record must have been derived under.
- * @param absolute - Absolute module path.
- * @param signature - Current stat signature of the module.
- * @param newestNs - Newest mtime/ctime of the module in nanoseconds.
- * @returns The record when it is current and outside the racy window, otherwise null.
- */
-async function readSpecifiers(
-  folder: string,
-  environmentKey: string,
-  absolute: string,
-  signature: string,
-  newestNs: bigint
-): Promise<PersistedSpecifiers | null> {
+async function sourceSpecifiers(absolute: string) {
   try {
-    const value: unknown = JSON.parse(
-      await fsp.readFile(specifierRecordPath(folder, environmentKey, absolute), 'utf8')
-    );
-    if (
-      typeof value !== 'object' ||
-      value === null ||
-      (value as PersistedSpecifiers).schema !== 1 ||
-      (value as PersistedSpecifiers).signature !== signature ||
-      !Array.isArray((value as PersistedSpecifiers).specifiers) ||
-      !(value as PersistedSpecifiers).specifiers.every((entry) => typeof entry === 'string') ||
-      typeof (value as PersistedSpecifiers).unresolved !== 'boolean' ||
-      typeof (value as PersistedSpecifiers).recordedAtNs !== 'string' ||
-      !/^\d+$/.test((value as PersistedSpecifiers).recordedAtNs)
-    )
-      return null;
-    const record = value as PersistedSpecifiers;
-    return newestNs <= BigInt(record.recordedAtNs) - racyWindowNs ? record : null;
+    return await sourceEdges(absolute);
   } catch {
     return null;
   }
 }
 
-async function writeSpecifiers(folder: string, environmentKey: string, absolute: string, record: PersistedSpecifiers) {
-  const file = specifierRecordPath(folder, environmentKey, absolute);
-  const temporary = path.join(folder, `.${randomUUID()}.tmp`);
-  try {
-    await fsp.mkdir(folder, { recursive: true, mode: 0o700 });
-    await fsp.writeFile(temporary, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-    await fsp.rename(temporary, file);
-  } catch {
-    await fsp.rm(temporary, { force: true }).catch(() => undefined);
-  }
+function sameEdges(left: (string | null)[], right: (string | null)[]) {
+  const normalize = (edges: (string | null)[]) => [...new Set(edges.filter((edge) => edge !== null))].sort();
+  const a = normalize(left);
+  const b = normalize(right);
+  return a.length === b.length && a.every((edge, index) => edge === b[index]);
 }
 
 /**
@@ -250,9 +231,9 @@ async function writeSpecifiers(folder: string, environmentKey: string, absolute:
  * @param options.opaqueImports - Generated outputs whose declared build inputs are fingerprinted instead.
  * @param options.dynamicImports - Declared dependency globs for nonliteral imports.
  * @param options.cache - Shared observations scoped to this fingerprint phase.
- * @param options.persist - Cross-process specifier records and the transform-environment key they are valid under.
- * @param options.persist.folder - Persistent specifier record folder.
- * @param options.persist.environmentKey - Digest of the transform environment the records are valid under.
+ * @param options.persist - Cross-process specifier packs and the transform-environment key their entries are valid under.
+ * @param options.persist.packs - Session-scoped specifier packs.
+ * @param options.persist.environmentKey - Digest of the transform environment the entries are valid under.
  * @returns Sorted local files, external installed paths and declared dynamic-domain globs.
  * @throws For unsafe/unmapped/virtual input, unsupported environment, unresolved import or parse/transform failure.
  */
@@ -264,7 +245,7 @@ export async function collectInputGraph(
     opaqueImports?: string[];
     dynamicImports?: Record<string, string[]>;
     cache?: WalkCache;
-    persist?: { folder: string; environmentKey: string };
+    persist?: { packs: SpecifierPacks; environmentKey: string };
   } = {}
 ): Promise<InputGraph> {
   const root = await physicalPath(repositoryRoot);
@@ -281,10 +262,10 @@ export async function collectInputGraph(
   if (!environment?.transformRequest || !environment.moduleGraph) {
     throw new Error(`no Vite dependency graph for ${specification.moduleId}`);
   }
-  let edgeCache = resolvedEdges.get(environment);
-  if (!edgeCache) {
-    edgeCache = new Map();
-    resolvedEdges.set(environment, edgeCache);
+  let specifierCache = moduleSpecifiers.get(environment);
+  if (!specifierCache) {
+    specifierCache = new Map();
+    moduleSpecifiers.set(environment, specifierCache);
   }
   let signatures = resolvedSignatures.get(environment);
   if (!signatures) {
@@ -294,6 +275,13 @@ export async function collectInputGraph(
   const opaqueKey = [...opaqueImports].sort().join('\0');
   const dynamicImportDeclarations = options.dynamicImports ?? {};
   const cache = options.cache ?? createWalkCache();
+  let resolved = resolvedEdges.get(environment);
+  if (resolved?.resolution !== cache.resolution) {
+    // Earlier windows' resolutions are never reused; drop them.
+    resolved = { resolution: cache.resolution, edges: new Map() };
+    resolvedEdges.set(environment, resolved);
+  }
+  const window = resolved.edges;
   const roots = options.roots ?? [specification.moduleId];
   const pending = roots.map((entry) => (path.isAbsolute(entry) ? entry : path.resolve(root, entry)));
   const files = new Set<string>();
@@ -313,7 +301,11 @@ export async function collectInputGraph(
     const absolute = path.join(root, relative);
     // A changed file signature makes a cached transform stale even under the
     // same edgeKey history; invalidate it in the environment before re-reading.
-    const signature = await cachedStatSignature(absolute, cache.signature);
+    const signature = await profileSpan(
+      'graph.statSignature',
+      () => cachedStatSignature(absolute, cache.signature),
+      'concurrent'
+    );
     if (signatures.get(absolute) !== signature) {
       signatures.set(absolute, signature);
       const modules = environment.moduleGraph.getModulesByFile?.(absolute);
@@ -322,43 +314,102 @@ export async function collectInputGraph(
       }
     }
     const edgeKey = `${opaqueKey}\0${absolute}\0${signature}`;
-    let edges = edgeCache.get(edgeKey);
+    let edges = window.get(edgeKey);
     if (!edges) {
-      edges = (async () => {
+      const resolveAll = (requested: string[]) =>
+        Promise.all(
+          requested.map((imported) =>
+            profileSpan(
+              'graph.resolve',
+              () => resolveImport(environment, imported, absolute, opaqueImports),
+              'concurrent'
+            )
+          )
+        );
+      const transform = async (): Promise<ModuleSpecifiers> => {
+        profileCount('graph.transforms');
+        const transformed = await profileSpan(
+          'graph.transform',
+          () => environment.transformRequest(absolute),
+          'concurrent'
+        );
+        if (!transformed) throw new Error(`cannot transform test dependency: ${relative}`);
+        let tree: ReturnType<typeof parseAst>;
+        try {
+          tree = parseAst(transformed.code);
+        } catch (error) {
+          throw new Error(`cannot parse transformed dependency ${relative}: ${errorMessage(error)}`);
+        }
+        const found = moduleEdges(tree);
+        const unresolved = found.unresolved;
+        const specifiers = [...(transformed.deps ?? []), ...(transformed.dynamicDeps ?? []), ...found.imports];
+        // Vite's transformed output names imports it already resolved, valid only in this resolution window.
+        const dependencies = await resolveAll(specifiers);
+        // The module's own source specifiers stand in for them in later windows and processes, and only when
+        // resolving them now reaches exactly the transformed module's edges: no plugin added, removed or
+        // rewrote an import. Without that proof, a later window transforms the module again.
+        const recordedAtNs = String(BigInt(Date.now()) * 1_000_000n);
+        let source: string[] | null = null;
+        const parsed = await profileSpan('graph.sourceEdges', () => sourceSpecifiers(absolute), 'concurrent');
+        if (parsed && parsed.unresolved === unresolved) {
+          const fromSource = await resolveAll(parsed.imports).catch(() => null);
+          if (fromSource && sameEdges(fromSource, dependencies)) source = parsed.imports;
+        }
+        if (source === null) profileCount('graph.specifiers.unprovable');
+        else if (options.persist) {
+          await options.persist.packs.write(options.persist.environmentKey, absolute, {
+            signature,
+            recordedAtNs,
+            specifiers: source,
+            unresolved
+          });
+        }
+        return { specifiers, unresolved, source, resolution: cache.resolution, dependencies };
+      };
+      const obtain = async (): Promise<ModuleSpecifiers> => {
         const [, , mtime = '0', ctime = '0'] = signature.split(':');
         const newest = BigInt(mtime) > BigInt(ctime) ? BigInt(mtime) : BigInt(ctime);
-        const persisted = options.persist
-          ? await readSpecifiers(options.persist.folder, options.persist.environmentKey, absolute, signature, newest)
+        const persist = options.persist;
+        const persisted = persist
+          ? await profileSpan(
+              'graph.readSpecifiers',
+              () => persist.packs.read(persist.environmentKey, absolute, signature, newest),
+              'concurrent'
+            )
           : null;
-        let specifiers: string[];
-        let unresolved: boolean;
-        if (persisted) {
-          specifiers = persisted.specifiers;
-          unresolved = persisted.unresolved;
-        } else {
-          const transformed = await environment.transformRequest(absolute);
-          if (!transformed) throw new Error(`cannot transform test dependency: ${relative}`);
-          let tree: ReturnType<typeof parseAst>;
-          try {
-            tree = parseAst(transformed.code);
-          } catch (error) {
-            throw new Error(`cannot parse transformed dependency ${relative}: ${errorMessage(error)}`);
-          }
-          const found = moduleEdges(tree);
-          unresolved = found.unresolved;
-          specifiers = [...(transformed.deps ?? []), ...(transformed.dynamicDeps ?? []), ...found.imports];
-          if (options.persist) {
-            await writeSpecifiers(options.persist.folder, options.persist.environmentKey, absolute, {
-              schema: 1,
-              signature,
-              recordedAtNs: String(BigInt(Date.now()) * 1_000_000n),
-              specifiers,
-              unresolved
-            });
-          }
+        if (!persisted) return await transform();
+        return {
+          specifiers: persisted.specifiers,
+          unresolved: persisted.unresolved,
+          source: persisted.specifiers,
+          resolution: cache.resolution,
+          dependencies: null
+        };
+      };
+      const remember = (pending: Promise<ModuleSpecifiers>) => {
+        specifierCache.set(edgeKey, pending);
+        // A failure is reported in this window; a later window derives the specifiers again.
+        pending.catch(() => {
+          if (specifierCache.get(edgeKey) === pending) specifierCache.delete(edgeKey);
+        });
+        return pending;
+      };
+      edges = (async () => {
+        let module = await (specifierCache.get(edgeKey) ?? remember(obtain()));
+        if (module.source === null && module.resolution !== cache.resolution) {
+          // Only resolved IDs are known for this module, from an earlier window: transform it again so Vite
+          // resolves its imports against the files present now.
+          profileCount('graph.retransforms');
+          for (const mod of environment.moduleGraph.getModulesByFile?.(absolute) ?? [])
+            environment.moduleGraph.invalidateModule?.(mod);
+          module = await remember(transform());
         }
+        const dependencies =
+          module.resolution === cache.resolution && module.dependencies
+            ? module.dependencies
+            : await resolveAll(module.source ?? module.specifiers);
         const declaredGlobs: string[] = [];
-        if (unresolved) {
+        if (module.unresolved) {
           const globs = dynamicImportDeclarations[relative];
           if (!globs) {
             throw new Error(
@@ -367,18 +418,20 @@ export async function collectInputGraph(
           }
           declaredGlobs.push(...globs);
         }
-        const dependencies = await Promise.all(
-          specifiers.map((imported) => resolveImport(environment, imported, absolute, opaqueImports))
-        );
         return { dependencies, declaredGlobs };
       })();
-      edgeCache.set(edgeKey, edges);
+      window.set(edgeKey, edges);
     }
     const result = await edges;
     for (const glob of result.declaredGlobs) declared.add(glob);
     return result.dependencies.filter((dependency): dependency is string => Boolean(dependency));
   };
   let frontier = pending;
-  while (frontier.length) frontier = (await Promise.all(frontier.map(visit))).flat();
+  profileCount('graph.walks');
+  while (frontier.length) {
+    profileCount('graph.frontiers');
+    frontier = (await Promise.all(frontier.map(visit))).flat();
+  }
+  profileCount('graph.modules', walked.size);
   return { files: [...files].sort(), externalPaths: [...externalPaths].sort(), declared: [...declared].sort() };
 }

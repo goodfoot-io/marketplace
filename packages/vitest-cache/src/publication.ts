@@ -7,6 +7,7 @@ import { hash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { errnoCode } from './errors.ts';
+import { profileCount } from './profile.ts';
 
 /**
  * Result records. A reporter stages candidate records during the run and
@@ -21,7 +22,8 @@ const HASH = /^[a-f0-9]{64}$/;
 export type Components = Record<string, string | null>;
 /** Candidate positive passing assertion record, reusable only after enclosing output/teardown acceptance. */
 export type StagedRecord = { key: string; tests: number; identity: string; components: Components };
-type ResultRecord = {
+/** A stored passing result. */
+export type ResultRecord = {
   schema: number;
   key: string;
   tests: number;
@@ -102,7 +104,10 @@ export async function readRecord(folder: string, key: string): Promise<ResultRec
   const file = recordPath(folder, key);
   try {
     if (!(await safeFile(file))) return null;
-    const entry = JSON.parse(await fsp.readFile(file, 'utf8'));
+    const source = await fsp.readFile(file, 'utf8');
+    profileCount('records.passing.reads');
+    profileCount('bytes.passingRecords', Buffer.byteLength(source));
+    const entry = JSON.parse(source);
     return entry.schema === SCHEMA && entry.key === key && Number.isSafeInteger(entry.tests) && entry.tests > 0
       ? entry
       : null;
@@ -110,6 +115,38 @@ export async function readRecord(folder: string, key: string): Promise<ResultRec
     if (errnoCode(error) === 'ENOENT' || error instanceof SyntaxError) return null;
     throw error;
   }
+}
+
+/** Passing records read at once while checking one pass's keys. */
+export const recordReadConcurrency = 8;
+
+/**
+ * Read the passing records for a pass's keys, a bounded number at a time.
+ *
+ * Each distinct key is read once, fresh from disk. Results are keyed, so callers restore their own order.
+ *
+ * @param folder - Owned result-cache folder.
+ * @param keys - Result keys, in any order, possibly repeated.
+ * @returns Each distinct key's settled read: the record, null when absent or invalid, or the read error.
+ */
+export async function readRecords(
+  folder: string,
+  keys: readonly string[]
+): Promise<Map<string, PromiseSettledResult<ResultRecord | null>>> {
+  const distinct = [...new Set(keys)];
+  const results = new Map<string, PromiseSettledResult<ResultRecord | null>>();
+  let next = 0;
+  const reader = async () => {
+    for (let key = distinct[next++]; key !== undefined; key = distinct[next++]) {
+      try {
+        results.set(key, { status: 'fulfilled', value: await readRecord(folder, key) });
+      } catch (reason) {
+        results.set(key, { status: 'rejected', reason });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(recordReadConcurrency, distinct.length) }, reader));
+  return results;
 }
 
 /**

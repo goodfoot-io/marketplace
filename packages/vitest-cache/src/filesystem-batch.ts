@@ -8,133 +8,63 @@ import fs from 'node:fs';
 export const filesystemBatchSize = 32;
 /** Maximum concurrent content descriptors; streamed hashes use at-most-1-MiB buffers. */
 export const filesystemStreamLimit = 4;
-const notificationSlot = filesystemBatchSize + filesystemStreamLimit;
-/** Atomic ownership slots: thirty-two metadata, four streams and separate metadata/stream wake generations. */
-export const filesystemBudget = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * (notificationSlot + 2));
-let permits = new Int32Array(filesystemBudget);
-let owner = 1;
-const owners = new Set<number>();
 
-/**
- * Allocate distinct ownership across concurrent controller instances.
- * @returns Reserved worker ownership identifier.
- * @throws When the process already has sixty-four live fingerprint workers.
- */
-export function allocateFilesystemOwner(): number {
-  for (let identifier = 2; identifier <= 65; identifier++) {
-    if (!owners.has(identifier)) {
-      owners.add(identifier);
-      return identifier;
+/** A first-in, first-out counting limit for one kind of filesystem work. */
+class Limit {
+  active = 0;
+  private readonly waiting: (() => void)[] = [];
+  private readonly size: number;
+
+  constructor(size: number) {
+    this.size = size;
+  }
+
+  acquire(): Promise<void> {
+    if (this.active < this.size) {
+      this.active++;
+      return Promise.resolve();
     }
+    return new Promise<void>((resolve) => {
+      this.waiting.push(resolve);
+    });
   }
-  throw new Error('too many live fingerprint workers');
+
+  // A released slot passes straight to the oldest waiter, so the active count never exceeds the size.
+  release(): void {
+    const next = this.waiting.shift();
+    if (next) next();
+    else this.active--;
+  }
 }
 
+const metadataLimit = new Limit(filesystemBatchSize);
+const streamLimit = new Limit(filesystemStreamLimit);
+
 /**
- * Join the host's metadata and streaming budget before observing filesystem inputs.
- * @param buffer - Shared atomic ownership slots owned by the host module.
- * @param identifier - Distinct worker ownership identifier.
- * @throws For an invalid shared buffer or ownership identifier.
+ * Filesystem work currently holding a slot, for diagnostics and tests.
+ * @returns Active metadata operations and content descriptors.
  */
-export function joinFilesystemBudget(buffer: SharedArrayBuffer, identifier: number): void {
-  if (
-    buffer.byteLength !== filesystemBudget.byteLength ||
-    !Number.isInteger(identifier) ||
-    identifier < 2 ||
-    identifier > 65
-  )
-    throw new Error('invalid filesystem worker budget');
-  permits = new Int32Array(buffer);
-  owner = identifier;
+export function filesystemUsage(): { metadata: number; streams: number } {
+  return { metadata: metadataLimit.active, streams: streamLimit.active };
 }
 
-type PermitKind = 0 | 1;
-type Reservation = { resolve: (slot: number) => void; reject: (error: unknown) => void };
-const waiting: [Reservation[], Reservation[]] = [[], []];
-const pumping: [boolean, boolean] = [false, false];
-
-function claim(kind: PermitKind): number | null {
-  const first = kind === 0 ? 0 : filesystemBatchSize;
-  const limit = kind === 0 ? filesystemBatchSize : filesystemStreamLimit;
-  for (let slot = first; slot < first + limit; slot++) {
-    if (Atomics.compareExchange(permits, slot, 0, owner) === 0) return slot;
-  }
-  return null;
-}
-
-async function pump(kind: PermitKind): Promise<void> {
-  if (pumping[kind]) return;
-  pumping[kind] = true;
-  const queue = waiting[kind];
-  const notification = notificationSlot + kind;
+async function within<T>(limit: Limit, operation: () => Promise<T>): Promise<T> {
+  await limit.acquire();
   try {
-    while (queue.length) {
-      const generation = Atomics.load(permits, notification);
-      for (let slot = claim(kind); slot !== null; slot = queue.length ? claim(kind) : null) {
-        const reservation = queue.shift();
-        if (!reservation) throw new Error('missing filesystem reservation');
-        reservation.resolve(slot);
-      }
-      if (queue.length) await Atomics.waitAsync(permits, notification, generation).value;
-    }
-  } catch (error) {
-    for (const reservation of queue.splice(0)) reservation.reject(error);
+    return await operation();
   } finally {
-    pumping[kind] = false;
-  }
-}
-
-function reserve(kind: PermitKind): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    waiting[kind].push({ resolve, reject });
-    void pump(kind);
-  });
-}
-
-function wake(kind: PermitKind): void {
-  const notification = notificationSlot + kind;
-  Atomics.add(permits, notification, 1);
-  // Only one waiter per thread/resource, rather than one per leaf observation.
-  Atomics.notify(permits, notification);
-}
-
-function release(slot: number): void {
-  if (Atomics.compareExchange(permits, slot, owner, 0) !== owner)
-    throw new Error('filesystem permit ownership changed');
-  wake(slot < filesystemBatchSize ? 0 : 1);
-}
-
-/**
- * Recover atomic ownership only after a worker has fully stopped, including native operations.
- * @param identifier - Terminated worker ownership identifier.
- * @throws For an invalid ownership identifier.
- */
-export function recoverFilesystemBudget(identifier: number): void {
-  if (!Number.isInteger(identifier) || identifier < 2 || identifier > 65)
-    throw new Error('invalid filesystem worker owner');
-  for (let slot = 0; slot < notificationSlot; slot++) Atomics.compareExchange(permits, slot, identifier, 0);
-  owners.delete(identifier);
-  wake(0);
-  wake(1);
-}
-
-async function observeBounded<T, U>(input: T, observe: (input: T) => Promise<U>): Promise<U> {
-  const slot = await reserve(0);
-  try {
-    return await observe(input);
-  } finally {
-    release(slot);
+    limit.release();
   }
 }
 
 /**
- * Reserve one shared metadata slot for a sequential filesystem observation.
+ * Hold one metadata slot for a sequential filesystem observation.
  * @param operation - Sequential metadata operations without nested reservations.
  * @returns Observed metadata.
  * @throws Filesystem observation errors after cleanup.
  */
 export function filesystemMetadata<T>(operation: () => Promise<T>): Promise<T> {
-  return observeBounded(undefined, operation);
+  return within(metadataLimit, operation);
 }
 
 /**
@@ -221,16 +151,11 @@ export function readDirectoryMetadata(directory: string): Promise<fs.Dirent<stri
 }
 
 /**
- * Reserve a shared descriptor/buffer slot through operation cleanup.
+ * Hold one descriptor/buffer slot through operation cleanup.
  * @param operation - Open, stream and finally close one descriptor.
  * @returns Completed operation result.
  * @throws Operation errors after its descriptor cleanup finishes.
  */
-export async function withFilesystemStream<T>(operation: () => Promise<T>): Promise<T> {
-  const slot = await reserve(1);
-  try {
-    return await operation();
-  } finally {
-    release(slot);
-  }
+export function withFilesystemStream<T>(operation: () => Promise<T>): Promise<T> {
+  return within(streamLimit, operation);
 }

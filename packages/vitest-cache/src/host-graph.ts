@@ -3,9 +3,11 @@
  *
  * @summary Discover host module and resolution inputs without executing test modules.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fsp from 'node:fs/promises';
 import { builtinModules, createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Node } from 'estree';
 import { parseAst, transformWithOxc } from 'vite';
 import type { HostImportAlias } from './contract.ts';
@@ -32,20 +34,96 @@ const TS_SIBLINGS: Record<string, string[] | undefined> = {
   '.cjs': ['.cts']
 };
 
-async function isExistingFile(candidate: string) {
+/** What a followed `stat` found at a path; any error is `missing`, as the resolver has always treated it. */
+export type ProbeKind = 'file' | 'directory' | 'other' | 'missing';
+/**
+ * Every filesystem observation a host graph walk depended on. Re-observing each one and finding the same answer proves the walk would discover the same graph.
+ *
+ * - `probes`: followed-`stat` kinds of every candidate the resolver tried, including absent ones.
+ * - `realpaths`: physical path of every path the walk resolved, or null when resolution failed.
+ * - `reads`: followed-`stat` signature of every file whose content the walk parsed or read, plus the resolver's own code.
+ * - `lookupPaths`: Node's ordered `node_modules` search directories per importer and package name.
+ */
+export type HostObservations = {
+  probes: Record<string, ProbeKind>;
+  realpaths: Record<string, string | null>;
+  reads: Record<string, string>;
+  lookupPaths: Record<string, string[]>;
+};
+/** Sorted local host files, installed external members and dynamic-domain globs. */
+export type HostGraph = { files: string[]; externalPaths: string[]; declared: string[] };
+
+const recording = new AsyncLocalStorage<HostObservations>();
+
+/**
+ * Observe what a followed `stat` finds at a path, recording it when a host walk is being recorded.
+ *
+ * @param candidate - Path to observe.
+ * @returns The path's kind; any error is `missing`.
+ */
+export async function probeKind(candidate: string): Promise<ProbeKind> {
+  let kind: ProbeKind;
   try {
-    return (await filesystemMetadata(() => fsp.stat(candidate))).isFile();
+    const stat = await filesystemMetadata(() => fsp.stat(candidate));
+    kind = stat.isFile() ? 'file' : stat.isDirectory() ? 'directory' : 'other';
   } catch {
-    return false;
+    kind = 'missing';
   }
+  const observations = recording.getStore();
+  if (observations) observations.probes[candidate] = kind;
+  return kind;
+}
+
+async function isExistingFile(candidate: string) {
+  return (await probeKind(candidate)) === 'file';
 }
 
 async function isExistingDirectory(candidate: string) {
+  return (await probeKind(candidate)) === 'directory';
+}
+
+/**
+ * Followed-`stat` identity and timestamps of a file whose content a walk depends on.
+ *
+ * @param file - Path to observe.
+ * @returns Device, inode, size, mode, mtime and ctime signature.
+ * @throws When the path cannot be observed.
+ */
+export async function readSignature(file: string): Promise<string> {
+  const stat = await filesystemMetadata(() => fsp.stat(file, { bigint: true }));
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mode}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
+async function observedPhysicalPath(candidate: string): Promise<string> {
+  const observations = recording.getStore();
   try {
-    return (await filesystemMetadata(() => fsp.stat(candidate))).isDirectory();
-  } catch {
-    return false;
+    const real = await physicalPath(candidate);
+    if (observations) observations.realpaths[candidate] = real;
+    return real;
+  } catch (error) {
+    if (observations) observations.realpaths[candidate] = null;
+    throw error;
   }
+}
+
+async function observedReadText(file: string): Promise<string> {
+  const observations = recording.getStore();
+  if (observations && !Object.hasOwn(observations.reads, file)) observations.reads[file] = await readSignature(file);
+  return readText(file);
+}
+
+/**
+ * Node's ordered `node_modules` search directories for a package name, recorded when a host walk is being recorded.
+ *
+ * @param importer - Importing module path.
+ * @param name - Package name.
+ * @returns Ordered candidate directories.
+ */
+export function lookupPaths(importer: string, name: string): string[] {
+  const paths = createRequire(importer).resolve.paths(name) ?? [];
+  const observations = recording.getStore();
+  if (observations) observations.lookupPaths[`${importer}\0${name}`] = [...paths];
+  return paths;
 }
 
 /**
@@ -80,7 +158,15 @@ function literalSource(node: Node | null | undefined): string | undefined {
   return undefined;
 }
 
-function isCreateRequireCallee(node: Node) {
+/**
+ * Whether a callee is `createRequire`, by name or as a member. Vite's SSR transform calls imported bindings as `(0, __vite_ssr_import_N__.createRequire)(…)`; the sequence's final expression is the callee.
+ *
+ * @param callee - Call expression callee.
+ * @returns Whether the callee is `createRequire`.
+ */
+function isCreateRequireCallee(callee: Node) {
+  const node = callee.type === 'SequenceExpression' ? callee.expressions.at(-1) : callee;
+  if (!node) return false;
   return (
     (node.type === 'Identifier' && node.name === 'createRequire') ||
     (node.type === 'MemberExpression' &&
@@ -190,11 +276,24 @@ function urlEdges(tree: unknown) {
 }
 
 async function parseModule(absolute: string, ext: string) {
-  const code = await readText(absolute);
+  const code = await observedReadText(absolute);
   if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return parseAst(code);
   const lang = ext === '.tsx' ? 'tsx' : ext === '.jsx' ? 'jsx' : 'ts';
   const transformed = await transformWithOxc(code, absolute, { lang, target: 'esnext' });
   return parseAst(transformed.code);
+}
+
+/**
+ * The module edges written in a file's own source, before any Vite plugin runs: what a resolver would be asked to resolve if no plugin added, removed or rewrote an import.
+ *
+ * @param absolute - Absolute module path.
+ * @returns Literal source specifiers and whether a dynamic target is unresolved, or null for a file type this parser does not read.
+ * @throws For unreadable or unparseable source.
+ */
+export async function sourceEdges(absolute: string) {
+  const ext = path.extname(absolute);
+  if (!PARSEABLE.has(ext)) return null;
+  return moduleEdges(await parseModule(absolute, ext));
 }
 
 async function resolveExtensionless(base: string) {
@@ -210,7 +309,7 @@ async function resolveDirectory(base: string) {
   if (indexed) return indexed;
   const manifestPath = path.join(base, 'package.json');
   if (await isExistingFile(manifestPath)) {
-    const manifest = JSON.parse(await readText(manifestPath));
+    const manifest = JSON.parse(await observedReadText(manifestPath));
     if (typeof manifest.main === 'string') {
       const target = path.resolve(base, manifest.main);
       const resolved = (await isExistingFile(target)) ? target : await resolveExtensionless(target);
@@ -250,7 +349,7 @@ function packageNameAndSubpath(specifier: string) {
 }
 
 async function findPackageDirectory(importer: string, name: string) {
-  const candidates = createRequire(importer).resolve.paths(name) ?? [];
+  const candidates = lookupPaths(importer, name);
   for (const dir of candidates) {
     const candidate = path.join(dir, name);
     if (await isExistingFile(path.join(candidate, 'package.json'))) return candidate;
@@ -348,10 +447,10 @@ async function resolveBareSpecifier(importer: string, specifier: string): Promis
   const { name, subpath } = packageNameAndSubpath(specifier);
   const packageDir = await findPackageDirectory(importer, name);
   if (!packageDir) throw new Error(`unresolved host import ${specifier} from ${importer}`);
-  const real = await physicalPath(packageDir);
+  const real = await observedPhysicalPath(packageDir);
   if (real.split(path.sep).includes('node_modules')) return { type: 'external', path: real };
   const manifestPath = path.join(real, 'package.json');
-  const manifest = JSON.parse(await readText(manifestPath));
+  const manifest = JSON.parse(await observedReadText(manifestPath));
   const candidates = manifest.exports
     ? resolveExportsTargets(manifest.exports, subpath).map((target) => path.resolve(real, target))
     : await resolveNoExportsSubpath(real, manifest, subpath);
@@ -369,7 +468,7 @@ async function resolveImportsSpecifier(
 ): Promise<HostResolution> {
   const manifestPath = await nearestFile(root, path.dirname(importer), 'package.json', packageJsonCache);
   if (!manifestPath) throw new Error(`unresolved host import ${specifier} from ${importer}`);
-  const manifest = JSON.parse(await readText(manifestPath));
+  const manifest = JSON.parse(await observedReadText(manifestPath));
   const importsField = manifest.imports;
   if (!importsField || typeof importsField !== 'object') {
     throw new Error(`unresolved host import ${specifier} from ${importer}`);
@@ -402,7 +501,7 @@ async function resolveHostImport(
 }
 
 async function classify(root: string, absolute: string): Promise<Classified> {
-  const real = await physicalPath(absolute);
+  const real = await observedPhysicalPath(absolute);
   if (real.split(path.sep).includes('node_modules')) return { external: true, real };
   const relative = path.relative(root, real);
   if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
@@ -413,7 +512,7 @@ async function classify(root: string, absolute: string): Promise<Classified> {
 
 async function withinRepo(root: string, absolute: string) {
   try {
-    const real = await physicalPath(absolute);
+    const real = await observedPhysicalPath(absolute);
     if (real.split(path.sep).includes('node_modules')) return false;
     const relative = path.relative(root, real);
     return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -437,7 +536,7 @@ async function aliasTable(root: string, importAliases: HostImportAlias[]) {
     const toAbsolute = path.isAbsolute(to) ? to : path.resolve(root, to);
     let importerReal: string;
     try {
-      importerReal = await physicalPath(importerAbsolute);
+      importerReal = await observedPhysicalPath(importerAbsolute);
     } catch {
       throw new Error(`hostImportAliases importer does not exist: ${importerAbsolute}`);
     }
@@ -470,7 +569,7 @@ export async function collectHostGraph(
     importAliases = []
   }: { dynamicImports?: Record<string, string[]>; importAliases?: HostImportAlias[] } = {}
 ) {
-  const root = await physicalPath(repositoryRoot);
+  const root = await observedPhysicalPath(repositoryRoot);
   const aliases = await aliasTable(root, importAliases);
   const files = new Set<string>();
   const externalPaths = new Set<string>();
@@ -677,4 +776,116 @@ async function resolutionEntriesForFile(cache: ResolutionCache, file: string) {
  */
 export async function resolutionInputsForFile(cache: ResolutionCache, file: string) {
   return [...(await resolutionEntriesForFile(cache, file))].sort();
+}
+
+/** A host graph with the observations that prove it and when they were made. */
+export type HostRecord = { recordedAtNs: string; observations: HostObservations; graph: HostGraph };
+
+const racyWindowNs = 2_000_000_000n;
+const scriptExtensions = /\.(?:[cm]?js|[cm]?ts)$/;
+
+let toolchainFiles: Promise<string[]> | null = null;
+
+/**
+ * The resolver's own code and the Vite installation that parses host modules. A change to either can change the discovered graph, so their signatures belong to every record.
+ *
+ * @returns Physical files whose signatures each record observes.
+ */
+function hostToolchain(): Promise<string[]> {
+  toolchainFiles ??= (async () => {
+    const own = path.dirname(fileURLToPath(import.meta.url));
+    const files = (await fsp.readdir(own))
+      .filter((name) => scriptExtensions.test(name) && !/\.d\.[cm]?ts$/.test(name))
+      .map((name) => path.join(own, name));
+    const viteEntry = fileURLToPath(import.meta.resolve('vite'));
+    files.push(viteEntry);
+    for (let directory = path.dirname(viteEntry); ; directory = path.dirname(directory)) {
+      const manifest = path.join(directory, 'package.json');
+      if ((await probeKind(manifest)) === 'file') {
+        files.push(manifest);
+        break;
+      }
+      if (path.dirname(directory) === directory) break;
+    }
+    return files.sort();
+  })();
+  return toolchainFiles;
+}
+
+function newestNs(signature: string) {
+  const [, , , , mtime = '0', ctime = '0'] = signature.split(':');
+  const modified = BigInt(mtime);
+  const changed = BigInt(ctime);
+  return modified > changed ? modified : changed;
+}
+
+async function currentSignature(file: string) {
+  try {
+    return await readSignature(file);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Walk the host graph while recording every observation it depends on. The record is returned only when it can prove a later walk: every read file kept its signature through the walk, and each is older than the recording time by the racy window.
+ *
+ * @param repositoryRoot - Repository root bounding local modules.
+ * @param roots - Original host entrypoints.
+ * @param options - Declared dynamic domains and exact importer redirects, as for `collectHostGraph`.
+ * @param options.dynamicImports - Declared nonliteral import dependency globs.
+ * @param options.importAliases - Exact host importer redirects mirroring configured plugin behavior.
+ * @param recordedAtNs - Wall-clock time taken before the walk's first observation.
+ * @returns The graph and, when stable, its record.
+ * @throws As `collectHostGraph` does.
+ */
+export async function recordHostGraph(
+  repositoryRoot: string,
+  roots: string[],
+  options: { dynamicImports?: Record<string, string[]>; importAliases?: HostImportAlias[] },
+  recordedAtNs: bigint
+): Promise<{ graph: HostGraph; record: HostRecord | null }> {
+  const observations: HostObservations = { probes: {}, realpaths: {}, reads: {}, lookupPaths: {} };
+  const graph = await recording.run(observations, async () => {
+    for (const file of await hostToolchain()) observations.reads[file] = await readSignature(file);
+    return collectHostGraph(repositoryRoot, roots, options);
+  });
+  const threshold = recordedAtNs - racyWindowNs;
+  const reads = Object.entries(observations.reads);
+  const after = await Promise.all(reads.map(([file]) => currentSignature(file)));
+  const stable = reads.every(([, signature], index) => after[index] === signature && newestNs(signature) <= threshold);
+  return { graph, record: stable ? { recordedAtNs: String(recordedAtNs), observations, graph } : null };
+}
+
+/**
+ * Re-observe everything a record depends on. Every probe must find the same kind, every resolved path the same physical path (or the same failure), every search the same directories, and every read file the same signature, still older than the recording by the racy window.
+ *
+ * @param record - Previously recorded host graph.
+ * @returns Whether a fresh walk would discover the recorded graph.
+ */
+export async function hostRecordHolds(record: HostRecord): Promise<boolean> {
+  const { observations } = record;
+  const threshold = BigInt(record.recordedAtNs) - racyWindowNs;
+  const checks: Promise<boolean>[] = [];
+  for (const [file, signature] of Object.entries(observations.reads)) {
+    if (newestNs(signature) > threshold) return false;
+    checks.push(currentSignature(file).then((current) => current === signature));
+  }
+  for (const [candidate, kind] of Object.entries(observations.probes)) {
+    checks.push(probeKind(candidate).then((current) => current === kind));
+  }
+  for (const [candidate, real] of Object.entries(observations.realpaths)) {
+    checks.push(
+      physicalPath(candidate).then(
+        (current) => current === real,
+        () => real === null
+      )
+    );
+  }
+  for (const [key, paths] of Object.entries(observations.lookupPaths)) {
+    const separator = key.lastIndexOf('\0');
+    const current = createRequire(key.slice(0, separator)).resolve.paths(key.slice(separator + 1)) ?? [];
+    if (current.length !== paths.length || current.some((entry, index) => entry !== paths[index])) return false;
+  }
+  return (await Promise.all(checks)).every(Boolean);
 }
