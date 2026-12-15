@@ -1,0 +1,4 @@
+packages/vitest-cache/src/index.ts#L308-L316 rk64:b35b16008b653f50
+skills-src/vitest-cache/vitest-cache/SKILL.md.eta#L28-L28 rk64:9238cac6e60e6b6e
+
+The skill template restates the eligibility switches index.ts enforces: DISABLE_TEST_CACHE=true disables reuse and publication, GOODFOOT_TEST_VERBOSE=1 disables reuse, and GOODFOOT_VITEST_FORCE accepts only unset, empty, 0 or 1; the code is authoritative, and the generated plugins-*/vitest-cache SKILL.md files follow the template through the skill build.

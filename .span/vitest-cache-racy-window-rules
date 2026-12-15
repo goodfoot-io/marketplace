@@ -1,0 +1,4 @@
+packages/vitest-cache/README.md#L383-L432 rk64:0a370ee4fec35f3b
+packages/vitest-cache/src/digest-store.ts#L38-L39 rk64:639895360b68ebdc
+
+The README's reuse rules for digest records, installed-tree packs, package.json declarations, host graph records and Vite specifier packs all restate the two-second racy window that digest-store.ts defines as racyWindowNs; the constant is authoritative, and changing it falsifies every 'two seconds' sentence in that section without any check failing.

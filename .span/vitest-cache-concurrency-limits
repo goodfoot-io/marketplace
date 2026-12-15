@@ -1,0 +1,5 @@
+packages/vitest-cache/README.md#L209-L227 rk64:f713aed8dbfa1be9
+packages/vitest-cache/src/filesystem-batch.ts#L7-L10 rk64:d6d74c2c90bf6c44
+packages/vitest-cache/src/publication.ts#L120-L121 rk64:8ddfe1d033fd2949
+
+The README's Filesystem access prose restates the process-wide limits of 32 outstanding metadata operations and four content descriptors from filesystem-batch.ts and the eight-at-a-time passing-record reads from publication.ts; the constants are authoritative and no test compares the prose against them.

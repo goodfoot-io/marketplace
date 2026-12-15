@@ -1,0 +1,5 @@
+packages/vitest-cache/README.md#L304-L315 rk64:8d7ea3b66e1abfea
+packages/vitest-cache/src/environment.ts#L66-L70 rk64:cf80979b7f9cee19
+packages/vitest-cache/src/environment.ts#L108-L131 rk64:372269faa5e54a65
+
+The README's environment paragraph restates keyedEnvironment's exclusions: launcher and cache-control names and prefixes (npm_, YARN_, GOODFOOT_VITEST_) stay in the environment but not the key, while the key records GOODFOOT_VITEST_CACHE_DIR or else TMPDIR as the cache location; environment.ts is authoritative.
