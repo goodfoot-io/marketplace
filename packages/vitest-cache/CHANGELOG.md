@@ -1,6 +1,15 @@
 # @goodfoot/vitest-cache npm package changelog
 
 ## 1.2.0
+- Fixed missed inputs that could let a stale result be reused: Vite import specifiers are re-resolved each run, global setup changes are seen after setup, and files loaded through `createRequire` are tracked.
+- Improved run time and memory use: fingerprinting runs in the Vitest process instead of worker threads, cutting wall time and CPU for fully reused runs.
+- Improved session start and fully reused runs by reading cached records in batches and reusing the host graph across passes and processes.
+- Changed the default cache location to `$TMPDIR/goodfoot-vitest-cache/`; set `GOODFOOT_VITEST_CACHE_DIR` to move it, for example to persistent storage.
+- Removed the per-package execution lock and the `flock` requirement, so concurrent runs of a package are no longer serialized. Interference between concurrent runs is now a documented risk.
+- Result keys now record the cache location, so existing records miss once after upgrading.
+- Added opt-in profiling with `GOODFOOT_VITEST_PROFILE` and `GOODFOOT_VITEST_PROFILE_CPU`.
+
+## 1.2.0
 
 - Added `GOODFOOT_VITEST_CACHE_DIR` to move the result and digest cache from its default under `$TMPDIR/goodfoot-vitest-cache/`, for example to persistent storage.
 - Removed the per-package `flock` execution lock, and with it the `flock` requirement. Concurrent runs of a package are no longer serialized; interference between them is an accepted risk (see README, Concurrent runs).
