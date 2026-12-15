@@ -93,8 +93,8 @@ async function settledRead(h: Harness, executionId: string): Promise<Record<stri
 
 describe("routing", () => {
   it.each([
-    ["a plain command within 600 seconds", execInput({ timeoutSeconds: 600 }), "serverless"],
-    ["a 601-second budget", execInput({ timeoutSeconds: 601 }), "dedicated"],
+    ["a plain command within 1800 seconds", execInput({ timeoutSeconds: 1800 }), "serverless"],
+    ["a 1801-second budget", execInput({ timeoutSeconds: 1801 }), "dedicated"],
     ["stdin", execInput({ stdin: true }), "serverless"],
     ["a terminal", execInput({ terminal: true }), "serverless"],
     ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 }), "serverless"],

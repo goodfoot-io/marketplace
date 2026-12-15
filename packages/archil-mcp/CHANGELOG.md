@@ -1,5 +1,8 @@
 # @goodfoot/archil-mcp npm package changelog
 
+## 0.7.1
+- Raised the longest budget that runs as a serverless execution from 600 to 1800 seconds. Commands of up to 30 minutes now start in about half a second; only a longer budget gets a dedicated sandbox. Serverless executions with 600- and 1800-second budgets ran their full length and were stopped at their deadlines, but Archil documents 5 minutes, so this relies on behaviour Archil has not yet published
+
 ## 0.7.0
 - Raised the longest budget that runs as a serverless execution from 300 to 600 seconds. Commands of up to 10 minutes now start in about half a second instead of creating a dedicated sandbox; only a longer budget gets one. Archil's serverless executions have been observed to run past 5 minutes, but the platform documents 5 minutes, so this relies on behaviour Archil has not yet published
 - Removed the flush and barrier marker that followed every dedicated command. The guest no longer runs `sync -f` or writes `.archil-mcp/barriers/<execution>` under the tools directory, and the server no longer reads or deletes it; dedicated durability still rests on the sandbox stopping cleanly before deletion, as before. `.archil-mcp/barriers` directories left on a disk by earlier versions are no longer used and can be deleted

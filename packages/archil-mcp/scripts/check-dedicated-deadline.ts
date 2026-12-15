@@ -2,7 +2,7 @@
  * Live check that a dedicated sandbox is retired when its deadline passes.
  *
  * A command only gets a dedicated sandbox when its budget exceeds the
- * serverless limit (600 seconds), so this check takes over ten minutes and
+ * serverless limit (1800 seconds), so this check takes over half an hour and
  * runs outside the live suite:
  *
  *   yarn workspace @goodfoot/archil-mcp run build
@@ -10,7 +10,7 @@
  *
  * It needs `ARCHIL_API_KEY` and `ARCHIL_REGION`, loaded the same way as the
  * live suite. It creates a scratch disk, starts the built server, runs
- * `echo started; sleep 900` with the shortest dedicated budget, and checks
+ * `echo started; sleep 2400` with the shortest dedicated budget, and checks
  * that the result reports the timeout with confirmed cleanup and that no
  * labelled sandbox remains. The disk and any sandbox it owns are removed at
  * the end, also on failure.
@@ -61,7 +61,7 @@ try {
   owners.push(server.ownerId);
   const owner = server.ownerId;
   const execution = await server.call("exec_command", {
-    command: "echo started; sleep 900",
+    command: "echo started; sleep 2400",
     timeoutSeconds: BUDGET_SECONDS,
   });
   const executionId = String(execution.executionId);

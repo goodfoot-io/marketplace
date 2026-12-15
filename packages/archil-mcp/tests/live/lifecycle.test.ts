@@ -110,7 +110,7 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
   }) => {
     const started = await server.call("exec_command", {
       command: "echo started; sleep 600 & wait",
-      timeoutSeconds: 900,
+      timeoutSeconds: 2400,
     });
     await awaitSandbox(server.ownerId, String(started.executionId));
     await untilOutput(server, started, "started");
@@ -135,7 +135,7 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
   });
 
   it("never kills work because a read wait elapsed", async ({ expect }) => {
-    const started = await server.call("exec_command", { command: "sleep 20; echo alive", timeoutSeconds: 900 });
+    const started = await server.call("exec_command", { command: "sleep 20; echo alive", timeoutSeconds: 2400 });
     for (let poll = 0; poll < 3; poll++) {
       const read = await server.call("read_process", { executionId: started.executionId, waitSeconds: 1 });
       expect(read).toMatchObject({ isError: false, stopReason: null });
@@ -154,7 +154,7 @@ describe("gate 10: faults and ownership", () => {
         const started = await server.call("exec_command", {
           command: `sleep 12; echo job-$N`,
           env: { N: String(index) },
-          ...(index === 2 ? {} : { timeoutSeconds: 900 }),
+          ...(index === 2 ? {} : { timeoutSeconds: 2400 }),
         });
         return server.complete(started);
       }),
@@ -180,7 +180,7 @@ describe("gate 10: faults and ownership", () => {
     owners.push(owner);
     const started = await first.call("exec_command", {
       command: "echo started; sleep 600",
-      timeoutSeconds: 1200,
+      timeoutSeconds: 2400,
     });
     const executionId = String(started.executionId);
     const owned = await awaitSandbox(owner, executionId);

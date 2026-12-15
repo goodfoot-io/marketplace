@@ -132,7 +132,7 @@ starting ──► running ──► exited
 
 A stopped or timed-out command reports `durability: "unverified"` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command.
 
-**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 600 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the record shows `status: "exited"`, `exitCode: null`, the `stopReason`, and `exitReason: "The command and its environment were stopped on request."` If the stop itself could not be sent, the record becomes `unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
+**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 1800 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the record shows `status: "exited"`, `exitCode: null`, the `stopReason`, and `exitReason: "The command and its environment were stopped on request."` If the stop itself could not be sent, the record becomes `unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
 
 ## Following output
 

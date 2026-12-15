@@ -116,7 +116,7 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   globPatternBytes: 4096,
   globAlternatives: 256,
   initialObservationSeconds: 10,
-  serverlessMaxSeconds: 600,
+  serverlessMaxSeconds: 1800,
   shutdownGraceSeconds: 30,
   incomingMessageBytes: 8 * 1024 * 1024,
   outgoingMessageBytes: 16 * 1024 * 1024,

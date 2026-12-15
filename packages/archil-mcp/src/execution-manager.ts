@@ -2,7 +2,7 @@
  * Execution manager.
  *
  * Owns every admitted execution independently of the request that started or
- * observes it. Routing is fixed at admission: a budget of at most 600 seconds
+ * observes it. Routing is fixed at admission: a budget of at most 1800 seconds
  * runs as a streamed serverless execution, with or without input or a
  * terminal; a longer budget gets one fresh dedicated sandbox, retired after
  * the command. Observation never owns execution: cancelling a read or losing a

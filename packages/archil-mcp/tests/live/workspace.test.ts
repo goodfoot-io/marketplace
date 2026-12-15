@@ -48,7 +48,7 @@ async function run(command: string, extra: Record<string, unknown> = {}): Promis
 }
 
 const serverless = (command: string) => run(command);
-const dedicated = (command: string) => run(command, { timeoutSeconds: 900 });
+const dedicated = (command: string) => run(command, { timeoutSeconds: 2400 });
 
 async function names(path: string): Promise<string[]> {
   const listing = await server.call("list_files", { path });

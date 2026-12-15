@@ -61,7 +61,7 @@
           },
           "timeoutSeconds": {
             "default": 120,
-            "description": "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 600 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
+            "description": "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 1800 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
             "type": "integer",
             "minimum": 1,
             "maximum": 86400

@@ -252,7 +252,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(86_400)
           .default(defaults.timeoutSeconds)
           .describe(
-            "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 600 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
+            "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 1800 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
           ),
         stdin: z
           .boolean()

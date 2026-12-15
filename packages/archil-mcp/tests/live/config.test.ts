@@ -294,7 +294,7 @@ describe("archil-mcp.json drives real runs", () => {
     try {
       // The project's GREETING replaces the user file's; the user file's other variable stays, unexpanded.
       expect(await exec({})).toBe("project|u $HOME\n");
-      expect(await exec({ timeoutSeconds: 900 })).toBe("project|u $HOME\n");
+      expect(await exec({ timeoutSeconds: 2400 })).toBe("project|u $HOME\n");
       expect(await exec({ env: { GREETING: "call" } })).toBe("call|u $HOME\n");
     } finally {
       await server.close();
@@ -325,7 +325,7 @@ describe("archil-mcp.json drives real runs", () => {
       });
       const expected = "1000:1001 /home/node node\n1000:1001\n1000:1001\n1000:1001\nroot-dir-denied\n";
       expect(await server.exec(probe("serverless"), {})).toBe(expected);
-      expect(await server.exec(probe("dedicated"), { timeoutSeconds: 900 })).toBe(expected);
+      expect(await server.exec(probe("dedicated"), { timeoutSeconds: 2400 })).toBe(expected);
       expect(await server.call("list_processes", { includeServerInfo: true })).toMatchObject({
         defaults: { user: "1000:1001" },
       });
