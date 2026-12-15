@@ -17,6 +17,8 @@ import type { AddressInfo } from "node:net";
 export interface StoredObject {
   body: Buffer;
   mode: string | null;
+  /** Explicit unquoted ETag; when absent the ETag is derived from the body length. */
+  etag?: string;
 }
 
 export interface RecordedRequest {
@@ -65,12 +67,19 @@ export class FakeS3 {
    * @param key - Object key without a leading slash; each parent segment gets a `dir/` marker
    * @param body - File content; strings are stored as UTF-8
    * @param mode - Octal mode string recorded as metadata, or null for none
+   * @param etag - Explicit unquoted ETag, for modelling MD5 ETags and stale ETags left by mount writes
    */
-  put(key: string, body: string | Buffer, mode: string | null = null): void {
+  put(key: string, body: string | Buffer, mode: string | null = null, etag?: string): void {
     const segments = key.split("/");
     for (let index = 1; index < segments.length; index++)
       this.objects.set(`${segments.slice(0, index).join("/")}/`, { body: Buffer.alloc(0), mode: null });
-    this.objects.set(key, { body: Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8"), mode });
+    const stored: StoredObject = { body: Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8"), mode };
+    if (etag !== undefined) stored.etag = etag;
+    this.objects.set(key, stored);
+  }
+
+  private etagOf(object: StoredObject): string {
+    return object.etag ?? `etag-${object.body.byteLength}`;
   }
 
   /**
@@ -178,7 +187,7 @@ export class FakeS3 {
       const object = this.objects.get(key);
       if (object === undefined) return error(response, 404, "NoSuchKey", "The specified key does not exist", method);
       const ifMatch = request.headers["if-match"];
-      if (typeof ifMatch === "string" && ifMatch !== `"etag-${object.body.byteLength}"`)
+      if (typeof ifMatch === "string" && ifMatch !== `"${this.etagOf(object)}"`)
         return error(
           response,
           412,
@@ -194,7 +203,7 @@ export class FakeS3 {
           "content-length": String(slice.byteLength),
           "content-range": `bytes ${start}-${object.body.byteLength - 1}/${object.body.byteLength}`,
           "content-type": "application/octet-stream",
-          etag: `"etag-${object.body.byteLength}"`,
+          etag: `"${this.etagOf(object)}"`,
         });
         response.end(method === "HEAD" ? undefined : slice);
         return;
@@ -202,7 +211,7 @@ export class FakeS3 {
       response.writeHead(200, {
         "content-length": String(object.body.byteLength),
         "content-type": "application/octet-stream",
-        etag: `"etag-${object.body.byteLength}"`,
+        etag: `"${this.etagOf(object)}"`,
         "last-modified": "Wed, 09 Dec 2026 01:21:33 GMT",
       });
       response.end(method === "HEAD" ? undefined : object.body);
@@ -288,8 +297,10 @@ export class FakeS3 {
     const contents = page
       .filter((entry) => entry.kind === "object")
       .map((entry) => {
-        const size = this.objects.get(entry.key)?.body.byteLength ?? 0;
-        return `<Contents><Key>${escapeXml(entry.key)}</Key><LastModified>2026-12-09T01:21:33.000Z</LastModified><ETag>&quot;etag-${size}&quot;</ETag><Size>${size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
+        const object = this.objects.get(entry.key);
+        const size = object?.body.byteLength ?? 0;
+        const etag = object === undefined ? `etag-${size}` : this.etagOf(object);
+        return `<Contents><Key>${escapeXml(entry.key)}</Key><LastModified>2026-12-09T01:21:33.000Z</LastModified><ETag>&quot;${escapeXml(etag)}&quot;</ETag><Size>${size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
       })
       .join("");
     const prefixes = page

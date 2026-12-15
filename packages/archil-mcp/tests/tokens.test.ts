@@ -39,6 +39,46 @@ describe("TokenCodec", () => {
   });
 });
 
+describe("cursor codec", () => {
+  it("round-trips compact binary cursors and keeps them short", () => {
+    const codec = new TokenCodec();
+    const cursor = codec.sealCursor(7, 42);
+    expect(codec.openCursor(cursor)).toEqual({ execution: 7, position: 42 });
+    expect(cursor).toMatch(/^[A-Za-z0-9_-]+$/u);
+    expect(cursor.length).toBeLessThanOrEqual(24);
+    expect(codec.sealCursor(0xffff_ffff, Number.MAX_SAFE_INTEGER).length).toBeLessThanOrEqual(30);
+    expect(codec.openCursor(codec.sealCursor(0xffff_ffff, Number.MAX_SAFE_INTEGER))).toEqual({
+      execution: 0xffff_ffff,
+      position: Number.MAX_SAFE_INTEGER,
+    });
+  });
+
+  it("rejects tampered, truncated, noncanonical, foreign and malformed cursors", () => {
+    const codec = new TokenCodec();
+    const cursor = codec.sealCursor(7, 42);
+    const bytes = Buffer.from(cursor, "base64url");
+    const flipped = Buffer.from(bytes);
+    flipped[3] = (flipped[3] ?? 0) ^ 1;
+    expect(codec.openCursor(flipped.toString("base64url"))).toBeUndefined();
+    expect(codec.openCursor(cursor.slice(0, -1))).toBeUndefined();
+    expect(codec.openCursor(`${cursor}A`)).toBeUndefined();
+    expect(codec.openCursor(`${cursor}=`)).toBeUndefined();
+    expect(codec.openCursor("forged.token")).toBeUndefined();
+    expect(codec.openCursor("")).toBeUndefined();
+    expect(new TokenCodec().openCursor(cursor)).toBeUndefined();
+    expect(codec.openCursor(codec.seal("cursor", { e: "exe-1", p: 42 }))).toBeUndefined();
+  });
+
+  it("rejects out-of-range sealing and different execution handles", () => {
+    const codec = new TokenCodec();
+    expect(codec.openCursor(codec.sealCursor(7, 1))).toEqual({ execution: 7, position: 1 });
+    expect(codec.openCursor(codec.sealCursor(8, 1))).toEqual({ execution: 8, position: 1 });
+    expect(() => codec.sealCursor(0, 1)).toThrow(RangeError);
+    expect(() => codec.sealCursor(7, -1)).toThrow(RangeError);
+    expect(() => codec.sealCursor(7, 1.5)).toThrow(RangeError);
+  });
+});
+
 describe("ContinuationStore", () => {
   it("binds state to tool and query", () => {
     const store = new ContinuationStore<number>(new TokenCodec(), 10);

@@ -31,7 +31,7 @@ import {
 } from "./adapters/types.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
-import { DomainError, errorMessage } from "./errors.js";
+import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
 import { cleanTerminalText } from "./output/terminal.js";
@@ -64,6 +64,8 @@ const SERVERLESS_OVERDUE_MS = 30_000;
 const WRITE_ACK_WAIT_MS = 5_000;
 /** How long output must stay quiet before a read that has seen new output returns it. */
 const OUTPUT_QUIET_MS = 1_000;
+/** How long an execution may stay `starting` before results report `startingForSeconds`. */
+const SLOW_START_HINT_MS = 30_000;
 /** How long exec_command with input or a terminal waits for the program's first output. */
 const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
@@ -108,6 +110,8 @@ interface WriteRecord {
 
 interface ExecutionRecord {
   executionId: string;
+  /** Server-internal 32-bit handle embedded in cursors instead of the long execution ID. */
+  cursorHandle: number;
   operationId: string;
   fingerprint: string;
   route: "serverless" | "dedicated";
@@ -278,6 +282,7 @@ export class ExecutionManager {
   private admitting = true;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private sequence = 0;
+  private nextCursorHandle = 1;
 
   constructor(private readonly deps: ManagerDependencies) {
     this.instanceTag = deps.instanceId.replace(/^srv-/u, "").slice(0, 12);
@@ -361,6 +366,9 @@ export class ExecutionManager {
         `${active} executions are active or unresolved; the limit is ${config.maxConcurrentExecutions}. No execution was created.`,
       );
 
+    if (this.nextCursorHandle > 0xffff_ffff)
+      throw new DomainError("RESOURCE_UNAVAILABLE", "This server has reached its execution limit; restart it.");
+    const cursorHandle = this.nextCursorHandle++;
     const executionId = `exe-${this.instanceTag}-${randomBytes(8).toString("hex")}`;
     const operationId = input.operationId ?? `op-${randomBytes(8).toString("hex")}`;
     const now = Date.now();
@@ -388,6 +396,7 @@ export class ExecutionManager {
     });
     const record: ExecutionRecord = {
       executionId,
+      cursorHandle,
       operationId,
       fingerprint,
       route,
@@ -1122,7 +1131,7 @@ export class ExecutionManager {
 
   private failStart(record: ExecutionRecord, code: string, message: string): void {
     record.status = "failedToStart";
-    record.startError = { code, message };
+    record.startError = { code, message: boundErrorDetail(message) };
     record.stdinClosed = true;
     this.closeOutput(record);
     record.resolveProcessDone();
@@ -1384,7 +1393,7 @@ export class ExecutionManager {
       );
     if (record.stdinClosed)
       throw new DomainError("STDIN_CLOSED", "Standard input is closed for this execution.", {
-        context: { executionId: record.executionId, status: record.status },
+        context: { executionId: record.executionId },
       });
     if (record.process === null) {
       if (
@@ -1547,13 +1556,16 @@ export class ExecutionManager {
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
     const tail = input.from === "end";
+    const latestAtCall = record.transcript.latest;
     // A tail read waits for output beyond what exists now, then reads the end as it stands on return.
     const start =
       input.cursor !== undefined
         ? this.position(record, input.cursor)
         : tail
-          ? record.transcript.latest
+          ? latestAtCall
           : record.transcript.earliest;
+    // A cursor read wakes for unread output already past it; a start read waits for output new to this call.
+    const wakeAt = input.cursor === undefined && !tail ? latestAtCall : start;
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const initialVersion = record.stateVersion;
     await this.collect(
@@ -1564,6 +1576,7 @@ export class ExecutionManager {
       signal,
       () => this.stateWake(record, input.knownStateVersion, initialVersion),
       options.returnOnFirstOutput === true,
+      wakeAt,
     );
     return this.view(record, {
       position: start,
@@ -1625,7 +1638,6 @@ export class ExecutionManager {
           : {
               operationId: input.operationId,
               status: this.tombstones.has(input.operationId) ? "expired" : "notFound",
-              execution: null,
             };
     } else {
       const query = JSON.stringify([input.includeCompleted, input.limit]);
@@ -1649,8 +1661,8 @@ export class ExecutionManager {
       serverInstanceId: this.deps.instanceId,
       ...(input.includeServerInfo ? this.serverInfo() : {}),
       executions,
-      operation,
-      continuationToken,
+      ...(operation === null ? {} : { operation }),
+      ...(continuationToken === null ? {} : { continuationToken }),
     };
   }
 
@@ -1754,6 +1766,8 @@ export class ExecutionManager {
       : Math.max(request.position, transcript.earliest);
     const page = this.readPage(record, position, request.maxOutputBytes, request.raw);
     const skipped = request.tail ? { skippedBytes: position - transcript.earliest } : {};
+    // A page that ends before the retained end leaves output the caller has not seen; say how much.
+    const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};
     if (request.verbose)
       return {
         readFromCursor: this.cursor(record, position),
@@ -1762,6 +1776,7 @@ export class ExecutionManager {
         latestCursor: this.cursor(record, transcript.latest),
         outputBytes: page.bytes,
         ...skipped,
+        ...unread,
         hasMoreOutput: transcript.latest > page.next,
         effectiveWaitSeconds: request.effectiveWait,
         observationComplete: this.completionConfirmed(record) && page.next >= transcript.latest,
@@ -1770,6 +1785,7 @@ export class ExecutionManager {
     return {
       ...this.compactState(record),
       ...skipped,
+      ...unread,
       hasMoreOutput: transcript.latest > page.next,
       nextCursor: this.cursor(record, page.next),
       output: mergeEvents(page.events),
@@ -1813,6 +1829,7 @@ export class ExecutionManager {
       record.durability.status === "failed" ||
       (record.durability.status === "pending" && ended);
     const loss = transcript.loss;
+    const startingFor = this.slowStartSeconds(record);
     return {
       status: record.status,
       exitCode: record.exitCode,
@@ -1825,6 +1842,7 @@ export class ExecutionManager {
         : {}),
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
       elapsedSeconds: this.elapsedSeconds(record),
+      ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
       ...(cleanupNotable ? { cleanup: { ...record.cleanup } } : {}),
       ...(durabilityNotable ? { durability: { ...record.durability } } : {}),
       ...(loss === null ? {} : { outputLoss: loss }),
@@ -1880,6 +1898,7 @@ export class ExecutionManager {
     const expiresAt =
       record.completedAt === null ? null : record.completedAt + this.deps.config.limits.retentionSeconds * 1000;
     const loss: OutputLoss | null = record.transcript.loss;
+    const startingFor = this.slowStartSeconds(record);
     return {
       operationId: record.operationId,
       serverInstanceId: this.deps.instanceId,
@@ -1894,6 +1913,7 @@ export class ExecutionManager {
       exitedAt: iso(record.exitedAt),
       deadlineAt: iso(record.deadlineAt),
       elapsedSeconds: this.elapsedSeconds(record),
+      ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
       timeoutSeconds: record.timeoutSeconds,
       timeoutReached: this.timeoutReached(record),
       stopRequested: record.stopRequested,
@@ -1940,21 +1960,35 @@ export class ExecutionManager {
     return Math.round(Math.max(0, end - record.createdAt) / 100) / 10;
   }
 
+  /**
+   * How long a still-`starting` execution has waited for Archil to confirm it,
+   * once that wait is long enough to be worth reporting.
+   *
+   * @param record - Execution being reported
+   * @returns Seconds since acceptance when the status is `starting` and the threshold has passed; otherwise undefined
+   */
+  private slowStartSeconds(record: ExecutionRecord): number | undefined {
+    if (record.status !== "starting") return undefined;
+    const elapsedMs = Date.now() - record.createdAt;
+    if (elapsedMs < SLOW_START_HINT_MS) return undefined;
+    return Math.round(elapsedMs / 100) / 10;
+  }
+
   private cursor(record: ExecutionRecord, position: number): string {
-    return this.deps.codec.seal("cursor", { e: record.executionId, p: position });
+    return this.deps.codec.sealCursor(record.cursorHandle, position);
   }
 
   private position(record: ExecutionRecord, cursor: string): number {
-    const payload = this.deps.codec.open("cursor", cursor);
-    if (payload === undefined || payload.e !== record.executionId || typeof payload.p !== "number")
+    const payload = this.deps.codec.openCursor(cursor);
+    if (payload === undefined || payload.execution !== record.cursorHandle)
       throw new DomainError("CURSOR_INVALID", "The cursor was not issued for this execution by this server instance.", {
         context: { executionId: record.executionId, restartCursor: this.cursor(record, record.transcript.earliest) },
       });
-    if (payload.p > record.transcript.latest)
+    if (payload.position > record.transcript.latest)
       throw new DomainError("CURSOR_INVALID", "The cursor is beyond the retained output.", {
         context: { executionId: record.executionId, restartCursor: this.cursor(record, record.transcript.earliest) },
       });
-    if (payload.p < record.transcript.earliest)
+    if (payload.position < record.transcript.earliest)
       throw new DomainError("CURSOR_EXPIRED", "Output before the earliest retained position is no longer available.", {
         context: {
           executionId: record.executionId,
@@ -1962,7 +1996,7 @@ export class ExecutionManager {
           outputLoss: record.transcript.loss,
         },
       });
-    return payload.p;
+    return payload.position;
   }
 
   private completionConfirmed(record: ExecutionRecord): boolean {
@@ -2037,7 +2071,7 @@ export class ExecutionManager {
   }
 
   /**
-   * Wait for output past `start` or a state change, then keep collecting
+   * Wait for output past `wakeAt` or a state change, then keep collecting
    * output until it has been quiet for the quiet period, the page is full,
    * the wait ends or the execution comes to rest. One response then carries a
    * whole burst of output instead of its first fragment.
@@ -2049,6 +2083,7 @@ export class ExecutionManager {
    * @param signal - Request abort signal; aborting ends only the wait
    * @param stateChanged - Whether a state change without output should end the wait
    * @param returnOnFirstOutput - Return once new output exists, without collecting more
+   * @param wakeAt - Transcript position whose advance ends the wait; defaults to `start`
    */
   private async collect(
     record: ExecutionRecord,
@@ -2058,10 +2093,11 @@ export class ExecutionManager {
     signal: AbortSignal | undefined,
     stateChanged: () => boolean,
     returnOnFirstOutput = false,
+    wakeAt = start,
   ): Promise<void> {
     const deadline = Date.now() + ms;
     const transcript = record.transcript;
-    await this.waitFor(record, ms, signal, () => transcript.latest > start || this.resting(record) || stateChanged());
+    await this.waitFor(record, ms, signal, () => transcript.latest > wakeAt || this.resting(record) || stateChanged());
     if (returnOnFirstOutput || transcript.latest <= start) return;
     const full = (): boolean => transcript.latest - start >= maxBytes;
     for (;;) {
@@ -2090,8 +2126,9 @@ export class ExecutionManager {
     // After the command has ended, cleanup and durability move through several
     // internal steps; only the final state, which `resting` detects, is worth a response.
     if (this.ended(record)) return false;
-    if (knownStateVersion !== undefined) return record.stateVersion > knownStateVersion;
-    return record.stateVersion > initialVersion;
+    // A version older than the call is stale; it must not end the wait before any change.
+    const baseline = knownStateVersion === undefined ? initialVersion : Math.max(knownStateVersion, initialVersion);
+    return record.stateVersion > baseline;
   }
 
   private ended(record: ExecutionRecord): boolean {

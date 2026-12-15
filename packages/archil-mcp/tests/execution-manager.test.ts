@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { classify } from "../src/adapters/archil.js";
 import { ProviderError } from "../src/adapters/types.js";
 import { type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
@@ -342,6 +343,15 @@ describe("serverless execution", () => {
   it.each([
     [new ProviderError("rejected", "bad image", 400), "PROVIDER_REJECTED"],
     [new ProviderError("unavailable", "no capacity", 503), "RESOURCE_UNAVAILABLE"],
+    [classify(new Error("internal_server_error: Exec failed: could not reach its VM")), "RESOURCE_UNAVAILABLE"],
+    [classify(new Error("no_capacity: no room in the region")), "RESOURCE_UNAVAILABLE"],
+    [classify(new Error("runtime_retryable: try again later")), "RESOURCE_UNAVAILABLE"],
+    [classify(new Error("sandbox_unavailable: temporarily gone")), "RESOURCE_UNAVAILABLE"],
+    [classify(new Error("invalid_image: unknown image")), "PROVIDER_REJECTED"],
+    [classify(new Error("invalid_size: too large")), "PROVIDER_REJECTED"],
+    [classify(new Error("quota_exceeded: quota reached")), "PROVIDER_REJECTED"],
+    [classify(new Error("permission_denied: denied")), "PROVIDER_REJECTED"],
+    [classify(new Error("session_rejected: the sandbox moved")), "PROVIDER_REJECTED"],
   ])("maps a definitive start failure to failedToStart (%s)", async (failure, code) => {
     const h = harness();
     h.serverless.onStart = () => {
@@ -360,6 +370,24 @@ describe("serverless execution", () => {
     const h = harness();
     h.serverless.onStart = () => {
       throw new ProviderError("transport", "connection reset");
+    };
+    const result = await h.manager.execCommand(execInput());
+    expect(result).toMatchObject({ status: "unknown", exitCode: null, completionConfirmed: false });
+  });
+
+  it("reports a connection closed before start as unknown, because the command may have run", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw classify(new Error("connection_closed: Process connection closed before ready"));
+    };
+    const result = await h.manager.execCommand(execInput());
+    expect(result).toMatchObject({ status: "unknown", exitCode: null, completionConfirmed: false });
+  });
+
+  it("treats an unrecognized in-band provider code as an unknown outcome", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw classify(new Error("mystery_failure: something happened"));
     };
     const result = await h.manager.execCommand(execInput());
     expect(result).toMatchObject({ status: "unknown", exitCode: null, completionConfirmed: false });
@@ -976,19 +1004,21 @@ describe("observation", () => {
     expect(last.observationComplete).toBe(true);
   });
 
-  it("waits for new output, returns at once for a newer state version, and stops waiting on abort", async () => {
+  it("waits for new output, ignores a stale known state version, and stops waiting on abort", async () => {
     const h = harness();
     const process = new FakeProcess();
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ command: "slow" }))) as Execution;
     const cursor = String(started.nextCursor);
 
+    // A knownStateVersion older than the call's starting version is stale and does not end the wait.
     const stale = Date.now();
     const known = await h.manager.readProcess(
-      read(started.executionId, { cursor, waitSeconds: 2, knownStateVersion: 0 }),
+      read(started.executionId, { cursor, waitSeconds: 1, knownStateVersion: 0 }),
     );
-    expect(Date.now() - stale).toBeLessThan(500);
+    expect(Date.now() - stale).toBeGreaterThanOrEqual(800);
     expect(known.status).toBe("running");
+    expect(known.output).toEqual([]);
 
     setTimeout(() => process.emit("stdout", "late\n"), 100);
     const waited = await h.manager.readProcess(
@@ -1017,6 +1047,9 @@ describe("observation", () => {
     const h = harness();
     const a = (await h.manager.execCommand(execInput({ command: "a" }))) as Execution;
     const b = (await h.manager.execCommand(execInput({ command: "b" }))) as Execution;
+    expect(String(a.nextCursor).length).toBeLessThanOrEqual(24);
+    expect(a.nextCursor).not.toBe(b.nextCursor);
+    expect((await h.manager.readProcess(read(a.executionId, { cursor: String(a.nextCursor) }))).status).toBe("exited");
     expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: String(b.nextCursor) })))).code).toBe(
       "CURSOR_INVALID",
     );
@@ -1067,13 +1100,9 @@ describe("listing", () => {
     const active = (await h.manager.execCommand(execInput({ command: "sleep 9" }))) as Execution;
     const listing = await h.manager.listProcesses(list());
     expect((listing.executions as Execution[]).map((execution) => execution.executionId)).toEqual([active.executionId]);
-    expect(Object.keys(listing)).toEqual([
-      "resultKind",
-      "serverInstanceId",
-      "executions",
-      "operation",
-      "continuationToken",
-    ]);
+    expect(Object.keys(listing)).toEqual(["resultKind", "serverInstanceId", "executions"]);
+    expect(listing).not.toHaveProperty("operation");
+    expect(listing).not.toHaveProperty("continuationToken");
     expect(listing).toMatchObject({ resultKind: "listing", serverInstanceId: h.instanceId });
     expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       workspaceRoot: "/mnt/archil",
@@ -1088,7 +1117,7 @@ describe("listing", () => {
     const token = String(page.continuationToken);
     const second = await h.manager.listProcesses(list({ includeCompleted: true, limit: 1, continuationToken: token }));
     expect((second.executions as Execution[]).map((execution) => execution.executionId)).toEqual([active.executionId]);
-    expect(second.continuationToken).toBeNull();
+    expect(second).not.toHaveProperty("continuationToken");
     const mismatch = await rejection(
       h.manager.listProcesses(list({ includeCompleted: false, limit: 1, continuationToken: token })),
     );
@@ -1103,11 +1132,11 @@ describe("listing", () => {
     expect(found.operation).toMatchObject({ operationId: "op-0", status: "found" });
     for (let index = 1; index <= 64; index++) await h.manager.execCommand(execInput({ operationId: `op-${index}` }));
     const expired = await h.manager.listProcesses(list({ operationId: "op-0" }));
-    expect(expired.operation).toEqual({ operationId: "op-0", status: "expired", execution: null });
+    expect(expired.operation).toEqual({ operationId: "op-0", status: "expired" });
     const retained = await h.manager.listProcesses(list({ operationId: "op-1" }));
     expect(retained.operation).toMatchObject({ status: "found" });
     const missing = await h.manager.listProcesses(list({ operationId: "never" }));
-    expect(missing.operation).toEqual({ operationId: "never", status: "notFound", execution: null });
+    expect(missing.operation).toEqual({ operationId: "never", status: "notFound" });
     const reused = (await h.manager.execCommand(execInput({ operationId: "op-0", command: "different" }))) as Execution;
     expect(reused.replayed).toBe(false);
   });
@@ -1615,17 +1644,98 @@ describe("collecting output", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it("returns at once when the output it would return went quiet before the call", async () => {
-    const h = harness({ outputQuietMs: 300 });
+  it("waits for output new to a start read, then returns the page from the start", async () => {
+    const h = harness({ outputQuietMs: 200 });
     const process = new FakeProcess().emit("stdout", "old\n");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
     await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    emitLater(process, 100, "new\n");
     const before = Date.now();
     const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
-    expect(Date.now() - before).toBeLessThan(200);
+    expect(Date.now() - before).toBeGreaterThanOrEqual(50);
+    expect(outputText(page)).toBe("old\nnew\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("honors waitSeconds for a start read even when earlier output is quiet", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 1 }));
+    expect(Date.now() - before).toBeGreaterThanOrEqual(800);
     expect(outputText(page)).toBe("old\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("reports unreadBytes when output is retained after the page", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "0123456789");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "0123456789");
+    const first = await h.manager.readProcess({
+      executionId: started.executionId,
+      waitSeconds: 0,
+      maxOutputBytes: 4,
+      raw: false,
+      verbose: false,
+    });
+    expect(outputText(first)).toBe("0123");
+    expect(first).toMatchObject({ hasMoreOutput: true, unreadBytes: 6 });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(first).success).toBe(true);
+    const verbose = await h.manager.readProcess(read(started.executionId, { maxOutputBytes: 4 }));
+    expect(verbose).toMatchObject({ hasMoreOutput: true, unreadBytes: 6 });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+    const rest = await h.manager.readProcess({
+      executionId: started.executionId,
+      cursor: String(first.nextCursor),
+      waitSeconds: 0,
+      maxOutputBytes: 100,
+      raw: false,
+      verbose: false,
+    });
+    expect(outputText(rest)).toBe("456789");
+    expect(rest).toMatchObject({ hasMoreOutput: false });
+    expect(rest).not.toHaveProperty("unreadBytes");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("returns unread output past a cursor at once instead of waiting", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "one\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "one\n");
+    const first = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0 }));
+    process.emit("stdout", "two\n");
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "one\ntwo\n");
+    const before = Date.now();
+    const page = await h.manager.readProcess(
+      read(started.executionId, { cursor: String(first.nextCursor), waitSeconds: 5 }),
+    );
+    expect(Date.now() - before).toBeLessThan(1500);
+    expect(outputText(page)).toBe("two\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("waits for output beyond the end for a tail read", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    emitLater(process, 100, "new\n");
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { from: "end", waitSeconds: 2 }));
+    expect(Date.now() - before).toBeGreaterThanOrEqual(50);
+    expect(outputText(page)).toBe("old\nnew\n");
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
@@ -1810,6 +1920,60 @@ describe("compact results", () => {
     expect(failed).toMatchObject({ status: "failedToStart", startError: { code: "PROVIDER_REJECTED" } });
     expect(failed).not.toHaveProperty("durability");
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(failed).success).toBe(true);
+  });
+
+  it("reports how long a start has been pending once it passes 30 seconds", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    let resolveStart: ((process: FakeProcess) => void) | undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        resolveStart = resolve;
+      });
+    const established = Date.now();
+    const started = (await h.manager.execCommand(execInput({ verbose: false }))) as CompactPage;
+    expect(started).toMatchObject({ status: "starting" });
+    expect(started).not.toHaveProperty("startingForSeconds");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(established + 29_000);
+    try {
+      const early = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0, verbose: false }));
+      expect(early.status).toBe("starting");
+      expect(early).not.toHaveProperty("startingForSeconds");
+      clock.mockReturnValue(established + 31_000);
+      const compact = await h.manager.readProcess(
+        read(String(started.executionId), { waitSeconds: 0, verbose: false }),
+      );
+      expect(compact.status).toBe("starting");
+      expect(compact.startingForSeconds).toBeGreaterThanOrEqual(30);
+      expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
+      const verbose = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0 }));
+      expect(verbose.startingForSeconds).toBeGreaterThanOrEqual(30);
+      expect(verbose.startingForSeconds).toBe(verbose.elapsedSeconds);
+      expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
+    const finished = new FakeProcess();
+    finished.finish({ status: "completed", exitCode: 0, reason: null });
+    resolveStart?.(finished);
+  });
+});
+
+describe("provider error classification", () => {
+  it.each([
+    ["internal_server_error: Exec failed: could not reach its VM", "unavailable"],
+    ["no_capacity: no capacity in the region", "unavailable"],
+    ["runtime_retryable: try again later", "unavailable"],
+    ["disk_unavailable: temporarily down", "unavailable"],
+    ["connection_closed: Process connection closed before ready", "transport"],
+    ["invalid_image: unknown image", "rejected"],
+    ["invalid_size: too large", "rejected"],
+    ["quota_exceeded: quota reached", "rejected"],
+    ["permission_denied: denied", "rejected"],
+    ["session_rejected: the sandbox moved", "rejected"],
+    ["mystery_failure: unknown problem", "transport"],
+    ["ordinary transport failure", "transport"],
+  ])("classifies %s as %s", (message, kind) => {
+    expect(classify(new Error(message)).kind).toBe(kind);
   });
 });
 

@@ -8,13 +8,7 @@
 
 import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import type { z } from "zod";
-import {
-  buildInputSchemas,
-  OUTPUT_SCHEMAS,
-  type StartupDefaults,
-  TOOL_DESCRIPTIONS,
-  type ToolName,
-} from "./contracts.js";
+import { buildInputSchemas, type StartupDefaults, TOOL_DESCRIPTIONS, type ToolName } from "./contracts.js";
 import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
@@ -178,7 +172,6 @@ export function createServer(deps: ServerDependencies): McpServer {
         title: annotation.title,
         description: TOOL_DESCRIPTIONS[name],
         inputSchema: publishOnly(schemas[name]),
-        outputSchema: OUTPUT_SCHEMAS[name] as StandardSchemaWithJSON,
         annotations: {
           title: annotation.title,
           readOnlyHint: annotation.readOnly,

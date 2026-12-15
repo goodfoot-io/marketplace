@@ -7,7 +7,7 @@
  * Runtime checks beyond JSON Schema (UTF-8 byte lengths, environment size,
  * cross-field rules) run in the handlers.
  *
- * @summary Tool names, descriptions and input and output schemas published to MCP clients
+ * @summary Tool names, descriptions and input schemas published to MCP clients, plus internal result schemas
  */
 
 import { z } from "zod";
@@ -31,9 +31,9 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program\'s first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.',
+    'Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program\'s first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start; while status is starting after 30 seconds, startingForSeconds reports how long Archil has not confirmed the start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.',
   read_process:
-    'Wait for output or a state change from an execution and return a page of its output. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response\'s nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. Once the command has ended, the call returns when cleanup and durability are final.',
+    'Wait for output or a state change from an execution and return a page of its output. A read with no cursor returns its page from the earliest retained output but waits for output that arrives after the call begins; a cursor read returns at once when unread output already follows the cursor and otherwise waits for output past it; from "end" waits for output past the current end. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response\'s nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. When more output is retained after the page, unreadBytes gives how many bytes are waiting; a read with no cursor that returns a full first page with a large unreadBytes has only shown the beginning, so follow it with nextCursor or read from "end". Once the command has ended, the call returns when cleanup and durability are final.',
   write_stdin:
     "Send text to an execution started with stdin or terminal, or close its standard input, then wait briefly and return the output that follows, so one call covers one exchange with an interactive program. Use read_process for output that comes later.",
   terminate_process:
@@ -41,15 +41,15 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   list_processes:
     "List active executions and inspect retained execution results. Each entry gives the execution's status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome; set verbose for full records. Set includeServerInfo to also get the server's defaults, image capabilities and limits.",
   read_file:
-    "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag.",
+    "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag; Archil does not refresh an ETag after an in-place write through the mount, so edit_file verifies expectedEtag against the content's MD5 and refuses a file whose content no longer matches it. A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails instead, and the error names the link; read the link's target path or use a shell command.",
   write_file:
-    "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error.",
+    "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error. When the object service fails ambiguously (a 5xx, transport failure or exhausted budget), the server reads the file back: it reports success if the new content landed, resends once if the file proves the write did not apply, and otherwise returns OUTCOME_UNKNOWN or, when proven not applied, WRITE_NOT_APPLIED.",
   edit_file:
-    "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since; the check and the write are separate requests, so a write that lands between them is overwritten. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
+    "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since: the current ETag must match and the content's MD5 must equal it, so an ETag left stale by an in-place write through the mount is refused, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused; omit expectedEtag to edit such a file. The check and the write are separate requests, so a write that lands between them is overwritten. A path that passes through a symbolic link in a parent directory is not followed and returns UNSUPPORTED_FILE_TYPE naming the link; use the link's target path or a shell command. When the write fails ambiguously, the server reads the file back and resends once only if the file still matches the content that was read; otherwise it returns OUTCOME_UNKNOWN or WRITE_NOT_APPLIED. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
   list_files:
     "List the files and directories directly inside a workspace directory, or every file beneath it with recursive. A recursive listing leaves out .git and node_modules directories unless exclude says otherwise, and its excluded field lists the directories it left out. A symbolic link or special file is listed as an empty file.",
   stat_file:
-    "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools; inspect them with exec_command.",
+    "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools, whether the path is the link itself or passes through one in a parent directory; the error names the link. Inspect it with exec_command.",
   glob: "Find files matching a glob pattern in the shared workspace. .git and node_modules directories are not searched unless exclude says otherwise or the pattern names them in its literal leading part; the excluded field lists the directories that were skipped. Directories are never returned; a symbolic link is matched as if it were an empty file.",
 });
 
@@ -92,13 +92,13 @@ const outputCursor = z
   .max(4096)
   .optional()
   .describe(
-    "Output position to read from, normally the nextCursor of the previous response for this execution. Omission begins at the earliest retained output, repeating output already returned; any earlier output loss is reported explicitly.",
+    "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor. Unread output already past it is returned at once; otherwise the call waits for output past it. Omitting cursor begins at the earliest retained output, repeating output already returned, and waits for output that arrives after the call begins; any earlier output loss is reported explicitly.",
   );
 const readFrom = z
   .enum(["start", "end"])
   .optional()
   .describe(
-    'Where to read when no cursor is given. "start", the default, begins at the earliest retained output. "end" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.',
+    'Where to read when no cursor is given. "start", the default, begins at the earliest retained output and waits for output that arrives after the call begins. "end" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; it waits for output past the current end, skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.',
   );
 const stopCursor = z
   .string()
@@ -106,7 +106,7 @@ const stopCursor = z
   .max(4096)
   .optional()
   .describe(
-    "Output position to read from, normally the nextCursor of the previous response for this execution, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
+    "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
   );
 const stopFrom = z
   .enum(["start", "end"])
@@ -279,7 +279,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         executionId: executionId("Execution handle returned by exec_command in this server instance."),
         cursor: outputCursor,
         from: readFrom,
-        waitSeconds: waitSeconds(10, "new output or a state change"),
+        waitSeconds: waitSeconds(10, "output new to this call or a state change"),
         maxOutputBytes: outputBytes,
         knownStateVersion: z
           .number()
@@ -288,7 +288,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(Number.MAX_SAFE_INTEGER)
           .optional()
           .describe(
-            "Last observed stateVersion, from a verbose result. Return immediately when a newer state is already known, even when there is no new output.",
+            "Last observed stateVersion, from a verbose result. The wait ends early when the state changes past this version; a value older than the version at the call's start is treated as the starting version, so it does not end the wait before a new change.",
           ),
         raw,
         verbose,
@@ -327,7 +327,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(4096)
           .optional()
           .describe(
-            "Output position the returned page starts from, normally the nextCursor of the previous response for this execution. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
+            "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor; the page starts there. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
           ),
         waitSeconds: waitSeconds(1, "the program's response after the input is handed off"),
         maxOutputBytes: outputBytes,
@@ -480,7 +480,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(256)
           .optional()
           .describe(
-            "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs.",
+            "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs or its content's MD5 no longer matches it; a non-MD5 ETag is refused because the content cannot be verified.",
           ),
         mode: z
           .number()
@@ -595,12 +595,19 @@ const outputLoss = z
   .strict();
 const startError = z.object({ code: z.string(), message: z.string() }).strict();
 
+const startingForSeconds = z
+  .number()
+  .min(0)
+  .optional()
+  .describe(
+    "Present while status is starting and the start has taken 30 seconds or more: seconds since the execution was accepted. Archil has not confirmed that the command started, so a start this slow is likely a provider fault rather than a bad request.",
+  );
 /**
  * State fields of the default, compact execution page and listing entry, in
  * the order they are returned. Optional fields
  * appear only when they say something: a stop, a reached deadline, a start
- * failure, an unknown outcome, open input, or cleanup and durability that
- * have not reached their expected outcome.
+ * failure, a slow start, an unknown outcome, open input, or cleanup and
+ * durability that have not reached their expected outcome.
  */
 const compactState = {
   status: executionStatus,
@@ -618,14 +625,21 @@ const compactState = {
   exitReason: z.string().optional(),
   stdinOpen: z.boolean().optional(),
   elapsedSeconds: z.number().min(0),
+  startingForSeconds,
   cleanup: cleanupState.optional(),
   durability: durabilityState.optional(),
   outputLoss: outputLoss.optional(),
   totalOutputBytes: count,
 };
+const unreadBytes = count
+  .optional()
+  .describe(
+    "Retained bytes after this page that it did not return; pass nextCursor to read them. A read with no cursor always starts at the earliest retained output, so a large unreadBytes on a full first page means later output is already waiting.",
+  );
 const compactPage = {
   ...compactState,
   skippedBytes: count.optional(),
+  unreadBytes,
   hasMoreOutput: z.boolean(),
   nextCursor: z.string(),
   output: z.array(z.object({ stream: outputStream, data: z.string() }).strict()),
@@ -661,6 +675,7 @@ const executionSummary = {
   exitedAt: z.string().nullable(),
   deadlineAt: z.string(),
   elapsedSeconds: z.number().min(0),
+  startingForSeconds,
   timeoutSeconds: z.number().int(),
   timeoutReached: z.boolean(),
   stopRequested: stopReason.nullable(),
@@ -696,6 +711,7 @@ const verbosePage = {
   latestCursor: z.string(),
   outputBytes: count,
   skippedBytes: count.optional(),
+  unreadBytes,
   hasMoreOutput: z.boolean(),
   effectiveWaitSeconds: count,
   observationComplete: z.boolean(),
@@ -784,11 +800,11 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
         .object({
           operationId: z.string(),
           status: z.enum(["found", "notFound", "expired"]),
-          execution: entry.nullable(),
+          execution: entry.optional(),
         })
         .strict()
-        .nullable(),
-      continuationToken: z.string().nullable(),
+        .optional(),
+      continuationToken: z.string().optional(),
     })
     .strict();
 }
@@ -807,7 +823,7 @@ const textPage = z
     endLine: count,
     totalLines: count.nullable(),
     truncated: z.boolean(),
-    nextOffset: z.number().int().min(1).nullable(),
+    nextOffset: z.number().int().min(1).optional(),
     cutLine: z.number().int().min(1).optional(),
   })
   .strict();
@@ -871,7 +887,7 @@ const fileListing = z
         .strict(),
     ),
     excluded: excludedReport,
-    continuationToken: z.string().nullable(),
+    continuationToken: z.string().optional(),
   })
   .strict();
 const globMatches = z
@@ -883,10 +899,15 @@ const globMatches = z
     scannedEntries: count,
     scanLimitReached: z.boolean(),
     excluded: excludedReport,
-    continuationToken: z.string().nullable(),
+    continuationToken: z.string().optional(),
   })
   .strict();
 
+/**
+ * Internal result schemas used by tests to validate tool results. They are not
+ * published as `outputSchema` in `tools/list`; Codex does not consume published
+ * output schemas and the manifest is much smaller without them.
+ */
 export const OUTPUT_SCHEMAS: Readonly<Record<ToolName, z.ZodType>> = Object.freeze({
   exec_command: z.union([compactExecution, verboseExecution, errorResult]),
   read_process: z.union([compactExecution, verboseExecution, errorResult]),

@@ -174,7 +174,8 @@ describe.concurrent("gate 7: native file behaviour", () => {
 
   it("lists an empty directory as empty and a missing one as not found", async ({ expect }) => {
     const empty = await server.call("list_files", { path: "nf/empty" });
-    expect(empty).toMatchObject({ isError: false, entries: [], continuationToken: null });
+    expect(empty).toMatchObject({ isError: false, entries: [] });
+    expect(empty).not.toHaveProperty("continuationToken");
     expect(errorCode(await server.call("list_files", { path: "nf/missing" }))).toBe("NOT_FOUND");
     expect(errorCode(await server.call("stat_file", { path: "nf/missing" }))).toBe("NOT_FOUND");
     expect((await server.call("stat_file", { path: "nf/empty" })).kind).toBe("directory");
@@ -254,7 +255,8 @@ describe.concurrent("gate 7: native file behaviour", () => {
       limit: 10,
       continuationToken: first.continuationToken,
     });
-    expect(second).toMatchObject({ isError: false, paths: [], scanLimitReached: false, continuationToken: null });
+    expect(second).toMatchObject({ isError: false, paths: [], scanLimitReached: false });
+    expect(second).not.toHaveProperty("continuationToken");
     expect(Number(second.scannedEntries)).toBeGreaterThanOrEqual(500);
     const matched = await server.call("glob", { pattern: "f[1-3]", directory: "nf/page" });
     expect(matched.paths).toEqual(["/mnt/archil/nf/page/f1", "/mnt/archil/nf/page/f2", "/mnt/archil/nf/page/f3"]);
@@ -424,7 +426,8 @@ describe.concurrent("gate 9: file tool pages, edits, exclusions and consistency"
     expect(first).toMatchObject({ isError: false, startLine: 1, endLine: 2000, totalLines: 3000, truncated: true });
     expect(first.nextOffset).toBe(2001);
     const tail = await server.call("read_file", { path: "pages/n.txt", offset: 2999, lineNumbers: true });
-    expect(tail).toMatchObject({ content: "2999\t2999\n3000\t3000\n", truncated: false, nextOffset: null });
+    expect(tail).toMatchObject({ content: "2999\t2999\n3000\t3000\n", truncated: false });
+    expect(tail).not.toHaveProperty("nextOffset");
     const big = await server.call("read_file", { path: "pages/big.txt", offset: 200000, limit: 2 });
     expect(big).toMatchObject({ isError: false, content: "200000\n200001\n", totalLines: null, truncated: true });
   });
@@ -439,8 +442,8 @@ describe.concurrent("gate 9: file tool pages, edits, exclusions and consistency"
       isError: false,
       paths: ["/mnt/archil/ex/src/a.js", "/mnt/archil/ex/zz.js"],
       excluded: { count: 2, directories: ["/mnt/archil/ex/.git", "/mnt/archil/ex/node_modules"] },
-      continuationToken: null,
     });
+    expect(matched).not.toHaveProperty("continuationToken");
     // The excluded subtree is never scanned.
     expect(Number(matched.scannedEntries)).toBeLessThan(50);
     const listed = await server.call("list_files", { path: "ex", recursive: true });

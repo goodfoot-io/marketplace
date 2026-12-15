@@ -3,7 +3,7 @@
     {
       "name": "exec_command",
       "title": "Shell",
-      "description": "Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from \"end\" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user (\"root\" or \"uid:gid\"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.",
+      "description": "Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from \"end\" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start; while status is starting after 30 seconds, startingForSeconds reports how long Archil has not confirmed the start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user (\"root\" or \"uid:gid\"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -112,7 +112,7 @@
     {
       "name": "read_process",
       "title": "Read output",
-      "description": "Wait for output or a state change from an execution and return a page of its output. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response's nextCursor to receive only what is new, or from \"end\" to read the last part of the output, where failures and summaries usually are. Once the command has ended, the call returns when cleanup and durability are final.",
+      "description": "Wait for output or a state change from an execution and return a page of its output. A read with no cursor returns its page from the earliest retained output but waits for output that arrives after the call begins; a cursor read returns at once when unread output already follows the cursor and otherwise waits for output past it; from \"end\" waits for output past the current end. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response's nextCursor to receive only what is new, or from \"end\" to read the last part of the output, where failures and summaries usually are. When more output is retained after the page, unreadBytes gives how many bytes are waiting; a read with no cursor that returns a full first page with a large unreadBytes has only shown the beginning, so follow it with nextCursor or read from \"end\". Once the command has ended, the call returns when cleanup and durability are final.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -130,13 +130,13 @@
             "description": "Execution handle returned by exec_command in this server instance."
           },
           "cursor": {
-            "description": "Output position to read from, normally the nextCursor of the previous response for this execution. Omission begins at the earliest retained output, repeating output already returned; any earlier output loss is reported explicitly.",
+            "description": "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor. Unread output already past it is returned at once; otherwise the call waits for output past it. Omitting cursor begins at the earliest retained output, repeating output already returned, and waits for output that arrives after the call begins; any earlier output loss is reported explicitly.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
           },
           "from": {
-            "description": "Where to read when no cursor is given. \"start\", the default, begins at the earliest retained output. \"end\" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.",
+            "description": "Where to read when no cursor is given. \"start\", the default, begins at the earliest retained output and waits for output that arrives after the call begins. \"end\" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; it waits for output past the current end, skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.",
             "type": "string",
             "enum": [
               "start",
@@ -145,7 +145,7 @@
           },
           "waitSeconds": {
             "default": 10,
-            "description": "Longest time in seconds to wait for new output or a state change. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline.",
+            "description": "Longest time in seconds to wait for output new to this call or a state change. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline.",
             "type": "integer",
             "minimum": 0,
             "maximum": 50
@@ -158,7 +158,7 @@
             "maximum": 65536
           },
           "knownStateVersion": {
-            "description": "Last observed stateVersion, from a verbose result. Return immediately when a newer state is already known, even when there is no new output.",
+            "description": "Last observed stateVersion, from a verbose result. The wait ends early when the state changes past this version; a value older than the version at the call's start is treated as the starting version, so it does not end the wait before a new change.",
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
@@ -241,7 +241,7 @@
             "description": "Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write."
           },
           "cursor": {
-            "description": "Output position the returned page starts from, normally the nextCursor of the previous response for this execution. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
+            "description": "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor; the page starts there. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
@@ -327,7 +327,7 @@
             "description": "Execution handle to terminate. A completed execution is an idempotent no-op."
           },
           "cursor": {
-            "description": "Output position to read from, normally the nextCursor of the previous response for this execution, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
+            "description": "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
@@ -451,7 +451,7 @@
     {
       "name": "read_file",
       "title": "Read file",
-      "description": "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag.",
+      "description": "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag; Archil does not refresh an ETag after an in-place write through the mount, so edit_file verifies expectedEtag against the content's MD5 and refuses a file whose content no longer matches it. A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails instead, and the error names the link; read the link's target path or use a shell command.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -506,7 +506,7 @@
     {
       "name": "write_file",
       "title": "Write file",
-      "description": "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error.",
+      "description": "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error. When the object service fails ambiguously (a 5xx, transport failure or exhausted budget), the server reads the file back: it reports success if the new content landed, resends once if the file proves the write did not apply, and otherwise returns OUTCOME_UNKNOWN or, when proven not applied, WRITE_NOT_APPLIED.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -555,7 +555,7 @@
     {
       "name": "edit_file",
       "title": "Edit file",
-      "description": "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since; the check and the write are separate requests, so a write that lands between them is overwritten. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
+      "description": "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since: the current ETag must match and the content's MD5 must equal it, so an ETag left stale by an in-place write through the mount is refused, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused; omit expectedEtag to edit such a file. The check and the write are separate requests, so a write that lands between them is overwritten. A path that passes through a symbolic link in a parent directory is not followed and returns UNSUPPORTED_FILE_TYPE naming the link; use the link's target path or a shell command. When the write fails ambiguously, the server reads the file back and resends once only if the file still matches the content that was read; otherwise it returns OUTCOME_UNKNOWN or WRITE_NOT_APPLIED. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -605,7 +605,7 @@
             "description": "Replacements, applied in order, each to the text the previous ones produced. Either all apply or nothing is written."
           },
           "expectedEtag": {
-            "description": "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs.",
+            "description": "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs or its content's MD5 no longer matches it; a non-MD5 ETag is refused because the content cannot be verified.",
             "type": "string",
             "minLength": 1,
             "maxLength": 256
@@ -690,7 +690,7 @@
     {
       "name": "stat_file",
       "title": "Inspect file",
-      "description": "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools; inspect them with exec_command.",
+      "description": "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools, whether the path is the link itself or passes through one in a parent directory; the error names the link. Inspect it with exec_command.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,

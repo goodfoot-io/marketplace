@@ -13,6 +13,7 @@
  * @summary The six native file tools over the disk's object API with budgeted, paged results
  */
 
+import { createHash } from "node:crypto";
 import type { Limits } from "./config.js";
 import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError } from "./errors.js";
@@ -168,7 +169,7 @@ export class FileTools {
       endLine: page.endLine,
       totalLines: page.totalLines,
       truncated: page.truncated,
-      nextOffset: page.nextOffset,
+      ...(page.nextOffset === null ? {} : { nextOffset: page.nextOffset }),
       ...(page.cutLine === null ? {} : { cutLine: page.cutLine }),
     };
   }
@@ -196,7 +197,7 @@ export class FileTools {
    * @param input - Validated edit_file arguments
    * @param input.path - File to edit
    * @param input.edits - Replacements applied in order, all or nothing
-   * @param input.expectedEtag - ETag the file must still have when it is read
+   * @param input.expectedEtag - MD5 ETag the file must still have when it is read and that the content must still match
    * @param input.mode - Permission bits for the rewritten file
    * @returns The written file's path, size, mode and ETag, the replacement count and the changed line ranges
    * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
@@ -223,8 +224,26 @@ export class FileTools {
       if (read.metadata.etag !== expected)
         throw new DomainError(
           "FILE_CHANGED",
-          `${path.absolute} has changed since it was read: its ETag is now ${read.metadata.etag}, not ${expected}. Nothing was written.`,
+          `${path.absolute} changed: ETag is ${read.metadata.etag}, expected ${expected}. Nothing was written.`,
           { context: { etag: read.metadata.etag } },
+        );
+      // Archil keeps an object's ETag after an in-place write through the mount,
+      // so matching ETags alone do not prove the content is the one the caller read.
+      if (!/^[0-9a-f]{32}$/iu.test(expected))
+        throw new DomainError(
+          "PROVIDER_REJECTED",
+          `The ETag for ${path.absolute} (${expected}) is not an MD5 content hash. Nothing was written.`,
+          { recovery: "Read the file again, then edit it without expectedEtag." },
+        );
+      const digest = createHash("md5").update(read.bytes).digest("hex");
+      if (digest !== expected.toLowerCase())
+        throw new DomainError(
+          "FILE_CHANGED",
+          `${path.absolute} changed: ETag ${read.metadata.etag} matches, but the content MD5 is ${digest}. Nothing was written.`,
+          {
+            recovery: "Read the file again, then edit it without expectedEtag.",
+            context: { etag: read.metadata.etag, contentMd5: digest },
+          },
         );
     }
     let text: string;
@@ -244,7 +263,7 @@ export class FileTools {
       );
     // The current mode cannot be read back, so a script is recognised by its first line and kept executable.
     const mode = input.mode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
-    const { etag } = await this.objects.put(path.key, bytes, mode, budget);
+    const { etag } = await this.objects.put(path.key, bytes, mode, budget, { prior: read.bytes });
     return {
       resultKind: "file",
       path: path.absolute,
@@ -276,7 +295,7 @@ export class FileTools {
         contentType: metadata.contentType,
       };
     if (directory !== null) return directoryStat(path.absolute, directory.lastModified);
-    throw notFound(path);
+    throw await this.missingPath(path, budget);
   }
 
   async listFiles(input: {
@@ -378,7 +397,9 @@ export class FileTools {
       scannedEntries: scanned,
       scanLimitReached,
       ...excludedReport(scan.excluded),
-      continuationToken: more ? this.continuations.issue("glob", query, { kind: "glob", scan: scan.state }) : null,
+      ...(more
+        ? { continuationToken: this.continuations.issue("glob", query, { kind: "glob", scan: scan.state }) }
+        : {}),
     };
   }
 
@@ -452,9 +473,16 @@ export class FileTools {
       path: path.absolute,
       recursive: false,
       entries,
-      continuationToken: more
-        ? this.continuations.issue("list_files", query, { kind: "list", providerToken, buffered, exhausted })
-        : null,
+      ...(more
+        ? {
+            continuationToken: this.continuations.issue("list_files", query, {
+              kind: "list",
+              providerToken,
+              buffered,
+              exhausted,
+            }),
+          }
+        : {}),
     };
   }
 
@@ -508,9 +536,9 @@ export class FileTools {
       recursive: true,
       entries,
       ...excludedReport(scan.excluded),
-      continuationToken: more
-        ? this.continuations.issue("list_files", query, { kind: "tree", scan: scan.state })
-        : null,
+      ...(more
+        ? { continuationToken: this.continuations.issue("list_files", query, { kind: "tree", scan: scan.state }) }
+        : {}),
     };
   }
 
@@ -550,15 +578,43 @@ export class FileTools {
   }
 
   /**
-   * The error for a file read that found no object: IS_DIRECTORY when a directory is there, else NOT_FOUND.
+   * The error for a file read that found no object: IS_DIRECTORY when a directory is there,
+   * otherwise the missing-path diagnosis.
    *
    * @param path - Path that was read
-   * @param budget - Operation budget for the directory probe
+   * @param budget - Operation budget shared by the directory and ancestor probes
    * @returns The error to throw
    */
   private async missingFile(path: WorkspacePath, budget: OperationBudget): Promise<DomainError> {
     // The read already showed there is no file here; only a directory remains possible.
-    return (await this.directoryListing(path, budget)) !== null ? isDirectory(path) : notFound(path);
+    if ((await this.directoryListing(path, budget)) !== null) return isDirectory(path);
+    return await this.missingPath(path, budget);
+  }
+
+  /**
+   * The error for a path with neither a file nor a directory at its key. Walks the
+   * ancestors deepest-first with HEAD: a symlink or special file there cannot be
+   * followed by the object API, and a regular file blocks any path beneath it.
+   *
+   * @param path - Path whose key was confirmed absent
+   * @param budget - Operation budget shared by the ancestor probes
+   * @returns The error to throw: UNSUPPORTED_FILE_TYPE, NOT_DIRECTORY, or NOT_FOUND
+   */
+  private async missingPath(path: WorkspacePath, budget: OperationBudget): Promise<DomainError> {
+    for (let length = path.segments.length - 1; length >= 1; length--) {
+      const segments = path.segments.slice(0, length);
+      const key = segments.join("/");
+      const ancestor: WorkspacePath = { absolute: absoluteFromKey(key), key, segments };
+      let metadata: Awaited<ReturnType<ObjectClient["head"]>>;
+      try {
+        metadata = await this.objects.head(key, budget);
+      } catch (error) {
+        if (error instanceof DomainError && error.code === "UNSUPPORTED_FILE_TYPE") throw symlinkInPath(path, ancestor);
+        throw error;
+      }
+      if (metadata !== null) throw fileBlocksPath(path, ancestor);
+    }
+    return notFound(path);
   }
 
   private resume<K extends ContinuationState["kind"]>(
@@ -746,7 +802,7 @@ function directoryStat(path: string, lastModified: string | null): Record<string
 function tooLarge(path: WorkspacePath, limit: number, sizeBytes: number | null): DomainError {
   return new DomainError(
     "FILE_TOO_LARGE",
-    `${path.absolute} exceeds the ${limit}-byte limit${sizeBytes === null ? "" : ` (${sizeBytes} bytes)`}. No partial content was returned.`,
+    `${path.absolute} exceeds the ${limit}-byte limit${sizeBytes === null ? "" : ` (${sizeBytes} bytes)`}.`,
   );
 }
 
@@ -764,4 +820,19 @@ function notDirectory(path: WorkspacePath, trailingSlash = false): DomainError {
 
 function notFound(path: WorkspacePath): DomainError {
   return new DomainError("NOT_FOUND", `${path.absolute} does not exist.`);
+}
+
+function symlinkInPath(path: WorkspacePath, ancestor: WorkspacePath): DomainError {
+  return new DomainError(
+    "UNSUPPORTED_FILE_TYPE",
+    `${ancestor.absolute} is a symbolic link in the path to ${path.absolute}; the file tools do not follow symbolic links.`,
+    { recovery: "Read the link's target path, or use exec_command (readlink or cat)." },
+  );
+}
+
+function fileBlocksPath(path: WorkspacePath, ancestor: WorkspacePath): DomainError {
+  return new DomainError(
+    "NOT_DIRECTORY",
+    `${path.absolute} does not exist: ${ancestor.absolute} is a file, not a directory.`,
+  );
 }

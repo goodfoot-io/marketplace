@@ -5,8 +5,13 @@
  * The SDK's object helpers buffer whole responses, so reads here stream the
  * body and abort as soon as it exceeds the caller's bound. Requests carry the
  * API key as a bearer credential to the configured object endpoint only:
- * redirects are never followed. Reads retry transient failures; a mutation
- * whose outcome the network hides is reported as unknown, never replayed.
+ * redirects are never followed. Reads retry transient failures. A byte write
+ * whose outcome is hidden (5xx, transport failure or budget abort) is settled
+ * by reading the object back: success is reported when the bytes landed, the
+ * identical PUT is resent once when the read proves it did not apply and a
+ * resend is safe, and the outcome is reported as unknown only when neither the
+ * new bytes nor the expected prior state is there. Streaming writes and
+ * multipart completion are never replayed here.
  *
  * Every tool call runs within one `OperationBudget` (30 seconds by default)
  * that covers all of its requests, retries, metadata checks and pagination.
@@ -15,7 +20,8 @@
  * @summary Bounded, retrying S3-compatible object client for the disk with a shared per-operation time budget
  */
 
-import { DomainError, sanitize } from "./errors.js";
+import { DomainError, errorMessage, sanitize } from "./errors.js";
+import type { Logger } from "./logging.js";
 
 export interface ObjectClientOptions {
   baseUrl: string;
@@ -31,10 +37,18 @@ export interface ObjectClientOptions {
   /** Total budget for one file-tool operation, in milliseconds. Defaults to 30 seconds. */
   operationBudgetMs?: number;
   fetch?: typeof fetch;
+  /** Optional diagnostics log for ambiguous mutation failures. */
+  logger?: Logger;
 }
 
 /** Longest one attempt of a metadata request may take before it is abandoned and retried. */
 const ATTEMPT_MS = 10_000;
+
+/** Budget kept after an ambiguous write abort so one verification read can still settle it. */
+const WRITE_VERIFY_RESERVE_MS = 3_000;
+
+/** Delay before resending a byte PUT whose verification proved it did not apply. */
+const WRITE_RETRY_BACKOFF_MS = 500;
 
 /** One deadline shared by every native request a single file-tool call makes. */
 export class OperationBudget {
@@ -56,13 +70,15 @@ export class OperationBudget {
   }
 
   /**
-   * Create a signal tied to the remaining budget. Always at least 1 ms so an
-   * exhausted budget still yields a signal that aborts promptly.
+   * Create a signal tied to the remaining budget, optionally keeping `reserveMs`
+   * back so later work can still run. Always at least 1 ms so an exhausted
+   * budget still yields a signal that aborts promptly.
    *
-   * @returns Signal that aborts with a TimeoutError when the remaining budget elapses
+   * @param reserveMs - Budget to leave unallocated, for example for a verification read
+   * @returns Signal that aborts with a TimeoutError when the allocated budget elapses
    */
-  signal(): AbortSignal {
-    return AbortSignal.timeout(Math.max(1, this.remainingMs()));
+  signal(reserveMs = 0): AbortSignal {
+    return AbortSignal.timeout(Math.max(1, this.remainingMs() - Math.max(0, reserveMs)));
   }
 
   /**
@@ -79,7 +95,7 @@ export class OperationBudget {
   timeout(operation: string, subject: string): DomainError {
     return new DomainError(
       "FILE_OPERATION_TIMEOUT",
-      `${operation} for ${subject} did not finish within the ${Math.round(this.totalMs / 1000)}-second file operation budget.`,
+      `${operation} for ${subject} did not finish within the ${Math.round(this.totalMs / 1000)}-second file operation budget. Nothing was changed.`,
     );
   }
 }
@@ -126,6 +142,16 @@ export interface StreamBody {
 
 type RequestBody = Uint8Array | StreamBody;
 
+/** Details of a failed mutation kept for error context and logs. */
+interface MutationFailureInfo {
+  status: number | null;
+  code: string;
+  message: string;
+  retryAfter: string | null;
+  retryAfterMs: number | null;
+  transport: string | null;
+}
+
 export type OpenRead =
   | {
       kind: "ok";
@@ -158,6 +184,17 @@ export class ObjectClient {
    */
   budget(): OperationBudget {
     return new OperationBudget(this.budgetMs);
+  }
+
+  /**
+   * A PUT signal that leaves room inside the operation budget for a verification read.
+   *
+   * @param budget - Shared deadline for the write operation
+   * @returns Signal aborting the PUT before the budget ends, with a reserve capped to a quarter of small budgets
+   */
+  private writeSignal(budget: OperationBudget): AbortSignal {
+    const reserve = Math.min(WRITE_VERIFY_RESERVE_MS, Math.floor(budget.remainingMs() / 4));
+    return budget.signal(reserve);
   }
 
   /**
@@ -276,21 +313,38 @@ export class ObjectClient {
   }
 
   /**
-   * Replace `key` with `bytes`. Not retried: an ambiguous outcome is reported as unknown.
+   * Replace `key` with `bytes`. When a write fails ambiguously, one verification
+   * read settles it: success is reported if the bytes landed, the PUT is resent
+   * once if the object proves the write did not apply and resending is safe
+   * (`prior` is the content read before an edit), and otherwise the outcome is
+   * unknown or, when proven not applied, WRITE_NOT_APPLIED.
    *
    * @param key - Object key relative to the disk root, without a leading slash
    * @param bytes - Complete new file content
    * @param mode - POSIX permission bits for the file, sent in octal
    * @param budget - Shared deadline; the write is not sent when it is already exhausted
+   * @param options - Write context
+   * @param options.prior - Content the file held before an edit, used to prove a resend is safe
    * @returns The ETag of the written object, or null when the service sent none
    */
-  async put(key: string, bytes: Uint8Array, mode: number, budget = this.budget()): Promise<{ etag: string | null }> {
+  async put(
+    key: string,
+    bytes: Uint8Array,
+    mode: number,
+    budget = this.budget(),
+    options: { prior?: Uint8Array } = {},
+  ): Promise<{ etag: string | null }> {
     if (budget.exhausted)
       throw new DomainError(
         "FILE_OPERATION_TIMEOUT",
-        `The file operation budget ran out before ${displayKey(key)} was sent; nothing was written.`,
+        `The file operation budget ran out before ${displayKey(key)} was sent. Nothing was written.`,
       );
-    const written = await this.putObject(key, bytes, { mode, signal: budget.signal() });
+    const written = await this.putObject(key, bytes, {
+      mode,
+      signal: this.writeSignal(budget),
+      budget,
+      ...(options.prior === undefined ? {} : { prior: options.prior }),
+    });
     if (written.kind === "exists") throw new DomainError("WRITE_CONFLICT", `${displayKey(key)} already exists.`);
     return { etag: written.etag };
   }
@@ -298,22 +352,32 @@ export class ObjectClient {
   /**
    * One PutObject request. `body` is either the bytes or a stream of exactly
    * `length` bytes. With `ifNoneMatch`, an existing file or directory at `key`
-   * is left alone and reported as `exists`. Never retried here: a transport
-   * failure or 5xx is OUTCOME_UNKNOWN, marked retryable for callers that can
-   * safely send the same bytes again.
+   * is left alone and reported as `exists`. A byte body with a `budget` is
+   * settled by verification and at most one verified resend; a streaming body,
+   * or a call without a budget, is never replayed here, and a transport failure
+   * or 5xx is OUTCOME_UNKNOWN marked retryable for callers that can safely send
+   * the same bytes again.
    *
    * @param key - Object key relative to the disk root, without a leading slash
    * @param body - Bytes to store, or a stream of exactly `length` bytes
    * @param options - Request settings
    * @param options.mode - POSIX permission bits for the file, sent in octal
-   * @param options.signal - Aborts the request, typically derived from the operation budget
+   * @param options.signal - Aborts the first request, typically derived from the operation budget
    * @param options.ifNoneMatch - When true, the write is refused if anything already exists at `key`
+   * @param options.budget - Operation budget enabling verified settlement of a byte PUT
+   * @param options.prior - Content the file held before this write, used to prove a resend is safe
    * @returns `written` with the new ETag, or `exists` when `ifNoneMatch` found an existing entry
    */
   async putObject(
     key: string,
     body: Uint8Array | StreamBody,
-    options: { mode: number; signal: AbortSignal; ifNoneMatch?: boolean },
+    options: {
+      mode: number;
+      signal: AbortSignal;
+      ifNoneMatch?: boolean;
+      budget?: OperationBudget;
+      prior?: Uint8Array;
+    },
   ): Promise<{ kind: "written"; etag: string | null } | { kind: "exists" }> {
     const headers: Record<string, string> = {
       "content-type": "application/octet-stream",
@@ -321,6 +385,8 @@ export class ObjectClient {
     };
     if (options.ifNoneMatch === true) headers["if-none-match"] = "*";
     if (!(body instanceof Uint8Array)) headers["content-length"] = String(body.length);
+    if (body instanceof Uint8Array && options.budget !== undefined)
+      return await this.putObjectSettled(key, body, headers, options, options.budget);
     const response = await this.mutation("PutObject", key, () =>
       this.request("PUT", key, options.signal, { body, headers }),
     );
@@ -331,6 +397,148 @@ export class ObjectClient {
     if (!response.ok) throw await this.mutationFailure("PutObject", key, response);
     await discard(response);
     return { kind: "written", etag: unquote(response.headers.get("etag")) };
+  }
+
+  /**
+   * Put fixed bytes, settling an ambiguous failure by reading the object back.
+   * One resend is allowed only when that read proves the write did not apply
+   * and the object still holds the state the write was based on.
+   *
+   * @param key - Object key relative to the disk root
+   * @param bytes - Complete new content
+   * @param headers - Request headers already built for the PUT
+   * @param options - Request settings
+   * @param options.signal - Aborts the first PUT
+   * @param options.ifNoneMatch - When true, the write is refused if anything already exists at the key
+   * @param options.prior - Content the file held before an edit, used to prove a resend is safe
+   * @param budget - Operation budget shared by the PUTs, verification reads and backoff
+   * @returns `written` with the new ETag, or `exists` when `ifNoneMatch` found an existing entry
+   */
+  private async putObjectSettled(
+    key: string,
+    bytes: Uint8Array,
+    headers: Record<string, string>,
+    options: { signal: AbortSignal; ifNoneMatch?: boolean; prior?: Uint8Array },
+    budget: OperationBudget,
+  ): Promise<{ kind: "written"; etag: string | null } | { kind: "exists" }> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const signal = attempt === 0 ? options.signal : this.writeSignal(budget);
+      const outcome = await this.sendPut(key, bytes, headers, signal);
+      if (outcome.kind === "domain") throw outcome.error;
+      let info: MutationFailureInfo;
+      if (outcome.kind === "response") {
+        const response = outcome.response;
+        if (response.status === 412 && options.ifNoneMatch === true) {
+          await discard(response);
+          return { kind: "exists" };
+        }
+        if (response.ok) {
+          await discard(response);
+          return { kind: "written", etag: unquote(response.headers.get("etag")) };
+        }
+        if (response.status < 500) throw await this.mutationFailure("PutObject", key, response);
+        info = await this.readMutationFailure(response);
+        this.logMutationFailure("PutObject", info);
+      } else {
+        info = outcome.info;
+        this.logMutationFailure("PutObject", info);
+      }
+      const proof = await this.verifyPutOutcome(key, bytes, options.prior, budget);
+      if (proof.kind === "applied") return { kind: "written", etag: proof.etag };
+      if (proof.kind === "unknown") throw this.ambiguousMutationError(key, info, proof.reason);
+      if (attempt === 1)
+        throw this.notAppliedWriteError(
+          key,
+          info,
+          "A verification read after the resend confirmed the write did not apply.",
+        );
+      const delay = info.retryAfterMs ?? WRITE_RETRY_BACKOFF_MS;
+      if (delay >= budget.remainingMs())
+        throw this.notAppliedWriteError(
+          key,
+          info,
+          "It was not resent because the retry delay exceeds the remaining file operation budget.",
+        );
+      if (delay > 0) await sleep(delay);
+      if (budget.exhausted)
+        throw this.notAppliedWriteError(key, info, "It was not resent because the file operation budget ran out.");
+    }
+    throw this.ambiguousMutationError(
+      key,
+      { status: null, code: "", message: "", retryAfter: null, retryAfterMs: null, transport: "the write failed" },
+      "no attempt could be settled",
+    );
+  }
+
+  /**
+   * Send one PUT of fixed bytes, keeping a transport failure as data so the caller can settle it.
+   *
+   * @param key - Object key, shown to the user in errors
+   * @param bytes - Content to send
+   * @param headers - Request headers
+   * @param signal - Per-attempt abort signal
+   * @returns The response, a definite domain error, or the transport failure details
+   */
+  private async sendPut(
+    key: string,
+    bytes: Uint8Array,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<
+    | { kind: "response"; response: Response }
+    | { kind: "domain"; error: DomainError }
+    | { kind: "failed"; info: MutationFailureInfo }
+  > {
+    try {
+      return { kind: "response", response: await this.request("PUT", key, signal, { body: bytes, headers }) };
+    } catch (error) {
+      if (error instanceof DomainError) return { kind: "domain", error };
+      if (isAbort(error)) throw error;
+      return { kind: "failed", info: transportFailureInfo(error) };
+    }
+  }
+
+  /**
+   * Read the object back after an ambiguous PUT and compare its bytes.
+   *
+   * @param key - Object key that was written
+   * @param sent - Bytes the PUT sent
+   * @param prior - Bytes read before an edit, when the write was an edit
+   * @param budget - Shared deadline for the verification read
+   * @returns `applied` when the object holds `sent`, `notApplied` when it proves the write did not land, else `unknown` with a reason
+   */
+  private async verifyPutOutcome(
+    key: string,
+    sent: Uint8Array,
+    prior: Uint8Array | undefined,
+    budget: OperationBudget,
+  ): Promise<{ kind: "applied"; etag: string | null } | { kind: "notApplied" } | { kind: "unknown"; reason: string }> {
+    if (budget.exhausted)
+      return { kind: "unknown", reason: "the file operation budget ran out before the write could be verified" };
+    const maxBytes = Math.max(sent.byteLength, prior?.byteLength ?? 0);
+    try {
+      const read = await this.getBounded(key, maxBytes, budget);
+      if (read.kind === "notFound") {
+        if (prior === undefined) return { kind: "notApplied" };
+        return { kind: "unknown", reason: "the file was deleted while the write was being verified" };
+      }
+      if (read.kind === "tooLarge")
+        return {
+          kind: "unknown",
+          reason: "the file is larger than both the content sent and the content read before the edit",
+        };
+      if (bytesEqual(read.bytes, sent)) return { kind: "applied", etag: read.metadata.etag };
+      if (prior !== undefined && bytesEqual(read.bytes, prior)) return { kind: "notApplied" };
+      return {
+        kind: "unknown",
+        reason:
+          prior === undefined
+            ? "the file holds content other than what was sent"
+            : "the file changed while the write was being verified",
+      };
+    } catch (error) {
+      return { kind: "unknown", reason: `the verification read failed: ${errorMessage(error)}` };
+    }
   }
 
   /**
@@ -537,40 +745,107 @@ export class ObjectClient {
   /**
    * Run a mutation; a transport failure leaves its outcome unknown.
    *
-   * @param _operation - S3 operation name, accepted for call-site symmetry with `transient` and not used
+   * @param operation - S3 operation name, recorded with the failure
    * @param key - Object key, shown to the user in the error message
    * @param send - Issues the request exactly once
    * @returns The response of `send`, whatever its status
    */
-  private async mutation(_operation: string, key: string, send: () => Promise<Response>): Promise<Response> {
+  private async mutation(operation: string, key: string, send: () => Promise<Response>): Promise<Response> {
     try {
       return await send();
     } catch (error) {
       if (error instanceof DomainError || isAbort(error)) throw error;
-      throw new DomainError(
-        "OUTCOME_UNKNOWN",
-        `The write to ${displayKey(key)} may or may not have been applied: ${transportReason(error)}.`,
-        {
-          recovery: "Inspect the file with stat_file or read_file before deciding whether to write again.",
-          context: { retryable: true },
-        },
-      );
+      const info = transportFailureInfo(error);
+      this.logMutationFailure(operation, info);
+      throw this.ambiguousMutationError(key, info);
     }
   }
 
   private async mutationFailure(operation: string, key: string, response: Response): Promise<DomainError> {
     if (response.status >= 500) {
-      await discard(response);
-      return new DomainError(
-        "OUTCOME_UNKNOWN",
-        `The object service failed while writing ${displayKey(key)} (HTTP ${response.status}); the write may have been applied.`,
-        {
-          recovery: "Inspect the file with stat_file or read_file before deciding whether to write again.",
-          context: { retryable: true },
-        },
-      );
+      const info = await this.readMutationFailure(response);
+      this.logMutationFailure(operation, info);
+      return this.ambiguousMutationError(key, info);
     }
     return await this.failure(operation, key, response);
+  }
+
+  /**
+   * Read a failed mutation's S3 error body and Retry-After header before the response is released.
+   *
+   * @param response - Non-2xx response with status at least 500
+   * @returns Parsed code, message and retry details
+   */
+  private async readMutationFailure(response: Response): Promise<MutationFailureInfo> {
+    const text = await response.text().catch(() => "");
+    const retryAfter = response.headers.get("retry-after");
+    return {
+      status: response.status,
+      code: xmlValue(text, "Code") ?? "",
+      message: sanitize(xmlValue(text, "Message") ?? response.statusText ?? ""),
+      retryAfter,
+      retryAfterMs: parseRetryAfter(response.headers.get("retry-after")),
+      transport: null,
+    };
+  }
+
+  /**
+   * Record an ambiguous mutation failure's HTTP details so SlowDown and InternalError can be told apart.
+   *
+   * @param operation - S3 operation name
+   * @param info - Parsed failure details
+   */
+  private logMutationFailure(operation: string, info: MutationFailureInfo): void {
+    this.options.logger?.event("object.mutation_failed", {
+      operation,
+      status: info.status,
+      code: info.code === "" ? null : info.code,
+      retryAfter: info.retryAfter,
+      ...(info.transport === null ? {} : { reason: info.transport }),
+    });
+  }
+
+  /**
+   * The error for a mutation that may or may not have applied, carrying S3 details.
+   *
+   * @param key - Object key, shown to the user
+   * @param info - Parsed failure details
+   * @param reason - Why a verification read could not settle the outcome
+   * @returns OUTCOME_UNKNOWN with retryable context
+   */
+  private ambiguousMutationError(key: string, info: MutationFailureInfo, reason?: string): DomainError {
+    const subject = displayKey(key);
+    const base =
+      info.status === null
+        ? `The write to ${subject} may or may not have been applied: ${info.transport ?? "the request failed"}.`
+        : `The object service failed while writing ${subject} (${formatMutationFailure(info)}); the write may or may not have been applied.`;
+    return new DomainError(
+      "OUTCOME_UNKNOWN",
+      reason === undefined ? base : `${base} The outcome could not be verified: ${reason}.`,
+      {
+        recovery: "Inspect the file with stat_file or read_file before retrying.",
+        context: mutationContext(info),
+      },
+    );
+  }
+
+  /**
+   * The error for a write that a verification read proved did not land.
+   *
+   * @param key - Object key, shown to the user
+   * @param info - Parsed details of the failed PUT
+   * @param detail - Why no further resend was made
+   * @returns WRITE_NOT_APPLIED with retryable context
+   */
+  private notAppliedWriteError(key: string, info: MutationFailureInfo, detail: string): DomainError {
+    const subject = displayKey(key);
+    const base =
+      info.status === null
+        ? `The write to ${subject} was not applied: ${info.transport ?? "the request failed"}.`
+        : `The object service failed while writing ${subject} (${formatMutationFailure(info)}); the write was not applied.`;
+    return new DomainError("WRITE_NOT_APPLIED", `${base} ${detail}`, {
+      context: mutationContext(info),
+    });
   }
 
   async delete(key: string, budget = this.budget()): Promise<void> {
@@ -799,6 +1074,51 @@ function displayKey(key: string): string {
 function transportReason(error: unknown): string {
   if (error instanceof Error && error.name === "TimeoutError") return "the request timed out";
   return "a network error interrupted the request";
+}
+
+function transportFailureInfo(error: unknown): MutationFailureInfo {
+  return {
+    status: null,
+    code: "",
+    message: "",
+    retryAfter: null,
+    retryAfterMs: null,
+    transport: transportReason(error),
+  };
+}
+
+function formatMutationFailure(info: MutationFailureInfo): string {
+  const parts = [`HTTP ${info.status ?? "unknown"}`];
+  if (info.code !== "") parts.push(info.code);
+  let detail = parts.join(" ");
+  if (info.message !== "") detail += `: ${info.message}`;
+  if (info.retryAfter !== null) detail += ` (Retry-After: ${info.retryAfter})`;
+  return detail;
+}
+
+function mutationContext(info: MutationFailureInfo): Record<string, unknown> {
+  return {
+    retryable: true,
+    ...(info.status === null ? {} : { status: info.status }),
+    ...(info.code === "" ? {} : { s3Code: info.code }),
+    ...(info.message === "" ? {} : { s3Message: info.message }),
+    ...(info.retryAfter === null ? {} : { retryAfter: info.retryAfter }),
+  };
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (/^\d+$/u.test(trimmed)) return Number(trimmed) * 1000;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return null;
+  return Math.max(0, parsed - Date.now());
+}
+
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < left.byteLength; index++) if (left[index] !== right[index]) return false;
+  return true;
 }
 
 function requestBody(body: RequestBody | undefined): { body?: BodyInit; duplex?: "half" } {

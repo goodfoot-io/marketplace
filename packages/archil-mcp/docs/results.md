@@ -41,10 +41,12 @@ Execution results are compact unless you pass `verbose: true`; see [Execution re
 | `exitReason` | `status` is `unknown`, or `exitCode` is `-1` | Why the outcome is unknown, or that a signal ended the command |
 | `stdinOpen` | the execution was started with `stdin` or `terminal` | Whether input can still be sent |
 | `elapsedSeconds` | always | Seconds from acceptance to the command's end, or to now while it runs |
+| `startingForSeconds` | status is `starting` and 30 or more seconds have passed since acceptance | Seconds since acceptance while Archil has not confirmed the start. A start this slow is likely a provider fault rather than a bad request. |
 | `cleanup`, `durability` | not the expected outcome | `{status, detail}`, shown while cleanup is in progress or unconfirmed, and while durability is pending after the command ended, unverified or failed. A confirmed or not-required cleanup and confirmed durability are left out. |
 | `outputLoss` | output was discarded | See [Following output](#following-output) |
 | `totalOutputBytes` | always | Bytes of output retained so far, so a first page can be told from the whole |
 | `skippedBytes` | a read of the end of the output | Retained bytes before the page |
+| `unreadBytes` | more output is retained after this page | Retained bytes after the page that it did not return; a no-cursor read that returns a full first page with a large `unreadBytes` has shown only the beginning |
 | `hasMoreOutput`, `nextCursor` | always | Whether more output is already retained after this page, and where to continue |
 | `output` | always | `{stream, data}` entries; consecutive output on one stream is one entry |
 
@@ -72,8 +74,9 @@ Pass `verbose: true` to any of the four tools for the full record below. `list_p
 | `startError` | `{code, message}` when the command never ran. See [Start errors](#start-errors). |
 | `stdinOpen`, `terminal` | Whether input can still be sent, and whether a terminal is attached. |
 | `elapsedSeconds` | Seconds from acceptance to the command's end, or to now while it runs |
+| `startingForSeconds` | Seconds since acceptance while `status` is `starting` and the start has taken 30 seconds or more. Archil has not confirmed that the command started; a start this slow is likely a provider fault rather than a bad request. |
 | `stateVersion` | A counter that increases on every state change. Pass it back as `knownStateVersion` to wait for the next change. |
-| `output`, cursors, `outputBytes`, `totalOutputBytes`, `skippedBytes`, `hasMoreOutput`, `outputClosed`, `outputLoss`, `invalidUtf8Observed` | The output page. See [Following output](#following-output). |
+| `output`, cursors, `outputBytes`, `totalOutputBytes`, `skippedBytes`, `unreadBytes`, `hasMoreOutput`, `outputClosed`, `outputLoss`, `invalidUtf8Observed` | The output page. See [Following output](#following-output). |
 | `effectiveWaitSeconds` | The longest this call could wait, after the server's cap. It is not how long the command has run. |
 | `cleanup`, `durability` | `{status, detail}`. See [Cleanup and durability](#cleanup-and-durability). |
 | `completionConfirmed` | The command has ended, its output is closed, and cleanup is confirmed or not required |
@@ -91,7 +94,7 @@ starting ──► running ──► exited
 
 | Status | Meaning |
 |---|---|
-| `starting` | Accepted. The environment is being prepared, or the command was submitted. |
+| `starting` | Accepted. The environment is being prepared, or the command was submitted. Once a start has taken 30 seconds, `startingForSeconds` appears; Archil has not confirmed the start, and a start this slow is likely a provider fault rather than a bad request. |
 | `running` | Archil reported that the command started |
 | `exited` | The command ended. Check `exitCode`, `stopReason` and `timeoutReached`. This status alone says nothing about cleanup or durability. |
 | `failedToStart` | The command never ran. `startError` says why. |
@@ -104,9 +107,9 @@ starting ──► running ──► exited
 | `BOOTSTRAP_FAILED` | Setup inside the guest failed. Causes: the working directory does not exist, the tools directory cannot be prepared, or the image lacks `bash`, `cat` or `env`. The message says which. |
 | `DEADLINE_EXCEEDED` | The time budget ran out before the command could start |
 | `CANCELLED` | `terminate_process` or shutdown stopped it before it started |
-| `PROVIDER_REJECTED` | Archil refused the request (size, image, quota or permissions), or the sandbox did not match what was requested |
-| `RESOURCE_UNAVAILABLE` | Archil could not provide capacity |
-| `OUTCOME_UNKNOWN` | The start request had no clear answer |
+| `PROVIDER_REJECTED` | Archil refused the request for a reason in the request (size, image, quota or permissions), or the sandbox did not match what was requested. Only a known refusal code is reported this way. |
+| `RESOURCE_UNAVAILABLE` | Archil could not provide capacity or failed transiently before the command started, for example with an internal server error or an unreachable VM; submitting again may succeed. |
+| `OUTCOME_UNKNOWN` | The start request had no clear answer, including a connection that closed before Archil confirmed the start. The command may have run, and an unrecognized provider error is reported this way rather than as a definite refusal. |
 
 ## Cleanup and durability
 
@@ -136,7 +139,7 @@ A stopped or timed-out command reports `durability: "unverified"` even after a c
 
 ## Following output
 
-Output is kept on the machine running the server: up to 256 MiB per execution and 2 GiB in total. Each page carries the fields below; the compact record has `output` as `{stream, data}` entries, `nextCursor`, `hasMoreOutput`, `totalOutputBytes`, `skippedBytes` and `outputLoss` (when not null), and `verbose: true` adds the rest.
+Output is kept on the machine running the server: up to 256 MiB per execution and 2 GiB in total. Each page carries the fields below; the compact record has `output` as `{stream, data}` entries, `nextCursor`, `hasMoreOutput`, `unreadBytes` (when more output is retained), `totalOutputBytes`, `skippedBytes` and `outputLoss` (when not null), and `verbose: true` adds the rest.
 
 | Field | Meaning |
 |---|---|
@@ -148,13 +151,14 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 | `outputBytes`, `hasMoreOutput` | Bytes in this page, and whether more are already retained after it |
 | `totalOutputBytes` | Bytes of output retained so far |
 | `skippedBytes` | For a read of the end of the output, the retained bytes before the page |
+| `unreadBytes` | When more output is retained after this page, how many retained bytes follow it |
 | `outputClosed` | No more output can arrive |
 | `outputLoss` | Null, or `{reason, droppedBytes, exact}`. `reason` is `transcriptLimit`, `globalLimit`, `spoolWriteFailed` or `reclaimed`. |
 | `invalidUtf8Observed` | Some output bytes were not valid UTF-8 and were shown as replacement characters |
 
 **Reading:**
-- Reading does not consume output. Any cursor can be read again, and calling without a cursor starts from the earliest retained byte.
-- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when `hasMoreOutput` is true. `nextCursor` then points at the end, and `skippedBytes` counts the bytes before the page. It cannot be combined with `cursor`.
+- Reading does not consume output. Any cursor can be read again, and calling without a cursor starts from the earliest retained byte and waits for output that arrives after the call begins.
+- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when `hasMoreOutput` is true. On `read_process` it waits for output past the current end. `nextCursor` then points at the end, and `skippedBytes` counts the bytes before the page. It cannot be combined with `cursor`.
 - `terminate_process` reads the end of the output by default, since a caller stopping a command has usually seen the rest; `from: "start"` or a `cursor` reads from there instead.
 - A page holds up to `maxOutputBytes` bytes: 24 KiB by default, at most 64 KiB, and at most 256 events. The default keeps a page of ordinary text, once JSON-escaped, well under the roughly 40,000 characters that MCP clients keep in the conversation: Claude Code moves a larger result into a file, and Codex truncates around 10,000 tokens.
 - Pages never split a multi-byte UTF-8 character.
@@ -163,12 +167,12 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 
 **Order between stdout and stderr.** Archil buffers each stream and delivers it in separate chunks, so output written to stdout and stderr in quick succession can arrive out of order: `echo out1; echo err1 >&2; echo out2` may show `err1` first. Output spaced out in time keeps its order, and no bytes are lost either way; `sequence` records the order the server received the chunks, not the order the command wrote them. When the exact interleaving matters, merge the streams inside the command with `2>&1`. A terminal execution has a single `terminal` stream, so this does not apply to it.
 
-**Waiting.** `read_process` waits up to `waitSeconds` (default 10, at most 50, or the server's `--max-wait-seconds` if that is lower) and returns early when any of these happens:
+**Waiting.** `read_process` waits up to `waitSeconds` (default 10, at most 50, or the server's `--max-wait-seconds` if that is lower) for output new to the call or a state change, and returns early when any of these happens:
 - new output arrives and then stays quiet for about a second, or fills the page
-- while the command is starting or running, the state changes past `knownStateVersion`, or past the version at the call's start if you omit it
+- while the command is starting or running, the state changes past whichever is newer of `knownStateVersion` and the version at the call's start (the starting version applies when `knownStateVersion` is omitted or older)
 - the execution reaches its final state
 
-Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. Output that had already gone quiet before the call is returned at once.
+Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. A read with no cursor returns its page from the earliest retained byte but still waits for output that arrives after the call begins, so earlier output that is already quiet does not end the wait. A cursor read returns at once when unread output already follows the cursor, and otherwise waits for output past it. A `from: "end"` read waits for output past the current end. When output is already retained after the page, `unreadBytes` gives how many bytes follow it: a read with no cursor that returns a full first page with a large `unreadBytes` has shown only the beginning of the transcript, so continue with `nextCursor` or read `from: "end"`.
 
 Once a command has ended, its cleanup and durability pass through several steps. A read does not return for each of them: it returns when both are final, so one read after the last output normally reports the complete result.
 
@@ -176,7 +180,7 @@ Once a command has ended, its cleanup and durability pass through several steps.
 
 A wait that times out, or an MCP request cancellation, ends only the wait, never the command.
 
-**Expired cursors.** If old output was discarded, a cursor before `earliestCursor` returns `CURSOR_EXPIRED` with a `restartCursor` and the `outputLoss` details. A cursor from another execution or server returns `CURSOR_INVALID` with a `restartCursor`.
+**Cursors.** Cursors are short opaque strings bound to this server instance and one execution. A cursor from another execution or server returns `CURSOR_INVALID` with a `restartCursor`. If old output was discarded, a cursor before `earliestCursor` returns `CURSOR_EXPIRED` with a `restartCursor` and the `outputLoss` details.
 
 ## Sending input
 
@@ -212,7 +216,7 @@ Each entry in `executions`, and the `execution` of an operation lookup, is compa
 | `capabilities` | Input and terminal support (80×24). To check for a tool in the image, run `command -v <tool>`. |
 | `limits` | Concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), input and file limits, and retention |
 | `executions` | Execution entries without output, oldest first. Active and uncleaned executions are always listed; completed ones only with `includeCompleted: true`. |
-| `operation` | With `operationId`: `{operationId, status, execution}`. `status` is `found`, `notFound`, or `expired` if the record was retained and later discarded. |
+| `operation` | Present only with `operationId`: `{operationId, status}`, plus `execution` when `status` is `found`. `status` is `found`, `notFound`, or `expired` if the record was retained and later discarded. |
 | `continuationToken` | Present when more summaries remain. Pass it back with the same `includeCompleted` and `limit`. |
 
 Listing never creates compute.
@@ -221,15 +225,17 @@ Listing never creates compute.
 
 The file tools talk to the disk's object API directly. They never start compute, and every path they return is absolute under `/mnt/archil`.
 
-- **`read_file`** with `encoding: "utf8"` (the default) returns a page of lines: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag`, `lastModified`, `startLine`, `endLine`, `totalLines`, `truncated` and `nextOffset`.
+- **`read_file`** with `encoding: "utf8"` (the default) returns a page of lines: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag`, `lastModified`, `startLine`, `endLine`, `totalLines` and `truncated`, plus `nextOffset` when `truncated` is true.
   - `offset` is the first line (from 1) and `limit` the most lines (default 2,000). A page also ends before its content would add more than 36,000 characters to the JSON result, escapes included, so a default page with its envelope stays under about 40,000 characters.
-  - `truncated: true` means more lines follow `endLine`; call again with `offset: nextOffset`. An `offset` past the end returns empty `content` with `endLine` one less than `startLine`.
+  - `truncated: true` means more lines follow `endLine`; call again with `offset: nextOffset`. `nextOffset` is present only then. An `offset` past the end returns empty `content` with `endLine` one less than `startLine`.
   - `totalLines` is the file's line count, or null when the read stopped before the end of a file over 1 MiB. Lines end at `\n`; a final line without one still counts. Line endings are returned exactly as stored, so a CRLF file keeps its `\r`.
   - `lineNumbers: true` prefixes each line with its number and a tab. The prefixes are not part of the file, so leave them out of `edit_file`'s `oldText`.
   - A single line too long for the page is cut at the budget and is the page's only line; `cutLine` then names it. Read the rest of such a line with a shell command.
   - Text pages work on files of any size: a large file is read only as far as the page needs. The page must start within the file's first 64 MiB, otherwise the result is `FILE_TOO_LARGE`. Only the returned lines must be valid UTF-8; an invalid one returns `INVALID_ENCODING` naming the line.
   - `sizeBytes` is null only if the service declared no size and the read stopped early.
 - **`read_file`** with `encoding: "base64"` returns the whole file: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag` and `lastModified`. It takes no line range. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content.
+
+In both forms, `etag` is the object API's ETag. Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content's MD5 as well as the current ETag. A path that is a symbolic link, or that passes through one in a parent directory, is not followed: `read_file` returns `UNSUPPORTED_FILE_TYPE` naming the link. Read the link's target path, or use a shell command such as `readlink` or `cat`.
 - **`write_file`** returns `resultKind: "file"`, `path`, `sizeBytes`, `mode` and `etag`. It does not echo the content.
   - Missing parent directories are created.
   - The file, and any directories the write creates, are owned by root, or by the user and group set with `--file-uid` and `--file-gid` (see [configuration](configuration.md#file-owner)). Replacing a file resets its owner to that user.
@@ -237,21 +243,23 @@ The file tools talk to the disk's object API directly. They never start compute,
   - Content is limited to 1 MiB after decoding.
   - Base64 must be canonical: padded, with no stray bits.
   - UTF-8 content must not contain unpaired surrogates.
-  - A write is sent once and never retried. If its outcome is unclear, the result is `OUTCOME_UNKNOWN`; check the file before writing again.
+  - A write is settled when its outcome is unclear. If the PUT fails with a 5xx, a transport failure or an exhausted budget, the server reads the file back: it reports success when the new content landed, resends the identical PUT once when the file proves the write did not apply (with a delay honoring `Retry-After`), and returns `WRITE_NOT_APPLIED` when a verification read proves it did not apply but it could not be resent. `OUTCOME_UNKNOWN` is returned only when the file matches neither the new content nor a state that makes a resend safe. Ambiguous write errors carry the object service's `status`, `s3Code`, `s3Message` and `retryAfter` in context.
 - **`edit_file`** returns `resultKind: "file"`, `path`, `sizeBytes`, `mode`, `etag`, `replacements` (the number of replaced occurrences) and `changedLines`, the changed line ranges `[first, last]` in the new file (at most 50).
-  - The server reads the file, applies the edits in order in memory and writes the result with one PUT, sent once and never retried. The file must be valid UTF-8 and at most 1 MiB before and after the edit.
+  - The server reads the file, applies the edits in order in memory and writes the result with one PUT. If that PUT fails ambiguously, the server reads the file back and resends once only when the file still matches the content that was read before the edit; a missing file, changed content or exhausted budget returns `OUTCOME_UNKNOWN` or `WRITE_NOT_APPLIED` instead of overwriting another change. The file must be valid UTF-8 and at most 1 MiB before and after the edit.
   - `oldText` is matched exactly, with no whitespace, line-ending or Unicode normalization. It must occur once unless `replaceAll` is set. A miss returns `EDIT_NO_MATCH` with `editIndex` and `nearestLines` (up to eight numbered lines near the closest match of oldText's first line, compared without whitespace, or null), and says when only whitespace or CRLF line endings differ. Several matches return `EDIT_AMBIGUOUS` with `editIndex`, `matchCount` and `matchLines`. Either way nothing is written.
-  - `expectedEtag` is compared with the ETag of the content being edited; a difference returns `FILE_CHANGED` with the current `etag`. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
+  - `expectedEtag` must be an MD5 content hash. The server checks both that the current ETag equals it and that the MD5 of the content being edited equals it; a difference returns `FILE_CHANGED` with the current `etag`, and a stale ETag left by an in-place write through the mount is refused, with `contentMd5` in context. An ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused with `PROVIDER_REJECTED`; omit `expectedEtag` to edit such a file. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
   - The object API reports neither a file's permissions nor its owner, and a PUT resets both. The edited file is owned by root, or by the configured file owner, and gets `mode`. Without `mode`, a file whose edited text begins with `#!` is written as 493 (octal 0755) and any other as 420 (octal 0644); pass `mode: 493` to keep an executable that is not a script executable.
+  - A path that passes through a symbolic link in a parent directory is not followed: the edit returns `UNSUPPORTED_FILE_TYPE` naming the link. Edit the link's target path, or use a shell command.
 - **`stat_file`** returns `resultKind: "file"`, `path`, `kind`, `sizeBytes`, `etag` and `lastModified`, plus `contentType` for files.
   - `kind` is `file` or `directory`.
   - A directory has `sizeBytes: null` and `etag: null`.
-- **`list_files`** returns `resultKind: "files"`, `path`, `recursive`, `entries` and `continuationToken`, and `excluded` when exclusions left something out of the page.
+  - A symbolic link, or a path that passes through one in a parent directory, is not followed: `stat_file` returns `UNSUPPORTED_FILE_TYPE` naming the link. Use the link's target path, or inspect it with `exec_command`.
+- **`list_files`** returns `resultKind: "files"`, `path`, `recursive` and `entries`, plus `continuationToken` when more entries remain and `excluded` when exclusions left something out of the page.
   - Each entry has `path`, `kind`, `sizeBytes` and `lastModified`. Use `stat_file` or `read_file` for an ETag.
   - An immediate listing includes subdirectories; a recursive listing returns only files, whose paths imply the directories.
   - Hidden entries are included.
   - An empty existing directory returns no entries. A missing one returns `NOT_FOUND`, and a file returns `NOT_DIRECTORY`.
-- **`glob`** returns `resultKind: "files"`, `directory`, `pattern`, `paths`, `scannedEntries`, `scanLimitReached` and `continuationToken`, and `excluded` when exclusions left something out of the page.
+- **`glob`** returns `resultKind: "files"`, `directory`, `pattern`, `paths`, `scannedEntries` and `scanLimitReached`, plus `continuationToken` when more remains to scan and `excluded` when exclusions left something out of the page.
   - One call examines up to 10,000 entries. When it stops there, `scanLimitReached` is true and the continuation token resumes the scan. A page can therefore have zero matches and still have more to scan.
 
 **Exclusions.** A recursive `list_files` and `glob` leave out every directory whose name is in `exclude`, at any depth below the searched directory. The default is `[".git", "node_modules"]`; `[]` includes everything. A name may use `*`, `?`, character classes and braces within one name, such as `*.egg-info`; a name with a slash is `INVALID_ARGUMENT`. `glob` still searches directories that the pattern's literal leading part names, so `node_modules/react/**/*.js` searches that package (but not a `node_modules` nested inside it). An immediate listing ignores `exclude` and lists excluded directories like any other.
@@ -265,7 +273,7 @@ The object API lists keys flat and ignores `start-after`. When a scan meets the 
 
 **Writes and running commands.** Writes a command makes to `/mnt/archil` are visible to the file tools as soon as the command has ended. A `write_file` or `edit_file` on a file that a running command still has open for writing succeeds and replaces the file; the command's later writes through its open descriptor never reach the new file. In testing they were either silently lost or failed with an I/O error, so stop such a command first, or make the change with a shell command instead. Archil documents a `409 Conflict` for a conflicting write delegation, which the tools report as `DELEGATION_CONFLICT`, but it has not been observed in these cases.
 
-**Unsupported entries.** Symlinks, FIFOs and other special files return `UNSUPPORTED_FILE_TYPE` on read and stat. Use a shell command to inspect them.
+**Unsupported entries.** Symlinks, FIFOs and other special files return `UNSUPPORTED_FILE_TYPE` on read and stat. A path that passes through a symbolic link in a parent directory is not followed either: `read_file`, `edit_file` and `stat_file` name the link in the error, because the object API does not expose a link's target. Read the link's resolved target path instead, or use a shell command such as `readlink` or `cat`. A path beneath a regular file returns `NOT_DIRECTORY`. Writing to a path whose parent is a symbolic link is refused with `NOT_DIRECTORY` and leaves the link and disk unchanged.
 
 ## Path rules
 
@@ -314,7 +322,7 @@ Hidden files match like any others. Patterns are limited to 4,096 UTF-8 bytes. A
 
 ## Errors
 
-A failed call returns `isError: true` and `{resultKind: "error", error: {code, message, recovery}, ...context}`. `message` explains what happened, and `recovery` says what to do next. Context fields such as `executionId`, `observation` or `restartCursor` are included when they help. An `OPERATION_CONFLICT` carries `accepted: false`: the earlier execution stands and nothing new was started. Credentials never appear in errors. An unexpected internal failure is reported as `OUTCOME_UNKNOWN`.
+A failed call returns `isError: true` and `{resultKind: "error", error: {code, message, recovery}, ...context}`. `message` explains what happened and `recovery` gives the next action, each kept concise and capped at 900 UTF-8 bytes with a `… (truncated)` marker. Context fields such as `executionId`, `observation` or `restartCursor` are included only when they help. A failed file write that may or may not have applied also reports the object service's `status`, `s3Code`, `s3Message` and `retryAfter` when it sent them. An `OPERATION_CONFLICT` carries `accepted: false`: the earlier execution stands and nothing new was started. Credentials never appear in errors. An unexpected internal failure is reported as `OUTCOME_UNKNOWN`.
 
 Each code and its default recovery text:
 
@@ -322,34 +330,35 @@ Each code and its default recovery text:
 
 | Code | Meaning | Default recovery advice |
 |---|---|---|
-| `INVALID_ARGUMENT` | The arguments failed validation. Nothing was started or changed. | Correct the arguments and call again. Nothing was changed. |
+| `INVALID_ARGUMENT` | The arguments failed validation. | Correct the arguments and call again. |
 | `INVALID_PATTERN` | The glob pattern uses unsupported syntax. | Use *, **, ?, character classes and brace alternatives only. |
 | `INVALID_ENCODING` | The file is not valid UTF-8, or the supplied content is not canonical base64. | Request or supply the content with encoding base64. |
-| `UNSUPPORTED_PATH` | A file-tool path is outside `/mnt/archil`. Shell commands are not restricted this way. | Use a path within /mnt/archil, or run a shell command to reach an execution-local path. |
-| `RESERVED_PATH` | The path is inside Archil's reserved `.archil` directory at the disk root. | Choose a path outside the reserved .archil namespace. |
+| `UNSUPPORTED_PATH` | A file-tool path is outside `/mnt/archil`. Shell commands are not restricted this way. | Use a /mnt/archil path, or a shell command for an execution-local path. |
+| `RESERVED_PATH` | The path is inside Archil's reserved `.archil` directory at the disk root. | Choose another path. |
 | `IS_DIRECTORY` | A file operation was given a directory. | Address a file path, or use list_files for a directory. |
 | `NOT_FOUND` | The path does not exist. | Check the path with list_files or glob. |
-| `NOT_DIRECTORY` | A directory operation was given a file. | Address a directory path, or use read_file or stat_file for a file. |
-| `UNSUPPORTED_FILE_TYPE` | The path is a symlink or another special file that the object API cannot read. | Run a shell command to inspect symlinks and special files. |
-| `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, an edit or a base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
-| `FILE_CHANGED` | `edit_file` was given an `expectedEtag` and the file's current ETag differs: it changed since it was read. Nothing was written. | Read the file again and redo the edit against its current content. Nothing was written. |
-| `EDIT_NO_MATCH` | An `edit_file` edit's `oldText` does not occur in the file. The error names the edit (`editIndex`) and quotes the nearest lines (`nearestLines`). Nothing was written. | Read the lines around the reported position and copy oldText exactly, including whitespace and line endings. Nothing was written. |
-| `EDIT_AMBIGUOUS` | An `edit_file` edit's `oldText` occurs more than once and `replaceAll` was not set. The error lists the lines where it occurs (`matchLines`). Nothing was written. | Add surrounding lines to oldText so it matches once, or set replaceAll to change every occurrence. Nothing was written. |
-| `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes to find retained executions. Do not restart the command automatically. |
-| `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | This handle belongs to a different server instance. Use list_processes on this instance. |
-| `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId for different execution arguments. |
-| `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId for different input. |
-| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query. | Use a cursor returned for this execution by this server instance. |
-| `CURSOR_EXPIRED` | The cursor points at output or listing state that is no longer retained. | Continue from the restart cursor; earlier output is no longer retained. |
-| `STDIN_UNAVAILABLE` | The execution was started without `stdin` or `terminal`. | Start the command with stdin or terminal set to true to send input. |
-| `STDIN_CLOSED` | Standard input was already closed. | Standard input is closed; observe the execution with read_process. |
-| `TERMINAL_EOF_UNSUPPORTED` | `closeStdin` was used on a terminal execution. Nothing from that write was sent. | Send the program's own terminal control characters, or use terminate_process. |
+| `NOT_DIRECTORY` | A directory operation was given a file. | Use read_file or stat_file for the file, or list its parent. |
+| `UNSUPPORTED_FILE_TYPE` | A symlink or special file the object API cannot read, or a path through a symlink in a parent directory. | Use the link's target path, or run readlink or cat in exec_command. |
+| `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, edit or base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
+| `FILE_CHANGED` | `expectedEtag` did not match the file's current ETag or content MD5. Nothing was written. | Read the file again and redo the edit. |
+| `EDIT_NO_MATCH` | An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written. | Copy oldText exactly from the file, including whitespace and line endings. |
+| `EDIT_AMBIGUOUS` | An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written. | Make oldText match once, or set replaceAll. |
+| `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes; do not restart the command automatically. |
+| `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | Use list_processes on this instance. |
+| `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId. |
+| `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId. |
+| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query. | Use a cursor from a previous response. |
+| `CURSOR_EXPIRED` | The cursor points at output or listing state that is no longer retained. | Continue from the restart cursor. |
+| `STDIN_UNAVAILABLE` | The execution was started without `stdin` or `terminal`. | Start the command with stdin or terminal set to true. |
+| `STDIN_CLOSED` | Standard input was already closed. | Observe the execution with read_process. |
+| `TERMINAL_EOF_UNSUPPORTED` | `closeStdin` was used on a terminal execution. Nothing from that write was sent. | Send the program's control characters, or use terminate_process. |
 | `CAPACITY_EXCEEDED` | The server is already running its maximum number of executions. Nothing was queued. | Wait for an active execution to finish, then retry. |
-| `RESOURCE_UNAVAILABLE` | Archil or the account cannot provide what was requested right now. Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again. | Check the account, region, image and requested size, then retry. |
-| `PROVIDER_REJECTED` | Archil refused the request, for example because of permissions, region, image or size. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration. | Check the account permissions, region, image and requested size. |
-| `DELEGATION_CONFLICT` | A mounted client holds the path, so the object API cannot change it now. | A mounted client holds a delegation on this path. Retry after that command releases it, or use a shell command in the execution that holds it. |
-| `FILE_OPERATION_TIMEOUT` | A read-only file operation ran out of its 30-second budget. Nothing was changed. | Nothing was changed. Retry the call, narrow the path or pattern, or continue with the continuation token if one was returned. |
-| `OUTCOME_UNKNOWN` | A change was sent but its result could not be confirmed. It may or may not have happened. | Inspect the current state before retrying; do not assume the mutation was or was not applied. |
+| `RESOURCE_UNAVAILABLE` | Archil or the account cannot provide what was requested right now, including a transient provider fault reported while starting a command (such as an internal server error or an unreachable VM). Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again. | Check the account, region, image and requested size, then retry. |
+| `PROVIDER_REJECTED` | Archil refused the request, for example because of permissions, region, image or size. Only a known refusal is reported this way; an unrecognized provider error at start is treated as an unknown outcome instead. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration. | Check the account permissions, region, image and requested size. |
+| `DELEGATION_CONFLICT` | A mounted client holds the path, so the object API cannot change it now. | Retry after the other client releases it, or use exec_command in the holding execution. |
+| `FILE_OPERATION_TIMEOUT` | A file operation ran out of its 30-second budget before completing. Nothing was changed. | Retry, narrow the request, or use the returned continuation token. |
+| `WRITE_NOT_APPLIED` | A file write failed and a verification read confirmed that it did not land, or it could not be resent within the remaining budget. | Retry the call. |
+| `OUTCOME_UNKNOWN` | A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back cannot tell the sent content apart from another state. | Inspect the current state before retrying. |
 
 <!-- END GENERATED: errors -->
 

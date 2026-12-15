@@ -1,20 +1,19 @@
 /**
- * Validates real tool results against the `outputSchema` each tool publishes
- * in tools/list, with Ajv's JSON Schema 2020-12 validator, so the published
- * contract and the results cannot drift apart. Every result kind of the file
- * tools is produced through an in-memory MCP client against a fake object API;
- * the execution tools run against the scripted provider fakes.
+ * Validates real tool results against the internal result schemas in
+ * `contracts.ts`, so the result contract and the results cannot drift apart,
+ * and asserts that `tools/list` publishes no `outputSchema`. Every result kind
+ * of the file tools is produced through an in-memory MCP client against a fake
+ * object API; the execution tools run against the scripted provider fakes.
  *
  * To cover another result shape, add a case to `CASES` under its tool name.
  *
- * @summary Conformance of tool results to the published output schemas
+ * @summary Conformance of tool results to the internal result schemas
  */
 
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { Ajv2020, type ValidateFunction } from "ajv/dist/2020.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS } from "../src/config.js";
-import { TOOL_NAMES, type ToolName } from "../src/contracts.js";
+import { OUTPUT_SCHEMAS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
 import { createServer } from "../src/server.js";
@@ -175,7 +174,6 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
 let s3: FakeS3;
 let harness: Harness;
 let client: Client;
-const validators = new Map<string, ValidateFunction>();
 
 beforeAll(async () => {
   s3 = new FakeS3();
@@ -201,11 +199,7 @@ beforeAll(async () => {
   await server.connect(serverTransport);
   client = new Client({ name: "schema-test", version: "1.0.0" });
   await client.connect(clientTransport);
-  const ajv = new Ajv2020({ strict: true, allErrors: true });
-  for (const tool of (await client.listTools()).tools) {
-    expect(tool.outputSchema, tool.name).toBeDefined();
-    validators.set(tool.name, ajv.compile(tool.outputSchema ?? {}));
-  }
+  for (const tool of (await client.listTools()).tools) expect(tool.outputSchema, tool.name).toBeUndefined();
 });
 
 afterAll(async () => {
@@ -220,9 +214,9 @@ async function call(name: ToolName, args: Record<string, unknown>): Promise<Reco
   return { ...(result.structuredContent ?? {}), isError: result.isError === true };
 }
 
-describe("published output schemas", () => {
-  it("compile for every tool, and every tool has a case", () => {
-    expect([...validators.keys()].sort()).toEqual([...TOOL_NAMES].sort());
+describe("internal output schemas", () => {
+  it("cover every tool, and every tool has a case", () => {
+    expect(Object.keys(OUTPUT_SCHEMAS).sort()).toEqual([...TOOL_NAMES].sort());
     for (const name of TOOL_NAMES) expect(CASES[name].length, name).toBeGreaterThan(0);
   });
 
@@ -235,15 +229,14 @@ describe("published output schemas", () => {
       expect(isError).toBe(kind === "error");
       if (code !== undefined) expect((result.error as { code: string }).code).toBe(code);
       for (const field of testCase.has ?? []) expect(result[field] ?? null, field).not.toBeNull();
-      const validate = validators.get(name);
-      expect(validate?.(result), JSON.stringify(validate?.errors)).toBe(true);
+      const parsed = OUTPUT_SCHEMAS[name].safeParse(result);
+      expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
     });
   });
 
   it("rejects a result with a field outside the contract", () => {
-    const validate = validators.get("stat_file");
     expect(
-      validate?.({
+      OUTPUT_SCHEMAS.stat_file.safeParse({
         resultKind: "file",
         path: "/mnt/archil/a",
         kind: "file",
@@ -252,7 +245,7 @@ describe("published output schemas", () => {
         lastModified: null,
         contentType: null,
         unexpected: true,
-      }),
+      }).success,
     ).toBe(false);
   });
 });

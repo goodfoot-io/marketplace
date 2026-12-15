@@ -149,6 +149,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       diskId: config.diskId,
       apiKey: config.apiKey,
       ...(config.fileOwner === undefined ? {} : { owner: config.fileOwner }),
+      logger,
     });
     const verifying = Date.now();
     await verifyAccess(client, objects, config, adapters.classify);

@@ -1,11 +1,12 @@
 /**
  * Opaque, authenticated tokens bound to one server instance.
  *
- * `TokenCodec` seals small payloads (output cursors) with an HMAC keyed by a
- * per-instance secret, so a token from another instance, another execution or
- * a forged one is rejected rather than interpreted. `ContinuationStore` keeps
- * bounded server-side state for paginated queries and binds each token to the
- * exact query that produced it.
+ * `TokenCodec` seals small payloads with an HMAC keyed by a per-instance
+ * secret, so a token from another instance, another execution or a forged one
+ * is rejected rather than interpreted. Output cursors use a compact binary
+ * encoding; continuation tokens use the generic JSON encoding. `ContinuationStore`
+ * keeps bounded server-side state for paginated queries and binds each token to
+ * the exact query that produced it.
  *
  * @summary Authenticated opaque tokens and a bounded store for query continuations
  */
@@ -14,6 +15,13 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DomainError } from "./errors.js";
 
 const MAC_BYTES = 16;
+const CURSOR_VERSION = 1;
+const CURSOR_MAC_BYTES = 8;
+const CURSOR_DOMAIN = Buffer.from("archil-mcp:cursor:v1\0", "utf8");
+/** Version byte, 32-bit execution handle, up to eight varint bytes for a safe integer, and the MAC. */
+const CURSOR_MAX_BYTES = 1 + 4 + 8 + CURSOR_MAC_BYTES;
+const MAX_EXECUTION_HANDLE = 0xffff_ffff;
+const BASE64URL = /^[A-Za-z0-9_-]+$/u;
 
 export class TokenCodec {
   private readonly secret = randomBytes(32);
@@ -21,6 +29,54 @@ export class TokenCodec {
   seal(kind: string, payload: Record<string, string | number>): string {
     const body = Buffer.from(JSON.stringify({ k: kind, ...payload }), "utf8").toString("base64url");
     return `${body}.${this.mac(body)}`;
+  }
+
+  /**
+   * Seal an output cursor: a compact binary payload and an 8-byte HMAC, encoded
+   * as a single unpadded base64url string. The execution argument is the
+   * server-internal handle, not the execution ID, so concurrent executions never
+   * share a cursor.
+   *
+   * @param execution - Positive 32-bit execution handle assigned by this server
+   * @param position - Nonnegative transcript byte position the cursor points at
+   * @returns A short opaque cursor string
+   * @throws {RangeError} When the execution handle or position is outside its allowed range
+   */
+  sealCursor(execution: number, position: number): string {
+    if (!Number.isInteger(execution) || execution < 1 || execution > MAX_EXECUTION_HANDLE)
+      throw new RangeError("Cursor execution handle is out of range.");
+    if (!Number.isSafeInteger(position) || position < 0) throw new RangeError("Cursor position is out of range.");
+    const positionBytes = encodeVarint(position);
+    const payload = Buffer.alloc(1 + 4 + positionBytes.length);
+    payload[0] = CURSOR_VERSION;
+    payload.writeUInt32LE(execution, 1);
+    positionBytes.copy(payload, 5);
+    const mac = this.cursorMac(payload);
+    return Buffer.concat([payload, mac]).toString("base64url");
+  }
+
+  /**
+   * Open an output cursor this codec sealed.
+   *
+   * @param token - Opaque cursor string presented by the client
+   * @returns The execution handle and transcript position, or undefined when the token is malformed, forged, from another instance or has a noncanonical encoding
+   */
+  openCursor(token: string): { execution: number; position: number } | undefined {
+    if (!BASE64URL.test(token)) return undefined;
+    const bytes = Buffer.from(token, "base64url");
+    if (bytes.toString("base64url") !== token) return undefined;
+    if (bytes.length < 1 + 4 + 1 + CURSOR_MAC_BYTES || bytes.length > CURSOR_MAX_BYTES) return undefined;
+    const payload = bytes.subarray(0, bytes.length - CURSOR_MAC_BYTES);
+    const mac = bytes.subarray(bytes.length - CURSOR_MAC_BYTES);
+    if (!timingSafeEqual(mac, this.cursorMac(payload))) return undefined;
+    if (payload[0] !== CURSOR_VERSION) return undefined;
+    const execution = payload.readUInt32LE(1);
+    if (execution === 0) return undefined;
+    const decoded = decodeVarint(payload, 5);
+    if (decoded === undefined || decoded.end !== payload.length) return undefined;
+    // Reject noncanonical varints so each position has one accepted encoding.
+    if (!payload.subarray(5).equals(encodeVarint(decoded.value))) return undefined;
+    return { execution, position: decoded.value };
   }
 
   /**
@@ -51,6 +107,39 @@ export class TokenCodec {
   private mac(body: string): string {
     return createHmac("sha256", this.secret).update(body).digest().subarray(0, MAC_BYTES).toString("base64url");
   }
+
+  private cursorMac(payload: Buffer): Buffer {
+    return createHmac("sha256", this.secret)
+      .update(CURSOR_DOMAIN)
+      .update(payload)
+      .digest()
+      .subarray(0, CURSOR_MAC_BYTES);
+  }
+}
+
+function encodeVarint(value: number): Buffer {
+  const bytes: number[] = [];
+  let rest = value;
+  while (rest >= 0x80) {
+    bytes.push((rest % 0x80) | 0x80);
+    rest = Math.floor(rest / 0x80);
+  }
+  bytes.push(rest);
+  return Buffer.from(bytes);
+}
+
+function decodeVarint(bytes: Buffer, start: number): { value: number; end: number } | undefined {
+  let value = 0;
+  let factor = 1;
+  for (let index = start; index < bytes.length; index++) {
+    const byte = bytes[index] ?? 0;
+    value += (byte & 0x7f) * factor;
+    if (!Number.isSafeInteger(value)) return undefined;
+    if ((byte & 0x80) === 0) return { value, end: index + 1 };
+    factor *= 128;
+    if (factor > Number.MAX_SAFE_INTEGER) return undefined;
+  }
+  return undefined;
 }
 
 interface StoredContinuation<T> {
@@ -138,24 +227,18 @@ export class ContinuationStore<T> {
     const payload = this.codec.open("continuation", token);
     const id = payload?.i;
     if (typeof id !== "string")
-      throw new DomainError("CURSOR_INVALID", "The continuation token was not issued by this server instance.", {
-        recovery: "Repeat the query without a continuation token.",
-      });
+      throw new DomainError("CURSOR_INVALID", "The continuation token was not issued by this server instance.");
     const now = this.limits.now();
     this.expireIdle(now);
     const entry = this.entries.get(id);
     if (entry === undefined)
-      throw new DomainError(
-        "CURSOR_EXPIRED",
-        "The continuation token has expired: it was idle too long or evicted to bound retained state.",
-        { recovery: "Repeat the query without a continuation token." },
-      );
+      throw new DomainError("CURSOR_EXPIRED", "The continuation token has expired.", {
+        recovery: "Repeat the query without a continuation token.",
+      });
     if (entry.tool !== tool || entry.query !== query)
-      throw new DomainError(
-        "CURSOR_INVALID",
-        "The continuation token belongs to a different query. Repeat all other arguments unchanged.",
-        { recovery: "Repeat the original query arguments with this token, or start a fresh query." },
-      );
+      throw new DomainError("CURSOR_INVALID", "The continuation token belongs to a different query.", {
+        recovery: "Repeat the original query arguments with this token.",
+      });
     // Refresh recency: re-insert so iteration order stays least recently used first.
     this.entries.delete(id);
     entry.lastUsedAt = now;

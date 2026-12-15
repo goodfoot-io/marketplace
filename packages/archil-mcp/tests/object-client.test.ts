@@ -450,6 +450,177 @@ describe("ObjectClient", () => {
   });
 });
 
+describe("verified write settlement", () => {
+  it("reports success when a 503 write's bytes did land", async () => {
+    let failed = false;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT" || failed) return false;
+      failed = true;
+      s3.put("a", "x");
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "1" });
+      response.end("<Error><Code>ServiceUnavailable</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    expect(await client.put("a", Buffer.from("x"), 0o644)).toEqual({ etag: "etag-1" });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+    expect(s3.requestsFor("GET")).toHaveLength(1);
+  });
+
+  it("verifies a 503 and resends once when the write did not apply", async () => {
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      if (puts > 1) return false;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "0" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    expect(await client.put("a", Buffer.from("x"), 0o644)).toEqual({ etag: "etag-1" });
+    expect(puts).toBe(2);
+    expect(s3.objects.get("a")?.body.toString()).toBe("x");
+    expect(
+      s3.requests
+        .filter((request) => request.method === "PUT" || request.method === "GET")
+        .map((request) => request.method),
+    ).toEqual(["PUT", "GET", "PUT"]);
+  });
+
+  it("honors Retry-After before resending a write proven not applied", async () => {
+    let first: number | undefined;
+    let second: number | undefined;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      if (first === undefined) {
+        first = Date.now();
+        response.writeHead(503, { "content-type": "application/xml", "retry-after": "1" });
+        response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+        return true;
+      }
+      second = Date.now();
+      return false;
+    };
+    await client.put("a", Buffer.from("x"), 0o644);
+    if (first === undefined || second === undefined) throw new Error("expected two PUT attempts");
+    expect(second - first).toBeGreaterThanOrEqual(900);
+  });
+
+  it("returns OUTCOME_UNKNOWN when a failed write cannot be told apart from another change", async () => {
+    let failed = false;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT" || failed) return false;
+      failed = true;
+      s3.put("a", "other");
+      response.writeHead(503, { "content-type": "application/xml" });
+      response.end("<Error><Code>InternalError</Code><Message>server error</Message></Error>");
+      return true;
+    };
+    const error = await failure(client.put("a", Buffer.from("x"), 0o644));
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(error.message).toContain("InternalError");
+    expect(error.message).toContain("may or may not have been applied");
+    expect(error.context).toMatchObject({
+      retryable: true,
+      status: 503,
+      s3Code: "InternalError",
+      s3Message: "server error",
+    });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+  });
+
+  it("keeps the 5xx body and Retry-After, returns WRITE_NOT_APPLIED and logs it", async () => {
+    const events: { name: string; fields: Record<string, unknown> }[] = [];
+    const logged = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      operationBudgetMs: 5000,
+      logger: {
+        event: (name, fields) => {
+          events.push({ name, fields: fields === undefined ? {} : { ...fields } });
+        },
+        notice: () => {},
+        close: () => {},
+      },
+    });
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "7" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    const error = await failure(logged.put("a", Buffer.from("x"), 0o644));
+    expect(error.code).toBe("WRITE_NOT_APPLIED");
+    expect(error.message).toContain("HTTP 503 SlowDown: busy (Retry-After: 7)");
+    expect(error.message).toContain("not applied");
+    expect(error.recovery).toBe("Retry the call.");
+    expect(error.context).toMatchObject({
+      retryable: true,
+      status: 503,
+      s3Code: "SlowDown",
+      s3Message: "busy",
+      retryAfter: "7",
+    });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+    expect(events).toContainEqual({
+      name: "object.mutation_failed",
+      fields: { operation: "PutObject", status: 503, code: "SlowDown", retryAfter: "7" },
+    });
+  });
+
+  it("does not verify or resend a streaming put after an ambiguous failure", async () => {
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      response.writeHead(503, { "content-type": "application/xml" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    const stream = (): ReadableStream<Uint8Array> =>
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(Buffer.from("x")));
+          controller.close();
+        },
+      });
+    const error = await failure(
+      client.putObject(
+        "a",
+        { length: 1, stream },
+        {
+          mode: 0o644,
+          signal: AbortSignal.timeout(5000),
+          budget: client.budget(),
+        },
+      ),
+    );
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(error.context).toMatchObject({ retryable: true, status: 503, s3Code: "SlowDown" });
+    expect(puts).toBe(1);
+    expect(s3.requestsFor("GET")).toHaveLength(0);
+  });
+
+  it("settles a budget-aborted put by verifying within the remaining budget", async () => {
+    let started: number | undefined;
+    s3.intercept = (_request, _response, recorded) => {
+      if (recorded.method !== "PUT" || started !== undefined) return false;
+      started = Date.now();
+      setTimeout(() => s3.put("a", "x"), 100);
+      return true; // never respond, so the PUT aborts when its budget elapses
+    };
+    const bounded = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      operationBudgetMs: 1200,
+    });
+    expect(await bounded.put("a", Buffer.from("x"), 0o644)).toEqual({ etag: "etag-1" });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+    expect(s3.requestsFor("GET")).toHaveLength(1);
+  });
+});
+
 describe("parseListing", () => {
   it("decodes entities, sizes, prefixes and continuation", () => {
     const page = parseListing(

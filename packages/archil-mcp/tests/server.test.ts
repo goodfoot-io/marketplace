@@ -214,7 +214,7 @@ describe("tools/list", () => {
     for (const tool of tools) {
       expect(tool.description).toBe(TOOL_DESCRIPTIONS[tool.name as keyof typeof TOOL_DESCRIPTIONS]);
       expect(tool.annotations?.openWorldHint).toBe(true);
-      expect(tool.outputSchema).toBeDefined();
+      expect(tool.outputSchema).toBeUndefined();
     }
     const hints = Object.fromEntries(
       tools.map((tool) => [

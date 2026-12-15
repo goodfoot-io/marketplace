@@ -15,14 +15,14 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
     "",
     "Commands run non-interactively. Before the command, the server sets `PAGER`, `GIT_PAGER`, `GH_PAGER` and `MANPAGER` to `cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1` and, without a terminal, `NO_COLOR=1`, plus `LANG=C.UTF-8` when the image sets no `LANG`. Any of them can be replaced through `env`.",
     "",
-    "The server chooses where the command runs. A command with a budget of at most 1800 seconds runs as an Archil serverless execution at the requested size, whether or not it takes input or a terminal. A longer budget gets a fresh dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish; with `stdin` or `terminal` set it waits only about a second, for the program's first output, so you can send input. A command still running after that returns its handle and output so far; follow it with `read_process`. The default time budget is 120 seconds. Starting can itself be slow. Archil prepares an image the first time it is used, which has taken about 30 seconds; later commands usually start within half a second, or within about 10 seconds when the account is at capacity.",
+    "The server chooses where the command runs. A command with a budget of at most 1800 seconds runs as an Archil serverless execution at the requested size, whether or not it takes input or a terminal. A longer budget gets a fresh dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish; with `stdin` or `terminal` set it waits only about a second, for the program's first output, so you can send input. A command still running after that returns its handle and output so far; follow it with `read_process`. The default time budget is 120 seconds. Starting can itself be slow. Archil prepares an image the first time it is used, which has taken about 30 seconds; later commands usually start within half a second, or within about 10 seconds when the account is at capacity. While a command is still `starting` after 30 seconds, the result includes `startingForSeconds`: Archil has not confirmed the start, and a start this slow is likely a provider fault. A transient provider failure while starting (for example an internal server error or an unreachable VM) returns `failedToStart` with `RESOURCE_UNAVAILABLE`, which is worth resubmitting with a new `operationId`; a connection that closes before Archil confirms the start returns `unknown` instead, because the command may have run.",
     "",
     "Pass the same `operationId` when retrying after a lost reply: the server returns the original execution instead of running the command twice.",
   ].join("\n"),
   read_process: [
     'Reports an execution\'s state and returns a page of its retained output. Reading never consumes output: pass `nextCursor` from the previous result to continue, or omit `cursor` to start again from the earliest retained byte. With `from: "end"` it returns the last part of the output instead, starting at a whole line, which is where a failing build or test run usually says what went wrong; `skippedBytes` counts what came before.',
     "",
-    "Use `waitSeconds` (at most 50) to wait for new output or a state change. Once output arrives the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call returns a whole burst rather than its first line. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. After the command has ended, a read returns once cleanup and durability are final, not for each step on the way.",
+    'Use `waitSeconds` (at most 50) to wait for output new to this call or a state change. A read with no cursor waits for output that arrives after the call begins, even when earlier output is already present; a cursor read returns at once when unread output already follows the cursor, and a `from: "end"` read waits for output past the current end. Once output arrives the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call returns a whole burst rather than its first line. When output remains after the page, `unreadBytes` reports how much is already retained there; a no-cursor read that returns a full first page with a large `unreadBytes` has shown only the beginning, so continue with `nextCursor` or read `from: "end"`. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. After the command has ended, a read returns once cleanup and durability are final, not for each step on the way.',
     "",
     "Results are compact by default: the status, exit code, output and the few fields needed to continue, with cleanup and durability shown only when they are not the expected outcome. `verbose: true` returns the full record. Output from a terminal is shown without escape sequences and with each redrawn line in its final state; `raw: true` returns it as received.",
   ].join("\n"),
@@ -42,19 +42,23 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
     "Pass an `operationId` to find out what happened to a start whose reply was lost.",
   ].join("\n"),
   read_file: [
-    "Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends early rather than exceed about 36,000 characters, so a default read stays small enough for any client to keep in the conversation. `truncated` and `nextOffset` say where to continue; `totalLines` gives the file's length when the read reached its end. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8.",
+    "Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends early rather than exceed about 36,000 characters, so a default read stays small enough for any client to keep in the conversation. `truncated` is true and `nextOffset` gives the offset to continue from when more lines follow; `totalLines` gives the file's length when the read reached its end. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The returned `etag` is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.",
+    "",
+    "A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails with `UNSUPPORTED_FILE_TYPE` naming the link, because the object API does not expose a link's target. Read the link's target path, or use a shell command such as `cat` on the path through the link.",
     "",
     'For binary data, `encoding: "base64"` returns the whole file instead, up to 1 MiB.',
   ].join("\n"),
   write_file: [
-    "Creates or replaces a file on the shared disk without starting any compute. Missing parent directories are created. The file and any directories created for it are owned by root, or by the user and group set with `--file-uid` and `--file-gid`. The write is all-or-nothing and is never retried automatically: if the outcome is uncertain the server says so (`OUTCOME_UNKNOWN`) instead of guessing.",
+    "Creates or replaces a file on the shared disk without starting any compute. Missing parent directories are created. The file and any directories created for it are owned by root, or by the user and group set with `--file-uid` and `--file-gid`. The write is all-or-nothing. If it fails ambiguously (a 5xx, transport failure or exhausted budget), the server reads the file back: it reports success when the new content landed, resends once when the file proves the write did not apply, and says `OUTCOME_UNKNOWN` only when the file matches neither the new content nor a state that makes a resend safe. A write proven not applied that could not be resent returns `WRITE_NOT_APPLIED`.",
     "",
     "The object API does not wait for commands that have the file open. A running command that keeps writing to the file through an already open descriptor never reaches the new file: its later writes are silently lost or fail with an I/O error.",
   ].join("\n"),
   edit_file: [
-    "Changes part of a UTF-8 text file without sending the whole file back: each edit names the exact text to replace (`oldText`) and its replacement. The server reads the file, applies the edits in order in memory, and writes the result in one request, so either every edit lands or none does. `oldText` must match exactly, including whitespace and line endings, and must be unique unless `replaceAll` is set. When it is not found, the error quotes the nearest lines with their numbers; when it is ambiguous, the error lists the lines where it occurs. The result reports the new ETag and the changed line ranges.",
+    "Changes part of a UTF-8 text file without sending the whole file back: each edit names the exact text to replace (`oldText`) and its replacement. The server reads the file, applies the edits in order in memory, and writes the result in one request, so either every edit lands or none does. If that write fails ambiguously, the server reads the file back and resends once only when the file still matches the content that was read; a resend that cannot be made or also fails after verification returns `WRITE_NOT_APPLIED`, and a file that no longer matches either the old or new content returns `OUTCOME_UNKNOWN`. `oldText` must match exactly, including whitespace and line endings, and must be unique unless `replaceAll` is set. When it is not found, the error quotes the nearest lines with their numbers; when it is ambiguous, the error lists the lines where it occurs. The result reports the new ETag and the changed line ranges.",
     "",
-    "Pass the ETag from `read_file` as `expectedEtag` to refuse the edit when the file changed since it was read (`FILE_CHANGED`). Archil's object API cannot make a write conditional on an ETag, so the check compares the ETag of the content that is edited, and a write landing in the moment between that read and the edit's write is overwritten. The object API also cannot report a file's permissions or owner: the edited file gets the configured file owner (root unless `--file-uid` and `--file-gid` are set) and is written with `mode`. Without `mode`, a file whose text begins with `#!` is written as 0755 and any other as 0644, so pass `mode: 493` to keep an executable that is not a script executable.",
+    "Pass the ETag from `read_file` as `expectedEtag` to refuse the edit when the file changed since it was read (`FILE_CHANGED`). Archil does not refresh an object's ETag after an in-place write through the mount, so the check requires both the current ETag to match `expectedEtag` and the MD5 of the content being edited to equal it; a stale ETag is refused with `FILE_CHANGED`, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused, so omit `expectedEtag` to edit such a file. Archil's object API cannot make a write conditional on an ETag, so a write landing in the moment between that read and the edit's write is overwritten. The object API also cannot report a file's permissions or owner: the edited file gets the configured file owner (root unless `--file-uid` and `--file-gid` are set) and is written with `mode`. Without `mode`, a file whose text begins with `#!` is written as 0755 and any other as 0644, so pass `mode: 493` to keep an executable that is not a script executable.",
+    "",
+    "A path that passes through a symbolic link in a parent directory is not followed: the edit fails with `UNSUPPORTED_FILE_TYPE` naming the link. Edit the link's target path, or use a shell command.",
   ].join("\n"),
   list_files: [
     "Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. A symbolic link or special file is listed as an empty file; `stat_file` and `read_file` report it as `UNSUPPORTED_FILE_TYPE`. Results are paged: pass `continuationToken` with otherwise identical arguments to continue.",
@@ -63,6 +67,8 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
   ].join("\n"),
   stat_file: [
     "Reports whether a path is a file or a directory, with its size, ETag and modification time when available, without starting any compute.",
+    "",
+    "A symbolic link, or a path that passes through one in a parent directory, is not followed: it returns `UNSUPPORTED_FILE_TYPE` naming the link. Inspect it with `exec_command` (for example `readlink`), or stat the link's target path.",
   ].join("\n"),
   glob: [
     "Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call; when it stops early it says so and returns a continuation token, even if nothing has matched yet. `scannedEntries` counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern.",
@@ -73,7 +79,7 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
 
 /** When each error code is returned, for readers deciding how to react. */
 export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze({
-  INVALID_ARGUMENT: "The arguments failed validation. Nothing was started or changed.",
+  INVALID_ARGUMENT: "The arguments failed validation.",
   INVALID_PATTERN: "The glob pattern uses unsupported syntax.",
   INVALID_ENCODING: "The file is not valid UTF-8, or the supplied content is not canonical base64.",
   UNSUPPORTED_PATH: "A file-tool path is outside `/mnt/archil`. Shell commands are not restricted this way.",
@@ -81,15 +87,13 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   IS_DIRECTORY: "A file operation was given a directory.",
   NOT_FOUND: "The path does not exist.",
   NOT_DIRECTORY: "A directory operation was given a file.",
-  UNSUPPORTED_FILE_TYPE: "The path is a symlink or another special file that the object API cannot read.",
+  UNSUPPORTED_FILE_TYPE:
+    "A symlink or special file the object API cannot read, or a path through a symlink in a parent directory.",
   FILE_TOO_LARGE:
-    "The file or content exceeds 1 MiB for a write, an edit or a base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written.",
-  FILE_CHANGED:
-    "`edit_file` was given an `expectedEtag` and the file's current ETag differs: it changed since it was read. Nothing was written.",
-  EDIT_NO_MATCH:
-    "An `edit_file` edit's `oldText` does not occur in the file. The error names the edit (`editIndex`) and quotes the nearest lines (`nearestLines`). Nothing was written.",
-  EDIT_AMBIGUOUS:
-    "An `edit_file` edit's `oldText` occurs more than once and `replaceAll` was not set. The error lists the lines where it occurs (`matchLines`). Nothing was written.",
+    "The file or content exceeds 1 MiB for a write, edit or base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written.",
+  FILE_CHANGED: "`expectedEtag` did not match the file's current ETag or content MD5. Nothing was written.",
+  EDIT_NO_MATCH: "An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written.",
+  EDIT_AMBIGUOUS: "An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written.",
   EXECUTION_NOT_FOUND: "No retained execution has this handle. It may have been evicted.",
   STALE_HANDLE: "The handle was issued by a different server instance, for example before a restart.",
   OPERATION_CONFLICT: "The `operationId` was already used with different arguments.",
@@ -101,10 +105,13 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   TERMINAL_EOF_UNSUPPORTED: "`closeStdin` was used on a terminal execution. Nothing from that write was sent.",
   CAPACITY_EXCEEDED: "The server is already running its maximum number of executions. Nothing was queued.",
   RESOURCE_UNAVAILABLE:
-    "Archil or the account cannot provide what was requested right now. Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again.",
+    "Archil or the account cannot provide what was requested right now, including a transient provider fault reported while starting a command (such as an internal server error or an unreachable VM). Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again.",
   PROVIDER_REJECTED:
-    "Archil refused the request, for example because of permissions, region, image or size. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration.",
+    "Archil refused the request, for example because of permissions, region, image or size. Only a known refusal is reported this way; an unrecognized provider error at start is treated as an unknown outcome instead. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration.",
   DELEGATION_CONFLICT: "A mounted client holds the path, so the object API cannot change it now.",
-  FILE_OPERATION_TIMEOUT: "A read-only file operation ran out of its 30-second budget. Nothing was changed.",
-  OUTCOME_UNKNOWN: "A change was sent but its result could not be confirmed. It may or may not have happened.",
+  FILE_OPERATION_TIMEOUT: "A file operation ran out of its 30-second budget before completing. Nothing was changed.",
+  WRITE_NOT_APPLIED:
+    "A file write failed and a verification read confirmed that it did not land, or it could not be resent within the remaining budget.",
+  OUTCOME_UNKNOWN:
+    "A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back cannot tell the sent content apart from another state.",
 });

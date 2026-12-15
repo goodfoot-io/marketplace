@@ -5,6 +5,7 @@
  * @summary Unit tests for the native file tools
  */
 
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
@@ -80,7 +81,6 @@ describe("read_file", () => {
       endLine: 1,
       totalLines: 1,
       truncated: false,
-      nextOffset: null,
     });
     s3.put("bin", Buffer.from([0, 255, 1]));
     expect(await code(files.readFile({ path: "/mnt/archil/bin", encoding: "utf8" }))).toBe("INVALID_ENCODING");
@@ -191,6 +191,23 @@ describe("write_file", () => {
       "UNSUPPORTED_PATH",
     );
   });
+
+  it("resends a new-file write once when a failed attempt left it absent", async () => {
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      if (puts > 1) return false;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "0" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    const result = await files.writeFile({ path: "new.txt", content: "done\n", encoding: "utf8", mode: 420 });
+    expect(result).toMatchObject({ resultKind: "file", path: "/mnt/archil/new.txt", etag: "etag-5" });
+    expect(s3.objects.get("new.txt")?.body.toString()).toBe("done\n");
+    expect(s3.requestsFor("PUT")).toHaveLength(2);
+    expect(s3.requestsFor("GET")).toHaveLength(1);
+  });
 });
 
 describe("decodeContent", () => {
@@ -230,6 +247,75 @@ describe("stat_file", () => {
   });
 });
 
+describe("paths through symbolic links", () => {
+  async function errorOf(promise: Promise<unknown>): Promise<DomainError> {
+    const caught = await promise.catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(DomainError);
+    return caught as DomainError;
+  }
+
+  it("names a symlinked ancestor instead of reporting NOT_FOUND for every file tool", async () => {
+    s3.special.add("repo/.agents/skills");
+    const path = "repo/.agents/skills/name/SKILL.md";
+    const readError = await errorOf(files.readFile({ path, encoding: "utf8" }));
+    expect(readError.code).toBe("UNSUPPORTED_FILE_TYPE");
+    expect(readError.message).toContain("/mnt/archil/repo/.agents/skills");
+    expect(readError.message).toContain("do not follow symbolic links");
+    expect(readError.recovery).toContain("exec_command");
+    for (const error of [
+      await errorOf(files.readFile({ path, encoding: "base64" })),
+      await errorOf(files.editFile({ path, edits: [{ oldText: "a", newText: "b", replaceAll: false }] })),
+      await errorOf(files.statFile({ path })),
+    ]) {
+      expect(error.code).toBe("UNSUPPORTED_FILE_TYPE");
+      expect(error.message).toContain("/mnt/archil/repo/.agents/skills");
+      expect(error.message).toContain("do not follow symbolic links");
+      expect(error.recovery).toContain("readlink");
+    }
+    expect(s3.requestsFor("PUT")).toEqual([]);
+  });
+
+  it("reports NOT_DIRECTORY when a regular file is in an ancestor position", async () => {
+    s3.put("blocker", "file");
+    const path = "blocker/child.txt";
+    for (const error of [
+      await errorOf(files.readFile({ path, encoding: "utf8" })),
+      await errorOf(files.readFile({ path, encoding: "base64" })),
+      await errorOf(files.editFile({ path, edits: [{ oldText: "a", newText: "b", replaceAll: false }] })),
+      await errorOf(files.statFile({ path })),
+    ]) {
+      expect(error.code).toBe("NOT_DIRECTORY");
+      expect(error.message).toContain("/mnt/archil/blocker");
+      expect(error.message).toContain("is a file, not a directory");
+    }
+    expect(s3.requestsFor("PUT")).toEqual([]);
+  });
+
+  it("keeps NOT_FOUND when every ancestor is absent", async () => {
+    for (const error of [
+      await errorOf(files.readFile({ path: "nothing/here/file.txt", encoding: "utf8" })),
+      await errorOf(files.readFile({ path: "nothing/here/file.txt", encoding: "base64" })),
+      await errorOf(
+        files.editFile({ path: "missing.txt", edits: [{ oldText: "a", newText: "b", replaceAll: false }] }),
+      ),
+      await errorOf(files.statFile({ path: "nothing/here/file.txt" })),
+    ]) {
+      expect(error.code).toBe("NOT_FOUND");
+    }
+    expect(s3.requestsFor("HEAD").map((entry) => entry.path)).toContain("/dsk-test/nothing/here");
+  });
+
+  it("makes no ancestor HEAD requests on the success path", async () => {
+    s3.put("ok/dir/a.txt", "hello");
+    await files.readFile({ path: "ok/dir/a.txt", encoding: "utf8" });
+    await files.readFile({ path: "ok/dir/a.txt", encoding: "base64" });
+    await files.editFile({ path: "ok/dir/a.txt", edits: [{ oldText: "hello", newText: "world", replaceAll: false }] });
+    expect(s3.requestsFor("HEAD")).toEqual([]);
+    await files.statFile({ path: "ok/dir/a.txt" });
+    expect(s3.requestsFor("HEAD").map((entry) => entry.path)).toEqual(["/dsk-test/ok/dir/a.txt"]);
+  });
+});
+
 describe("trailing slash", () => {
   it("names a directory in every file tool, so a file addressed that way is refused", async () => {
     s3.put("dir/file.txt", "abc");
@@ -261,7 +347,7 @@ describe("list_files", () => {
 
   it("lists immediate children with directories", async () => {
     const result = await files.listFiles({ path: ".", recursive: false, limit: 1000, exclude: [] });
-    expect(result.continuationToken).toBeNull();
+    expect(result).not.toHaveProperty("continuationToken");
     expect(result).toMatchObject({ resultKind: "files", path: "/mnt/archil", recursive: false });
     expect((result.entries as { path: string; kind: string }[]).map((entry) => [entry.path, entry.kind])).toEqual([
       ["/mnt/archil/.hidden", "file"],
@@ -300,7 +386,7 @@ describe("list_files", () => {
         ...(token === undefined ? {} : { continuationToken: token }),
       });
       seen.push(...(result.entries as { path: string }[]).map((entry) => entry.path));
-      token = (result.continuationToken as string | null) ?? undefined;
+      token = result.continuationToken as string | undefined;
       pages++;
       if (pages === 1 && token !== undefined)
         expect(
@@ -327,10 +413,9 @@ describe("list_files", () => {
   });
 
   it("returns an empty listing for an existing empty directory and errors for others", async () => {
-    expect(await files.listFiles({ path: "emptydir", recursive: false, limit: 10, exclude: [] })).toMatchObject({
-      entries: [],
-      continuationToken: null,
-    });
+    const empty = await files.listFiles({ path: "emptydir", recursive: false, limit: 10, exclude: [] });
+    expect(empty).toMatchObject({ entries: [] });
+    expect(empty).not.toHaveProperty("continuationToken");
     expect(await code(files.listFiles({ path: "missing", recursive: false, limit: 10, exclude: [] }))).toBe(
       "NOT_FOUND",
     );
@@ -360,8 +445,8 @@ describe("glob", () => {
       pattern: "**/*.{ts,tsx}",
       paths: ["/mnt/archil/project/src/index.ts", "/mnt/archil/project/test/app.test.tsx"],
       scanLimitReached: false,
-      continuationToken: null,
     });
+    expect(result).not.toHaveProperty("continuationToken");
     const hidden = await files.glob({ pattern: "**/config", directory: ".", limit: 100, exclude: [] });
     expect(hidden.paths).toEqual(["/mnt/archil/project/.git/config"]);
     const shallow = await files.glob({ pattern: "*.ts", directory: "project", limit: 100, exclude: [] });
@@ -395,10 +480,10 @@ describe("glob", () => {
     const limited = tools({ globScanEntries: 2 });
     let result = await limited.glob({ pattern: "**/*.md", directory: ".", limit: 100, exclude: [] });
     expect(result).toMatchObject({ paths: [], scannedEntries: 2, scanLimitReached: true });
-    expect(result.continuationToken).not.toBeNull();
+    expect(typeof result.continuationToken).toBe("string");
     const found: string[] = [];
     let calls = 1;
-    while (result.continuationToken !== null) {
+    while (result.continuationToken !== undefined) {
       result = await limited.glob({
         pattern: "**/*.md",
         directory: ".",
@@ -448,10 +533,9 @@ describe("revised file contract", () => {
     expect(await code(files.glob({ pattern: "*", directory: "file.txt", limit: 10, exclude: [] }))).toBe(
       "NOT_DIRECTORY",
     );
-    expect(await files.glob({ pattern: "*", directory: "empty", limit: 10, exclude: [] })).toMatchObject({
-      paths: [],
-      continuationToken: null,
-    });
+    const empty = await files.glob({ pattern: "*", directory: "empty", limit: 10, exclude: [] });
+    expect(empty).toMatchObject({ paths: [] });
+    expect(empty).not.toHaveProperty("continuationToken");
   });
 
   it("reports an error, not an empty listing, when directory verification fails", async () => {
@@ -491,7 +575,7 @@ describe("revised file contract", () => {
     });
     const small = tools({ outgoingMessageBytes: outgoingFor(2 * oneEntry + 5) });
     const seen: string[] = [];
-    let token: string | null = null;
+    let token: string | undefined;
     let pages = 0;
     do {
       const result = await small.listFiles({
@@ -499,14 +583,14 @@ describe("revised file contract", () => {
         recursive: false,
         limit: 1000,
         exclude: [],
-        ...(token === null ? {} : { continuationToken: token }),
+        ...(token === undefined ? {} : { continuationToken: token }),
       });
       const entries = result.entries as { path: string }[];
       expect(entries.length).toBeLessThanOrEqual(2);
       seen.push(...entries.map((entry) => entry.path));
-      token = result.continuationToken as string | null;
+      token = result.continuationToken as string | undefined;
       pages++;
-    } while (token !== null);
+    } while (token !== undefined);
     expect(pages).toBe(3);
     expect(seen).toHaveLength(6);
     expect(new Set(seen).size).toBe(6);
@@ -521,8 +605,8 @@ describe("revised file contract", () => {
     // The g/ directory marker is scanned (and skipped) before the two matches.
     expect(first.scannedEntries).toBe(3);
     const found = [...(first.paths as string[])];
-    let token = first.continuationToken as string | null;
-    while (token !== null) {
+    let token = first.continuationToken as string | undefined;
+    while (token !== undefined) {
       const next = await small.glob({
         pattern: "*.ts",
         directory: "g",
@@ -531,7 +615,7 @@ describe("revised file contract", () => {
         continuationToken: token,
       });
       found.push(...(next.paths as string[]));
-      token = next.continuationToken as string | null;
+      token = next.continuationToken as string | undefined;
     }
     expect(found).toEqual(Array.from({ length: 5 }, (_, index) => `/mnt/archil/g/${"m".repeat(30)}${index}.ts`));
   });
@@ -591,8 +675,8 @@ describe("read_file line pages", () => {
       content: "7\tline 7\n8\tline 8\n9\tline 9\n10\tline 10\n",
       endLine: 10,
       truncated: false,
-      nextOffset: null,
     });
+    expect(last).not.toHaveProperty("nextOffset");
     expect(await files.readFile({ path: "ten.txt", encoding: "utf8", offset: 20 })).toMatchObject({
       content: "",
       startLine: 20,
@@ -680,6 +764,7 @@ describe("read_file line pages", () => {
 });
 
 describe("edit_file", () => {
+  const md5 = (text: string): string => createHash("md5").update(text).digest("hex");
   const edit = (
     path: string,
     edits: { oldText: string; newText: string; replaceAll?: boolean }[],
@@ -783,23 +868,121 @@ describe("edit_file", () => {
     expect(far.result()).toMatchObject({ nearestLines: null });
   });
 
+  it("states that nothing was written once across message and recovery", async () => {
+    const phases = (error: DomainError): void => {
+      expect(error.message).toContain("Nothing was written.");
+      expect(error.message).not.toContain("Nothing was written. Nothing was written.");
+      expect(error.recovery).not.toContain("Nothing was written.");
+    };
+    s3.put("dup.txt", "x = 1\ny = 2\nx = 1\n");
+    const ambiguous = (await edit("dup.txt", [{ oldText: "x = 1", newText: "x = 9" }]).catch(
+      (caught: unknown) => caught,
+    )) as DomainError;
+    expect(ambiguous.code).toBe("EDIT_AMBIGUOUS");
+    phases(ambiguous);
+    const noMatch = (await edit("dup.txt", [{ oldText: "missing", newText: "x" }]).catch(
+      (caught: unknown) => caught,
+    )) as DomainError;
+    expect(noMatch.code).toBe("EDIT_NO_MATCH");
+    phases(noMatch);
+    const changed = (await edit("dup.txt", [{ oldText: "y = 2", newText: "y = 3" }], {
+      expectedEtag: md5("different"),
+    }).catch((caught: unknown) => caught)) as DomainError;
+    expect(changed.code).toBe("FILE_CHANGED");
+    phases(changed);
+  });
+
   it("keeps the file's bytes outside the edit, including CRLF and a byte-order mark", async () => {
     s3.put("bom.txt", "﻿a\r\nb\r\n");
     await edit("bom.txt", [{ oldText: "b", newText: "c" }]);
     expect([...(s3.objects.get("bom.txt")?.body ?? [])]).toEqual([...Buffer.from("﻿a\r\nc\r\n")]);
   });
 
-  it("refuses a stale expectedEtag without writing", async () => {
-    s3.put("e.txt", "abc");
-    expect(await edit("e.txt", [{ oldText: "b", newText: "B" }], { expectedEtag: '"etag-3"' })).toMatchObject({
-      etag: "etag-3",
-    });
-    const error = (await edit("e.txt", [{ oldText: "a", newText: "aa" }], { expectedEtag: "etag-2" }).catch(
+  it("accepts an expectedEtag that matches both the current ETag and the content MD5", async () => {
+    const etag = md5("abc");
+    s3.put("e.txt", "abc", null, etag);
+    const result = await edit("e.txt", [{ oldText: "b", newText: "B" }], { expectedEtag: `"${etag}"` });
+    expect(result).toMatchObject({ path: "/mnt/archil/e.txt", replacements: 1 });
+    expect(s3.objects.get("e.txt")?.body.toString()).toBe("aBc");
+  });
+
+  it("refuses an edit when a mount-side write left the ETag stale", async () => {
+    const stale = md5("abc");
+    s3.put("e.txt", "abc", null, stale);
+    // An in-place write through the mount changes the content but not the ETag.
+    const object = s3.objects.get("e.txt");
+    if (object === undefined) throw new Error("missing test object");
+    object.body = Buffer.from("abcd");
+    const error = (await edit("e.txt", [{ oldText: "abcd", newText: "x" }], { expectedEtag: stale }).catch(
       (caught: unknown) => caught,
     )) as DomainError;
+    expect(error).toBeInstanceOf(DomainError);
     expect(error.code).toBe("FILE_CHANGED");
-    expect(error.result()).toMatchObject({ etag: "etag-3" });
-    expect(s3.objects.get("e.txt")?.body.toString()).toBe("aBc");
+    expect(error.message).toContain("MD5");
+    expect(error.result()).toMatchObject({ etag: stale, contentMd5: md5("abcd") });
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    expect(object.body.toString()).toBe("abcd");
+  });
+
+  it("refuses a mismatched expectedEtag without writing", async () => {
+    const etag = md5("abc");
+    s3.put("e.txt", "abc", null, etag);
+    const error = (await edit("e.txt", [{ oldText: "a", newText: "aa" }], { expectedEtag: md5("other") }).catch(
+      (caught: unknown) => caught,
+    )) as DomainError;
+    expect(error).toBeInstanceOf(DomainError);
+    expect(error.code).toBe("FILE_CHANGED");
+    expect(error.result()).toMatchObject({ etag });
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    expect(s3.objects.get("e.txt")?.body.toString()).toBe("abc");
+  });
+
+  it("fails closed when the ETag is not an MD5 content hash", async () => {
+    s3.put("e.txt", "abc", null, "opaque-etag");
+    const error = (await edit("e.txt", [{ oldText: "a", newText: "aa" }], { expectedEtag: '"opaque-etag"' }).catch(
+      (caught: unknown) => caught,
+    )) as DomainError;
+    expect(error).toBeInstanceOf(DomainError);
+    expect(error.code).toBe("PROVIDER_REJECTED");
+    expect(error.message).toContain("not an MD5 content hash");
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    expect(s3.objects.get("e.txt")?.body.toString()).toBe("abc");
+  });
+
+  it("resends an edit once when a failed write left the file unchanged", async () => {
+    s3.put("f.txt", "one\n");
+    let failures = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT" || failures > 0) return false;
+      failures++;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "0" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    const result = await edit("f.txt", [{ oldText: "one", newText: "two" }]);
+    expect(result).toMatchObject({ etag: "etag-4" });
+    expect(s3.objects.get("f.txt")?.body.toString()).toBe("two\n");
+    expect(s3.requestsFor("PUT")).toHaveLength(2);
+    // One read before the edit and one verification read after the failed PUT.
+    expect(s3.requestsFor("GET")).toHaveLength(2);
+  });
+
+  it("does not resend an edit when the file changed while the write failed", async () => {
+    s3.put("f.txt", "one\n");
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      s3.put("f.txt", "other\n");
+      response.writeHead(503, { "content-type": "application/xml" });
+      response.end("<Error><Code>InternalError</Code><Message>failed</Message></Error>");
+      return true;
+    };
+    const error = (await edit("f.txt", [{ oldText: "one", newText: "two" }]).catch(
+      (caught: unknown) => caught,
+    )) as DomainError;
+    expect(error).toBeInstanceOf(DomainError);
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+    expect(s3.objects.get("f.txt")?.body.toString()).toBe("other\n");
   });
 
   it("refuses missing, directory, reserved, binary and oversized targets", async () => {
@@ -854,7 +1037,7 @@ describe("exclusions", () => {
       });
       paths.push(...(page.entries as { path: string }[]).map((entry) => entry.path));
       excluded.push(...((page.excluded as { directories: string[] } | undefined)?.directories ?? []));
-      token = (page.continuationToken as string | null) ?? undefined;
+      token = page.continuationToken as string | undefined;
       pages++;
     } while (token !== undefined);
     return { paths, excluded, pages };

@@ -11,7 +11,7 @@
 
 import { type Archil, ArchilError, type Sandbox, type SandboxProcess } from "disk";
 import type { ImageSelection } from "../config.js";
-import { sanitize } from "../errors.js";
+import { boundErrorDetail } from "../errors.js";
 import {
   type CreateSandboxSpec,
   type DedicatedBackend,
@@ -250,16 +250,65 @@ function imageOptions(image: ImageSelection): { baseImage: string } | { imageId:
 }
 
 /**
- * Classify an SDK failure. HTTP errors carry a status. A process runtime
- * refusal arrives as `<code>: <message>` before the process starts; anything
- * else is a transport failure whose effect is unknown.
+ * In-band runtime codes that say the provider is temporarily unable to start a
+ * process. The SDK treats the first two as throttled and retries HTTP requests
+ * carrying them; `internal_server_error` is the code Archil sent before
+ * `started` when it could not reach the execution VM.
+ */
+const TRANSIENT_RUNTIME_CODES: ReadonlySet<string> = new Set([
+  "no_capacity",
+  "runtime_retryable",
+  "internal_server_error",
+  "internal_error",
+  "service_unavailable",
+  "server_error",
+  "bad_gateway",
+  "gateway_timeout",
+  "overloaded",
+  "throttled",
+  "too_many_requests",
+]);
+/** Suffixes that mark a runtime code as a temporary provider condition. */
+const TRANSIENT_RUNTIME_SUFFIX = /(_unavailable|_retryable)$/u;
+/**
+ * Runtime codes that say the provider refused the request before any process
+ * started. Only codes named here are definitive rejections; an unknown code
+ * may describe a failure after delivery, so it stays an unknown outcome.
+ */
+const REFUSAL_RUNTIME_CODES: ReadonlySet<string> = new Set([
+  "invalid_image",
+  "image_not_found",
+  "unsupported_image",
+  "invalid_size",
+  "invalid_vcpu_count",
+  "invalid_memory",
+  "invalid_mem_size",
+  "invalid_resources",
+  "quota_exceeded",
+  "permission_denied",
+  "access_denied",
+  "unauthorized",
+  "forbidden",
+  "invalid_request",
+  "invalid_argument",
+  "invalid_arguments",
+  "session_rejected",
+]);
+const RUNTIME_ERROR = /^([a-z][a-z0-9_]*): /u;
+
+/**
+ * Classify an SDK failure. HTTP errors carry a status. An in-band runtime
+ * error arrives as `<code>: <message>`; its code decides whether it is a
+ * transient provider condition, a known pre-start refusal or an unknown
+ * outcome. A connection that closed before confirmation may have delivered the
+ * start, so it is a transport failure. Anything unrecognized is transport too.
  *
  * @param error - Value thrown by the SDK or an earlier classification
  * @returns A `ProviderError` of kind notFound, unavailable, rejected or transport; an existing one is returned as is
  */
 export function classify(error: unknown): ProviderError {
   if (error instanceof ProviderError) return error;
-  const message = sanitize(error instanceof Error ? error.message : String(error));
+  const message = boundErrorDetail(error instanceof Error ? error.message : String(error));
   if (error instanceof ArchilError) {
     const status = error.status;
     if (status === 404) return new ProviderError("notFound", message, status);
@@ -267,6 +316,20 @@ export function classify(error: unknown): ProviderError {
     if (status >= 400 && status < 500 && status !== 408) return new ProviderError("rejected", message, status);
     return new ProviderError("transport", message, status);
   }
-  if (/^[a-z][a-z0-9_]*: /u.test(message)) return new ProviderError("rejected", message);
+  const runtime = RUNTIME_ERROR.exec(message);
+  if (runtime !== null) {
+    const code = runtime[1];
+    // A dropped connection may have delivered the start frame; the command may have run.
+    if (code === "connection_closed") return new ProviderError("transport", message);
+    if (
+      TRANSIENT_RUNTIME_CODES.has(code) ||
+      TRANSIENT_RUNTIME_SUFFIX.test(code) ||
+      code === "unavailable" ||
+      code === "capacity_exceeded"
+    )
+      return new ProviderError("unavailable", message);
+    if (REFUSAL_RUNTIME_CODES.has(code)) return new ProviderError("rejected", message);
+    return new ProviderError("transport", message);
+  }
   return new ProviderError("transport", message);
 }

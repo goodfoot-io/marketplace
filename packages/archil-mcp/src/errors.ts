@@ -33,43 +33,45 @@ export type ErrorCode =
   | "PROVIDER_REJECTED"
   | "DELEGATION_CONFLICT"
   | "FILE_OPERATION_TIMEOUT"
+  | "WRITE_NOT_APPLIED"
   | "OUTCOME_UNKNOWN";
 
 /** Default recovery advice for each error code; a raising site may replace it. */
 export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.freeze({
-  INVALID_ARGUMENT: "Correct the arguments and call again. Nothing was changed.",
+  INVALID_ARGUMENT: "Correct the arguments and call again.",
   INVALID_PATTERN: "Use *, **, ?, character classes and brace alternatives only.",
   INVALID_ENCODING: "Request or supply the content with encoding base64.",
-  UNSUPPORTED_PATH: "Use a path within /mnt/archil, or run a shell command to reach an execution-local path.",
-  RESERVED_PATH: "Choose a path outside the reserved .archil namespace.",
+  UNSUPPORTED_PATH: "Use a /mnt/archil path, or a shell command for an execution-local path.",
+  RESERVED_PATH: "Choose another path.",
   IS_DIRECTORY: "Address a file path, or use list_files for a directory.",
   NOT_FOUND: "Check the path with list_files or glob.",
-  NOT_DIRECTORY: "Address a directory path, or use read_file or stat_file for a file.",
-  UNSUPPORTED_FILE_TYPE: "Run a shell command to inspect symlinks and special files.",
+  NOT_DIRECTORY: "Use read_file or stat_file for the file, or list its parent.",
+  UNSUPPORTED_FILE_TYPE: "Use the link's target path, or run readlink or cat in exec_command.",
   FILE_TOO_LARGE: "Use a shell command to read or produce a selected excerpt.",
-  FILE_CHANGED: "Read the file again and redo the edit against its current content. Nothing was written.",
-  EDIT_NO_MATCH:
-    "Read the lines around the reported position and copy oldText exactly, including whitespace and line endings. Nothing was written.",
-  EDIT_AMBIGUOUS:
-    "Add surrounding lines to oldText so it matches once, or set replaceAll to change every occurrence. Nothing was written.",
-  EXECUTION_NOT_FOUND: "Use list_processes to find retained executions. Do not restart the command automatically.",
-  STALE_HANDLE: "This handle belongs to a different server instance. Use list_processes on this instance.",
-  OPERATION_CONFLICT: "Use a new operationId for different execution arguments.",
-  WRITE_CONFLICT: "Use a new writeId for different input.",
-  CURSOR_INVALID: "Use a cursor returned for this execution by this server instance.",
-  CURSOR_EXPIRED: "Continue from the restart cursor; earlier output is no longer retained.",
-  STDIN_UNAVAILABLE: "Start the command with stdin or terminal set to true to send input.",
-  STDIN_CLOSED: "Standard input is closed; observe the execution with read_process.",
-  TERMINAL_EOF_UNSUPPORTED: "Send the program's own terminal control characters, or use terminate_process.",
+  FILE_CHANGED: "Read the file again and redo the edit.",
+  EDIT_NO_MATCH: "Copy oldText exactly from the file, including whitespace and line endings.",
+  EDIT_AMBIGUOUS: "Make oldText match once, or set replaceAll.",
+  EXECUTION_NOT_FOUND: "Use list_processes; do not restart the command automatically.",
+  STALE_HANDLE: "Use list_processes on this instance.",
+  OPERATION_CONFLICT: "Use a new operationId.",
+  WRITE_CONFLICT: "Use a new writeId.",
+  CURSOR_INVALID: "Use a cursor from a previous response.",
+  CURSOR_EXPIRED: "Continue from the restart cursor.",
+  STDIN_UNAVAILABLE: "Start the command with stdin or terminal set to true.",
+  STDIN_CLOSED: "Observe the execution with read_process.",
+  TERMINAL_EOF_UNSUPPORTED: "Send the program's control characters, or use terminate_process.",
   CAPACITY_EXCEEDED: "Wait for an active execution to finish, then retry.",
   RESOURCE_UNAVAILABLE: "Check the account, region, image and requested size, then retry.",
   PROVIDER_REJECTED: "Check the account permissions, region, image and requested size.",
-  DELEGATION_CONFLICT:
-    "A mounted client holds a delegation on this path. Retry after that command releases it, or use a shell command in the execution that holds it.",
-  FILE_OPERATION_TIMEOUT:
-    "Nothing was changed. Retry the call, narrow the path or pattern, or continue with the continuation token if one was returned.",
-  OUTCOME_UNKNOWN: "Inspect the current state before retrying; do not assume the mutation was or was not applied.",
+  DELEGATION_CONFLICT: "Retry after the other client releases it, or use exec_command in the holding execution.",
+  FILE_OPERATION_TIMEOUT: "Retry, narrow the request, or use the returned continuation token.",
+  WRITE_NOT_APPLIED: "Retry the call.",
+  OUTCOME_UNKNOWN: "Inspect the current state before retrying.",
 });
+
+/** Longest error message, recovery or context string sent to a client, in UTF-8 bytes. */
+export const ERROR_DETAIL_BYTES = 900;
+const TRUNCATION_MARKER = "… (truncated)";
 
 export class DomainError extends Error {
   override readonly name = "DomainError";
@@ -81,9 +83,9 @@ export class DomainError extends Error {
     message: string,
     options: { recovery?: string; context?: Record<string, unknown> } = {},
   ) {
-    super(message);
-    this.recovery = options.recovery ?? DEFAULT_RECOVERY[code];
-    this.context = options.context ?? {};
+    super(boundErrorDetail(message));
+    this.recovery = boundErrorDetail(options.recovery ?? DEFAULT_RECOVERY[code]);
+    this.context = boundContext(options.context ?? {});
   }
 
   result(): Record<string, unknown> {
@@ -106,6 +108,42 @@ export function sanitize(text: string): string {
     .replace(/key-[A-Za-z0-9_-]{8,}/gu, "key-<redacted>")
     .replace(/(authorization:\s*bearer\s+)\S+/giu, "$1<redacted>")
     .replace(/archil\.token\.\S+/gu, "archil.token.<redacted>");
+}
+
+/**
+ * Redact credentials and bound an error detail to a small UTF-8 byte budget so
+ * one provider or SDK message cannot dominate a tool response.
+ *
+ * @param text - Error message, recovery advice or context string
+ * @param maxBytes - Largest UTF-8 length to return, including the truncation marker
+ * @returns Sanitized text, cut at a character boundary with a clear marker when too long
+ */
+export function boundErrorDetail(text: string, maxBytes = ERROR_DETAIL_BYTES): string {
+  const clean = sanitize(text);
+  if (Buffer.byteLength(clean, "utf8") <= maxBytes) return clean;
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+  if (maxBytes <= markerBytes) return "";
+  const budget = maxBytes - markerBytes;
+  let used = 0;
+  let kept = "";
+  for (const character of clean) {
+    const bytes = Buffer.byteLength(character, "utf8");
+    if (used + bytes > budget) break;
+    kept += character;
+    used += bytes;
+  }
+  return `${kept}${TRUNCATION_MARKER}`;
+}
+
+function boundContext(context: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(context).map(([key, value]) => [key, boundContextValue(value)]));
+}
+
+function boundContextValue(value: unknown): unknown {
+  if (typeof value === "string") return boundErrorDetail(value);
+  if (Array.isArray(value)) return value.map(boundContextValue);
+  if (typeof value === "object" && value !== null) return boundContext(value as Record<string, unknown>);
+  return value;
 }
 
 /**
