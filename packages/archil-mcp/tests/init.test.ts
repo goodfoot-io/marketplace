@@ -179,7 +179,7 @@ describe("archil-mcp init wizard", () => {
   it("writes both files for an existing disk, checks them and never echoes the key", async () => {
     const cwd = scratch();
     const { deps, verified, account } = fakeDeps();
-    const result = await run(cwd, answers("dsk-existing", "y"), deps);
+    const result = await run(cwd, answers("dsk-existing", "", "y"), deps);
     expect(result.stderr).toBe("");
     expect(result.code).toBe(0);
     expect(account.keys).toEqual([KEY]);
@@ -204,7 +204,7 @@ describe("archil-mcp init wizard", () => {
   it("uses the chosen region", async () => {
     const cwd = scratch();
     const { deps, verified } = fakeDeps();
-    const result = await run(cwd, [KEY, "2", "dsk-existing", "y"].map((line) => `${line}\r`).join(""), deps);
+    const result = await run(cwd, [KEY, "2", "dsk-existing", "", "y"].map((line) => `${line}\r`).join(""), deps);
     expect(result.code).toBe(0);
     expect(verified[0]?.region).toBe("aws-us-west-2");
   });
@@ -212,7 +212,7 @@ describe("archil-mcp init wizard", () => {
   it("creates a disk on blank input after confirmation, offering archil-mcp-<dirname>", async () => {
     const cwd = scratch("My Project");
     const { deps, account, verified } = fakeDeps();
-    const result = await run(cwd, answers("", "", "y", "y"), deps);
+    const result = await run(cwd, answers("", "", "y", "", "y"), deps);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("Name for the new disk [archil-mcp-my-project]");
     expect(account.created).toEqual(["archil-mcp-my-project"]);
@@ -222,7 +222,7 @@ describe("archil-mcp init wizard", () => {
   it("returns to the disk prompt when creation is declined", async () => {
     const cwd = scratch();
     const { deps, account, verified } = fakeDeps();
-    const result = await run(cwd, answers("", "scratch-disk", "n", "dsk-existing", "y"), deps);
+    const result = await run(cwd, answers("", "scratch-disk", "n", "dsk-existing", "", "y"), deps);
     expect(result.code).toBe(0);
     expect(account.created).toEqual([]);
     expect(result.stdout.match(/Disk ID \(leave blank to create a new disk\)/gu)).toHaveLength(2);
@@ -232,7 +232,7 @@ describe("archil-mcp init wizard", () => {
   it("re-prompts for an unknown disk ID", async () => {
     const cwd = scratch();
     const { deps, verified } = fakeDeps();
-    const result = await run(cwd, answers("dsk-missing", "dsk-existing", "y"), deps);
+    const result = await run(cwd, answers("dsk-missing", "dsk-existing", "", "y"), deps);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("No disk dsk-missing was found in aws-us-east-1.");
     expect(verified[0]?.diskId).toBe("dsk-existing");
@@ -241,7 +241,7 @@ describe("archil-mcp init wizard", () => {
   it("asks for the key again when the control service rejects it", async () => {
     const cwd = scratch();
     const { deps, account } = fakeDeps({ rejectKeys: ["key-bad"] });
-    const input = ["key-bad", "", KEY, "", "dsk-existing", "y"].map((line) => `${line}\r`).join("");
+    const input = ["key-bad", "", KEY, "", "dsk-existing", "", "y"].map((line) => `${line}\r`).join("");
     const result = await run(cwd, input, deps);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("rejected the API key in aws-us-east-1");
@@ -252,7 +252,7 @@ describe("archil-mcp init wizard", () => {
   it("offers the environment's key on an empty answer", async () => {
     const cwd = scratch();
     const { deps, account } = fakeDeps();
-    const result = await run(cwd, ["", "", "dsk-existing", "y"].map((line) => `${line}\r`).join(""), deps, {
+    const result = await run(cwd, ["", "", "dsk-existing", "", "y"].map((line) => `${line}\r`).join(""), deps, {
       env: { ARCHIL_API_KEY: KEY },
     });
     expect(result.code).toBe(0);
@@ -268,7 +268,7 @@ describe("archil-mcp init wizard", () => {
       JSON.stringify({ $schema: SCHEMA_URL, region: "aws-us-east-1", diskId: "dsk-existing" }),
     );
     const { deps, account, verified } = fakeDeps();
-    const result = await run(cwd, "\r\r\r", deps);
+    const result = await run(cwd, "\r\r\r\r", deps);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("Enter keeps the key in .env.archil");
     expect(result.stdout).toContain('Disk ID (Enter keeps dsk-existing; type "new" to create a disk)');
@@ -279,18 +279,122 @@ describe("archil-mcp init wizard", () => {
     expect(verified).toHaveLength(1);
   });
 
+  it("leaves a file with optional settings byte for byte unchanged when every prompt is answered with Enter", async () => {
+    const cwd = scratch();
+    writeFileSync(join(cwd, ".env.archil"), `ARCHIL_API_KEY=${KEY}\n`, { mode: 0o600 });
+    const text = `${JSON.stringify(
+      {
+        $schema: SCHEMA_URL,
+        region: "aws-us-east-1",
+        diskId: "dsk-existing",
+        fileUid: 1000,
+        fileGid: 1000,
+        commandUser: "file-owner",
+        env: { NODE_ENV: "production" },
+      },
+      null,
+      2,
+    )}\n`;
+    writeFileSync(join(cwd, "archil-mcp.json"), text);
+    const { deps, verified } = fakeDeps();
+    const result = await run(cwd, "\r\r\r\r", deps);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("File owner: 1000:1000");
+    expect(result.stdout).toContain("Commands run as: the file owner, 1000:1000");
+    expect(result.stdout).toContain("Variables for every command: NODE_ENV");
+    expect(result.stdout).toContain("Change the optional settings? [y/N]");
+    expect(result.stdout).toContain("already hold these settings");
+    expect(readFileSync(join(cwd, "archil-mcp.json"), "utf8")).toBe(text);
+    expect(verified).toHaveLength(1);
+  });
+
+  it("sets the file owner, the command user and variables, refusing what config loading refuses", async () => {
+    const cwd = scratch();
+    const { deps, verified } = fakeDeps();
+    const input = answers(
+      "dsk-existing",
+      "y",
+      "1000",
+      "70000:1",
+      "1000:1001",
+      "y",
+      "NODE_ENV",
+      "ARCHIL_X=1",
+      "PATH=/bin",
+      "TOKEN=key-abc",
+      "1BAD=x",
+      "NODE_ENV=production",
+      "GREETING=$HOME stays as written",
+      "-MISSING",
+      "",
+      "y",
+    );
+    const result = await run(cwd, input, deps);
+    expect(result.stderr).toBe("");
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Enter two IDs from 0 to 65535 as uid:gid");
+    expect(result.stdout).toContain("Write NAME=value, such as NODE_ENV=production.");
+    expect(result.stdout).toContain("ARCHIL_X is refused");
+    expect(result.stdout).toContain("set PATH with the path setting instead");
+    expect(result.stdout).toContain("must not hold credentials");
+    expect(result.stdout).toContain('"1BAD" is not a valid variable name');
+    expect(result.stdout).toContain("MISSING is not set.");
+    expect(result.stdout).toContain(
+      "with region aws-us-east-1 and diskId dsk-existing, fileUid 1000, fileGid 1001, commandUser file-owner, env NODE_ENV, GREETING",
+    );
+    expect(JSON.parse(readFileSync(join(cwd, "archil-mcp.json"), "utf8"))).toEqual({
+      $schema: SCHEMA_URL,
+      region: "aws-us-east-1",
+      diskId: "dsk-existing",
+      fileUid: 1000,
+      fileGid: 1001,
+      commandUser: "file-owner",
+      env: { NODE_ENV: "production", GREETING: "$HOME stays as written" },
+    });
+    expect(verified[0]?.fileOwner).toEqual({ uid: 1000, gid: 1001 });
+  });
+
+  it('clears the file owner and the command user with "root", and edits variables in an existing file', async () => {
+    const cwd = scratch();
+    writeFileSync(join(cwd, ".env.archil"), `ARCHIL_API_KEY=${KEY}\n`, { mode: 0o600 });
+    writeFileSync(
+      join(cwd, "archil-mcp.json"),
+      JSON.stringify({
+        region: "aws-us-east-1",
+        diskId: "dsk-existing",
+        fileUid: 1000,
+        fileGid: 1000,
+        commandUser: "file-owner",
+        env: { KEEP: "1", DROP: "2", CHANGE: "3" },
+      }),
+    );
+    const { deps } = fakeDeps();
+    const input = ["", "", "", "y", "root", "-DROP", "CHANGE=4", "ADD=5", "", "y"].map((line) => `${line}\r`).join("");
+    const result = await run(cwd, input, deps);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(
+      "add $schema, remove fileUid, remove fileGid, remove commandUser, change env.CHANGE, set env.ADD, remove env.DROP",
+    );
+    expect(JSON.parse(readFileSync(join(cwd, "archil-mcp.json"), "utf8"))).toEqual({
+      region: "aws-us-east-1",
+      diskId: "dsk-existing",
+      env: { KEEP: "1", CHANGE: "4", ADD: "5" },
+      $schema: SCHEMA_URL,
+    });
+  });
+
   it('creates a disk only on "new" when a disk is configured, and drops a configured disk that no longer exists', async () => {
     const cwd = scratch();
     writeFileSync(join(cwd, "archil-mcp.json"), JSON.stringify({ diskId: "dsk-existing" }));
     const created = fakeDeps();
-    const first = await run(cwd, answers("new", "", "y", "y"), created.deps);
+    const first = await run(cwd, answers("new", "", "y", "", "y"), created.deps);
     expect(first.code).toBe(0);
     expect(created.account.created).toEqual(["archil-mcp-project"]);
 
     const gone = scratch();
     writeFileSync(join(gone, "archil-mcp.json"), JSON.stringify({ diskId: "dsk-gone" }));
     const missing = fakeDeps();
-    const second = await run(gone, answers("", "dsk-existing", "y"), missing.deps);
+    const second = await run(gone, answers("", "dsk-existing", "", "y"), missing.deps);
     expect(second.code).toBe(0);
     expect(second.stdout).toContain("No disk dsk-gone was found");
     expect(second.stdout).toContain("Disk ID (leave blank to create a new disk)");
@@ -301,7 +405,7 @@ describe("archil-mcp init wizard", () => {
     const cwd = scratch();
     writeFileSync(join(cwd, ".gitignore"), "node_modules");
     const { deps } = fakeDeps({ gitignore: "not ignored" });
-    const result = await run(cwd, answers("dsk-existing", "", "y"), deps);
+    const result = await run(cwd, answers("dsk-existing", "", "", "y"), deps);
     expect(result.code).toBe(0);
     expect(readFileSync(join(cwd, ".gitignore"), "utf8")).toBe("node_modules\n/.env.archil\n");
   });
@@ -313,7 +417,7 @@ describe("archil-mcp init wizard", () => {
     });
     writeFileSync(join(cwd, "archil-mcp.json"), JSON.stringify({ diskId: "dsk-old", vcpuCount: 4 }));
     const { deps } = fakeDeps();
-    const result = await run(cwd, answers("dsk-existing", "y"), deps);
+    const result = await run(cwd, answers("dsk-existing", "", "y"), deps);
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("replace ARCHIL_API_KEY");
     expect(result.stdout).toContain("diskId dsk-old -> dsk-existing");
@@ -333,7 +437,7 @@ describe("archil-mcp init wizard", () => {
     const cwd = scratch();
     writeFileSync(join(cwd, "archil-mcp.json"), '{"diskId":"dsk-old"}');
     const { deps, verified } = fakeDeps();
-    const result = await run(cwd, answers("dsk-existing", ""), deps);
+    const result = await run(cwd, answers("dsk-existing", "", ""), deps);
     expect(result.code).toBe(1);
     expect(result.stdout).toContain("Nothing was written.");
     expect(readFileSync(join(cwd, "archil-mcp.json"), "utf8")).toBe('{"diskId":"dsk-old"}');
@@ -353,16 +457,44 @@ describe("archil-mcp init wizard", () => {
   it("warns when the environment overrides what init wrote", async () => {
     const cwd = scratch();
     const { deps, verified } = fakeDeps();
-    const result = await run(cwd, answers("dsk-existing", "y"), deps, { env: { ARCHIL_DISK_ID: "dsk-env" } });
+    const result = await run(cwd, answers("dsk-existing", "", "y"), deps, { env: { ARCHIL_DISK_ID: "dsk-env" } });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("warning: the disk is dsk-env, not dsk-existing");
     expect(verified[0]?.diskId).toBe("dsk-env");
   });
 
+  it("warns when the environment overrides the file owner init wrote", async () => {
+    const cwd = scratch();
+    const { deps } = fakeDeps();
+    const result = await run(cwd, answers("dsk-existing", "y", "1000:1001", "", "", "y"), deps, {
+      env: { ARCHIL_MCP_FILE_UID: "5", ARCHIL_MCP_FILE_GID: "6" },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("warning: the file owner is 5:6, not 1000:1001");
+  });
+
+  it("warns when the environment overrides the command account init wrote", async () => {
+    const cwd = scratch();
+    const { deps } = fakeDeps();
+    const result = await run(cwd, answers("dsk-existing", "y", "1000:1001", "y", "", "y"), deps, {
+      env: { ARCHIL_MCP_COMMAND_USER: "root" },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("warning: commands run as root, not the file owner");
+  });
+
+  it("drops spaces around a variable's name and value", async () => {
+    const cwd = scratch();
+    const { deps } = fakeDeps();
+    const result = await run(cwd, answers("dsk-existing", "y", "", " GREETING =  hello there  ", "", "y"), deps);
+    expect(result.code).toBe(0);
+    expect(JSON.parse(readFileSync(join(cwd, "archil-mcp.json"), "utf8")).env).toEqual({ GREETING: "hello there" });
+  });
+
   it("exits 1 with the check's message when the startup check fails", async () => {
     const cwd = scratch();
     const { deps } = fakeDeps({ verifyError: new StartupError("the object service denied access") });
-    const result = await run(cwd, answers("dsk-existing", "y"), deps);
+    const result = await run(cwd, answers("dsk-existing", "", "y"), deps);
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("the files were written, but the check failed: the object service denied access");
   });
@@ -407,6 +539,24 @@ describe("init file helpers", () => {
       "region aws-us-west-2 -> aws-us-east-1",
       "set diskId dsk-1",
     ]);
+  });
+
+  it("writes optional settings after diskId in a new file and only reports real changes", () => {
+    const optional = { fileOwner: { uid: 1, gid: 2 }, commandUser: "file-owner", env: { A: "x" } } as const;
+    expect(JSON.parse(updatedConfig(null, "aws-us-east-1", "dsk-1", optional).text)).toEqual({
+      $schema: SCHEMA_URL,
+      region: "aws-us-east-1",
+      diskId: "dsk-1",
+      fileUid: 1,
+      fileGid: 2,
+      commandUser: "file-owner",
+      env: { A: "x" },
+    });
+    const current = { $schema: "x", region: "aws-us-east-1", diskId: "dsk-1", fileUid: 1, fileGid: 2, env: { A: "x" } };
+    expect(
+      updatedConfig(current, "aws-us-east-1", "dsk-1", { fileOwner: { uid: 1, gid: 2 }, env: { A: "x" } }).changes,
+    ).toEqual([]);
+    expect(updatedConfig(current, "aws-us-east-1", "dsk-1", { env: {} }).changes).toEqual(["remove env.A"]);
   });
 
   it("derives the default disk name from the directory", () => {

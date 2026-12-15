@@ -290,6 +290,64 @@ describe("path from config files", () => {
   });
 });
 
+describe("env from config files", () => {
+  it("keeps static values exactly as written and leaves commandEnv unset without env", () => {
+    // A braced reference, built in pieces so it is plainly not a template placeholder here.
+    const braced = ["x y $", "{Z}"].join("");
+    writeJson(projectFile(), { diskId: "dsk-1", env: { A: "$HOME", B: "", C: braced } });
+    expect(parseConfig([], { ...env, HOME: home, Z: "z" }, project).commandEnv).toEqual({
+      A: "$HOME",
+      B: "",
+      C: braced,
+    });
+    writeJson(projectFile(), { diskId: "dsk-1" });
+    expect(parseConfig([], env, project)).not.toHaveProperty("commandEnv");
+  });
+
+  it("merges the project file over the user file variable by variable", () => {
+    writeJson(userFile(), { diskId: "dsk-1", env: { SHARED: "user", USER_ONLY: "u" } });
+    writeJson(projectFile(), { env: { SHARED: "project", PROJECT_ONLY: "p" } });
+    expect(parseConfig([], env, project).commandEnv).toEqual({
+      SHARED: "project",
+      USER_ONLY: "u",
+      PROJECT_ONLY: "p",
+    });
+  });
+
+  it.each([
+    ["a non-object", { env: ["A=1"] }, "env (from FILE) must be an object of variable names and string values."],
+    ["an invalid name", { env: { "1A": "x" } }, 'env (from FILE): "1A" is not a valid variable name.'],
+    ["an ARCHIL_ name", { env: { ARCHIL_DISK_ID: "x" } }, "env (from FILE): ARCHIL_DISK_ID is refused"],
+    ["a reserved internal name", { env: { ARCHIL_MCP_INTERNAL_X: "x" } }, "ARCHIL_MCP_INTERNAL_X is refused"],
+    ["PATH", { env: { PATH: "/bin" } }, "env (from FILE): set PATH with the path setting instead."],
+    ["a non-string value", { env: { A: 1 } }, "env (from FILE): the value of A must be a string."],
+    ["a NUL in a value", { env: { A: "x\0y" } }, "env (from FILE): the value of A contains NUL."],
+  ])("refuses %s, naming the key and file", (_name, contents, message) => {
+    writeJson(projectFile(), { diskId: "dsk-1", ...contents });
+    expect(() => parseConfig([], env, project)).toThrow(message.replace("FILE", projectFile()));
+  });
+
+  it("refuses a value that looks like an API key", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", env: { TOKEN: "key-abc" } });
+    expect(() => parseConfig([], env, project)).toThrow(`${projectFile()} must not hold credentials`);
+  });
+
+  it("limits the merged map to one command's 128 entries and 65,536 bytes", () => {
+    const many = (prefix: string, count: number): Record<string, string> =>
+      Object.fromEntries(Array.from({ length: count }, (_, index) => [`${prefix}${index}`, "x"]));
+    writeJson(userFile(), { diskId: "dsk-1", env: many("U", 64) });
+    writeJson(projectFile(), { env: many("P", 64) });
+    expect(Object.keys(parseConfig([], env, project).commandEnv ?? {})).toHaveLength(128);
+    writeJson(projectFile(), { env: many("P", 65) });
+    expect(() => parseConfig([], env, project)).toThrow("env sets 129 variables; the limit is 128.");
+    writeJson(projectFile(), { env: { BIG: "x".repeat(65_534) } });
+    // 246 bytes from the user file's 64 variables, plus BIG and its value.
+    expect(() => parseConfig([], env, project)).toThrow(
+      `env holds ${246 + 3 + 65_534} UTF-8 bytes of names and values; the limit is 65536.`,
+    );
+  });
+});
+
 describe("cp settings from config files", () => {
   it("reads connection settings, the parallel default and exclude patterns", () => {
     writeJson(userFile(), { diskId: "dsk-user", cp: { parallel: 16, exclude: ["*.log"] } });
@@ -358,6 +416,24 @@ describe("archil-mcp config", () => {
     expect(line("cp.exclude")).toMatch(new RegExp(`\\*\\.log\\s+${projectFile()}$`, "u"));
     expect(line("path")).toMatch(/default \(\$PATH\)\s+default$/u);
     expect(stdout).not.toContain("key-test");
+  });
+
+  it("lists each env variable with its value and the file it came from", () => {
+    writeJson(userFile(), { env: { SHARED: "user", USER_ONLY: "u" } });
+    writeJson(projectFile(), { diskId: "dsk-1", env: { SHARED: "project value" } });
+    const { code, stdout } = run([]);
+    expect(code).toBe(0);
+    const line = (key: string): string => stdout.split("\n").find((entry) => entry.trim().startsWith(`${key} `)) ?? "";
+    expect(line("env")).toMatch(new RegExp(`SHARED, USER_ONLY\\s+${projectFile()}$`, "u"));
+    expect(line("env.SHARED")).toMatch(new RegExp(`"project value"\\s+${projectFile()}$`, "u"));
+    expect(line("env.USER_ONLY")).toMatch(new RegExp(`"u"\\s+${userFile()}$`, "u"));
+    writeJson(userFile(), {});
+    writeJson(projectFile(), { diskId: "dsk-1" });
+    expect(
+      run([])
+        .stdout.split("\n")
+        .find((entry) => entry.trim().startsWith("env ")),
+    ).toMatch(/none\s+default$/u);
   });
 
   it("shows an explicit file and reports missing required settings with exit 2", () => {

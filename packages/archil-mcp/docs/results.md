@@ -132,7 +132,7 @@ starting ──► running ──► exited
 
 A stopped or timed-out command reports `durability: "unverified"` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command.
 
-**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 300 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the record shows `status: "exited"`, `exitCode: null`, the `stopReason`, and `exitReason: "The command and its environment were stopped on request."` If the stop itself could not be sent, the record becomes `unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
+**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 600 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the record shows `status: "exited"`, `exitCode: null`, the `stopReason`, and `exitReason: "The command and its environment were stopped on request."` If the stop itself could not be sent, the record becomes `unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
 
 ## Following output
 
@@ -209,7 +209,7 @@ Each entry in `executions`, and the `execution` of an operation lookup, is compa
 |---|---|
 | `serverInstanceId`, `workspaceRoot` | This server process, and `/mnt/archil` |
 | `defaults` | The working directory, tools directory, vCPUs, memory, time budget and image the server applies |
-| `capabilities` | Input and terminal support (80×24), and `tools`: whether `bash`, `npm`, `uv` and `cargo` are `available`, `unavailable` or `unverified` in the image. For a custom image, `bash` becomes `available` once a command completes; `npm`, `uv` and `cargo` are observed only by commands over 300 seconds, which run in a dedicated sandbox. |
+| `capabilities` | Input and terminal support (80×24). To check for a tool in the image, run `command -v <tool>`. |
 | `limits` | Concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), input and file limits, and retention |
 | `executions` | Execution entries without output, oldest first. Active and uncleaned executions are always listed; completed ones only with `includeCompleted: true`. |
 | `operation` | With `operationId`: `{operationId, status, execution}`. `status` is `found`, `notFound`, or `expired` if the record was retained and later discarded. |

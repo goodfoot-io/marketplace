@@ -1,12 +1,15 @@
-packages/archil-mcp/README.md#L60-L97 rk64:4c40272e9d791a9c
-packages/archil-mcp/docs/configuration.md#L91-L125 rk64:ca4b5beb2fd25f65
-packages/archil-mcp/docs/configuration.md#L223-L252 rk64:74e95afa6b5b099a
-packages/archil-mcp/src/config-file.ts#L67-L82 rk64:3809fa24d47e8c22
-packages/archil-mcp/src/config-file.ts#L298-L306 rk64:76bfb45087864571
-packages/archil-mcp/src/config-file.ts#L364-L425 rk64:9007f1c10ff92563
-packages/archil-mcp/src/config-file.ts#L458-L463 rk64:ec97e0d2e6f2e9e3
-packages/archil-mcp/src/config.ts#L605-L750 rk64:c1c6af0b087fef25
+packages/archil-mcp/README.md#L60-L100 rk64:a9d850c32a416022
+packages/archil-mcp/docs/configuration.md#L100-L134 rk64:ca4b5beb2fd25f65
+packages/archil-mcp/docs/configuration.md#L239-L268 rk64:74e95afa6b5b099a
+packages/archil-mcp/src/config-file.ts#L69-L84 rk64:3809fa24d47e8c22
+packages/archil-mcp/src/config-file.ts#L323-L331 rk64:76bfb45087864571
+packages/archil-mcp/src/config-file.ts#L389-L450 rk64:9007f1c10ff92563
+packages/archil-mcp/src/config-file.ts#L481-L505 rk64:8499d207d5d38a3f
+packages/archil-mcp/src/config-file.ts#L513-L518 rk64:ec97e0d2e6f2e9e3
+packages/archil-mcp/src/config.ts#L615-L792 rk64:721d36306778dd73
+packages/archil-mcp/src/config.ts#L1416-L1436 rk64:f56cb2a09d884742
 packages/archil-mcp/src/env-file.ts#L33-L33 rk64:f94ab0fbe41efeb7
 packages/archil-mcp/src/env-file.ts#L96-L255 rk64:cb5e54709cc0a66d
+packages/archil-mcp/src/execution-manager.ts#L2437-L2474 rk64:fb96f9d7a189e20b
 
-The README's Config file and Env files subsections and the Config file and Env files prose in docs/configuration.md restate by hand the rules config-file.ts, env-file.ts and the Settings lookup enforce: the explicit-file, project and XDG/~/.config user lookup order, project-over-user merging, .env.archil and .env discovery beside the project or the --config file, precedence of option over real environment over .env.archil over .env over project file over user file over default, file-relative path settings, refusal of unknown and credential-like config keys and of key- values, the shared .env versus strict .env.archil name rules and env-file syntax, the ban on ARCHIL_MCP_CONFIG in env files, the working-directory ban on endpoint settings, and the world-writable refusal and readable warning. The code is authoritative; the generated key table, variable list, help blocks and schema are checked by the docs freshness test and are not part of this coupling.
+The README's Config file and Env files subsections and the Config file and Env files prose in docs/configuration.md restate by hand the rules config-file.ts, env-file.ts and the Settings lookup enforce: the explicit-file, project and XDG/~/.config user lookup order, project-over-user merging, .env.archil and .env discovery beside the project or the --config file, precedence of option over real environment over .env.archil over .env over project file over user file over default, file-relative path settings, refusal of unknown and credential-like config keys and of key- values, the shared .env versus strict .env.archil name rules and env-file syntax, the ban on ARCHIL_MCP_CONFIG in env files, the working-directory ban on endpoint settings, and the world-writable refusal and readable warning. The README also restates the env map (values kept exactly as written, files merged variable by variable, a call's own env winning in withConfiguredEnv) and commandUser file-owner needing fileUid and fileGid. The code is authoritative; the generated key table, variable list, help blocks and schema are checked by the docs freshness test and are not part of this coupling.

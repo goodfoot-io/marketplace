@@ -29,14 +29,16 @@ const MAX_FILE_BYTES = 1024 * 1024;
 export interface ConfigKeySpec {
   /** Key path in the file: a top-level name, or `cp.<name>` inside the `cp` section. */
   key: string;
-  /** The command-line option that sets the same value. */
-  flag: string;
+  /** The command-line option that sets the same value; absent for a setting only a file can hold. */
+  flag?: string;
   /** The environment variable that sets the same value, if any. */
   env?: string;
-  type: "string" | "integer" | "string[]";
+  type: "string" | "integer" | "string[]" | "string map";
   description: string;
   minimum?: number;
   maximum?: number;
+  /** The only values a string setting accepts, when it is a choice. */
+  choices?: readonly string[];
   /** A literal default; omitted when the default is computed or the value is required. */
   default?: string | number;
   /** A local path, resolved from the directory of the file that sets it. */
@@ -124,6 +126,13 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     projectFile: true,
   },
   {
+    key: "env",
+    type: "string map",
+    description:
+      "Environment variables set for every command, as names mapped to values used exactly as written. A command's own env replaces a variable of the same name. ARCHIL_ names and PATH (use path) are refused.",
+    projectFile: true,
+  },
+  {
     key: "fileUid",
     flag: "--file-uid",
     env: "ARCHIL_MCP_FILE_UID",
@@ -143,6 +152,17 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
       "Owning group ID of the files and directories written through the object API. Set together with fileUid.",
     minimum: 0,
     maximum: 65_535,
+    projectFile: true,
+  },
+  {
+    key: "commandUser",
+    flag: "--command-user",
+    env: "ARCHIL_MCP_COMMAND_USER",
+    type: "string",
+    choices: ["root", "file-owner"],
+    description:
+      "Account commands run as: root, or file-owner to run them as fileUid:fileGid, so files they create get the same owner as the file tools. file-owner needs fileUid and fileGid, and an image that starts commands as root and provides setpriv.",
+    default: "root",
     projectFile: true,
   },
   {
@@ -205,7 +225,7 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     flag: "--state-dir",
     env: "ARCHIL_MCP_STATE_DIR",
     type: "string",
-    description: "Local directory for the cleanup owner and orphan ledger.",
+    description: "Local directory for the cleanup owner and orphan ledgers. Servers may share it.",
     localPath: true,
     projectFile: true,
   },
@@ -260,7 +280,12 @@ export function configKey(key: string): ConfigKeySpec {
 }
 
 export type ConfigOrigin = "explicit" | "project" | "user";
-export type ConfigValue = string | number | readonly string[];
+export type ConfigValue = string | number | readonly string[] | Readonly<Record<string, string>>;
+
+/** A variable name a command environment accepts. */
+export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+/** Names `env` refuses: the server's own variables, which also cover the reserved internal prefix. */
+export const ARCHIL_ENV_PREFIX = "ARCHIL_";
 
 /** One file's validated values, keyed by key path (`diskId`, `cp.parallel`). */
 export interface ConfigLayer {
@@ -429,6 +454,8 @@ function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
   switch (spec.type) {
     case "string":
       if (typeof value !== "string" || value === "") throw new ConfigError(`${label} must be a nonempty string.`);
+      if (spec.choices !== undefined && !spec.choices.includes(value))
+        throw new ConfigError(`${label} must be one of ${spec.choices.join(", ")}.`);
       return value;
     case "integer":
       if (typeof value !== "number" || !Number.isSafeInteger(value))
@@ -446,7 +473,35 @@ function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
       }
       return Object.freeze(items);
     }
+    case "string map":
+      return environmentMap(label, value);
   }
+}
+
+/**
+ * Validate an `env` map: valid variable names, none beginning `ARCHIL_` and no
+ * `PATH`, and string values without NUL. Values are kept exactly as written.
+ *
+ * @param label - How errors name the setting and its file
+ * @param value - Parsed JSON value of the key
+ * @returns The map, frozen
+ * @throws {ConfigError} When the value is not an object, or a name or value is invalid
+ */
+function environmentMap(label: string, value: unknown): Readonly<Record<string, string>> {
+  if (!isObject(value)) throw new ConfigError(`${label} must be an object of variable names and string values.`);
+  const map: Record<string, string> = {};
+  for (const [name, item] of Object.entries(value)) {
+    if (!ENV_NAME.test(name)) throw new ConfigError(`${label}: ${JSON.stringify(name)} is not a valid variable name.`);
+    if (name.startsWith(ARCHIL_ENV_PREFIX))
+      throw new ConfigError(
+        `${label}: ${name} is refused; names beginning ${ARCHIL_ENV_PREFIX} belong to archil-mcp and Archil.`,
+      );
+    if (name === "PATH") throw new ConfigError(`${label}: set PATH with the path setting instead.`);
+    if (typeof item !== "string") throw new ConfigError(`${label}: the value of ${name} must be a string.`);
+    if (item.includes("\0")) throw new ConfigError(`${label}: the value of ${name} contains NUL.`);
+    map[name] = item;
+  }
+  return Object.freeze(map);
 }
 
 /**

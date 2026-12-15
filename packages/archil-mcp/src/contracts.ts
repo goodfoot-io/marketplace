@@ -31,7 +31,7 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program\'s first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start.',
+    'Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program\'s first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.',
   read_process:
     'Wait for output or a state change from an execution and return a page of its output. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response\'s nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. Once the command has ended, the call returns when cleanup and durability are final.',
   write_stdin:
@@ -225,7 +225,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .meta({ maxProperties: 128 })
           .default({})
           .describe(
-            "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved.",
+            "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace the server's configured defaults and shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total, counting the configured defaults; ARCHIL_MCP_INTERNAL_ names are reserved.",
           ),
         vcpuCount: z
           .number()
@@ -252,7 +252,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(86_400)
           .default(defaults.timeoutSeconds)
           .describe(
-            "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 300 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
+            "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 600 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
           ),
         stdin: z
           .boolean()
@@ -377,7 +377,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .boolean()
           .default(false)
           .describe(
-            "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image), terminal and image tool capabilities, and the server's limits.",
+            "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image, and the account commands run as), input and terminal support, and the server's limits.",
           ),
         operationId: identity(
           "Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran.",
@@ -759,6 +759,7 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
           memSizeMib: z.number().int(),
           timeoutSeconds: z.number().int(),
           image: z.union([z.object({ baseImage: z.string() }).strict(), z.object({ imageId: z.string() }).strict()]),
+          user: z.string(),
         })
         .strict()
         .optional(),
@@ -766,7 +767,6 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
         .object({
           stdin: z.boolean(),
           terminal: z.object({ supported: z.boolean(), cols: z.number().int(), rows: z.number().int() }).strict(),
-          tools: z.record(z.string(), z.enum(["available", "unavailable", "unverified"])),
         })
         .strict()
         .optional(),

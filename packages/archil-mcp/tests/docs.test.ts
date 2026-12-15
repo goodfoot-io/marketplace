@@ -93,7 +93,9 @@ describe("generated documentation", () => {
       const expected =
         spec.type === "integer"
           ? { type: "integer", minimum: spec.minimum, maximum: spec.maximum }
-          : { type: spec.type === "string[]" ? "array" : "string" };
+          : spec.type === "string map"
+            ? { type: "object", maxProperties: 128, additionalProperties: { type: "string" } }
+            : { type: spec.type === "string[]" ? "array" : "string" };
       expect(schema).toHaveProperty(path, expect.objectContaining(expected));
     }
   });

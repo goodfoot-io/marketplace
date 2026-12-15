@@ -4,9 +4,11 @@
  * or blank to create a new disk after confirming its name. It checks the key
  * by listing the region's disks, then writes `./archil-mcp.json` (`$schema`,
  * region, diskId) and `./.env.archil` (ARCHIL_API_KEY only, mode 600, written
- * atomically), and offers to add `.env.archil` to `.gitignore`. Existing files
- * are updated in place, keeping their other settings, and only after the
- * changes are shown and confirmed. Finally it resolves the settings exactly
+ * atomically), and offers to add `.env.archil` to `.gitignore`. An optional
+ * step, skipped by default, sets the file owner (`fileUid` and `fileGid`),
+ * whether commands run as that owner (`commandUser`) and static variables for
+ * every command (`env`). Existing files are updated in place, keeping their
+ * other settings, and only after the changes are shown and confirmed. Finally it resolves the settings exactly
  * as every command does and runs the startup control and object checks.
  *
  * @summary The interactive `archil-mcp init` setup wizard that writes archil-mcp.json and .env.archil
@@ -19,6 +21,7 @@ import { basename, join } from "node:path";
 import {
   type ArchilConnection,
   ConfigError,
+  DEFAULT_LIMITS,
   INIT_USAGE,
   parseConfig,
   REGION_CONTROL_URLS,
@@ -235,14 +238,16 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
   }
 
   const disk = await chooseDisk(prompter, out, account, disks, region, io.cwd, configuredDisk);
+  const optional = await askOptionalSettings(prompter, out, configObject, configPath);
 
   const changes: string[] = [];
   const envText = updatedEnvText(existingEnv, apiKey);
   if (existingEnv === null) changes.push(`create ${envPath} with ${API_KEY_ENV} (mode 600)`);
   else if (envText !== existingEnv) changes.push(`update ${envPath}: replace ${API_KEY_ENV} (mode 600)`);
   else if ((statSync(envPath).mode & 0o077) !== 0) changes.push(`update ${envPath}: set mode 600`);
-  const { text: configText, changes: configChanges } = updatedConfig(configObject, region, disk.id);
-  if (existingConfig === null) changes.push(`create ${configPath} with region ${region} and diskId ${disk.id}`);
+  const { text: configText, changes: configChanges } = updatedConfig(configObject, region, disk.id, optional);
+  if (existingConfig === null)
+    changes.push(`create ${configPath} with region ${region} and diskId ${disk.id}${describeOptional(optional)}`);
   else if (configChanges.length > 0) changes.push(`update ${configPath}: ${configChanges.join(", ")}`);
 
   let gitignore = false;
@@ -281,6 +286,18 @@ async function wizard(prompter: Prompter, io: InitProcess, deps: InitDependencie
     overridden.push(`${API_KEY_ENV} comes from ${connection.apiKeyFile ?? "the environment"}, not ${envPath}`);
   if (connection.diskId !== disk.id) overridden.push(`the disk is ${connection.diskId}, not ${disk.id}`);
   if (connection.region !== region) overridden.push(`the region is ${connection.region}, not ${region}`);
+  if (
+    optional.fileOwner !== undefined &&
+    ownerText(connection.fileOwner) !== ownerText(optional.fileOwner ?? undefined)
+  )
+    overridden.push(
+      `the file owner is ${ownerText(connection.fileOwner)}, not ${ownerText(optional.fileOwner ?? undefined)}`,
+    );
+  if (optional.commandUser !== undefined) {
+    const wrote = optional.commandUser === null ? "root" : "the file owner";
+    const runs = connection.commandUser === undefined ? "root" : "the file owner";
+    if (wrote !== runs) overridden.push(`commands run as ${runs}, not ${wrote}`);
+  }
   for (const line of overridden)
     io.stderr.write(`archil-mcp init: warning: ${line}; run archil-mcp config to see why.\n`);
   try {
@@ -325,6 +342,197 @@ async function askKey(prompter: Prompter, out: (text: string) => void, kept: Kep
     }
     return chosen;
   }
+}
+
+/** Optional settings chosen in the wizard; each undefined field keeps what the file has. */
+export interface OptionalSettings {
+  /** Owner of files written through the object API; null removes `fileUid` and `fileGid`. */
+  fileOwner?: { uid: number; gid: number } | null;
+  /** The complete `env` map to store; an empty map removes the key. */
+  env?: Readonly<Record<string, string>>;
+  /** `file-owner` runs commands as the file owner; null removes `commandUser`, so they run as root. */
+  commandUser?: typeof FILE_OWNER_COMMAND_USER | null;
+}
+
+/** The `commandUser` value that runs commands as `fileUid:fileGid`. */
+const FILE_OWNER_COMMAND_USER = "file-owner";
+
+/** Typed at the file-owner prompt to remove the setting, leaving files owned by root. */
+const ROOT_OWNER_ANSWER = "root";
+
+/**
+ * Show the optional settings the project file holds and, when the user wants
+ * to change them, ask for the file owner and the variables for every command.
+ *
+ * @param prompter - Terminal prompter
+ * @param out - Writes to the terminal
+ * @param existing - The parsed project file, or null when there is none
+ * @param configPath - The project file's path, used to validate answers as config loading would
+ * @returns The chosen settings; empty when the user keeps everything
+ */
+async function askOptionalSettings(
+  prompter: Prompter,
+  out: (text: string) => void,
+  existing: Record<string, unknown> | null,
+  configPath: string,
+): Promise<OptionalSettings> {
+  const uid = existing?.fileUid;
+  const gid = existing?.fileGid;
+  const owner = typeof uid === "number" && typeof gid === "number" ? { uid, gid } : undefined;
+  const env = existingEnv(existing);
+  const names = Object.keys(env);
+  out("\nOptional settings:\n");
+  out(
+    `  File owner: ${owner === undefined ? "not set; files written by the file tools and cp are owned by root" : ownerText(owner)}\n`,
+  );
+  const runsAsOwner = existing?.commandUser === FILE_OWNER_COMMAND_USER;
+  out(`  Commands run as: ${runsAsOwner && owner !== undefined ? `the file owner, ${ownerText(owner)}` : "root"}\n`);
+  out(`  Variables for every command: ${names.length === 0 ? "none" : names.join(", ")}\n`);
+  if (!(await prompter.confirm("Change the optional settings?", false))) return {};
+  const settings: OptionalSettings = {};
+  const fileOwner = await askFileOwner(prompter, out, owner, uid !== undefined || gid !== undefined);
+  if (fileOwner !== undefined) settings.fileOwner = fileOwner;
+  const effectiveOwner = fileOwner === undefined ? owner : (fileOwner ?? undefined);
+  if (effectiveOwner === undefined) {
+    // Running as the file owner needs one; without it commands go back to root.
+    if (runsAsOwner) settings.commandUser = null;
+  } else {
+    const asOwner = await prompter.confirm(
+      `Run commands as ${ownerText(effectiveOwner)} too, so files they create get the same owner? Commands that install system packages or write to root-owned directories need root.`,
+      runsAsOwner,
+    );
+    if (asOwner && !runsAsOwner) settings.commandUser = FILE_OWNER_COMMAND_USER;
+    if (!asOwner && runsAsOwner) settings.commandUser = null;
+  }
+  const nextEnv = await askEnv(prompter, out, env, configPath);
+  if (!sameEnv(env, nextEnv)) settings.env = nextEnv;
+  return settings;
+}
+
+async function askFileOwner(
+  prompter: Prompter,
+  out: (text: string) => void,
+  owner: { uid: number; gid: number } | undefined,
+  anySet: boolean,
+): Promise<{ uid: number; gid: number } | null | undefined> {
+  const kept = owner === undefined ? ROOT_OWNER_ANSWER : ownerText(owner);
+  for (;;) {
+    const answer = await prompter.ask(
+      `File owner as uid:gid, such as 1000:1000 ("${ROOT_OWNER_ANSWER}" clears it; Enter keeps ${kept}): `,
+    );
+    if (answer === "") return undefined;
+    if (answer === ROOT_OWNER_ANSWER) return anySet ? null : undefined;
+    const match = /^(\d{1,5}):(\d{1,5})$/u.exec(answer);
+    const ids = match === null ? null : [Number(match[1]), Number(match[2])];
+    if (ids?.every((id) => id <= 65_535)) {
+      const [newUid = 0, newGid = 0] = ids;
+      if (owner !== undefined && owner.uid === newUid && owner.gid === newGid) return undefined;
+      return { uid: newUid, gid: newGid };
+    }
+    out(`Enter two IDs from 0 to 65535 as uid:gid, such as 1000:1000, or ${ROOT_OWNER_ANSWER}.\n`);
+  }
+}
+
+async function askEnv(
+  prompter: Prompter,
+  out: (text: string) => void,
+  current: Readonly<Record<string, string>>,
+  configPath: string,
+): Promise<Record<string, string>> {
+  const next: Record<string, string> = { ...current };
+  out("\nVariables for every command. Values are used exactly as written, with no $ expansion;\n");
+  out("a command's own env replaces a variable of the same name.\n");
+  for (const [name, value] of Object.entries(next)) out(`  ${name}=${JSON.stringify(value)}\n`);
+  for (;;) {
+    const answer = await prompter.ask("Variable (NAME=value sets it, -NAME removes it, Enter when done): ");
+    if (answer === "") return next;
+    if (answer.startsWith("-")) {
+      const name = answer.slice(1).trim();
+      if (Object.hasOwn(next, name)) {
+        delete next[name];
+        out(`Removed ${name}.\n`);
+      } else out(`${name} is not set.\n`);
+      continue;
+    }
+    const equals = answer.indexOf("=");
+    if (equals <= 0) {
+      out("Write NAME=value, such as NODE_ENV=production.\n");
+      continue;
+    }
+    // Spaces around the name and the value are dropped, as the prompt's documentation says.
+    const name = answer.slice(0, equals).trim();
+    const value = answer.slice(equals + 1).trim();
+    const problem = envProblem(next, name, value, configPath);
+    if (problem !== null) {
+      out(`${problem}\n`);
+      continue;
+    }
+    next[name] = value;
+  }
+}
+
+/**
+ * Why a variable cannot be added: checked by the config-file parser itself, so
+ * init refuses exactly what loading the file would, then against the
+ * per-command limits for the whole map.
+ *
+ * @param current - Variables chosen so far
+ * @param name - Variable name
+ * @param value - Variable value
+ * @param configPath - The project file's path, named in the parser's messages
+ * @returns The reason, or null when the variable is acceptable
+ * @throws {Error} When the parser fails for a reason other than a configuration error
+ */
+function envProblem(
+  current: Readonly<Record<string, string>>,
+  name: string,
+  value: string,
+  configPath: string,
+): string | null {
+  try {
+    parseConfigFile(JSON.stringify({ env: { [name]: value } }), configPath, "project");
+  } catch (error) {
+    if (error instanceof ConfigError) return sanitize(error.message);
+    throw error;
+  }
+  const entries = Object.entries({ ...current, [name]: value });
+  if (entries.length > DEFAULT_LIMITS.envEntries) return `env allows at most ${DEFAULT_LIMITS.envEntries} variables.`;
+  const bytes = entries.reduce((total, [key, item]) => total + Buffer.byteLength(key) + Buffer.byteLength(item), 0);
+  if (bytes > DEFAULT_LIMITS.envBytes)
+    return `env would hold ${bytes} UTF-8 bytes of names and values; the limit is ${DEFAULT_LIMITS.envBytes}.`;
+  return null;
+}
+
+function existingEnv(existing: Record<string, unknown> | null): Record<string, string> {
+  const env = existing?.env;
+  if (typeof env !== "object" || env === null || Array.isArray(env)) return {};
+  return Object.fromEntries(
+    Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+  );
+}
+
+function sameEnv(a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>): boolean {
+  const names = Object.keys(a);
+  return names.length === Object.keys(b).length && names.every((name) => Object.hasOwn(b, name) && a[name] === b[name]);
+}
+
+function ownerText(owner: { uid: number; gid: number } | undefined): string {
+  return owner === undefined ? ROOT_OWNER_ANSWER : `${owner.uid}:${owner.gid}`;
+}
+
+/**
+ * The optional settings a new config file is created with, for the change list.
+ *
+ * @param optional - The chosen optional settings
+ * @returns Text to append to the create line, empty when there are none
+ */
+function describeOptional(optional: OptionalSettings): string {
+  const parts: string[] = [];
+  if (optional.fileOwner) parts.push(`fileUid ${optional.fileOwner.uid}, fileGid ${optional.fileOwner.gid}`);
+  if (optional.commandUser) parts.push(`commandUser ${optional.commandUser}`);
+  const names = Object.keys(optional.env ?? {});
+  if (names.length > 0) parts.push(`env ${names.join(", ")}`);
+  return parts.length === 0 ? "" : `, ${parts.join(", ")}`;
 }
 
 /** Typed at the disk prompt to create a disk when a configured disk is the default. */
@@ -469,17 +677,20 @@ function envValue(value: string): string {
 }
 
 /**
- * The config file text with `$schema`, region and diskId set, other keys kept in order.
+ * The config file text with `$schema`, region and diskId set, and the optional
+ * settings applied, other keys kept in order.
  *
  * @param existing - Parsed current file, or null for a new file
  * @param region - Region to store
  * @param diskId - Disk ID to store
+ * @param optional - File owner and `env` to store; an undefined field keeps the file's value
  * @returns The new text and a description of each changed key
  */
 export function updatedConfig(
   existing: Record<string, unknown> | null,
   region: string,
   diskId: string,
+  optional: OptionalSettings = {},
 ): { text: string; changes: string[] } {
   const next: Record<string, unknown> = { ...(existing ?? {}) };
   const changes: string[] = [];
@@ -497,8 +708,58 @@ export function updatedConfig(
       changes.push(previous === undefined ? `set ${key} ${value}` : `${key} ${String(previous)} -> ${value}`);
     next[key] = value;
   }
-  const ordered: Record<string, unknown> = existing === null ? { $schema: next.$schema, region, diskId } : next;
+  if (optional.fileOwner === null) {
+    for (const key of ["fileUid", "fileGid"] as const) {
+      if (next[key] === undefined) continue;
+      delete next[key];
+      changes.push(`remove ${key}`);
+    }
+  } else if (optional.fileOwner !== undefined) {
+    for (const [key, value] of [
+      ["fileUid", optional.fileOwner.uid],
+      ["fileGid", optional.fileOwner.gid],
+    ] as const) {
+      const previous = next[key];
+      if (previous === value) continue;
+      if (existing !== null)
+        changes.push(previous === undefined ? `set ${key} ${value}` : `${key} ${String(previous)} -> ${value}`);
+      next[key] = value;
+    }
+  }
+  if (optional.commandUser === null && next.commandUser !== undefined) {
+    delete next.commandUser;
+    changes.push("remove commandUser");
+  } else if (
+    optional.commandUser !== undefined &&
+    optional.commandUser !== null &&
+    next.commandUser !== optional.commandUser
+  ) {
+    changes.push(
+      next.commandUser === undefined
+        ? `set commandUser ${optional.commandUser}`
+        : `commandUser ${String(next.commandUser)} -> ${optional.commandUser}`,
+    );
+    next.commandUser = optional.commandUser;
+  }
+  if (optional.env !== undefined) {
+    const previous = existingEnv(next);
+    for (const name of Object.keys(optional.env))
+      if (!Object.hasOwn(previous, name)) changes.push(`set env.${name}`);
+      else if (previous[name] !== optional.env[name]) changes.push(`change env.${name}`);
+    for (const name of Object.keys(previous))
+      if (!Object.hasOwn(optional.env, name)) changes.push(`remove env.${name}`);
+    if (Object.keys(optional.env).length === 0) delete next.env;
+    else next.env = { ...optional.env };
+  }
+  if (existing === null) changes.length = 0;
+  const { $schema, ...rest } = next;
+  const ordered: Record<string, unknown> =
+    existing === null ? { $schema, region, diskId, ...withoutKeys(rest, ["region", "diskId"]) } : next;
   return { text: `${JSON.stringify(ordered, null, 2)}\n`, changes };
+}
+
+function withoutKeys(object: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(object).filter(([key]) => !keys.includes(key)));
 }
 
 /**

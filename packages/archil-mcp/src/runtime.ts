@@ -18,10 +18,9 @@
  *    receives the configured PATH (the `path` setting, with "$PATH" expanded
  *    to the default PATH of step 2) and then the caller's environment
  *    overrides, so a caller's PATH still wins;
- * 5. exits with the command's status. On the dedicated route it first
- *    flushes the shared mount and writes a barrier marker recording the
- *    flush result and observed package managers. A serverless command has
- *    no barrier: Archil commits its writes before reporting it finished.
+ * 5. exits with the command's status. Nothing runs after the command: a
+ *    serverless command's writes are committed by Archil before it reports
+ *    the command finished, and a dedicated sandbox's by its clean stop.
  *
  * Bootstrap failures go to stderr behind a per-execution sentinel and exit
  * before the caller's source runs, so they are never mistaken for, or
@@ -58,17 +57,18 @@ export interface BootstrapInput {
   terminal: boolean;
   toolsDir: string;
   /**
-   * Flush the mount and write the barrier marker after the command (the
-   * dedicated route). Serverless commands need neither: Archil commits a
-   * finished serverless command's writes before it returns the result.
-   */
-  barrier: boolean;
-  /**
    * The configured `path` entries, in search order. `"$PATH"` stands for the
    * default PATH: the shared tool directories, then the image's PATH. Undefined
    * keeps the default.
    */
   path?: readonly string[];
+  /**
+   * Run the user's shell as this account instead of root (`commandUser`
+   * file-owner). The bootstrap stays root: it makes the shared tool
+   * directories, hands them to the account, then drops to it with `setpriv`
+   * for the command alone.
+   */
+  runAs?: { uid: number; gid: number };
   /** Guest mount of the shared disk; overridable only to exercise the wrapper outside a guest. */
   mountRoot?: string;
 }
@@ -77,8 +77,6 @@ export interface Bootstrap {
   script: string;
   /** Prefix of a bootstrap failure line on stderr. */
   sentinel: string;
-  /** Object key of the barrier marker on the shared disk; null without a barrier. */
-  markerKey: string | null;
   /** The complete provider environment for the launch: caller overrides under their inert transport names. */
   env: Record<string, string>;
 }
@@ -134,26 +132,13 @@ export function toolPathDirectories(toolsDir: string): string[] {
 }
 
 /**
- * Object key of an execution's barrier marker, relative to the disk root.
- *
- * @param toolsDir - Guest path of the tools directory, under the mount root
- * @param executionId - Execution whose marker is addressed
- * @param mountRoot - Guest mount of the shared disk, stripped from the tools directory
- * @returns Key beneath `.archil-mcp/barriers` for the execution
- */
-export function markerKeyFor(toolsDir: string, executionId: string, mountRoot: string = WORKSPACE_ROOT): string {
-  const relative = toolsDir.slice(mountRoot.length).replace(/^\/+/u, "");
-  return `${relative}/.archil-mcp/barriers/${executionId}`;
-}
-
-/**
  * Build the launcher script and launch environment for one execution. The
  * launcher is plain `sh` until it execs Bash; the caller's command is embedded
  * through nonce-delimited here-documents and never re-parsed by sh.
  *
  * @param input - Execution identity, command, working directory, environment overrides and tools directory
  * @param nonce - Unguessable token in the here-document delimiters and sentinel; random by default, fixed in tests
- * @returns The script, failure sentinel, barrier marker key (null without a barrier) and the full provider environment
+ * @returns The script, failure sentinel and the full provider environment
  * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name or uses the reserved prefix
  */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
@@ -162,7 +147,6 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
   const source = `__ARCHIL_MCP_SOURCE_${nonce}`;
   const tools = input.toolsDir;
   const mount = input.mountRoot ?? WORKSPACE_ROOT;
-  const marker = `${tools}/.archil-mcp/barriers/${input.executionId}`;
 
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(input.envOverrides)) {
@@ -193,6 +177,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
       ? []
       : [`__amcp_path=${input.path.map((entry) => (entry === "$PATH" ? '"$PATH"' : shellQuote(entry))).join(":")}`];
   const pathArgument = input.path === undefined ? "" : ' PATH="$__amcp_path"';
+  const runAs = input.runAs === undefined ? null : accountSwitch(input.runAs, tools);
 
   const body = [
     `__amcp_fail() { printf '%s %s\\n' ${shellQuote(sentinel)} "$1" >&2; exit 125; }`,
@@ -203,6 +188,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `__amcp_real=$(cd -P -- "$__amcp_tools" 2>/dev/null && pwd -P) || __amcp_fail "cannot resolve the tools directory $__amcp_tools"`,
     `case "$__amcp_real/" in ${caseLiteral(mount)}/?*) ;; *) __amcp_fail ${shellQuote(`the tools directory ${tools} resolves outside ${mount}`)};; esac`,
     `mkdir -p -- ${directories} 2>/dev/null || __amcp_fail "cannot create the shared tool directories under $__amcp_tools"`,
+    ...(runAs?.prepare ?? []),
     ...exports,
     ...userPath,
     `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
@@ -219,20 +205,9 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `      unset "$__amcp_name";;`,
     `    esac`,
     `  done`,
-    `  exec "$__amcp_envbin"${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
+    `  exec ${runAs?.launch ?? ""}"$__amcp_envbin"${runAs?.environment ?? ""}${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
     `)${redirect}`,
-    `__amcp_status=$?`,
-    ...(input.barrier
-      ? [
-          `sync -f ${shellQuote(mount)} >/dev/null 2>&1`,
-          `__amcp_sync=$?`,
-          `__amcp_has() { if command -v "$1" >/dev/null 2>&1; then printf 1; else printf 0; fi; }`,
-          `if mkdir -p -- ${shellQuote(`${tools}/.archil-mcp/barriers`)} 2>/dev/null; then`,
-          `  printf 'sync=%s npm=%s uv=%s cargo=%s\\n' "$__amcp_sync" "$(__amcp_has npm)" "$(__amcp_has uv)" "$(__amcp_has cargo)" > ${shellQuote(marker)} 2>/dev/null && sync -f ${shellQuote(marker)} >/dev/null 2>&1`,
-          `fi`,
-        ]
-      : []),
-    `exit "$__amcp_status"`,
+    `exit $?`,
   ].join("\n");
 
   const script = [
@@ -243,40 +218,57 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `)" archil-mcp`,
   ].join("\n");
 
-  return {
-    script,
-    sentinel,
-    markerKey: input.barrier ? markerKeyFor(tools, input.executionId, mount) : null,
-    env,
-  };
-}
-
-export interface BarrierMarker {
-  synced: boolean;
-  npm: boolean;
-  uv: boolean;
-  cargo: boolean;
+  return { script, sentinel, env };
 }
 
 /**
- * Parse the barrier marker the guest wrote after flushing the mount.
+ * The bootstrap lines and launch prefix that run the user's shell as another
+ * account. The account is looked up in the image's /etc/passwd the way
+ * Archil's own `user` option does: with an entry, HOME, USER and LOGNAME come
+ * from it and its supplementary groups apply; without one, HOME is / and USER
+ * and LOGNAME are unset. Any of them can still be replaced by `env`. The
+ * shared tool directories (not their contents) are handed to the account so
+ * it can install shared tools and use their caches. Every failure is a
+ * bootstrap failure: the command never runs as root instead.
  *
- * @param text - Marker contents as `sync=N npm=0|1 uv=0|1 cargo=0|1`
- * @returns Flush result and observed package managers, or undefined when the `sync` field is missing
+ * @param account - User and group IDs to run as
+ * @param account.uid - User ID
+ * @param account.gid - Group ID
+ * @param tools - The shared tools directory
+ * @returns Bootstrap lines to run after the tool directories exist, the `setpriv` launch prefix and the account's environment arguments for `env`
  */
-export function parseMarker(text: string): BarrierMarker | undefined {
-  const fields = new Map<string, string>();
-  for (const pair of text.trim().split(/\s+/u)) {
-    const separator = pair.indexOf("=");
-    if (separator > 0) fields.set(pair.slice(0, separator), pair.slice(separator + 1));
-  }
-  const sync = fields.get("sync");
-  if (sync === undefined) return undefined;
+function accountSwitch(
+  account: { uid: number; gid: number },
+  tools: string,
+): { prepare: string[]; launch: string; environment: string } {
+  const ids = `${String(account.uid)}:${String(account.gid)}`;
+  const owned = [...new Set([...TOOL_ENVIRONMENT.map(([, relative]) => relative), ...PATH_ENTRIES])]
+    .flatMap((relative) => {
+      const parts = relative.split("/");
+      return parts.map((_, index) => parts.slice(0, index + 1).join("/"));
+    })
+    .filter((relative, index, all) => all.indexOf(relative) === index)
+    .map((relative) => shellQuote(`${tools}/${relative}`))
+    .join(" ");
   return {
-    synced: sync === "0",
-    npm: fields.get("npm") === "1",
-    uv: fields.get("uv") === "1",
-    cargo: fields.get("cargo") === "1",
+    prepare: [
+      `[ "$(id -u)" = 0 ] || __amcp_fail ${shellQuote(`running commands as ${ids} needs an image that starts commands as root`)}`,
+      `__amcp_setpriv=$(command -v setpriv) || __amcp_fail ${shellQuote(`running commands as ${ids} needs setpriv in the image`)}`,
+      `chown -- ${ids} ${owned} 2>/dev/null || __amcp_fail ${shellQuote(`cannot give the shared tool directories to ${ids}`)}`,
+      `__amcp_login= __amcp_home=/`,
+      `if [ -r /etc/passwd ]; then`,
+      `  while IFS=: read -r __amcp_n __amcp_p __amcp_u __amcp_g __amcp_c __amcp_h __amcp_s; do`,
+      `    if [ "$__amcp_u" = ${String(account.uid)} ]; then __amcp_login=$__amcp_n __amcp_home=$__amcp_h; break; fi`,
+      `  done < /etc/passwd`,
+      `fi`,
+      `if [ -n "$__amcp_login" ]; then`,
+      `  __amcp_groups=--init-groups __amcp_account=(USER="$__amcp_login" LOGNAME="$__amcp_login" HOME="$__amcp_home")`,
+      `else`,
+      `  __amcp_groups=--clear-groups __amcp_account=(-u USER -u LOGNAME HOME=/)`,
+      `fi`,
+    ],
+    launch: `"$__amcp_setpriv" --reuid=${String(account.uid)} --regid=${String(account.gid)} "$__amcp_groups" -- `,
+    environment: ` "\${__amcp_account[@]}"`,
   };
 }
 

@@ -25,12 +25,7 @@ import {
 } from "../../src/adapters/types.js";
 import { DEFAULT_LIMITS, type Limits } from "../../src/config.js";
 import type { ExecInput } from "../../src/contracts.js";
-import {
-  ExecutionManager,
-  type ManagerConfig,
-  type MarkerStore,
-  type OwnershipLedger,
-} from "../../src/execution-manager.js";
+import { ExecutionManager, type ManagerConfig, type OwnershipLedger } from "../../src/execution-manager.js";
 import type { LogFields, Logger } from "../../src/logging.js";
 import { TranscriptSpool } from "../../src/output/transcript.js";
 import { TokenCodec } from "../../src/tokens.js";
@@ -298,22 +293,6 @@ export class FakeDedicated implements DedicatedBackend {
   }
 }
 
-export class FakeMarkers implements MarkerStore {
-  /** Marker text served for every key; null serves nothing. */
-  text: string | null = "sync=0 npm=1 uv=0 cargo=1\n";
-  readonly reads: string[] = [];
-  readonly deletes: string[] = [];
-
-  async getBounded(key: string): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "notFound" }> {
-    this.reads.push(key);
-    return this.text === null ? { kind: "notFound" } : { kind: "ok", bytes: encoder.encode(this.text) };
-  }
-
-  async delete(key: string): Promise<void> {
-    this.deletes.push(key);
-  }
-}
-
 export class MemoryLedger implements OwnershipLedger {
   readonly ownerId = "own-0123456789abcdef01234567";
   readonly entries = new Map<string, { sandboxId: string | null; status: string; failures: string[] }>();
@@ -356,7 +335,6 @@ export interface Harness {
   manager: ExecutionManager;
   serverless: FakeServerless;
   dedicated: FakeDedicated;
-  markers: FakeMarkers;
   ledger: MemoryLedger;
   logger: SilentLogger;
   spool: TranscriptSpool;
@@ -395,7 +373,6 @@ export function createHarness(
   const spool = new TranscriptSpool(join(directory, "spool"), options.globalSpoolBytes ?? limits.transcriptBytesGlobal);
   const serverless = new FakeServerless();
   const dedicated = new FakeDedicated();
-  const markers = new FakeMarkers();
   const ledger = new MemoryLedger();
   const logger = new SilentLogger();
   const instanceId = "srv-0123456789abcdef";
@@ -416,7 +393,6 @@ export function createHarness(
     config,
     serverless,
     dedicated,
-    markers,
     ownership: ledger,
     spool,
     codec: new TokenCodec(),
@@ -432,7 +408,6 @@ export function createHarness(
     manager,
     serverless,
     dedicated,
-    markers,
     ledger,
     logger,
     spool,

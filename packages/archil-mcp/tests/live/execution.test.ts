@@ -69,7 +69,7 @@ async function noSandboxFor(executionId: string): Promise<boolean> {
 describe.concurrent("gate 1: route matrix", () => {
   it.for<[string, Record<string, unknown>]>([
     ["default budget", {}],
-    ["300-second budget", { timeoutSeconds: 300 }],
+    ["600-second budget", { timeoutSeconds: 600 }],
   ])("%s runs serverless", async ([, extra], { expect }) => {
     const started = await server.call("exec_command", { command: "pwd; echo ok", ...extra });
     const { last, output } = await server.complete(started);
@@ -83,8 +83,8 @@ describe.concurrent("gate 1: route matrix", () => {
   });
 
   it.for<[string, Record<string, unknown>]>([
-    ["301-second budget", { timeoutSeconds: 301 }],
-    ["600-second budget", { timeoutSeconds: 600 }],
+    ["601-second budget", { timeoutSeconds: 601 }],
+    ["900-second budget", { timeoutSeconds: 900 }],
   ])("%s runs on a dedicated sandbox", async ([, extra], { expect }) => {
     const started = await server.call("exec_command", { command: "sleep 15; pwd; echo ok", ...extra });
     const sandboxId = await sandboxIdFor(String(started.executionId));
@@ -119,9 +119,11 @@ describe.concurrent("gate 1: route matrix", () => {
     expect(await noSandboxFor(String(started.executionId))).toBe(true);
   });
 
-  it("stdin with a budget over 300 seconds runs on a dedicated sandbox", async ({ expect }) => {
-    const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 600 });
-    expect(started).toMatchObject({ stdinOpen: true, status: "starting" });
+  it("stdin with a budget over 600 seconds runs on a dedicated sandbox", async ({ expect }) => {
+    const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 900 });
+    expect(started).toMatchObject({ stdinOpen: true });
+    // A fast sandbox start can already be running within the call's short first-output wait.
+    expect(["starting", "running"]).toContain(started.status);
     await sandboxIdFor(String(started.executionId));
     const write = await server.call("write_stdin", {
       executionId: started.executionId,
@@ -151,31 +153,38 @@ describe.concurrent("gate 1: route matrix", () => {
 });
 
 describe.concurrent("gate 3: durability", () => {
-  async function markerAbsent(executionId: string): Promise<boolean> {
+  /**
+   * Whether nothing was written for the execution under the tools directory's former barrier path.
+   *
+   * @param executionId - Execution to look for
+   * @returns True when the path does not exist on the disk
+   */
+  async function nothingWrittenAfter(executionId: string): Promise<boolean> {
     const read = await server.call("read_file", { path: `.tools/.archil-mcp/barriers/${executionId}` });
     return read.isError && errorCode(read) === "NOT_FOUND";
   }
 
-  it("confirms serverless durability from Archil's commit guarantee without a marker", async ({ expect }) => {
+  it("confirms serverless durability from Archil's commit guarantee", async ({ expect }) => {
     const started = await server.call("exec_command", { command: "printf durable > durable-serverless.txt" });
     const { last } = await server.complete(started);
     expect(last.durability).toMatchObject({ status: "confirmed" });
     expect(String((last.durability as { detail: string }).detail)).toMatch(/documented guarantee/u);
-    // No barrier is written for a serverless command, and its write is visible at once.
-    expect(await markerAbsent(String(started.executionId))).toBe(true);
+    // Nothing is written after a serverless command, and its write is visible at once.
+    expect(await nothingWrittenAfter(String(started.executionId))).toBe(true);
     const read = await server.call("read_file", { path: "durable-serverless.txt" });
     expect(read.content).toBe("durable");
   });
 
-  it("confirms dedicated durability through a clean stop and removes the marker", async ({ expect }) => {
+  it("confirms dedicated durability through a clean stop alone", async ({ expect }) => {
     const started = await server.call("exec_command", {
       command: "printf durable > durable-dedicated.txt",
-      timeoutSeconds: 600,
+      timeoutSeconds: 900,
     });
     const { last } = await server.complete(started);
     expect(last.durability).toMatchObject({ status: "confirmed" });
     expect(String((last.durability as { detail: string }).detail)).toMatch(/clean stop/u);
-    expect(await markerAbsent(String(started.executionId))).toBe(true);
+    // The guest writes nothing after the command; the clean stop is the only evidence.
+    expect(await nothingWrittenAfter(String(started.executionId))).toBe(true);
     const read = await server.call("read_file", { path: "durable-dedicated.txt" });
     expect(read.content).toBe("durable");
   });
@@ -204,7 +213,7 @@ describe.concurrent("gate 4: fresh execution", () => {
     const firstStart = await server.call("exec_command", {
       command: `${plant}; sleep 15`,
       env: { ROUTE: "dedicated" },
-      timeoutSeconds: 600,
+      timeoutSeconds: 900,
     });
     const firstSandbox = await sandboxIdFor(String(firstStart.executionId));
     const first = await server.complete(firstStart);
@@ -212,7 +221,7 @@ describe.concurrent("gate 4: fresh execution", () => {
     const secondStart = await server.call("exec_command", {
       command: `${probe}; sleep 15`,
       env: { ROUTE: "dedicated" },
-      timeoutSeconds: 600,
+      timeoutSeconds: 900,
     });
     const secondSandbox = await sandboxIdFor(String(secondStart.executionId));
     const second = await server.complete(secondStart);
@@ -236,14 +245,12 @@ describe("gate 5: shared npm tools with the default image", () => {
     const fromServerless = await server.complete(await server.call("exec_command", { command: "json --version" }));
     expect(fromServerless.output).toContain("json 11.0.0");
     const fromDedicated = await server.complete(
-      await server.call("exec_command", { command: "json --version", timeoutSeconds: 600 }),
+      await server.call("exec_command", { command: "json --version", timeoutSeconds: 900 }),
     );
     expect(fromDedicated.output).toContain("json 11.0.0");
 
     const listing = await server.call("list_processes", { includeServerInfo: true });
-    expect(listing.capabilities).toMatchObject({
-      tools: { bash: "available", npm: "available", uv: "unavailable", cargo: "unavailable" },
-    });
+    expect(listing.capabilities).toEqual({ stdin: true, terminal: { supported: true, cols: 80, rows: 24 } });
   });
 });
 

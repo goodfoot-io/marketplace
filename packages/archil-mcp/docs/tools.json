@@ -3,7 +3,7 @@
     {
       "name": "exec_command",
       "title": "Shell",
-      "description": "Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from \"end\" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start.",
+      "description": "Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from \"end\" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user (\"root\" or \"uid:gid\"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -34,7 +34,7 @@
           },
           "env": {
             "default": {},
-            "description": "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved.",
+            "description": "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace the server's configured defaults and shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total, counting the configured defaults; ARCHIL_MCP_INTERNAL_ names are reserved.",
             "type": "object",
             "propertyNames": {
               "type": "string",
@@ -61,7 +61,7 @@
           },
           "timeoutSeconds": {
             "default": 120,
-            "description": "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 300 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
+            "description": "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 600 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
             "type": "integer",
             "minimum": 1,
             "maximum": 86400
@@ -406,7 +406,7 @@
           },
           "includeServerInfo": {
             "default": false,
-            "description": "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image), terminal and image tool capabilities, and the server's limits.",
+            "description": "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image, and the account commands run as), input and terminal support, and the server's limits.",
             "type": "boolean"
           },
           "operationId": {

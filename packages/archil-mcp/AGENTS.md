@@ -27,7 +27,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `src/contracts.ts` | Tool names, descriptions, input and output schemas |
 | `src/errors.ts` | `ErrorCode`, `DomainError`, credential redaction (`sanitize`) |
 | `src/execution-manager.ts` (large; read by section) | Routing, admission, records, deadlines, input, cursors, termination, sandbox retirement, durability, retention |
-| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and, on the dedicated route only, the flush and barrier marker |
+| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and the optional switch to the file owner's account |
 | `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification |
 | `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and the unretried PUT |
 | `src/files.ts`, `src/paths.ts`, `src/glob.ts` | The five file tools, the `/mnt/archil` path policy and the glob compiler |

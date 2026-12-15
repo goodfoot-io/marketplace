@@ -1,34 +1,35 @@
 /**
  * Private local state for orphan cleanup (docs/configuration.md).
  *
- * The state directory holds a stable owner ID, used to label every sandbox
- * this server creates, and a small ledger of sandboxes it may still own. The
- * directory is locked exclusively: a second live server using it fails at
- * startup. The ledger records only identities, deadlines, lifecycle status and
- * cleanup attempts — never commands, environment values, input, output or
- * credentials — and is replaced atomically on every change.
+ * The state directory holds a stable owner ID, used to label every sandbox a
+ * server using it creates, and one small ledger per running server of the
+ * sandboxes it may still own. Any number of servers can share the directory:
+ * each writes only its own ledger, named by its PID and instance ID, and a
+ * starting server adopts the ledgers of servers that have exited, claiming
+ * each with an atomic rename so only one server retries it. A ledger records
+ * only identities, deadlines, lifecycle status and cleanup attempts — never
+ * commands, environment values, input, output or credentials — and is replaced
+ * atomically on every change.
  *
- * The ledger is bound to one cleanup target: the canonical control endpoint,
- * region and disk ID. A server started against a different target fails before
- * anything in the directory changes, because a 404 from another endpoint is
- * not evidence that a recorded sandbox was deleted.
+ * The directory is bound to one cleanup target: the canonical control
+ * endpoint, region and disk ID. A server started against a different target
+ * fails before anything in the directory changes, because a 404 from another
+ * endpoint is not evidence that a recorded sandbox was deleted.
  *
- * @summary Exclusive state directory with owner ID and atomic orphan-sandbox ledger
+ * @summary Shared state directory with owner ID, cleanup target and per-server atomic orphan-sandbox ledgers
  */
 
 import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   linkSync,
   lstatSync,
   mkdirSync,
-  openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 
@@ -50,24 +51,28 @@ export interface CleanupTarget {
   diskId: string;
 }
 
-export class StateLockedError extends Error {
-  override readonly name = "StateLockedError";
-}
-
-/** The state directory's ledger belongs to a different cleanup target; nothing was changed. */
+/** The state directory belongs to a different cleanup target; nothing was changed. */
 export class LedgerTargetMismatchError extends Error {
   override readonly name = "LedgerTargetMismatchError";
 
   constructor(readonly field: "disk" | "region" | "control endpoint") {
     super(
-      `the requested ${field} differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this ${field}.`,
+      `the requested ${field} differs from this state directory's cleanup target. Its ledgers were preserved. Use a separate --state-dir for this ${field}.`,
     );
   }
 }
 
-const LOCK_FILE = "lock";
 const OWNER_FILE = "owner.json";
-const LEDGER_FILE = "ledger.json";
+const TARGET_FILE = "target.json";
+const LEDGERS_DIRECTORY = "ledgers";
+/** A ledger file: `<pid>-<instanceId>.json`, or `<pid>-<instanceId>.from-….json` while it adopts another. */
+const LEDGER_NAME = /^(\d+)-[^/]+\.json$/u;
+/**
+ * File names of the ledgers stores in this process hold open. A ledger named by
+ * this process's PID but missing here was left by an earlier process that had
+ * the same PID, as happens when a container restarts its server.
+ */
+const OPEN_IN_THIS_PROCESS = new Set<string>();
 
 export class OwnershipStore {
   private readonly ledger = new Map<string, LedgerEntry>();
@@ -77,43 +82,62 @@ export class OwnershipStore {
     readonly directory: string,
     readonly ownerId: string,
     readonly target: Readonly<CleanupTarget>,
-    entries: readonly LedgerEntry[],
-  ) {
-    for (const entry of entries) this.ledger.set(entry.executionId, entry);
-  }
+    private readonly instanceId: string,
+    private readonly file: string,
+  ) {}
 
   /**
-   * Create or open the state directory, lock it for this process and check that
-   * its ledger belongs to `target`. On a mismatch the lock is released, nothing
-   * is written and `LedgerTargetMismatchError` is thrown.
+   * Create or open the state directory, check that it is bound to `target` and
+   * start this server's ledger, adopting every ledger left by a server that has
+   * exited. Ledgers of live servers are left alone. On a mismatch or an
+   * invalid file nothing is written and the error is thrown.
    *
    * @param directory - State directory, created with owner-only permissions when absent
-   * @param instanceId - Identifier written into the lock file to name the holding process
-   * @param target - Control endpoint, region and disk the ledger must be bound to
-   * @returns A locked store with the owner ID and any persisted ledger entries loaded
-   * @throws {LedgerTargetMismatchError} When the stored ledger belongs to a different cleanup target
-   * @throws {Error} When the path is not a directory, the lock is held, or owner or ledger files are unreadable or invalid
+   * @param instanceId - Identifier of this server, used with its PID to name its ledger
+   * @param target - Control endpoint, region and disk the directory must be bound to
+   * @returns A store with the owner ID and any adopted ledger entries loaded
+   * @throws {LedgerTargetMismatchError} When the directory is bound to a different cleanup target
+   * @throws {Error} When the path is not a directory, or owner, target or leftover ledger files are unreadable or invalid
    */
   static open(directory: string, instanceId: string, target: CleanupTarget): OwnershipStore {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     if (!lstatSync(directory).isDirectory()) throw new Error(`${directory} is not a directory.`);
-    acquireLock(directory, instanceId);
-    try {
-      const ledger = loadLedger(directory);
-      if (ledger !== undefined) {
-        const mismatch = targetMismatch(ledger.target, target);
-        if (mismatch !== undefined) throw new LedgerTargetMismatchError(mismatch);
+    const bound = { controlBaseUrl: target.controlBaseUrl, region: target.region, diskId: target.diskId };
+    const stored = loadTarget(directory) ?? bindTarget(directory, bound);
+    const mismatch = targetMismatch(stored, bound);
+    if (mismatch !== undefined) throw new LedgerTargetMismatchError(mismatch);
+    const ownerId = loadOwner(directory);
+    const ledgers = join(directory, LEDGERS_DIRECTORY);
+    mkdirSync(ledgers, { recursive: true, mode: 0o700 });
+    // Every leftover is read and checked before anything is claimed, so an invalid one changes nothing.
+    const leftovers = abandonedLedgers(ledgers).filter((name) => {
+      try {
+        loadLedger(join(ledgers, name));
+        return true;
+      } catch (error) {
+        // Another starting server claimed it a moment ago.
+        if (isCode(error, "ENOENT")) return false;
+        throw error;
       }
-      const ownerId = loadOwner(directory);
-      const bound = { controlBaseUrl: target.controlBaseUrl, region: target.region, diskId: target.diskId };
-      const store = new OwnershipStore(directory, ownerId, bound, ledger?.entries ?? []);
-      // A fresh directory is bound to its first target immediately, even before any entry exists.
-      if (ledger === undefined) store.persist();
-      return store;
-    } catch (error) {
-      rmSync(join(directory, LOCK_FILE), { force: true });
-      throw error;
+    });
+    const ownName = `${process.pid}-${instanceId}`;
+    const store = new OwnershipStore(directory, ownerId, bound, instanceId, join(ledgers, `${ownName}.json`));
+    store.persist();
+    OPEN_IN_THIS_PROCESS.add(store.file);
+    for (const name of leftovers) {
+      // Renaming claims the leftover: a server starting at the same moment finds it gone and skips it.
+      const claimed = join(ledgers, `${ownName}.from-${name}`);
+      try {
+        renameSync(join(ledgers, name), claimed);
+      } catch (error) {
+        if (isCode(error, "ENOENT")) continue;
+        throw error;
+      }
+      for (const entry of loadLedger(claimed)) store.ledger.set(entry.executionId, entry);
+      store.persist();
+      rmSync(claimed, { force: true });
     }
+    return store;
   }
 
   entries(): LedgerEntry[] {
@@ -151,10 +175,15 @@ export class OwnershipStore {
     if (this.ledger.delete(executionId)) this.persist();
   }
 
+  /**
+   * Stop using the ledger. An empty ledger is removed; one with entries stays,
+   * so the next server to start after this process exits adopts and retries it.
+   */
   release(): void {
     if (this.released) return;
     this.released = true;
-    rmSync(join(this.directory, LOCK_FILE), { force: true });
+    OPEN_IN_THIS_PROCESS.delete(this.file);
+    if (this.ledger.size === 0) rmSync(this.file, { force: true });
   }
 
   private update(executionId: string, patch: Partial<LedgerEntry>): void {
@@ -166,86 +195,75 @@ export class OwnershipStore {
 
   private persist(): void {
     writeAtomic(
-      join(this.directory, LEDGER_FILE),
-      `${JSON.stringify({ target: this.target, entries: [...this.ledger.values()] }, null, 2)}\n`,
+      this.file,
+      `${JSON.stringify({ instanceId: this.instanceId, pid: process.pid, entries: [...this.ledger.values()] }, null, 2)}\n`,
     );
   }
 }
 
-function acquireLock(directory: string, instanceId: string): void {
-  const lock = join(directory, LOCK_FILE);
-  const candidate = join(directory, `${LOCK_FILE}.${process.pid}.${randomBytes(4).toString("hex")}`);
-  const fd = openSync(candidate, "wx", 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify({ pid: process.pid, instanceId, lockedAt: new Date().toISOString() })}\n`);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        linkSync(candidate, lock);
-        return;
-      } catch (error) {
-        if (!isCode(error, "EEXIST")) throw error;
-      }
-      const holder = readLockHolder(lock);
-      if (holder !== undefined && processAlive(holder))
-        throw new StateLockedError(
-          `${directory} is locked by another live server. Use a different --state-dir to start a second instance.`,
-        );
-      // The holder exited without releasing the lock: take it over. Another starting
-      // server may have done the same a moment ago, so the lock is moved aside and
-      // read again; a live holder found there gets its lock back.
-      const aside = `${candidate}.stale`;
-      try {
-        renameSync(lock, aside);
-      } catch (error) {
-        if (isCode(error, "ENOENT")) continue;
-        throw error;
-      }
-      const moved = readLockHolder(aside);
-      if (moved !== undefined && processAlive(moved)) {
-        try {
-          linkSync(aside, lock);
-        } catch (error) {
-          if (!isCode(error, "EEXIST")) throw error;
-        } finally {
-          rmSync(aside, { force: true });
-        }
-        throw new StateLockedError(
-          `${directory} is locked by another live server. Use a different --state-dir to start a second instance.`,
-        );
-      }
-      rmSync(aside, { force: true });
-    }
-    throw new StateLockedError(`${directory} could not be locked.`);
-  } finally {
-    unlinkSync(candidate);
-  }
-}
-
-function readLockHolder(lock: string): number | undefined {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(lock, "utf8"));
-    if (typeof parsed === "object" && parsed !== null && "pid" in parsed && typeof parsed.pid === "number")
-      return parsed.pid;
-    return undefined;
-  } catch (error) {
-    if (isCode(error, "ENOENT")) return undefined;
-    if (error instanceof SyntaxError) return undefined;
-    throw error;
-  }
+/**
+ * Ledger files whose server has exited, named by the PID they start with. A
+ * ledger carrying this process's PID is abandoned unless a store in this
+ * process holds it open: an earlier process with the same PID left it.
+ *
+ * @param ledgers - The state directory's ledgers directory
+ * @returns File names, sorted, of ledgers whose process is no longer running
+ */
+function abandonedLedgers(ledgers: string): string[] {
+  return readdirSync(ledgers)
+    .filter((name) => {
+      const pid = LEDGER_NAME.exec(name)?.[1];
+      if (pid === undefined) return false;
+      if (Number(pid) === process.pid) return !OPEN_IN_THIS_PROCESS.has(join(ledgers, name));
+      return !processAlive(Number(pid));
+    })
+    .sort();
 }
 
 function processAlive(pid: number): boolean {
-  if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
     return isCode(error, "EPERM");
   }
+}
+
+/**
+ * The cleanup target the directory is bound to, or undefined when it is not bound yet.
+ *
+ * @param directory - State directory
+ * @returns The stored target, or undefined when `target.json` does not exist
+ * @throws {Error} When the file cannot be read or does not hold a valid target
+ */
+function loadTarget(directory: string): CleanupTarget | undefined {
+  const file = join(directory, TARGET_FILE);
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if (isCode(error, "ENOENT")) return undefined;
+    throw error;
+  }
+  const parsed = parseJson(text);
+  if (!isCleanupTarget(parsed)) throw new Error(`${file} is not a valid cleanup target.`);
+  return parsed;
+}
+
+/**
+ * Bind a fresh directory to `target`. When another server bound it a moment
+ * earlier, its binding stands and is returned.
+ *
+ * @param directory - State directory without a `target.json`
+ * @param target - Cleanup target to bind
+ * @returns The target the directory is now bound to
+ * @throws {Error} When the file can be neither created nor read back
+ */
+function bindTarget(directory: string, target: CleanupTarget): CleanupTarget {
+  if (createExclusive(join(directory, TARGET_FILE), `${JSON.stringify(target, null, 2)}\n`)) return target;
+  const stored = loadTarget(directory);
+  if (stored === undefined) throw new Error(`${join(directory, TARGET_FILE)} could not be created.`);
+  return stored;
 }
 
 function loadOwner(directory: string): string {
@@ -265,42 +283,37 @@ function loadOwner(directory: string): string {
     if (!isCode(error, "ENOENT")) throw error;
   }
   const ownerId = `own-${randomBytes(12).toString("hex")}`;
-  writeAtomic(file, `${JSON.stringify({ ownerId, createdAt: new Date().toISOString() }, null, 2)}\n`);
-  return ownerId;
+  // A server starting at the same moment may have created it first; then its ID is the directory's.
+  if (createExclusive(file, `${JSON.stringify({ ownerId, createdAt: new Date().toISOString() }, null, 2)}\n`))
+    return ownerId;
+  return loadOwner(directory);
 }
 
 /**
- * The stored ledger, or undefined when the directory has none yet.
+ * The entries of a ledger file.
  *
- * @param directory - State directory containing the ledger file
- * @returns The bound cleanup target and ledger entries, or undefined when no ledger file exists
+ * @param file - Ledger file to read
+ * @returns The ledger's entries
  * @throws {Error} When the file cannot be read or parsed, or is not a valid ledger or contains an invalid entry
  */
-function loadLedger(directory: string): { target: CleanupTarget; entries: LedgerEntry[] } | undefined {
-  const file = join(directory, LEDGER_FILE);
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (error) {
-    if (isCode(error, "ENOENT")) return undefined;
-    throw error;
-  }
-  const parsed: unknown = JSON.parse(text);
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("entries" in parsed) ||
-    !Array.isArray(parsed.entries) ||
-    !("target" in parsed) ||
-    !isCleanupTarget(parsed.target)
-  )
+function loadLedger(file: string): LedgerEntry[] {
+  const parsed = parseJson(readFileSync(file, "utf8"));
+  if (typeof parsed !== "object" || parsed === null || !("entries" in parsed) || !Array.isArray(parsed.entries))
     throw new Error(`${file} is not a valid cleanup ledger.`);
   const entries: LedgerEntry[] = [];
   for (const value of parsed.entries as unknown[]) {
     if (!isLedgerEntry(value)) throw new Error(`${file} contains an invalid ledger entry.`);
     entries.push(value);
   }
-  return { target: parsed.target, entries };
+  return entries;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }
 
 function isCleanupTarget(value: unknown): value is CleanupTarget {
@@ -333,6 +346,28 @@ function isLedgerEntry(value: unknown): value is LedgerEntry {
     (entry.lastCleanupError === null || typeof entry.lastCleanupError === "string") &&
     typeof entry.updatedAt === "string"
   );
+}
+
+/**
+ * Create `file` with `contents` only if it does not exist, never exposing a partly written file.
+ *
+ * @param file - Path to create
+ * @param contents - Complete contents
+ * @returns True when this call created the file, false when it already existed
+ * @throws {Error} When the temporary file cannot be written or linking fails for a reason other than an existing file
+ */
+function createExclusive(file: string, contents: string): boolean {
+  const temporary = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(temporary, contents, { mode: 0o600, flag: "wx" });
+  try {
+    linkSync(temporary, file);
+    return true;
+  } catch (error) {
+    if (isCode(error, "EEXIST")) return false;
+    throw error;
+  } finally {
+    unlinkSync(temporary);
+  }
 }
 
 function writeAtomic(file: string, contents: string): void {

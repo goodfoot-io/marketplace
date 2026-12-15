@@ -7,7 +7,7 @@
  * wizard (init.ts).
  * `--help` and `--version` need no credentials and contact
  * nothing. A missing or invalid launch configuration exits 2; a failed local
- * prerequisite (diagnostics log, state lock, spool) exits 1 before any
+ * prerequisite (diagnostics log, state directory, spool) exits 1 before any
  * initialize response. The Archil checks never end the process: they run in
  * the background once stdio is connected, and a failure is returned by each
  * tool call. An orderly shutdown exits 0, or 1 when owned cleanup could not

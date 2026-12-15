@@ -8,7 +8,7 @@
  * @summary Unit tests of the concurrent access checks and the background preparation gate
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -213,11 +213,28 @@ describe("openRuntime preparation gate", () => {
     }
   });
 
-  it("releases the state lock on close whether or not it was prepared", async () => {
+  it("releases its ledger on close whether or not it was prepared", async () => {
     const config = serverConfig();
     const unprepared = await openRuntime(config, "shell");
     expect(await unprepared.close(1000)).toBe(0);
+    expect(readdirSync(join(config.stateDir, "ledgers"))).toEqual([]);
     const again = await openRuntime(config, "shell");
     await again.close(1000);
+  });
+
+  it("records a failed state directory in the diagnostics log before it throws", async () => {
+    const base = serverConfig();
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-startup-"));
+    scratch.push(directory);
+    const stateDir = join(directory, "not-a-directory");
+    writeFileSync(stateDir, "");
+    const logFile = join(directory, "diag.jsonl");
+    await expect(openRuntime({ ...base, stateDir, logFile }, "server")).rejects.toThrow(StartupError);
+    const events = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(events.map((event) => event.event)).toEqual(["server.starting", "server.start_failed"]);
+    expect(events[1]?.reason).toMatch(/not-a-directory/u);
   });
 });

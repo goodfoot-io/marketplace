@@ -1,6 +1,6 @@
 /**
  * Composition root shared by the MCP server and the shell. `openRuntime` does
- * only local work (diagnostic log, state lock, transcript spool), so the
+ * only local work (diagnostic log, state directory, transcript spool), so the
  * server can answer initialize and tools/list at once. Everything that talks
  * to Archil sits behind a preparation gate: loading the `disk` SDK and the
  * execution manager, checking the disk through the control service and the
@@ -27,7 +27,7 @@ import { OwnershipStore } from "./ownership-store.js";
 import { TokenCodec } from "./tokens.js";
 
 /**
- * A prerequisite failed. Before initialize (log file, state lock, spool) it
+ * A prerequisite failed. Before initialize (log file, state directory, spool) it
  * ends the process with exit 1; an Archil check failure is reported per call.
  */
 export class StartupError extends Error {
@@ -73,7 +73,7 @@ export interface Runtime {
   backend(): Promise<Backend>;
   /**
    * Stop admitting work, retire owned environments within `graceMs`, dispose
-   * the spool and release the state lock. Returns the number of environments
+   * the spool and release this server's ledger. Returns the number of environments
    * whose cleanup could not be confirmed; the ledger keeps them for next start.
    */
   close(graceMs: number): Promise<number>;
@@ -84,14 +84,16 @@ const DEFINITIVE_RECOVERY =
 const TRANSIENT_RECOVERY = "Retry the call; the Archil checks run again.";
 
 /**
- * Acquire the local prerequisites (diagnostic log, state lock, spool) and
+ * Acquire the local prerequisites (diagnostic log, state directory, spool) and
  * return the runtime with its preparation gate not yet started. Nothing here
- * contacts Archil.
+ * contacts Archil. When the state directory or spool fails after the log
+ * opened, the reason is also written to the log as `<role>.start_failed`, for
+ * clients that do not show the server's stderr.
  *
  * @param config - Resolved server configuration
  * @param role - `server` for the MCP server or `shell` for the interactive shell, which share this startup path
- * @returns The runtime, including a `close` that must be called to release the state lock
- * @throws {StartupError} When the log file, state lock or spool cannot be set up
+ * @returns The runtime, including a `close` that must be called to release this server's ledger
+ * @throws {StartupError} When the log file, state directory or spool cannot be set up
  */
 export async function openRuntime(config: ServerConfig, role: "server" | "shell" = "server"): Promise<Runtime> {
   let logger: DiagnosticLogger;
@@ -111,8 +113,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       diskId: config.diskId,
     });
   } catch (error) {
-    logger.close();
-    throw new StartupError(errorMessage(error));
+    throw failStart(logger, role, error);
   }
 
   let spool: TranscriptSpool;
@@ -123,8 +124,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
     );
   } catch (error) {
     ownership.release();
-    logger.close();
-    throw new StartupError(errorMessage(error));
+    throw failStart(logger, role, error);
   }
   const codec = new TokenCodec();
   // The ledger as this instance found it: entries from earlier runs, reconciled in the background.
@@ -170,7 +170,6 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       config,
       serverless: new adapters.ArchilServerless(client, config.diskId),
       dedicated,
-      markers: objects,
       ownership,
       spool,
       codec,
@@ -244,7 +243,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
 /**
  * The object-API access `archil-mcp cp` needs: check the key, region and disk
  * through the control service and object access together, and return the client.
- * Nothing local is locked and no execution environment is involved.
+ * No state directory is used and no execution environment is involved.
  *
  * @param connection - Key, region, disk and endpoints to verify
  * @returns Object client bound to the disk, ready for streaming transfers
@@ -266,6 +265,22 @@ export async function openObjectAccess(connection: ArchilConnection): Promise<Ob
   });
   await verifyAccess(client, objects, connection, classify);
   return objects;
+}
+
+/**
+ * Record a failed local startup step in the diagnostics log, close the log and
+ * return the error to throw.
+ *
+ * @param logger - The opened diagnostics log
+ * @param role - `server` or `shell`, prefixing the event name
+ * @param error - What failed
+ * @returns The startup error carrying the failure's message
+ */
+function failStart(logger: DiagnosticLogger, role: "server" | "shell", error: unknown): StartupError {
+  const failure = new StartupError(errorMessage(error));
+  logger.event(`${role}.start_failed`, { reason: failure.message });
+  logger.close();
+  return failure;
 }
 
 type Classify = typeof import("./adapters/archil.js")["classify"];

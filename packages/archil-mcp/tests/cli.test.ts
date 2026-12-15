@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,72 @@ function scratch(): string {
   return directory;
 }
 
+interface Launched {
+  /** The running process; its stdin stays open until the test ends it. */
+  child: ChildProcessWithoutNullStreams;
+  /** Settles with the exit code and the collected output once the process closes. */
+  outcome: Promise<Outcome>;
+  /**
+   * Send an MCP `initialize` request and wait for its response.
+   *
+   * @returns Resolves once stdout carries the response; rejects with stderr if the process exits first
+   */
+  initialize(): Promise<void>;
+}
+
+/**
+ * Start the CLI from source with a controlled environment, leaving stdin open.
+ *
+ * @param args - Command-line arguments passed after the entry point
+ * @param env - Environment variables added to a minimal base of `PATH` and a scratch `HOME`
+ * @returns The process, its eventual outcome and a way to initialize it over stdio
+ */
+function launch(args: string[], env: Record<string, string> = {}): Launched {
+  // An empty working directory: the package directory holds a live .env that must not be read.
+  const child = spawn(
+    process.execPath,
+    ["--import", import.meta.resolve("tsx/esm"), join(PACKAGE, "src/main.ts"), ...args],
+    {
+      cwd: scratch(),
+      env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const outcome = new Promise<Outcome>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+  const initialize = (): Promise<void> => {
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "cli-test", version: "0" } },
+      })}\n`,
+    );
+    return new Promise((resolve, reject) => {
+      const answered = (): void => {
+        if (!stdout.includes('"id":1')) return;
+        child.stdout.off("data", answered);
+        resolve();
+      };
+      child.stdout.on("data", answered);
+      answered();
+      void outcome.then((ended) => reject(new Error(`exited ${ended.code} before initialize: ${ended.stderr}`)));
+    });
+  };
+  return { child, outcome, initialize };
+}
+
 /**
  * Run the CLI from source with a controlled environment and closed stdin.
  *
@@ -43,29 +109,9 @@ function scratch(): string {
  * @returns The exit code (null if killed by a signal) with the collected stdout and stderr
  */
 function run(args: string[], env: Record<string, string> = {}): Promise<Outcome> {
-  return new Promise((resolve, reject) => {
-    // An empty working directory: the package directory holds a live .env that must not be read.
-    const child = spawn(
-      process.execPath,
-      ["--import", import.meta.resolve("tsx/esm"), join(PACKAGE, "src/main.ts"), ...args],
-      {
-        cwd: scratch(),
-        env: { PATH: process.env.PATH ?? "", HOME: scratch(), ...env },
-        stdio: ["pipe", "pipe", "pipe"],
-      },
-    );
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, stdout, stderr }));
-    child.stdin.end();
-  });
+  const launched = launch(args, env);
+  launched.child.stdin.end();
+  return launched.outcome;
 }
 
 describe("informational commands", () => {
@@ -229,33 +275,37 @@ describe("Archil check failures are tool errors", () => {
   });
 });
 
+describe("shared state directory", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("starts a second server on the state directory of a running one", async () => {
+    const state = scratch();
+    const args = ["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable];
+    const first = launch(args, { ARCHIL_API_KEY: SECRET });
+    try {
+      await first.initialize();
+      const second = launch(args, { ARCHIL_API_KEY: SECRET });
+      await second.initialize();
+      second.child.stdin.end();
+      expect((await second.outcome).code).toBe(0);
+    } finally {
+      first.child.stdin.end();
+    }
+    expect((await first.outcome).code).toBe(0);
+  });
+});
+
 describe("startup failures exit 1", () => {
   const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
 
-  it("refuses a state directory locked by another live process", async () => {
-    const state = scratch();
-    writeFileSync(
-      join(state, "lock"),
-      JSON.stringify({ pid: process.pid, instanceId: "srv-other", lockedAt: new Date().toISOString() }),
-    );
-    const outcome = await run(["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
-      ARCHIL_API_KEY: SECRET,
-    });
-    expect(outcome).toEqual({
-      code: 1,
-      stdout: "",
-      stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
-    });
-  });
-
-  it("refuses a ledger bound to another disk and leaves it untouched", async () => {
+  it("refuses a state directory bound to another disk and leaves it untouched", async () => {
     const state = scratch();
     // Bind the directory to dsk-first by letting a start acquire it; closed stdin then ends that server.
     const first = await run(["--disk-id=dsk-first", `--state-dir=${state}`, ...unreachable], {
       ARCHIL_API_KEY: SECRET,
     });
     expect(first.code).toBe(0);
-    const ledger = readFileSync(join(state, "ledger.json"), "utf8");
+    const target = readFileSync(join(state, "target.json"), "utf8");
     const outcome = await run(["--disk-id=dsk-other", `--state-dir=${state}`, ...unreachable], {
       ARCHIL_API_KEY: SECRET,
     });
@@ -263,9 +313,9 @@ describe("startup failures exit 1", () => {
       code: 1,
       stdout: "",
       stderr:
-        "archil-mcp: the requested disk differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this disk.\n",
+        "archil-mcp: the requested disk differs from this state directory's cleanup target. Its ledgers were preserved. Use a separate --state-dir for this disk.\n",
     });
-    expect(readFileSync(join(state, "ledger.json"), "utf8")).toBe(ledger);
+    expect(readFileSync(join(state, "target.json"), "utf8")).toBe(target);
   });
 
   it("fails on an unsafe diagnostics destination before contacting Archil", async () => {
@@ -323,20 +373,25 @@ describe("archil-mcp shell", () => {
     expect(outcome.stderr).not.toContain(SECRET);
   });
 
-  it("refuses a state directory locked by another live shell", async () => {
+  it("starts beside a server that holds the same state directory", async () => {
     const state = scratch();
-    writeFileSync(
-      join(state, "lock"),
-      JSON.stringify({ pid: process.pid, instanceId: "srv-other", lockedAt: new Date().toISOString() }),
-    );
-    const outcome = await run(["shell", "--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
+    const server = launch(["--disk-id=dsk-abc123", `--state-dir=${state}`, ...unreachable], {
       ARCHIL_API_KEY: SECRET,
     });
-    expect(outcome).toEqual({
-      code: 1,
-      stdout: "",
-      stderr: `archil-mcp: ${state} is locked by another live server. Use a different --state-dir to start a second instance.\n`,
-    });
+    try {
+      await server.initialize();
+      // `pwd` is a built-in, so the shell needs no Archil access to answer it.
+      const outcome = await run(
+        ["shell", "--disk-id=dsk-abc123", `--state-dir=${state}`, "--command=pwd", ...unreachable],
+        {
+          ARCHIL_API_KEY: SECRET,
+        },
+      );
+      expect(outcome).toEqual({ code: 0, stdout: "/mnt/archil\n", stderr: "" });
+    } finally {
+      server.child.stdin.end();
+    }
+    expect((await server.outcome).code).toBe(0);
   });
 });
 

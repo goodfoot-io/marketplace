@@ -7,7 +7,7 @@
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Archil, Disk } from "disk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -100,13 +100,13 @@ async function runShell(
 /**
  * Gate 9: nothing owned by this shell is left behind.
  *
- * @param stateDir - State directory whose owner ID and ledger are inspected; no live sandbox may carry that owner label and the ledger must be empty
+ * @param stateDir - State directory whose owner ID and ledgers are inspected; no live sandbox may carry that owner label and no ledger may remain
  */
 async function expectClean(stateDir: string): Promise<void> {
   const owner = ownerIdOf(stateDir);
   expect(await liveSandboxes(archil, { [OWNER_LABEL]: owner })).toEqual([]);
-  const ledger = JSON.parse(readFileSync(join(stateDir, "ledger.json"), "utf8")) as { entries: unknown[] };
-  expect(ledger.entries).toEqual([]);
+  // Each server removes its ledger at shutdown once nothing is left in it.
+  expect(readdirSync(join(stateDir, "ledgers"))).toEqual([]);
 }
 
 function lines(text: string): string[] {
@@ -201,7 +201,7 @@ describe("archil-mcp shell", () => {
     }
   });
 
-  it("uses its own default state directory and refuses a locked one (case 5)", async () => {
+  it("uses its own default state directory and shares one with a running shell (case 5)", async () => {
     const xdg = tempDir("xdg");
     const env = { ...serverEnv(credentials), XDG_STATE_HOME: xdg };
     const server = spawn(process.execPath, [MAIN, `--disk-id=${disk.id}`], { cwd: NEUTRAL_CWD, env, stdio: "pipe" });
@@ -251,11 +251,12 @@ describe("archil-mcp shell", () => {
       const deadline = Date.now() + 60_000;
       while (!existsSync(join(holder.stateDir, "owner.json")) && Date.now() < deadline)
         await new Promise((resolve) => setTimeout(resolve, 250));
-      // The holder takes the lock before it checks Archil, so give it time to finish starting.
+      // Give the holder time to finish starting, so both run against the directory at once.
       await new Promise((resolve) => setTimeout(resolve, 5000));
-      const second = await runShell(["--command=pwd"], "", { stateDir: holder.stateDir });
-      expect(second.code).toBe(1);
-      expect(second.stderr).toMatch(/^archil-mcp: .*is locked by another live server/u);
+      const second = await runShell(["--command=echo beside"], "", { stateDir: holder.stateDir });
+      expect(second.stderr).toBe("");
+      expect(second.stdout).toBe("beside\n");
+      expect(second.code).toBe(0);
     } finally {
       holder.child.stdin.end();
     }

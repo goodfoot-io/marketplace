@@ -34,9 +34,10 @@ npx -y @goodfoot/archil-mcp init
 
 - **Key and region.** The key is checked at once by listing the region's disks; a rejected key is asked for again. If `ARCHIL_API_KEY` is already in the environment, pressing Enter uses it; otherwise, if `.env.archil` already holds a key, Enter keeps that one.
 - **Disk.** The region's disks are listed by ID and name. Enter an ID to use that disk; an ID the account does not have is asked for again. Leave it blank to create a new disk: init offers the name `archil-mcp-<directory>` and creates the disk only after you confirm. Declining returns to the disk prompt. When `archil-mcp.json` already names a disk, Enter keeps it and typing `new` creates one instead.
-- **Files.** `.env.archil` holds only `ARCHIL_API_KEY`, with mode 600, and is written atomically. `archil-mcp.json` holds `$schema`, `region` and `diskId`. Both always go in the working directory; init never writes to your home directory. When git does not ignore `.env.archil`, init offers to add `/.env.archil` to `./.gitignore`.
+- **Optional settings.** init then shows the [file owner](#file-owner), the account commands run as and the [variables for every command](#working-directory-and-shared-tools), and asks whether to change them; Enter skips the step. The file owner is entered as `uid:gid`, such as `1000:1000`, and `root` clears it. When a file owner is set, init asks whether commands run as that owner too (`commandUser`); the default is root, which installing system packages and writing to root-owned directories need. Variables are entered one per line as `NAME=value`, and `-NAME` removes one; values are stored exactly as typed, without surrounding spaces, and `$` is never expanded. init checks each variable with the same rules as loading `archil-mcp.json`, so it refuses `ARCHIL_` names, `PATH` and values that look like an API key, and keeps every existing variable you do not change.
+- **Files.** `.env.archil` holds only `ARCHIL_API_KEY`, with mode 600, and is written atomically. `archil-mcp.json` holds `$schema`, `region` and `diskId`, plus `fileUid`, `fileGid`, `commandUser` and `env` when you set them. Both always go in the working directory; init never writes to your home directory. When git does not ignore `.env.archil`, init offers to add `/.env.archil` to `./.gitignore`.
 - **Existing files.** init updates them in place, keeping every other setting and line, lists each change and asks before writing. Overwriting defaults to no. A file that is already invalid stops init before it asks anything.
-- **Check.** Afterwards init reads the settings exactly as every command does and runs the server's startup checks of the key, disk and object access. It warns when another source, such as `ARCHIL_DISK_ID` in the environment, overrides what it wrote.
+- **Check.** Afterwards init reads the settings exactly as every command does and runs the server's startup checks of the key, disk and object access. It warns when another source, such as `ARCHIL_DISK_ID` or `ARCHIL_MCP_FILE_UID` in the environment, overrides what it wrote.
 
 The full `init --help` text:
 
@@ -57,8 +58,16 @@ Run again in a directory that is already set up, init offers what is there:
 Enter keeps the key in .env.archil (or the one in ARCHIL_API_KEY) and the
 disk in archil-mcp.json, and typing "new" at the disk prompt creates a disk.
 
+Optional settings follow, skipped unless you answer y: the owner of files
+the file tools and cp write (uid:gid, or "root" to clear it), whether
+commands run as that owner too, and static variables for every command
+(NAME=value sets one, -NAME removes it; values are used exactly as written,
+without surrounding spaces). init refuses the names and values that loading
+archil-mcp.json would refuse.
+
 Files written in the working directory
-  archil-mcp.json    $schema, region and diskId.
+  archil-mcp.json    $schema, region and diskId, plus fileUid, fileGid,
+                     commandUser and env when you set them.
   .env.archil        ARCHIL_API_KEY only, mode 600, written atomically. If git
                      does not ignore it, init offers to add it to .gitignore.
 
@@ -138,14 +147,16 @@ The project file is merged over the user file key by key, so the user file can h
 | `workdir` | string | `--workdir` | `ARCHIL_MCP_WORKDIR` | `/mnt/archil` | yes | Default starting directory (absolute guest path). |
 | `toolsDir` | string | `--tools-dir` | `ARCHIL_MCP_TOOLS_DIR` | `/mnt/archil/.tools` | yes | Directory on the disk for installed tools and caches (absolute guest path). |
 | `path` | string[] | `--path` | `ARCHIL_MCP_PATH` | — | yes | PATH for commands: absolute guest directories in search order, with "$PATH" (at most once) standing for the default PATH, the shared tool directories then the image's PATH. Without "$PATH" the list replaces PATH. The option may be repeated; the variable separates entries with ":". |
+| `env` | string map | — | — | — | yes | Environment variables set for every command, as names mapped to values used exactly as written. A command's own env replaces a variable of the same name. ARCHIL_ names and PATH (use path) are refused. |
 | `fileUid` | integer (0–65535) | `--file-uid` | `ARCHIL_MCP_FILE_UID` | — | yes | Owning user ID of the files and directories written through the object API: write_file, edit_file and cp uploads. Set together with fileGid; without both, they are owned by root. |
 | `fileGid` | integer (0–65535) | `--file-gid` | `ARCHIL_MCP_FILE_GID` | — | yes | Owning group ID of the files and directories written through the object API. Set together with fileUid. |
+| `commandUser` | string | `--command-user` | `ARCHIL_MCP_COMMAND_USER` | `root` | yes | Account commands run as: root, or file-owner to run them as fileUid:fileGid, so files they create get the same owner as the file tools. file-owner needs fileUid and fileGid, and an image that starts commands as root and provides setpriv. |
 | `vcpuCount` | integer (1–32) | `--vcpu-count` | `ARCHIL_MCP_VCPU_COUNT` | `2` | yes | Virtual CPUs per execution. |
 | `memSizeMib` | integer (256–65536) | `--mem-size-mib` | `ARCHIL_MCP_MEM_SIZE_MIB` | `4096` | yes | Memory per execution in MiB. |
 | `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
 | `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
 | `maxWaitSeconds` | integer (0–50) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `50` | yes | Longest wait for an observation in seconds. |
-| `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledger. |
+| `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledgers. Servers may share it. |
 | `spoolDir` | string | `--spool-dir` | `ARCHIL_MCP_SPOOL_DIR` | — | yes | Local directory for execution output. |
 | `log` | string | `--log` | `ARCHIL_MCP_LOG` | — | yes | Append private JSONL diagnostics to this local file. |
 | `cp.parallel` | integer (1–64) | `--parallel` | — | `8` | yes | archil-mcp cp: requests in flight at once. |
@@ -181,6 +192,11 @@ Config files
   that sets baseImage or imageId replaces the selection of every file below
   it. Relative stateDir, spoolDir and log paths resolve from the file's own
   directory.
+
+  "env" sets variables for every command, for example
+  {"env": {"NODE_ENV": "test"}}. Values are used exactly as written; nothing
+  is expanded. The files merge variable by variable, and a command's own env
+  replaces a variable of the same name. ARCHIL_ names and PATH are refused.
 
   Files never hold credentials: unknown keys, credential-like keys and values
   that look like an Archil API key are refused. A project file cannot set
@@ -268,6 +284,7 @@ project/
 | `ARCHIL_MCP_PATH` | `--path` (`path`) |
 | `ARCHIL_MCP_FILE_UID` | `--file-uid` (`fileUid`) |
 | `ARCHIL_MCP_FILE_GID` | `--file-gid` (`fileGid`) |
+| `ARCHIL_MCP_COMMAND_USER` | `--command-user` (`commandUser`) |
 | `ARCHIL_MCP_VCPU_COUNT` | `--vcpu-count` (`vcpuCount`) |
 | `ARCHIL_MCP_MEM_SIZE_MIB` | `--mem-size-mib` (`memSizeMib`) |
 | `ARCHIL_MCP_TIMEOUT_SECONDS` | `--timeout-seconds` (`timeoutSeconds`) |
@@ -312,7 +329,7 @@ Every command runs in a fresh Linux guest with the disk mounted at `/mnt/archil`
 node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc
 ```
 
-It is Debian 12 with Bash, Node.js 24, npm, Python 3 and a C toolchain. It does not include uv or Cargo. `list_processes` reports this under `capabilities.tools`.
+It is Debian 12 with Bash, Node.js 24, npm, Python 3 and a C toolchain. It does not include uv or Cargo.
 
 To use a different image, set exactly one selector:
 
@@ -324,7 +341,6 @@ To use a different image, set exactly one selector:
 - A selector on the command line discards both environment selectors.
 - Two command-line selectors are an error, and so are two non-empty environment selectors.
 - A custom image must provide `bash`, `cat` and `env`. Archil starts commands with `/bin/sh`, and a small launcher hands over to Bash. If the image lacks any of the three, each execution ends as `failedToStart` with `startError.code: "BOOTSTRAP_FAILED"`.
-- For a custom image, tool capabilities start as `unverified`. A completed command shows that `bash` is available. Only a command over 300 seconds, which runs in a dedicated sandbox, reports which of npm, uv and Cargo the guest has; a serverless command reports nothing about them.
 
 ## Resources and routing
 
@@ -338,8 +354,8 @@ These are the defaults for `exec_command`'s `vcpuCount`, `memSizeMib` and `timeo
 
 The server, not the caller, chooses where a command runs:
 
-- **Serverless execution.** Used for a time budget of 300 seconds or less, including commands that take input or a terminal. It runs at the requested size and usually starts within half a second. Archil retires the environment, so `cleanup.status` is `notRequired`. Archil enforces the time budget, and `terminate_process` stops the command by closing its connection, which stops the command and its environment at once.
-- **Dedicated sandbox.** Used for a budget over 300 seconds, which is Archil's limit for a serverless command. It takes a few seconds to create and remove. Each execution gets a fresh sandbox labelled with this server's ownership labels. When the command ends, the server stops and deletes the sandbox, and reports `cleanup.status: "confirmed"` only once it has seen the deletion. Before the command starts, the server checks that the sandbox has the requested size, the ownership labels, the right timeout behaviour and a single read-write mount of the configured disk at `/mnt/archil`. If any check fails, the command never runs.
+- **Serverless execution.** Used for a time budget of 600 seconds or less, including commands that take input or a terminal. It runs at the requested size and usually starts within half a second. Archil retires the environment, so `cleanup.status` is `notRequired`. Archil enforces the time budget, and `terminate_process` stops the command by closing its connection, which stops the command and its environment at once.
+- **Dedicated sandbox.** Used for a budget over 600 seconds. It takes a few seconds to create and remove. Each execution gets a fresh sandbox labelled with this server's ownership labels. When the command ends, the server stops and deletes the sandbox, and reports `cleanup.status: "confirmed"` only once it has seen the deletion. Before the command starts, the server checks that the sandbox has the requested size, the ownership labels, the right timeout behaviour and a single read-write mount of the configured disk at `/mnt/archil`. If any check fails, the command never runs.
 
 A dedicated sandbox's maximum lifetime is the remaining budget plus 120 seconds, at least 60 seconds and at most 86,400. At the deadline the server stops the command (`stopReason: "timeout"`) and deletes the sandbox. If the server is gone, Archil deletes the sandbox when that lifetime ends.
 
@@ -379,7 +395,22 @@ Both must be absolute guest paths without `..`.
 
 `--path` may be repeated, one directory each. `ARCHIL_MCP_PATH` separates entries with `:`, so an entry cannot contain `:`. The highest level that sets `path` supplies the whole list; levels do not merge. The configured `PATH` reaches only the user's command: the launcher finds Bash and runs its own checks with the default `PATH`. It applies to `exec_command`, `archil-mcp shell` and `shell --command` alike.
 
-**Overriding these variables.** A variable set in a call's `env` replaces the default, and a caller-supplied `PATH` replaces the prefixed or configured one. Caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
+**Variables for every command.** The `env` key in `archil-mcp.json` sets environment variables for every command, from `exec_command`, `archil-mcp shell` and `shell --command` alike, on both routes:
+
+```json
+{ "env": { "NODE_ENV": "test", "GIT_AUTHOR_NAME": "Build Bot" } }
+```
+
+Values are used exactly as written: nothing is expanded, so `"$HOME"` stays the five characters `$HOME`, and the environment the server runs in is never read. It has no option or environment variable; only a config file sets it. The project file and the user file merge variable by variable: a variable in `./archil-mcp.json` replaces the same variable from the user file, and the user file's other variables still apply. Names must be valid variable names. Names beginning `ARCHIL_` are refused, and so is `PATH`, which the `path` setting above controls. A value that looks like an Archil API key is refused like any other in a config file. Together the files may set at most 128 variables and 65,536 UTF-8 bytes of names and values, the limits for one command. `archil-mcp config` lists each variable with its value and the file it came from.
+
+**Overriding these variables.** A command's environment is built in this order, each step replacing a variable of the same name from the one before:
+
+1. The launcher's defaults: the shared tool directories, `PATH`, the non-interactive settings and `LANG`, as listed above.
+2. The configured `path`.
+3. The config file's `env`.
+4. The call's own `env`.
+
+So a call's `env` wins over everything, including a configured `PATH`. The call's `env` and the configured `env` together must stay within 128 entries and 65,536 UTF-8 bytes; when they do not, the call fails with `INVALID_ARGUMENT` and an error that says the configured variables count towards the limit. Configured and caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
 
 ## File owner
 
@@ -387,10 +418,21 @@ Both must be absolute guest paths without `..`.
 |---|---|---|---|---|---|
 | Owning user ID | `--file-uid=<n>` | `ARCHIL_MCP_FILE_UID` | `fileUid` | unset (root) | 0–65535 |
 | Owning group ID | `--file-gid=<n>` | `ARCHIL_MCP_FILE_GID` | `fileGid` | unset (root) | 0–65535 |
+| Account commands run as | `--command-user=<root\|file-owner>` | `ARCHIL_MCP_COMMAND_USER` | `commandUser` | `root` | root, file-owner |
 
 Files that `write_file`, `edit_file` and `archil-mcp cp` uploads write go through Archil's object API, which makes them `root:root` unless told otherwise. With both IDs set, the server, the shell and `cp` send them with every write that creates a file (`x-archil-uid` and `x-archil-gid`), so the file, any parent directories the write creates and every directory `cp` creates get that owner. Directories that already exist keep theirs, and the mode is unchanged (`write_file` and `edit_file` take a `mode`; `cp` keeps the local file's bits). Set both or neither; one alone is a configuration error.
 
 Commands in the default image run as root, so the default needs no setting. Set an owner when commands run as another user, for example with a custom image whose user is uid 1000, so that they can edit what the file tools write. Replacing a file resets its owner to the configured one, so keep the setting the same for as long as such a user edits the files. Archil keeps 16-bit IDs (a larger value would silently become a different ID), hence the range.
+
+**Commands as the file owner.** With `commandUser` set to `file-owner`, commands run as `fileUid:fileGid` instead of root, so the files and directories they create get the same owner as those the file tools write. It needs `fileUid` and `fileGid`; without them it is a configuration error. Both routes work the same way: the launcher starts as root, prepares the command, then switches to the account with `setpriv` for the command alone, and flushes the disk as root afterwards. So the image must start commands as root and provide `setpriv` (Debian and Ubuntu images do, in util-linux); otherwise the command fails before it runs, never running as root instead. `list_processes` with `includeServerInfo` reports the account as `defaults.user`, `root` or `uid:gid`.
+
+The account is looked up in the image's `/etc/passwd`, the way Archil's own account option does. With an entry, such as uid 1000 (`node`) in the default image, `HOME`, `USER` and `LOGNAME` come from it and its supplementary groups apply. Without one, `HOME` is `/` and `USER` and `LOGNAME` are unset; set `HOME` with [`env`](#working-directory-and-shared-tools) if a tool needs a writable home. Before each command the launcher gives the shared tool directories (`npm`, `cache/npm`, `uv`, `cargo` and the rest under the tools directory) to the account, so it can install shared tools and use their caches; what is already inside them keeps its owner, so tools installed earlier as root stay root's.
+
+Running as another account has the usual limits:
+
+- **Root-owned directories are read-only to it**, including `/mnt/archil` itself on a new disk. Create the directories it works in with the file tools, which give them the same owner, or with a root command (`commandUser` root) and `chown`.
+- **System changes need root**: `apt-get install` and writes under `/usr` fail, and `sudo` asks for a password unless the image allows it. Keep `commandUser` at root for a workspace that installs system packages, or build an image that has them.
+- **Files created earlier by root commands** stay root's; `chown -R` them once as root to hand them over.
 
 ## Concurrency and waits
 
@@ -418,23 +460,19 @@ The state directory is created with mode 0700 and holds:
 
 | File | Contents |
 |---|---|
-| `lock` | The PID and instance ID of the server that holds the directory. Only one live server may use a state directory. A lock left by a process that has exited is taken over. |
 | `owner.json` | A stable owner ID (`own-…`), used as the value of the `goodfoot-archil-mcp-owner` sandbox label. |
-| `ledger.json` | The cleanup target (control endpoint, region and disk ID) and one entry for every dedicated sandbox that is being created, running or retiring. It is written atomically with mode 0600. |
+| `target.json` | The cleanup target (control endpoint, region and disk ID) the directory is bound to. |
+| `ledgers/<pid>-<instance>.json` | One ledger per running server, named by its process ID and instance ID, with an entry for every dedicated sandbox that is being created, running or retiring. It is written atomically with mode 0600 and removed at shutdown when empty. |
 
-**One target per ledger.** A ledger is bound to the target it was created for. Starting with a different disk, region or control endpoint fails with exit status 1 and leaves the ledger untouched. For example:
+**Several servers per directory.** Any number of servers and shells can use one state directory at the same time, such as two Claude Code sessions in the same project. Each writes only its own ledger.
 
-```text
-archil-mcp: the requested disk differs from this ledger's cleanup target. The ledger was preserved. Use a separate --state-dir for this disk.
-```
-
-**Running a second server.** To run a second server, even against the same disk, give it its own `--state-dir`. A second server on a locked directory exits with status 1:
+**One target per directory.** A state directory is bound to the target it was created for. Starting with a different disk, region or control endpoint fails with exit status 1 and leaves the directory untouched. For example:
 
 ```text
-archil-mcp: <dir> is locked by another live server. Use a different --state-dir to start a second instance.
+archil-mcp: the requested disk differs from this state directory's cleanup target. Its ledgers were preserved. Use a separate --state-dir for this disk.
 ```
 
-**Leftover sandboxes.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its next start reads the ledger and stops and deletes the sandboxes recorded there. It acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID. It never deletes by disk or name. If a recorded sandbox cannot be retired, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
+**Leftover sandboxes.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its ledger stays behind. The next server to start on the directory adopts every ledger whose process is no longer running, and stops and deletes the sandboxes recorded there. A ledger is adopted by one server only, and the ledgers of running servers are left alone. It acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID. It never deletes by disk or name. If a recorded sandbox cannot be retired, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
 
 **Output spool.** The spool holds each execution's output on the machine running the server: up to 256 MiB per execution and 2 GiB in total. It is removed at shutdown.
 
@@ -448,9 +486,10 @@ When enabled, the server appends JSON Lines records to the file, creating it wit
 
 Each record has `time`, `event` and event-specific fields. Events include:
 - `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`
+- `server.start_failed`, with the reason, when the state directory or spool cannot be set up
 - `execution.accepted`, `execution.deadline`, `execution.evicted`
 - `tool.call`, which records the tool, outcome, error code and elapsed time
-- sandbox, marker and reconcile failures
+- sandbox and reconcile failures
 
 String values are redacted and truncated to 2,000 characters. Full commands, environment values and file contents are not logged.
 
@@ -458,11 +497,11 @@ If writing the log fails, the server prints one notice to stderr and keeps runni
 
 ## Startup, shutdown and exit codes
 
-The server does only local work before it answers the client's `initialize`, so `initialize` and `tools/list` return at once. If one of these steps fails, it prints one `archil-mcp: …` line to stderr, writes nothing to stdout and exits:
+The server does only local work before it answers the client's `initialize`, so `initialize` and `tools/list` return at once. If one of these steps fails, it prints one `archil-mcp: …` line to stderr, writes nothing to stdout and exits. A client then reports only that the connection closed; Claude Code, for example, shows `Connection closed`. To see the reason, run `claude --debug`, which shows the server's stderr, or enable the [diagnostics log](#diagnostics-log), which records a failure after step 2 as `server.start_failed`:
 
 1. **Parse options and environment.** A usage error exits 2.
 2. **Open the diagnostics log**, if one was requested.
-3. **Lock the state directory** and check that its ledger matches the requested target.
+3. **Open the state directory**, check that it is bound to the requested target, and start this server's ledger, adopting any left by servers that have exited.
 4. **Create the output spool**, then connect stdio.
 
 As soon as stdio is connected, the server prepares Archil access in the background without waiting for the client:
@@ -472,7 +511,7 @@ As soon as stdio is connected, the server prepares Archil access in the backgrou
    - `the Archil control service rejected the API key in <region>. Check ARCHIL_API_KEY and the region.`
    - `disk <id> was not found in <region>. Check the disk ID and region.`
    - `the Archil object service denied access to <disk> in <region>. Check the disk ID, region and key permissions.`
-7. **Clean up leftover sandboxes** recorded in the ledger.
+7. **Clean up leftover sandboxes** recorded in the adopted ledgers.
 
 Every tool call waits for steps 5 and 6, which have usually finished by the time the first call arrives. No tool runs before both checks pass. `exec_command` also waits for step 7; the file tools do not.
 
@@ -483,7 +522,7 @@ Every tool call waits for steps 5 and 6, which have usually finished by the time
 **Shutdown.** Closing stdin, `SIGINT` or `SIGTERM` starts a shutdown:
 - The server stops accepting new executions.
 - It stops every running command with `stopReason: "shutdown"`, and deletes every dedicated sandbox it owns, waiting up to 30 seconds.
-- It releases the state lock.
+- It removes its ledger if no entry is left. An entry whose cleanup could not be confirmed stays, and the next server to start retries it.
 
 A serverless command is stopped by closing its connection, which takes a few milliseconds. If the server is killed before it can do that, the command keeps running in Archil until it exits or reaches its time budget.
 
@@ -492,7 +531,7 @@ A serverless command is stopped by closing its connection, which takes a few mil
 | Code | Meaning |
 |---|---|
 | 0 | `--help` or `--version`, or a clean shutdown with every owned cleanup confirmed |
-| 1 | The diagnostics log, state lock or spool could not be set up, or shutdown could not confirm a cleanup. In the second case the ledger keeps the entry and the next start retries it. A failed Archil check does not exit; it is returned by each tool call. |
+| 1 | The diagnostics log, state directory or spool could not be set up, or shutdown could not confirm a cleanup. In the second case the ledger keeps the entry and the next start retries it. A failed Archil check does not exit; it is returned by each tool call. |
 | 2 | A usage error: unknown or repeated option, missing value, a value out of range, missing `ARCHIL_API_KEY` or disk ID, or a rejected region or endpoint |
 
 ## All options
@@ -559,6 +598,12 @@ Guest runtime
                                 Environment ARCHIL_MCP_FILE_UID.
   --file-gid=<n>                Owning group ID (0–65535) of those files.
                                 Environment ARCHIL_MCP_FILE_GID.
+  --command-user=<account>      Account commands run as: root (default), or
+                                file-owner to run them as the file owner set
+                                by --file-uid and --file-gid, so files they
+                                create get the same owner. The image must
+                                start commands as root and provide setpriv.
+                                Environment ARCHIL_MCP_COMMAND_USER.
   --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
                                 Environment ARCHIL_MCP_VCPU_COUNT.
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
@@ -585,8 +630,8 @@ Execution and local storage
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
   --state-dir=<path>            Local directory for the cleanup owner and
-                                orphan ledger. One live server per directory.
-                                Bound to control endpoint, region and disk ID.
+                                orphan ledgers. Servers may share it. Bound
+                                to control endpoint, region and disk ID.
                                 Default <state-base>/archil-mcp/<disk-id>.
                                 Environment ARCHIL_MCP_STATE_DIR.
   --spool-dir=<path>            Local directory for execution output (default
@@ -626,7 +671,7 @@ Examples
 
 ## Shell
 
-`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same checks, and retires anything it owns when it exits. The prompt appears as soon as the state directory is locked; the Archil checks start in the background, and the first command that needs Archil waits for them. If they fail, that command prints the message and exits with status 1. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`, so a shell and an MCP server for the same disk do not share a lock. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
+`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same checks, and retires anything it owns when it exits. The prompt appears as soon as the state directory is open; the Archil checks start in the background, and the first command that needs Archil waits for them. If they fail, that command prints the message and exits with status 1. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
 
 <!-- BEGIN GENERATED: shell-help (yarn run docs) -->
 
@@ -661,8 +706,7 @@ Shell options
   archil-mcp.json setting also applies, including --config, --env-file and
   --no-env-file; run `archil-mcp --help` for the full list.
   ARCHIL_API_KEY is required.
-  The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
-  shell can run beside an MCP server for the same disk.
+  The default state directory is <state-base>/archil-mcp/<disk-id>-shell.
 
 Built-in commands
   cd [dir]                      Change directory (checked on the disk); "cd -"
@@ -698,7 +742,7 @@ Examples
 
 ## Copy
 
-`archil-mcp cp` copies files and directories between your computer and the disk through Archil's object API. It starts no execution environment, takes no state directory or lock, and needs only the connection settings: `ARCHIL_API_KEY`, `--disk-id`, `--region`, and for custom deployments `--base-url` and `--s3-base-url`, with the same environment variables as the server. `--file-uid` and `--file-gid` set the owner of what it uploads, as for the [file tools](#file-owner). Before copying it checks the key, region and disk the way the server does at startup. The [README](../README.md#copying-files) introduces it; the full `cp --help` text:
+`archil-mcp cp` copies files and directories between your computer and the disk through Archil's object API. It starts no execution environment, uses no state directory, and needs only the connection settings: `ARCHIL_API_KEY`, `--disk-id`, `--region`, and for custom deployments `--base-url` and `--s3-base-url`, with the same environment variables as the server. `--file-uid` and `--file-gid` set the owner of what it uploads, as for the [file tools](#file-owner). Before copying it checks the key, region and disk the way the server does at startup. The [README](../README.md#copying-files) introduces it; the full `cp --help` text:
 
 <!-- BEGIN GENERATED: copy-help (yarn run docs) -->
 

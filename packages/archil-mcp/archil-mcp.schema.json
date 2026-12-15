@@ -61,6 +61,27 @@
         "minLength": 1
       }
     },
+    "env": {
+      "description": "Environment variables set for every command, as names mapped to values used exactly as written. A command's own env replaces a variable of the same name. ARCHIL_ names and PATH (use path) are refused.",
+      "type": "object",
+      "maxProperties": 128,
+      "propertyNames": {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+        "not": {
+          "anyOf": [
+            {
+              "pattern": "^ARCHIL_"
+            },
+            {
+              "const": "PATH"
+            }
+          ]
+        }
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
     "fileUid": {
       "description": "Owning user ID of the files and directories written through the object API: write_file, edit_file and cp uploads. Set together with fileGid; without both, they are owned by root. Same as --file-uid or ARCHIL_MCP_FILE_UID.",
       "type": "integer",
@@ -72,6 +93,15 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 65535
+    },
+    "commandUser": {
+      "description": "Account commands run as: root, or file-owner to run them as fileUid:fileGid, so files they create get the same owner as the file tools. file-owner needs fileUid and fileGid, and an image that starts commands as root and provides setpriv. Same as --command-user or ARCHIL_MCP_COMMAND_USER.",
+      "type": "string",
+      "enum": [
+        "root",
+        "file-owner"
+      ],
+      "default": "root"
     },
     "vcpuCount": {
       "description": "Virtual CPUs per execution. Same as --vcpu-count or ARCHIL_MCP_VCPU_COUNT.",
@@ -109,7 +139,7 @@
       "default": 50
     },
     "stateDir": {
-      "description": "Local directory for the cleanup owner and orphan ledger. Same as --state-dir or ARCHIL_MCP_STATE_DIR.",
+      "description": "Local directory for the cleanup owner and orphan ledgers. Servers may share it. Same as --state-dir or ARCHIL_MCP_STATE_DIR.",
       "type": "string",
       "minLength": 1
     },

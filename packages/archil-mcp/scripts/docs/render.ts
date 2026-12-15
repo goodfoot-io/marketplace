@@ -7,8 +7,22 @@
  * @summary Renderers for the generated documentation blocks and whole-file outputs
  */
 import { z } from "zod";
-import { CONFIG_USAGE, COPY_USAGE, INIT_USAGE, parseConfig, SHELL_USAGE, USAGE } from "../../src/config.js";
-import { CONFIG_FILE_KEYS, CONFIG_FILE_NAME, type ConfigKeySpec } from "../../src/config-file.js";
+import {
+  CONFIG_USAGE,
+  COPY_USAGE,
+  DEFAULT_LIMITS,
+  INIT_USAGE,
+  parseConfig,
+  SHELL_USAGE,
+  USAGE,
+} from "../../src/config.js";
+import {
+  ARCHIL_ENV_PREFIX,
+  CONFIG_FILE_KEYS,
+  CONFIG_FILE_NAME,
+  type ConfigKeySpec,
+  ENV_NAME,
+} from "../../src/config-file.js";
 import {
   buildInputSchemas,
   type StartupDefaults,
@@ -225,7 +239,8 @@ export function renderEnvNames(): string {
     `| \`${API_KEY_ENV}\` | The Archil API key (only from the environment or an env file) |`,
   ];
   for (const spec of CONFIG_FILE_KEYS)
-    if (spec.env !== undefined) rows.push(`| \`${spec.env}\` | \`${spec.flag}\` (\`${spec.key}\`) |`);
+    if (spec.env !== undefined)
+      rows.push(`| \`${spec.env}\` | ${spec.flag === undefined ? "" : `\`${spec.flag}\` `}(\`${spec.key}\`) |`);
   return rows.join("\n");
 }
 
@@ -241,7 +256,7 @@ export function renderConfigKeys(): string {
     ...CONFIG_FILE_KEYS.map((spec) => {
       const bounds =
         spec.minimum !== undefined && spec.maximum !== undefined ? ` (${spec.minimum}–${spec.maximum})` : "";
-      return `| \`${spec.key}\` | ${spec.type}${bounds} | \`${spec.flag}\` | ${
+      return `| \`${spec.key}\` | ${spec.type}${bounds} | ${spec.flag === undefined ? "—" : `\`${spec.flag}\``} | ${
         spec.env === undefined ? "—" : `\`${spec.env}\``
       } | ${spec.default === undefined ? "—" : `\`${spec.default}\``} | ${spec.projectFile ? "yes" : "no"} | ${cell(
         spec.description,
@@ -257,13 +272,27 @@ export function renderConfigKeys(): string {
  */
 export function renderConfigSchema(): string {
   const property = (spec: ConfigKeySpec): Record<string, unknown> => {
-    const description = `${spec.description} Same as ${spec.flag}${spec.env === undefined ? "" : ` or ${spec.env}`}.`;
+    const equivalents = [spec.flag, spec.env].filter((name) => name !== undefined);
+    const description =
+      equivalents.length === 0 ? spec.description : `${spec.description} Same as ${equivalents.join(" or ")}.`;
     const base: Record<string, unknown> =
       spec.type === "integer"
         ? { type: "integer", minimum: spec.minimum, maximum: spec.maximum }
         : spec.type === "string[]"
           ? { type: "array", items: { type: "string", minLength: 1 } }
-          : { type: "string", minLength: 1 };
+          : spec.type === "string map"
+            ? {
+                type: "object",
+                maxProperties: DEFAULT_LIMITS.envEntries,
+                propertyNames: {
+                  pattern: ENV_NAME.source,
+                  not: { anyOf: [{ pattern: `^${ARCHIL_ENV_PREFIX}` }, { const: "PATH" }] },
+                },
+                additionalProperties: { type: "string" },
+              }
+            : spec.choices !== undefined
+              ? { type: "string", enum: [...spec.choices] }
+              : { type: "string", minLength: 1 };
     return { description, ...base, ...(spec.default === undefined ? {} : { default: spec.default }) };
   };
   const top: Record<string, unknown> = {

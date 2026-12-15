@@ -93,8 +93,8 @@ async function settledRead(h: Harness, executionId: string): Promise<Record<stri
 
 describe("routing", () => {
   it.each([
-    ["a plain command within 300 seconds", execInput({ timeoutSeconds: 300 }), "serverless"],
-    ["a 301-second budget", execInput({ timeoutSeconds: 301 }), "dedicated"],
+    ["a plain command within 600 seconds", execInput({ timeoutSeconds: 600 }), "serverless"],
+    ["a 601-second budget", execInput({ timeoutSeconds: 601 }), "dedicated"],
     ["stdin", execInput({ stdin: true }), "serverless"],
     ["a terminal", execInput({ terminal: true }), "serverless"],
     ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 }), "serverless"],
@@ -119,6 +119,70 @@ describe("routing", () => {
     expect(spec?.timeoutSeconds).toBeLessThanOrEqual(120);
     expect(spec?.script).toContain("echo hi");
   });
+
+  it("runs commands as the configured account on both routes and reports it", async () => {
+    const commandUser = { uid: 1000, gid: 1001 };
+    const h = harness({ config: { commandUser } });
+    await h.manager.execCommand(execInput());
+    expect(h.serverless.starts[0]?.script).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
+    expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
+      defaults: { user: "1000:1001" },
+    });
+    const d = dedicatedHarness({ config: { commandUser } });
+    await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
+    await until(() => (d.dedicated.sandboxes[0]?.runs.length ?? 0) === 1);
+    expect(d.dedicated.sandboxes[0]?.runs[0]?.script).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
+  });
+
+  it("runs commands as root without a configured account", async () => {
+    const h = harness();
+    await h.manager.execCommand(execInput());
+    expect(h.serverless.starts[0]?.script).not.toContain("setpriv");
+    expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
+      defaults: { user: "root" },
+    });
+  });
+
+  it("sends the configured env beneath the call's own env on both routes", async () => {
+    const commandEnv = { SHARED: "configured", ONLY_CONFIGURED: "c" };
+    const h = harness({ config: { commandEnv } });
+    await h.manager.execCommand(execInput({ env: { SHARED: "caller" } }));
+    expect(h.serverless.starts[0]?.env).toEqual({
+      ARCHIL_MCP_INTERNAL_ENV_SHARED: "caller",
+      ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
+    });
+    const d = dedicatedHarness({ config: { commandEnv } });
+    await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
+    await until(() => (d.dedicated.sandboxes[0]?.runs.length ?? 0) === 1);
+    expect(d.dedicated.sandboxes[0]?.runs[0]?.env).toMatchObject({
+      ARCHIL_MCP_INTERNAL_ENV_SHARED: "configured",
+      ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
+    });
+  });
+
+  it.each([
+    [
+      "entries",
+      { config: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`C${i}`, "x"])) },
+      Object.fromEntries(Array.from({ length: 29 }, (_, i) => [`V${i}`, "x"])),
+      "env together with the server's configured env (100 variables) has 129 entries; the limit is 128.",
+    ],
+    [
+      "bytes",
+      { config: { BIG: "x".repeat(65_000) } },
+      { MORE: "x".repeat(1_000) },
+      "env together with the server's configured env (1 variable) holds 66007 UTF-8 bytes; the limit is 65536.",
+    ],
+  ])(
+    "rejects a call whose env and the configured env together exceed the %s limit",
+    async (_limit, configured, own, message) => {
+      const h = harness({ config: { commandEnv: configured.config } });
+      const error = await rejection(h.manager.execCommand(execInput({ env: own })));
+      expect(error.code).toBe("INVALID_ARGUMENT");
+      expect(error.message).toBe(message);
+      expect(h.serverless.starts).toHaveLength(0);
+    },
+  );
 
   it("creates a labelled sandbox with a TTL covering the budget plus cleanup", async () => {
     const h = dedicatedHarness();
@@ -223,17 +287,7 @@ describe("serverless execution", () => {
       status: "confirmed",
       detail: expect.stringContaining("documented guarantee for serverless execution"),
     });
-    expect(h.markers.reads).toEqual([]);
-    expect(h.markers.deletes).toEqual([]);
-    expect(h.serverless.starts[0]?.script).not.toContain("barriers");
-    // A serverless command shows that Bash ran but observes no package managers.
-    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
-    expect((listing.capabilities as { tools: unknown }).tools).toEqual({
-      bash: "available",
-      npm: "unverified",
-      uv: "unverified",
-      cargo: "unverified",
-    });
+    expect(h.serverless.starts[0]?.script).not.toContain("sync");
   });
 
   it.each([
@@ -267,7 +321,6 @@ describe("serverless execution", () => {
     const result = (await h.manager.execCommand(execInput({ terminal }))) as Execution;
     const settled = await settledRead(h, result.executionId);
     expect(settled.durability).toMatchObject({ status });
-    expect(h.markers.reads).toEqual([]);
   });
 
   it("confirms a successful command whose stderr was cut at Archil's limit", async () => {
@@ -280,15 +333,10 @@ describe("serverless execution", () => {
     expect(result.durability).toMatchObject({ status: "confirmed" });
   });
 
-  it("starts custom-image capabilities as unverified", async () => {
+  it("reports input and terminal support, and no image tool states", async () => {
     const h = harness();
     const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
-    expect((listing.capabilities as { tools: unknown }).tools).toEqual({
-      bash: "unverified",
-      npm: "unverified",
-      uv: "unverified",
-      cargo: "unverified",
-    });
+    expect(listing.capabilities).toEqual({ stdin: true, terminal: { supported: true, cols: 80, rows: 24 } });
   });
 
   it.each([
@@ -344,7 +392,6 @@ describe("serverless execution", () => {
     });
     expect(outputText(stopped)).toBe("partial\n");
     expect(process.killed).toBe(1);
-    expect(h.markers.reads).toHaveLength(0);
     // The slot is free again.
     expect(
       ((await h.manager.listProcesses(list({ includeServerInfo: true }))).limits as { activeExecutions: number })
@@ -486,7 +533,7 @@ describe("serverless execution", () => {
 
 describe("dedicated execution", () => {
   it("runs the full owned lifecycle and confirms cleanup and durability", async () => {
-    const h = harness();
+    const h = dedicatedHarness();
     let sandbox: FakeSandbox | undefined;
     h.dedicated.onCreate = (created) => {
       sandbox = created;
@@ -514,16 +561,30 @@ describe("dedicated execution", () => {
       `remove:${started.executionId}`,
     ]);
     expect(h.ledger.entries.size).toBe(0);
-    // The dedicated route keeps its barrier: the marker is read for the image's tools, then removed.
-    expect(sandbox?.runs[0]?.script).toContain("barriers");
-    expect(h.markers.reads).toEqual([`.tools/.archil-mcp/barriers/${started.executionId}`]);
-    await until(() => h.markers.deletes.length === 1);
-    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
-    expect((listing.capabilities as { tools: unknown }).tools).toEqual({
-      bash: "available",
-      npm: "available",
-      uv: "unavailable",
-      cargo: "available",
+    // Durability rests on the clean stop alone: the guest neither flushes nor writes anything after the command.
+    expect(result.durability).toEqual({
+      status: "confirmed",
+      detail: "A clean stop flushed the shared workspace before deletion.",
+    });
+    expect(sandbox?.runs[0]?.script).not.toContain("sync");
+    expect(sandbox?.runs[0]?.script).not.toContain(".archil-mcp");
+  });
+
+  it("leaves durability unverified when the environment ends without a clean stop", async () => {
+    const h = dedicatedHarness();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => {
+        // The sandbox is already gone when the server asks it to stop, so no clean stop is observed.
+        created.status = "absent";
+        return new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+      };
+    };
+    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
+    const result = await settledRead(h, started.executionId);
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
+    expect(result.durability).toEqual({
+      status: "unverified",
+      detail: "The environment ended without an observed clean stop.",
     });
   });
 
@@ -866,16 +927,18 @@ describe("output", () => {
     expect(result.cwd).toBe("/mnt/archil/x");
   });
 
-  it("marks Bash unavailable when the image lacks the launcher prerequisites", async () => {
+  it("reports a failed start when the image lacks the launcher prerequisites", async () => {
     const h = harness();
     h.serverless.onStart = (spec) =>
       new FakeProcess()
         .emit("stderr", `${sentinelOf(spec.script)} the selected image must provide bash, cat and env\n`)
         .finishLater({ status: "completed", exitCode: 127, reason: null });
     const result = await h.manager.execCommand(execInput());
-    expect(result).toMatchObject({ status: "failedToStart", startError: { code: "BOOTSTRAP_FAILED" }, output: [] });
-    const listing = await h.manager.listProcesses(list({ includeServerInfo: true }));
-    expect((listing.capabilities as { tools: { bash: string } }).tools.bash).toBe("unavailable");
+    expect(result).toMatchObject({
+      status: "failedToStart",
+      startError: { code: "BOOTSTRAP_FAILED", message: expect.stringContaining("must provide bash, cat and env") },
+      output: [],
+    });
   });
 
   it("releases ordinary output that only begins like the sentinel", async () => {

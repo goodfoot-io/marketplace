@@ -2,7 +2,7 @@
  * Execution manager.
  *
  * Owns every admitted execution independently of the request that started or
- * observes it. Routing is fixed at admission: a budget of at most 300 seconds
+ * observes it. Routing is fixed at admission: a budget of at most 600 seconds
  * runs as a streamed serverless execution, with or without input or a
  * terminal; a longer budget gets one fresh dedicated sandbox, retired after
  * the command. Observation never owns execution: cancelling a read or losing a
@@ -29,14 +29,7 @@ import {
   type SandboxSnapshot,
   type ServerlessBackend,
 } from "./adapters/types.js";
-import {
-  type CapabilityState,
-  DEFAULT_IMAGE_CAPABILITIES,
-  type ImageSelection,
-  type Limits,
-  type ToolName,
-  WORKSPACE_ROOT,
-} from "./config.js";
+import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
 import { DomainError, errorMessage } from "./errors.js";
 import { decodeContent } from "./files.js";
@@ -50,7 +43,7 @@ import type {
   TranscriptPage,
   TranscriptSpool,
 } from "./output/transcript.js";
-import { buildBootstrap, parseMarker } from "./runtime.js";
+import { buildBootstrap } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
 /** The provider's limit on one submitted command. */
@@ -79,7 +72,6 @@ const SIGNALLED_EXIT_CODE = -1;
 /** What a result says about that exit code, since the provider gives no reason of its own. */
 export const SIGNALLED_EXIT_REASON =
   "A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.";
-const MARKER_BYTES = 4096;
 const HEAD_BYTES = 512;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
 const ERROR_TAIL_BYTES = 1024;
@@ -163,8 +155,6 @@ interface ExecutionRecord {
   headState: "pending" | "output" | "bootstrap";
   heldOutput: { stream: OutputStream; data: Uint8Array }[];
   sentinel: string;
-  /** Object key of the barrier marker; null on the serverless route, which has none. */
-  markerKey: string | null;
   /** The last bytes of the command's stderr (its terminal output with a terminal), where Archil reports a failed commit. */
   errorTail: Uint8Array;
   watchdog: NodeJS.Timeout | null;
@@ -204,6 +194,10 @@ export interface ManagerConfig {
   toolsDir: string;
   /** Configured PATH entries for commands; undefined keeps the default PATH. */
   path?: readonly string[];
+  /** Variables set for every command beneath the command's own env; undefined sets none. */
+  commandEnv?: Readonly<Record<string, string>>;
+  /** The account commands run as instead of root; undefined runs them as root. */
+  commandUser?: { uid: number; gid: number };
   image: ImageSelection;
   vcpuCount: number;
   memSizeMib: number;
@@ -222,19 +216,10 @@ export interface OwnershipLedger {
   remove(executionId: string): void;
 }
 
-export interface MarkerStore {
-  getBounded(
-    key: string,
-    maxBytes: number,
-  ): Promise<{ kind: "ok"; bytes: Uint8Array } | { kind: "tooLarge" } | { kind: "notFound" }>;
-  delete(key: string): Promise<void>;
-}
-
 export interface ManagerDependencies {
   config: ManagerConfig;
   serverless: ServerlessBackend;
   dedicated: DedicatedBackend;
-  markers: MarkerStore;
   ownership: OwnershipLedger;
   spool: TranscriptSpool;
   codec: TokenCodec;
@@ -284,14 +269,11 @@ export class ExecutionManager {
   private readonly operations = new Map<string, string>();
   private readonly tombstones = new Set<string>();
   private readonly listings: ContinuationStore<number>;
-  private readonly capabilities: Record<ToolName, CapabilityState>;
   private readonly instanceTag: string;
   private readonly pollIntervalMs: number;
   private readonly serverlessOverdueMs: number;
   private readonly killSettleMs: number;
   private readonly outputQuietMs: number;
-  /** Marker removals still in flight; shutdown waits for them within its grace. */
-  private readonly markerDeletions = new Set<Promise<void>>();
   private globalPendingInput = 0;
   private admitting = true;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -300,10 +282,6 @@ export class ExecutionManager {
   constructor(private readonly deps: ManagerDependencies) {
     this.instanceTag = deps.instanceId.replace(/^srv-/u, "").slice(0, 12);
     this.listings = new ContinuationStore(deps.codec, deps.config.limits.continuationTokens);
-    this.capabilities =
-      deps.config.image.kind === "baseImage" && deps.config.image.source === "default"
-        ? { ...DEFAULT_IMAGE_CAPABILITIES }
-        : { bash: "unverified", npm: "unverified", uv: "unverified", cargo: "unverified" };
     this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
     this.serverlessOverdueMs = deps.serverlessOverdueMs ?? SERVERLESS_OVERDUE_MS;
     this.killSettleMs = deps.killSettleMs ?? KILL_SETTLE_MS;
@@ -341,6 +319,7 @@ export class ExecutionManager {
     }
     if (envBytes > limits.envBytes)
       throw new DomainError("INVALID_ARGUMENT", `env exceeds ${limits.envBytes} UTF-8 bytes in total.`);
+    const commandEnv = withConfiguredEnv(config.commandEnv, input.env, limits);
     const cwd = resolveCwd(input.cwd ?? config.workdir);
 
     const terminal = input.terminal;
@@ -389,12 +368,12 @@ export class ExecutionManager {
       executionId,
       command: input.command,
       cwd,
-      envOverrides: input.env,
+      envOverrides: commandEnv,
       stdinOpen: stdinRequested,
       terminal,
       toolsDir: config.toolsDir,
-      barrier: route === "dedicated",
       ...(config.path === undefined ? {} : { path: config.path }),
+      ...(config.commandUser === undefined ? {} : { runAs: config.commandUser }),
     });
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
     if (scriptBytes > PROVIDER_COMMAND_BYTES)
@@ -454,7 +433,6 @@ export class ExecutionManager {
       headState: "pending",
       heldOutput: [],
       sentinel: bootstrap.sentinel,
-      markerKey: bootstrap.markerKey,
       errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),
@@ -890,7 +868,6 @@ export class ExecutionManager {
               }
             : { status: "unverified", detail: "The environment ended without an observed clean stop." };
     }
-    await this.readMarker(record);
     try {
       await sandbox.delete();
       await this.awaitDeletion(sandbox);
@@ -1066,7 +1043,6 @@ export class ExecutionManager {
       record.status = "failedToStart";
       record.startError = { code: "BOOTSTRAP_FAILED", message: message || "The guest bootstrap failed." };
       record.exitCode = null;
-      if (/must provide bash, cat and env/u.test(message)) this.capabilities.bash = "unavailable";
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       this.touch(record);
       return;
@@ -1075,8 +1051,6 @@ export class ExecutionManager {
     record.exitCode = exit.exitCode;
     // Archil reports a command that a signal ended as exit code -1 and names neither the signal nor a reason.
     record.exitReason = exit.reason ?? (exit.exitCode === SIGNALLED_EXIT_CODE ? SIGNALLED_EXIT_REASON : null);
-    // The launcher found Bash: its failure would have been reported behind the sentinel.
-    if (exit.status === "completed") this.capabilities.bash = "available";
     if (exit.status === "timed_out") record.stopReason = "timeout";
     else if (exit.status === "cancelled") record.stopReason = record.stopRequested ?? "interrupted";
     if (exit.status !== "completed" && record.durability.status === "pending")
@@ -1123,46 +1097,6 @@ export class ExecutionManager {
           "Archil commits a finished serverless command's writes before returning its exit and reported no commit failure. This rests on Archil's documented guarantee for serverless execution; this server did not check the disk itself.",
       };
     this.touch(record);
-  }
-
-  /**
-   * Read and remove a dedicated execution's barrier marker, which reports the
-   * image's package managers. Durability there comes from the clean stop.
-   *
-   * @param record - Execution whose marker object is read; a failed start or a serverless execution has none
-   */
-  private async readMarker(record: ExecutionRecord): Promise<void> {
-    // The guest writes the barrier only after the user's command, which a failed start never reached.
-    const markerKey = record.markerKey;
-    if (record.status === "failedToStart" || markerKey === null) return;
-    let text: string | null = null;
-    try {
-      const read = await this.deps.markers.getBounded(markerKey, MARKER_BYTES);
-      if (read.kind === "ok") text = Buffer.from(read.bytes).toString("utf8");
-    } catch (error) {
-      this.deps.logger.event("marker.read_failed", { executionId: record.executionId, reason: errorMessage(error) });
-    }
-    const marker = text === null ? undefined : parseMarker(text);
-    if (marker !== undefined) {
-      this.capabilities.bash = "available";
-      this.capabilities.npm = marker.npm ? "available" : "unavailable";
-      this.capabilities.uv = marker.uv ? "available" : "unavailable";
-      this.capabilities.cargo = marker.cargo ? "available" : "unavailable";
-    }
-    this.touch(record);
-    // The marker has served its purpose once read; removing it does not hold up the result.
-    if (marker !== undefined) {
-      const deletion = this.deps.markers
-        .delete(markerKey)
-        .catch((error: unknown) =>
-          this.deps.logger.event("marker.delete_failed", {
-            executionId: record.executionId,
-            reason: errorMessage(error),
-          }),
-        )
-        .finally(() => this.markerDeletions.delete(deletion));
-      this.markerDeletions.add(deletion);
-    }
   }
 
   private markRunning(record: ExecutionRecord): void {
@@ -1754,11 +1688,14 @@ export class ExecutionManager {
         memSizeMib: config.memSizeMib,
         timeoutSeconds: config.timeoutSeconds,
         image: config.image.kind === "baseImage" ? { baseImage: config.image.ref } : { imageId: config.image.id },
+        user:
+          config.commandUser === undefined
+            ? "root"
+            : `${String(config.commandUser.uid)}:${String(config.commandUser.gid)}`,
       },
       capabilities: {
         stdin: true,
         terminal: { supported: true, cols: 80, rows: 24 },
-        tools: { ...this.capabilities },
       },
       limits,
     };
@@ -2341,7 +2278,6 @@ export class ExecutionManager {
         );
       }
     }
-    pending.push(...this.markerDeletions);
     await Promise.race([Promise.allSettled(pending), sleep(Math.max(0, deadline - Date.now()))]);
     const unresolved = [...this.records.values()].filter(
       (record) => record.route === "dedicated" && record.sandbox !== null && record.cleanup.status !== "confirmed",
@@ -2496,4 +2432,43 @@ function iso(ms: number | null): string | null {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The environment a command receives: the configured `env` defaults with the
+ * call's own `env` over them, checked against the per-command limits as one set.
+ *
+ * @param configured - Defaults from the config files' `env`, if any
+ * @param own - The call's `env`, already checked on its own
+ * @param limits - Entry and byte limits for one command's environment
+ * @param limits.envEntries - Most variables one command may carry
+ * @param limits.envBytes - Most UTF-8 bytes of names and values one command may carry
+ * @returns The merged variables
+ * @throws {DomainError} INVALID_ARGUMENT when the merged set exceeds a limit, naming the configured defaults as the cause
+ */
+function withConfiguredEnv(
+  configured: Readonly<Record<string, string>> | undefined,
+  own: Readonly<Record<string, string>>,
+  limits: { envEntries: number; envBytes: number },
+): Readonly<Record<string, string>> {
+  if (configured === undefined) return own;
+  const merged = { ...configured, ...own };
+  const entries = Object.entries(merged);
+  const count = Object.keys(configured).length;
+  const defaults = `the server's configured env (${count} ${count === 1 ? "variable" : "variables"})`;
+  if (entries.length > limits.envEntries)
+    throw new DomainError(
+      "INVALID_ARGUMENT",
+      `env together with ${defaults} has ${entries.length} entries; the limit is ${limits.envEntries}.`,
+    );
+  const bytes = entries.reduce(
+    (total, [name, value]) => total + Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8"),
+    0,
+  );
+  if (bytes > limits.envBytes)
+    throw new DomainError(
+      "INVALID_ARGUMENT",
+      `env together with ${defaults} holds ${bytes} UTF-8 bytes; the limit is ${limits.envBytes}.`,
+    );
+  return merged;
 }

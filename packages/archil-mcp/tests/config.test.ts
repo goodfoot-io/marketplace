@@ -282,6 +282,50 @@ describe("file owner", () => {
   });
 });
 
+describe("command user", () => {
+  const owner = ["--disk-id=d", "--file-uid=1000", "--file-gid=1001"];
+
+  it("runs commands as root by default, even with a file owner", () => {
+    expect(parseConfig(owner, env).commandUser).toBeUndefined();
+    expect(parseConfig([...owner, "--command-user=root"], env).commandUser).toBeUndefined();
+  });
+
+  it("runs commands as the file owner from an option, the environment, a config file, and in the shell", () => {
+    expect(parseConfig([...owner, "--command-user=file-owner"], env).commandUser).toEqual({ uid: 1000, gid: 1001 });
+    expect(parseShellConfig(owner, { ...env, ARCHIL_MCP_COMMAND_USER: "file-owner" }).config.commandUser).toEqual({
+      uid: 1000,
+      gid: 1001,
+    });
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-command-user-"));
+    writeFileSync(
+      join(directory, "archil-mcp.json"),
+      JSON.stringify({ diskId: "d", fileUid: 501, fileGid: 20, commandUser: "file-owner" }),
+    );
+    expect(parseConfig([], env, directory).commandUser).toEqual({ uid: 501, gid: 20 });
+    expect(parseConfig(["--command-user=root"], env, directory).commandUser).toBeUndefined();
+  });
+
+  it.each([
+    [
+      ["--disk-id=d", "--command-user=file-owner"],
+      "--command-user is file-owner, which needs --file-uid and --file-gid (fileUid and fileGid) to name the account.",
+    ],
+    [[...owner, "--command-user=node"], '--command-user must be root or file-owner, not "node".'],
+    [[...owner, "--command-user=1000:1001"], '--command-user must be root or file-owner, not "1000:1001".'],
+  ])("rejects %j", (flags, message) => {
+    expect(() => parseConfig(flags, env)).toThrow(new ConfigError(message));
+  });
+
+  it("rejects a config file value other than root or file-owner", () => {
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-command-user-"));
+    const file = join(directory, "archil-mcp.json");
+    writeFileSync(file, JSON.stringify({ diskId: "d", commandUser: "admin" }));
+    expect(() => parseConfig([], env, directory)).toThrow(
+      new ConfigError(`commandUser (from ${file}) must be one of root, file-owner.`),
+    );
+  });
+});
+
 describe("USAGE", () => {
   it("names the pinned default image and documents every option the parser accepts", () => {
     expect(USAGE).toContain(DEFAULT_BASE_IMAGE);

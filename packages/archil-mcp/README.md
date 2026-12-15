@@ -29,11 +29,11 @@ In your project directory, run the setup wizard:
 npx -y @goodfoot/archil-mcp init
 ```
 
-It asks for your API key (hidden as you type) and region, checks the key, then asks for a disk ID from the list it shows; leave it blank to create a new disk after confirming its name. In a directory that is already set up, Enter keeps the stored key and the configured disk. It writes `./archil-mcp.json` and `./.env.archil` (the key only, mode 600), offers to add `.env.archil` to `.gitignore`, checks the result as the server would at startup, and prints the command that adds the server to Claude Code. Existing files are updated only after you confirm the changes. Details are in [docs/configuration.md](docs/configuration.md#setup-wizard).
+It asks for your API key (hidden as you type) and region, checks the key, then asks for a disk ID from the list it shows; leave it blank to create a new disk after confirming its name. An optional step, skipped with Enter, sets the owner of files the file tools write, whether commands run as that owner, and static environment variables for every command. In a directory that is already set up, Enter keeps the stored key, the configured disk and every optional setting. It writes `./archil-mcp.json` and `./.env.archil` (the key only, mode 600), offers to add `.env.archil` to `.gitignore`, checks the result as the server would at startup, and prints the command that adds the server to Claude Code. Existing files are updated only after you confirm the changes. Details are in [docs/configuration.md](docs/configuration.md#setup-wizard).
 
 ### Try it by hand
 
-Try it from a terminal first. The server talks MCP over stdin and stdout, so on success it waits silently; press Ctrl-C to stop it. A problem with the key, region or disk is printed on stderr, but the server keeps running and returns that failure from each tool call, so an MCP client shows it. Only a local problem (configuration, the state lock, the log or the spool directory) ends the process, with exit code 2 for configuration and 1 for the others.
+Try it from a terminal first. The server talks MCP over stdin and stdout, so on success it waits silently; press Ctrl-C to stop it. A problem with the key, region or disk is printed on stderr, but the server keeps running and returns that failure from each tool call, so an MCP client shows it. Only a local problem (configuration, the state directory, the log or the spool directory) ends the process, with exit code 2 for configuration and 1 for the others.
 
 ```bash
 export ARCHIL_API_KEY=key-...            # your API key
@@ -67,12 +67,15 @@ Everything except the API key can also go in `archil-mcp.json`, using the camelC
   "diskId": "dsk-0123456789abcdef",
   "region": "aws-us-west-2",
   "vcpuCount": 4,
+  "env": { "NODE_ENV": "test" },
   "cp": { "parallel": 16, "exclude": ["node_modules/", "*.log"] }
 }
 ```
 
 - **Where:** `./archil-mcp.json` in the directory the process starts in, merged key by key over your user file, `~/.config/archil-mcp.json` (or `$XDG_CONFIG_HOME/archil-mcp.json`). `--config=<path>` or `ARCHIL_MCP_CONFIG` reads one named file instead.
 - **Precedence:** command-line option, then environment variable, then `.env.archil`, then `.env`, then the project file, then the user file, then the default.
+- **Variables for every command:** `env` sets environment variables for every command. Values are used exactly as written, with no `$` expansion; the project and user files merge variable by variable, and a call's own `env` wins. See [variables for every command](docs/configuration.md#working-directory-and-shared-tools).
+- **Commands as the file owner:** commands run as root. With `fileUid` and `fileGid` set, `"commandUser": "file-owner"` runs them as that account instead, so files they create get the same owner as those the file tools write; it needs an image that starts commands as root and has `setpriv`, as the default image does. See [file owner](docs/configuration.md#file-owner).
 - **No secrets:** a file holding an API key, a credential-like key or an unknown key is refused. A project file also cannot set `baseUrl` or `s3BaseUrl`, since those decide where your key is sent; put them in the user file.
 - **Check it:** `npx -y @goodfoot/archil-mcp config` prints every effective setting and where it came from, without contacting Archil or printing the key.
 
@@ -136,7 +139,7 @@ This stores the key in your private `~/.claude.json`. To share the setup with a 
 }
 ```
 
-Check it with `claude mcp list` (look for `✔ Connected`) or `/mcp` inside a session. Claude Code asks before using a project's `.mcp.json` servers for the first time. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
+Check it with `claude mcp list` (look for `✔ Connected`) or `/mcp` inside a session. Claude Code asks before using a project's `.mcp.json` servers for the first time. If the first start fails with `Connection closed`, the first `npx` download may have outlasted Claude Code's startup timeout; start Claude Code with a longer one, such as `MCP_TIMEOUT=60000 claude` (milliseconds), or run `claude --debug` to see the server's own message. [Claude Code MCP docs](https://code.claude.com/docs/en/mcp)
 
 While a call takes more than half a second, the server sends progress that Claude Code shows under its `Calling archil` line: the command's `label` when the model gives one, otherwise `$ ` and the command's first line, or the path or execution being worked on. Press Ctrl+O to see each call as `archil - Shell (MCP)(command: "…")` with its result. Claude Code displays, and gives the model, a tool's structured result, so results appear as JSON rather than plain command output.
 
@@ -272,7 +275,7 @@ Any client that launches stdio MCP servers can use the same three parts: the com
 
 ## How commands run
 
-- **Where:** a command with a budget of at most 300 seconds runs as an Archil serverless execution at the requested size, including one that takes input or a terminal. A longer budget gets its own dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. No idle compute is kept running.
+- **Where:** a command with a budget of at most 600 seconds runs as an Archil serverless execution at the requested size, including one that takes input or a terminal. A longer budget gets its own dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. No idle compute is kept running.
 - **What is shared:** the disk, mounted at `/mnt/archil`, which is also the default working directory. Every command starts in a fresh environment: the working directory, environment variables, `/tmp`, background processes and shell state do not survive between commands.
 - **Non-interactive by default:** pagers are set to `cat`, Git does not prompt for credentials, apt does not ask questions, pip and tqdm draw no progress bars, and colour is off outside a terminal. A command's `env` can replace any of these.
 - **Installed tools:** `npm install --global` installs under `/mnt/archil/.tools`, which is on `PATH` in every later command. uv and Cargo use the same directory when the image provides them; the default image does not. To put your own disk directories on `PATH`, set `"path": ["$PATH", "/mnt/archil/bin"]` in `archil-mcp.json` (see [configuration](docs/configuration.md)).
@@ -316,7 +319,7 @@ Limitations:
 - **No interactive programs.** Commands get no terminal and their stdin is closed, so editors, pagers and programs that prompt for input do not work.
 - **stdout and stderr can arrive out of order.** Archil delivers each stream in separate chunks, so lines written to both in quick succession may print grouped by stream (for example `err1` before `out1`). Nothing is lost, and output spaced out in time keeps its order; add `2>&1` to a command when the exact interleaving matters.
 - **Only the disk persists.** `$?`, background jobs, `/tmp` and anything set inside a command (for example `cd` inside `cd a && ls`) are gone by the next line.
-- **Each line has a budget.** It is `--timeout-seconds`, 120 seconds by default. A budget over 300 seconds runs each line in a dedicated sandbox instead, which takes longer to start.
+- **Each line has a budget.** It is `--timeout-seconds`, 120 seconds by default. A budget over 600 seconds runs each line in a dedicated sandbox instead, which takes longer to start.
 - **Every line is a billed execution** with its own start-up time, usually around a second. The first command after the image changes can take much longer while Archil prepares it.
 
 The full help text, including every option, is in [docs/configuration.md](docs/configuration.md#shell).
@@ -357,23 +360,23 @@ Runs a Bash command against the shared disk, which is mounted at `/mnt/archil` i
 
 Commands run non-interactively. Before the command, the server sets `PAGER`, `GIT_PAGER`, `GH_PAGER` and `MANPAGER` to `cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1` and, without a terminal, `NO_COLOR=1`, plus `LANG=C.UTF-8` when the image sets no `LANG`. Any of them can be replaced through `env`.
 
-The server chooses where the command runs. A command with a budget of at most 300 seconds runs as an Archil serverless execution at the requested size, whether or not it takes input or a terminal. A longer budget gets a fresh dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish; with `stdin` or `terminal` set it waits only about a second, for the program's first output, so you can send input. A command still running after that returns its handle and output so far; follow it with `read_process`. The default time budget is 120 seconds. Starting can itself be slow. Archil prepares an image the first time it is used, which has taken about 30 seconds; later commands usually start within half a second, or within about 10 seconds when the account is at capacity.
+The server chooses where the command runs. A command with a budget of at most 600 seconds runs as an Archil serverless execution at the requested size, whether or not it takes input or a terminal. A longer budget gets a fresh dedicated sandbox, which takes a few seconds to create and is stopped and deleted when the command ends. The call waits up to 10 seconds for the command to finish; with `stdin` or `terminal` set it waits only about a second, for the program's first output, so you can send input. A command still running after that returns its handle and output so far; follow it with `read_process`. The default time budget is 120 seconds. Starting can itself be slow. Archil prepares an image the first time it is used, which has taken about 30 seconds; later commands usually start within half a second, or within about 10 seconds when the account is at capacity.
 
 Pass the same `operationId` when retrying after a lost reply: the server returns the original execution instead of running the command twice.
 
 **Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
-> Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start.
+> Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `command` | string, 1–65,536 chars | **required** | Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution. |
 | `label` | string, 1–128 chars | — | Optional short description of what the command does, such as "Run the test suite". Shown in execution listings and in the client's progress display while the command runs. |
 | `cwd` | string, 1–4,096 chars | — | Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem. |
-| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total; ARCHIL_MCP_INTERNAL_ names are reserved. |
+| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace the server's configured defaults and shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total, counting the configured defaults; ARCHIL_MCP_INTERNAL_ names are reserved. |
 | `vcpuCount` | integer, 1–32 | server default, initially `2` | Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size. |
 | `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Allocated memory in MiB. Omission uses the startup default, initially 4096. The account and region must support the requested size. |
-| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 300 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget. |
+| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 600 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget. |
 | `stdin` | boolean | `false` | Keep standard input open so write_stdin can send text. The call then waits only about a second for the program's first output. False closes nonterminal input before the command runs. |
 | `terminal` | boolean | `false` | Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input, so the call waits only about a second for first output, and combines output into a terminal channel, which results show cleaned of escape sequences unless raw is set. A program ended by Ctrl-C usually reports exitCode -1, which means a signal ended it. |
 | `operationId` | string, 1–128 chars | — | Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted. |
@@ -455,7 +458,7 @@ Do not combine `cursor` and `from`.
 
 ### `list_processes`
 
-Lists this server's executions. Each entry is compact by default: the execution handle, its label and the first line of its command, then its status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome. `verbose: true` returns full records instead. With `includeServerInfo` it also reports the server's configuration: the shared workspace root, default resources and image, which shared tools (Bash, npm, uv, Cargo) the image provides, and the server's limits. It never starts compute, so it is a safe first call.
+Lists this server's executions. Each entry is compact by default: the execution handle, its label and the first line of its command, then its status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome. `verbose: true` returns full records instead. With `includeServerInfo` it also reports the server's configuration: the shared workspace root, default resources and image, input and terminal support, and the server's limits. It never starts compute, so it is a safe first call.
 
 Pass an `operationId` to find out what happened to a start whose reply was lost.
 
@@ -466,7 +469,7 @@ Pass an `operationId` to find out what happened to a start whose reply was lost.
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `includeCompleted` | boolean | `false` | Include recently completed executions in addition to active or unresolved executions. Executions are listed oldest first. |
-| `includeServerInfo` | boolean | `false` | Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image), terminal and image tool capabilities, and the server's limits. |
+| `includeServerInfo` | boolean | `false` | Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image, and the account commands run as), input and terminal support, and the server's limits. |
 | `operationId` | string, 1–128 chars | — | Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
@@ -578,13 +581,14 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 
 ## Limitations
 
-- **The default image has no uv or Cargo.** It is `node:24-bookworm` with Bash, Node.js, npm, Python 3 and a C toolchain. Select another image with `--base-image` or `--image-id` if you need them; `list_processes` reports what the current image provides.
+- **The default image has no uv or Cargo.** It is `node:24-bookworm` with Bash, Node.js, npm, Python 3 and a C toolchain. Select another image with `--base-image` or `--image-id` if you need them.
 - **Stopping a command is abrupt.** `terminate_process` and the shell's Ctrl-C stop the command and its environment without a signal the command could handle. To interrupt a program gracefully, start it with `terminal: true` and send Ctrl-C with `write_stdin`.
 - **Sizes are not checked in advance.** A size your Archil plan does not allow is refused by Archil when the command starts.
 - **stdout and stderr can arrive grouped.** Archil buffers each stream, so lines a command writes to both in quick succession may not keep their interleaving. Nothing is lost; use `2>&1` inside the command when the order matters. This applies to the tools and the shell alike.
 - **One server per state directory.** Two servers for the same disk need different `--state-dir` values.
 - **File writes do not wait for open files.** `write_file` and `edit_file` replace a file even while a running command has it open for writing; that command's later writes through its open file are lost or fail with an I/O error. Stop the command first, or let it write the file itself.
 - **`edit_file` cannot keep permissions or make its check atomic.** Archil's object API reports neither a file's mode nor its owner, so an edited file gets the configured owner (root unless `--file-uid` and `--file-gid` are set; see [file owner](docs/configuration.md#file-owner)) and the `mode` you pass. Without one, a file that begins with `#!` is written as 0755 and any other as 0644. It also cannot make a write conditional on an ETag, so `expectedEtag` is checked against the content being edited, and a write landing in the moment before the edit's own write is overwritten.
+- **Symlinks on the disk can report the wrong size.** In commands after the one that created it, `lstat` on the mounted disk can return 4096 as a symbolic link's size instead of the length of its target. Git compares that size with the one in its index, so `git status` can list an unchanged symlink, for example one in a freshly cloned repository, as modified (` M`) while `git diff` is empty, and `git update-index --refresh` cannot clear it. `readlink` and following the link are unaffected. This comes from Archil's filesystem, not from this server, and no Git setting avoids it; `git add <link>` records the size the disk now reports, which stays clean until the link is recreated.
 - **Not yet verified live:** the ChatGPT tunnel route.
 
 ## More documentation

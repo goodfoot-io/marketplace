@@ -35,7 +35,7 @@ import {
 
 /**
  * Archil's public regions with both serverless execution and persistent
- * sandboxes, and their control endpoints as pinned by `disk@1.19.2`.
+ * sandboxes, and their control endpoints as pinned by `disk@1.21.0`.
  */
 export const REGION_CONTROL_URLS: Readonly<Record<string, string>> = Object.freeze({
   "aws-us-east-1": "https://control.green.us-east-1.aws.prod.archil.com",
@@ -54,23 +54,11 @@ export const STORAGE_ONLY_REGIONS: ReadonlySet<string> = new Set(["gcp-us-centra
 export const WORKSPACE_ROOT = "/mnt/archil";
 
 /**
- * Interim default runtime: Debian 12 with Node.js 24, npm, Python 3 and a C
- * toolchain, pinned by its OCI index digest. It has no uv or Cargo; those
- * capabilities are reported unavailable until the curated runtime replaces it.
+ * Interim default runtime: Debian 12 with Bash, Node.js 24, npm, Python 3 and
+ * a C toolchain, pinned by its OCI index digest. It has no uv or Cargo.
  */
 export const DEFAULT_BASE_IMAGE =
   "node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc";
-
-export type ToolName = "bash" | "npm" | "uv" | "cargo";
-export type CapabilityState = "available" | "unavailable" | "unverified";
-
-/** Capabilities of the default runtime, verified against the pinned digest. */
-export const DEFAULT_IMAGE_CAPABILITIES: Readonly<Record<ToolName, CapabilityState>> = Object.freeze({
-  bash: "available",
-  npm: "available",
-  uv: "unavailable",
-  cargo: "unavailable",
-});
 
 export type ImageSelection =
   | { kind: "baseImage"; ref: string; source: "default" | "cli" | "env" | "file" }
@@ -98,7 +86,7 @@ export interface Limits {
   globPatternBytes: number;
   globAlternatives: number;
   initialObservationSeconds: number;
-  /** Longest budget run as a serverless execution, Archil's limit for one; a longer budget gets a dedicated sandbox. */
+  /** Longest budget run as a serverless execution; a longer budget gets a dedicated sandbox. */
   serverlessMaxSeconds: number;
   shutdownGraceSeconds: number;
   incomingMessageBytes: number;
@@ -128,7 +116,7 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   globPatternBytes: 4096,
   globAlternatives: 256,
   initialObservationSeconds: 10,
-  serverlessMaxSeconds: 300,
+  serverlessMaxSeconds: 600,
   shutdownGraceSeconds: 30,
   incomingMessageBytes: 8 * 1024 * 1024,
   outgoingMessageBytes: 16 * 1024 * 1024,
@@ -181,6 +169,10 @@ export interface ServerConfig extends ArchilConnection {
   toolsDir: string;
   /** Configured PATH entries for commands; undefined keeps the default PATH. See {@link PATH_PLACEHOLDER}. */
   path?: readonly string[];
+  /** Variables from the config files' `env`, set for every command beneath the command's own `env`. */
+  commandEnv?: Readonly<Record<string, string>>;
+  /** The account commands run as (`commandUser` file-owner): the file owner's IDs; undefined runs them as root. */
+  commandUser?: FileOwner;
   vcpuCount: number;
   memSizeMib: number;
   timeoutSeconds: number;
@@ -251,6 +243,12 @@ Guest runtime
                                 Environment ARCHIL_MCP_FILE_UID.
   --file-gid=<n>                Owning group ID (0–65535) of those files.
                                 Environment ARCHIL_MCP_FILE_GID.
+  --command-user=<account>      Account commands run as: root (default), or
+                                file-owner to run them as the file owner set
+                                by --file-uid and --file-gid, so files they
+                                create get the same owner. The image must
+                                start commands as root and provide setpriv.
+                                Environment ARCHIL_MCP_COMMAND_USER.
   --vcpu-count=<n>              Virtual CPUs per execution (default 2, 1–32).
                                 Environment ARCHIL_MCP_VCPU_COUNT.
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
@@ -277,8 +275,8 @@ Execution and local storage
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
   --state-dir=<path>            Local directory for the cleanup owner and
-                                orphan ledger. One live server per directory.
-                                Bound to control endpoint, region and disk ID.
+                                orphan ledgers. Servers may share it. Bound
+                                to control endpoint, region and disk ID.
                                 Default <state-base>/archil-mcp/<disk-id>.
                                 Environment ARCHIL_MCP_STATE_DIR.
   --spool-dir=<path>            Local directory for execution output (default
@@ -343,8 +341,7 @@ Shell options
   archil-mcp.json setting also applies, including --config, --env-file and
   --no-env-file; run \`archil-mcp --help\` for the full list.
   ARCHIL_API_KEY is required.
-  The default state directory is <state-base>/archil-mcp/<disk-id>-shell, so a
-  shell can run beside an MCP server for the same disk.
+  The default state directory is <state-base>/archil-mcp/<disk-id>-shell.
 
 Built-in commands
   cd [dir]                      Change directory (checked on the disk); "cd -"
@@ -468,6 +465,11 @@ Config files
   it. Relative stateDir, spoolDir and log paths resolve from the file's own
   directory.
 
+  "env" sets variables for every command, for example
+  {"env": {"NODE_ENV": "test"}}. Values are used exactly as written; nothing
+  is expanded. The files merge variable by variable, and a command's own env
+  replaces a variable of the same name. ARCHIL_ names and PATH are refused.
+
   Files never hold credentials: unknown keys, credential-like keys and values
   that look like an Archil API key are refused. A project file cannot set
   baseUrl or s3BaseUrl, because they decide where the API key is sent; put
@@ -517,8 +519,16 @@ Run again in a directory that is already set up, init offers what is there:
 Enter keeps the key in .env.archil (or the one in ARCHIL_API_KEY) and the
 disk in archil-mcp.json, and typing "new" at the disk prompt creates a disk.
 
+Optional settings follow, skipped unless you answer y: the owner of files
+the file tools and cp write (uid:gid, or "root" to clear it), whether
+commands run as that owner too, and static variables for every command
+(NAME=value sets one, -NAME removes it; values are used exactly as written,
+without surrounding spaces). init refuses the names and values that loading
+archil-mcp.json would refuse.
+
 Files written in the working directory
-  archil-mcp.json    $schema, region and diskId.
+  archil-mcp.json    $schema, region and diskId, plus fileUid, fileGid,
+                     commandUser and env when you set them.
   .env.archil        ARCHIL_API_KEY only, mode 600, written atomically. If git
                      does not ignore it, init offers to add it to .gitignore.
 
@@ -570,7 +580,7 @@ export interface ShellConfig {
 /**
  * Parse `archil-mcp shell` options (argv after the `shell` word). Every server
  * option applies; `--command` is shell-only, and the default state directory
- * gets a `-shell` suffix so a shell can run beside a server for the same disk.
+ * gets a `-shell` suffix.
  *
  * @param argv - Arguments after the `shell` word
  * @param env - Environment variables consulted below CLI options in precedence
@@ -642,8 +652,8 @@ class Settings {
 
   get(key: string): Setting | undefined {
     const spec = configKey(key);
-    const fromCli = this.cli.get(spec.flag);
-    if (fromCli !== undefined)
+    const fromCli = spec.flag === undefined ? undefined : this.cli.get(spec.flag);
+    if (spec.flag !== undefined && fromCli !== undefined)
       return this.found(key, {
         value: fromCli,
         label: spec.flag,
@@ -652,7 +662,7 @@ class Settings {
       });
     const fromEnv = spec.env === undefined ? undefined : this.variable(spec.env);
     if (fromEnv !== undefined)
-      return this.found(key, fromEnv.source.kind === "env" ? { ...fromEnv, label: spec.flag } : fromEnv);
+      return this.found(key, fromEnv.source.kind === "env" ? { ...fromEnv, label: spec.flag ?? spec.key } : fromEnv);
     for (const layer of this.layers) {
       const value = layer.values.get(key);
       if (typeof value === "string" || typeof value === "number")
@@ -730,6 +740,32 @@ class Settings {
   }
 
   /**
+   * The `env` setting: every file's map merged variable by variable, a higher
+   * file replacing a lower file's value for the same name.
+   *
+   * @returns The merged variables, and the file each one came from
+   */
+  environment(): { values: Readonly<Record<string, string>>; sources: ReadonlyMap<string, string> } {
+    const values: Record<string, string> = {};
+    const sources = new Map<string, string>();
+    // Layers are highest precedence first, so apply them from the bottom up.
+    for (const layer of [...this.layers].reverse()) {
+      const map = layer.values.get("env");
+      if (map === undefined || typeof map !== "object" || Array.isArray(map)) continue;
+      for (const [name, value] of Object.entries(map as Readonly<Record<string, string>>)) {
+        values[name] = value;
+        sources.set(name, layer.path);
+      }
+    }
+    const top = this.layers.find((layer) => layer.values.has("env"));
+    this.sources.set(
+      "env",
+      top === undefined ? { kind: "default" } : { kind: "file", path: top.path, origin: top.origin },
+    );
+    return { values: Object.freeze(values), sources };
+  }
+
+  /**
    * An integer setting validated against the key table's bounds; the default when unset.
    *
    * @param key - Config-file key declared as an integer in the key table
@@ -740,7 +776,13 @@ class Settings {
     const spec = configKey(key);
     const setting = this.get(key);
     const fallback = typeof spec.default === "number" ? spec.default : 0;
-    return integer(setting?.label ?? spec.flag, setting?.value, fallback, spec.minimum ?? 0, spec.maximum ?? 0);
+    return integer(
+      setting?.label ?? spec.flag ?? spec.key,
+      setting?.value,
+      fallback,
+      spec.minimum ?? 0,
+      spec.maximum ?? 0,
+    );
   }
 
   private found(key: string, setting: Setting): Setting {
@@ -968,6 +1010,8 @@ export function explainConfig(
   const { config, files, envFiles, settings, missing } = parseOptions(argv, env, cwd, "config");
   const parallel = settings.integer("cp.parallel");
   const excludes = settings.list("cp.exclude");
+  const commandEnv = settings.environment();
+  const envNames = Object.keys(commandEnv.values).sort();
   const values: Record<string, string> = {
     diskId: config.diskId === "" ? "not set (required)" : config.diskId,
     region: config.region,
@@ -978,8 +1022,13 @@ export function explainConfig(
     workdir: config.workdir,
     toolsDir: config.toolsDir,
     path: config.path === undefined ? "default ($PATH)" : config.path.join(", "),
+    env: envNames.length === 0 ? "none" : envNames.join(", "),
     fileUid: config.fileOwner === undefined ? "not set (root)" : String(config.fileOwner.uid),
     fileGid: config.fileOwner === undefined ? "not set (root)" : String(config.fileOwner.gid),
+    commandUser:
+      config.commandUser === undefined
+        ? "root"
+        : `file-owner (${String(config.commandUser.uid)}:${String(config.commandUser.gid)})`,
     vcpuCount: String(config.vcpuCount),
     memSizeMib: String(config.memSizeMib),
     timeoutSeconds: String(config.timeoutSeconds),
@@ -1010,6 +1059,14 @@ export function explainConfig(
       value: values[spec.key] ?? "",
       source: unselectedImage ? "-" : describeSource(spec.key, source),
     });
+    // Each variable gets its own row, because the files merge variable by variable.
+    if (spec.key === "env")
+      for (const name of envNames)
+        rows.push({
+          key: `env.${name}`,
+          value: JSON.stringify(commandEnv.values[name]),
+          source: commandEnv.sources.get(name) ?? "-",
+        });
   }
   return {
     files: files.consulted,
@@ -1153,6 +1210,8 @@ function parseOptions(
     throw new ConfigError(`${toolsLabel} must not use the reserved /mnt/archil/.archil namespace.`);
 
   const path = resolvePath(settings, cliPath);
+  const commandEnv = resolveCommandEnv(settings);
+  const commandUser = resolveCommandUser(settings, connection.fileOwner);
 
   const vcpuCount = settings.integer("vcpuCount");
   const memSizeMib = settings.integer("memSizeMib");
@@ -1175,6 +1234,8 @@ function parseOptions(
     workdir,
     toolsDir,
     ...(path === undefined ? {} : { path }),
+    ...(Object.keys(commandEnv).length === 0 ? {} : { commandEnv }),
+    ...(commandUser === undefined ? {} : { commandUser }),
     vcpuCount,
     memSizeMib,
     timeoutSeconds,
@@ -1194,6 +1255,30 @@ function parseOptions(
     settings,
     missing,
   };
+}
+
+/**
+ * The merged `env` setting, checked against the per-command limits on
+ * entries and UTF-8 bytes, so the defaults alone always fit.
+ *
+ * @param settings - Settings accessor; records the source of `env`
+ * @returns The merged variables, empty when no file sets `env`
+ * @throws {ConfigError} When the merged map has more entries or bytes than one command may carry
+ */
+function resolveCommandEnv(settings: Settings): Readonly<Record<string, string>> {
+  const { values } = settings.environment();
+  const entries = Object.entries(values);
+  if (entries.length > DEFAULT_LIMITS.envEntries)
+    throw new ConfigError(`env sets ${entries.length} variables; the limit is ${DEFAULT_LIMITS.envEntries}.`);
+  const bytes = entries.reduce(
+    (total, [name, value]) => total + Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8"),
+    0,
+  );
+  if (bytes > DEFAULT_LIMITS.envBytes)
+    throw new ConfigError(
+      `env holds ${bytes} UTF-8 bytes of names and values; the limit is ${DEFAULT_LIMITS.envBytes}.`,
+    );
+  return values;
 }
 
 /** The `path` entry that stands for the default PATH. */
@@ -1326,6 +1411,28 @@ function resolveConnection(settings: Settings, lenient: boolean, envFileWarnings
     s3BaseUrl,
     ...(fileOwner === undefined ? {} : { fileOwner }),
   };
+}
+
+/**
+ * The account commands run as: root by default, or with `commandUser`
+ * file-owner the file owner, so files commands create match those the file
+ * tools write.
+ *
+ * @param settings - Settings accessor used to look up and record sources
+ * @param fileOwner - The resolved `fileUid` and `fileGid`, if set
+ * @returns The file owner's IDs for file-owner, or undefined for root
+ * @throws {ConfigError} When the value is not root or file-owner, or file-owner is chosen without fileUid and fileGid
+ */
+function resolveCommandUser(settings: Settings, fileOwner: FileOwner | undefined): FileOwner | undefined {
+  const setting = settings.get("commandUser");
+  if (setting === undefined || setting.value === "root") return undefined;
+  if (setting.value !== "file-owner")
+    throw new ConfigError(`${setting.label} must be root or file-owner, not ${JSON.stringify(setting.value)}.`);
+  if (fileOwner === undefined)
+    throw new ConfigError(
+      `${setting.label} is file-owner, which needs --file-uid and --file-gid (fileUid and fileGid) to name the account.`,
+    );
+  return fileOwner;
 }
 
 /**

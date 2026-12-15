@@ -117,6 +117,9 @@ describe("archil-mcp init (live)", () => {
       "",
       name,
       "y",
+      // Optional settings: keep them unset.
+      "",
+      "",
       "y",
     ]);
     const createdId = /Created (\S+)\./u.exec(result.stdout)?.[1];
@@ -145,6 +148,9 @@ describe("archil-mcp init (live)", () => {
       String(regions.indexOf(credentials.region) + 1),
       "dsk-does-not-exist",
       created?.id ?? "",
+      // Optional settings: keep them unchanged.
+      "",
+      "",
     ]);
     expect(result.stderr).toBe("");
     expect(result.code).toBe(0);

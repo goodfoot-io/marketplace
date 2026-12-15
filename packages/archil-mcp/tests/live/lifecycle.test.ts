@@ -5,7 +5,7 @@
  * @summary Live gates for cancellation, timeouts, fault handling, ownership and release startup checks
  */
 
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Archil, Disk, Sandbox } from "disk";
 import { afterAll, beforeAll, describe, it } from "vitest";
@@ -126,19 +126,6 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
     expect(await sandboxesFor(server.ownerId, String(started.executionId))).toEqual([]);
   });
 
-  it("retires a dedicated sandbox when its deadline passes", async ({ expect }) => {
-    const started = await server.call("exec_command", {
-      command: "echo started; sleep 600",
-      // The shortest budget that still gets a dedicated sandbox.
-      timeoutSeconds: 301,
-    });
-    await awaitSandbox(server.ownerId, String(started.executionId));
-    const { last, output } = await server.complete(started, 480_000);
-    expect(output).toBe("started\n");
-    expect(last).toMatchObject({ timeoutReached: true, stopReason: "timeout", cleanup: { status: "confirmed" } });
-    expect(await sandboxesFor(server.ownerId, String(started.executionId))).toEqual([]);
-  });
-
   it("lets the provider enforce a serverless deadline", async ({ expect }) => {
     const started = await server.call("exec_command", { command: "echo started; sleep 120", timeoutSeconds: 5 });
     const { last, output } = await server.complete(started, 180_000);
@@ -148,7 +135,7 @@ describe.concurrent("gate 6: cancellation and timeout", () => {
   });
 
   it("never kills work because a read wait elapsed", async ({ expect }) => {
-    const started = await server.call("exec_command", { command: "sleep 20; echo alive", timeoutSeconds: 600 });
+    const started = await server.call("exec_command", { command: "sleep 20; echo alive", timeoutSeconds: 900 });
     for (let poll = 0; poll < 3; poll++) {
       const read = await server.call("read_process", { executionId: started.executionId, waitSeconds: 1 });
       expect(read).toMatchObject({ isError: false, stopReason: null });
@@ -167,7 +154,7 @@ describe("gate 10: faults and ownership", () => {
         const started = await server.call("exec_command", {
           command: `sleep 12; echo job-$N`,
           env: { N: String(index) },
-          ...(index === 2 ? {} : { timeoutSeconds: 600 }),
+          ...(index === 2 ? {} : { timeoutSeconds: 900 }),
         });
         return server.complete(started);
       }),
@@ -175,10 +162,15 @@ describe("gate 10: faults and ownership", () => {
     expect(runs.map((run) => run.output)).toEqual(["job-1\n", "job-2\n", "job-3\n"]);
   });
 
-  it("refuses a second server on a locked state directory", async ({ expect }) => {
-    const second = RawServer.spawn(credentials, [`--disk-id=${disk.id}`, `--state-dir=${server.stateDir}`]);
-    expect(await second.exited).toBe(1);
-    expect(second.stderr).toContain("is locked by another live server");
+  it("runs a second server on the state directory of a running one", async ({ expect }) => {
+    const second = await LiveServer.start(credentials, disk.id, [], server.stateDir);
+    try {
+      expect(second.ownerId).toBe(server.ownerId);
+      const ran = await second.call("exec_command", { command: "echo second" });
+      expect(ran).toMatchObject({ status: "exited", exitCode: 0 });
+    } finally {
+      await second.close();
+    }
   });
 
   it("after a crash, retires only its own ledgered sandbox and never another owner's", async ({ expect }) => {
@@ -217,10 +209,15 @@ describe("gate 10: faults and ownership", () => {
     );
     strays.push(foreign);
 
-    process.kill(first.pid, "SIGKILL");
+    const firstPid = first.pid;
+    process.kill(firstPid, "SIGKILL");
     await first.close();
 
-    const ledgerFile = join(stateDir, "ledger.json");
+    const ledgers = join(stateDir, "ledgers");
+    const [leftover, ...others] = readdirSync(ledgers);
+    expect(others).toEqual([]);
+    expect(leftover).toMatch(new RegExp(`^${firstPid}-srv-[0-9a-f]+\\.json$`, "u"));
+    const ledgerFile = join(ledgers, String(leftover));
     const ledger = JSON.parse(readFileSync(ledgerFile, "utf8")) as { entries: Record<string, unknown>[] };
     const entry = ledger.entries.find((candidate) => candidate.executionId === executionId);
     expect(entry).toMatchObject({ sandboxId: owned.id, status: "created" });
@@ -241,7 +238,14 @@ describe("gate 10: faults and ownership", () => {
       expect(
         (await liveSandboxes(archil, { [EXECUTION_LABEL]: "exe-foreign-0" })).map((sandbox) => sandbox.id),
       ).toEqual([foreign.id]);
-      const after = JSON.parse(readFileSync(ledgerFile, "utf8")) as { entries: Record<string, unknown>[] };
+      // The restarted server adopted the crashed one's ledger into its own.
+      expect(existsSync(ledgerFile)).toBe(false);
+      const [adopted, ...rest] = readdirSync(ledgers);
+      expect(rest).toEqual([]);
+      expect(adopted).toMatch(new RegExp(`^${restarted.pid}-srv-[0-9a-f]+\\.json$`, "u"));
+      const after = JSON.parse(readFileSync(join(ledgers, String(adopted)), "utf8")) as {
+        entries: Record<string, unknown>[];
+      };
       expect(after.entries.map((candidate) => candidate.executionId)).toEqual(["exe-foreign-0"]);
       expect(after.entries[0]).toMatchObject({ cleanupAttempts: 1 });
       expect(String(after.entries[0]?.lastCleanupError)).toContain("does not carry this owner's labels");
@@ -276,8 +280,9 @@ describe("gate 11: package release over stdio and account checks", () => {
     expect(await raw.exited).toBe(0);
 
     // The API key never reaches the state directory, log or stderr.
-    for (const name of readdirSync(stateDir)) {
-      expect(readFileSync(join(stateDir, name), "utf8").includes(credentials.apiKey)).toBe(false);
+    for (const entry of readdirSync(stateDir, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      expect(readFileSync(join(entry.parentPath, entry.name), "utf8").includes(credentials.apiKey)).toBe(false);
     }
     expect(raw.stderr.includes(credentials.apiKey)).toBe(false);
   });

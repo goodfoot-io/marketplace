@@ -354,15 +354,15 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@archildata/api-types@npm:^0.0.111":
-  version: 0.0.111
-  resolution: "@archildata/api-types@npm:0.0.111"
+"@archildata/api-types@npm:^0.0.124":
+  version: 0.0.124
+  resolution: "@archildata/api-types@npm:0.0.124"
   peerDependencies:
     "@bufbuild/protobuf": ^2.16.0
   peerDependenciesMeta:
     "@bufbuild/protobuf":
       optional: true
-  checksum: 10c0/35faabb558294ad4e06b7a4f686c45aa94b52e5a5dec63fd259df9c1d43e0afd1edf4046d1bb6feea2e7da56d9cbaa490a54cda12fd3966a4397b9070455bccc
+  checksum: 10c0/73c57fdfd3a8e8c209ac9b2421725e3431bb45d425208ece8a340fe7f01a6e02433831b7c937a377364a24d8e577f987cf590643b1676e7435be90fa620a2b52
   languageName: node
   linkType: hard
 
@@ -2644,7 +2644,7 @@ __metadata:
     "@modelcontextprotocol/server": "npm:2.4.0"
     "@types/node": "npm:^26.6.5"
     ajv: "npm:8.17.1"
-    disk: "npm:1.19.2"
+    disk: "npm:1.21.0"
     jsdoczoom: "npm:2.0.0"
     tsx: "npm:^4.23.13"
     typescript: "npm:^7.0.0"
@@ -9207,11 +9207,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"disk@npm:1.19.2":
-  version: 1.19.2
-  resolution: "disk@npm:1.19.2"
+"disk@npm:1.21.0":
+  version: 1.21.0
+  resolution: "disk@npm:1.21.0"
   dependencies:
-    "@archildata/api-types": "npm:^0.0.111"
+    "@archildata/api-types": "npm:^0.0.124"
     "@archildata/core": "npm:0.1.0"
     "@archildata/git": "npm:0.1.0"
     "@bufbuild/protobuf": "npm:^2.16.0"
@@ -9224,7 +9224,7 @@ __metadata:
   bin:
     disk: ./dist/cli.mjs
     sandbox: ./dist/sandbox-cli.mjs
-  checksum: 10c0/d88b831e6dc7d6faa129d3d88d832a491c930e0be18d3ccd8643b1c2e6916031d440a646f2b8d43d36570782ff5c460437ec1ba34f471259ae86721073bd074b
+  checksum: 10c0/85382e73a576e305947f837fc5b49fc7f87fcac26e230902604989d76012a61d6517b969851067f1be0b764f1daf2fef9bacd0ac417b34616ac3e97180d1e0db
   languageName: node
   linkType: hard
 
