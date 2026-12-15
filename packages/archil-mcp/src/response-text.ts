@@ -182,7 +182,7 @@ function renderCompactInput(result: Result): string {
   const delivery = str(result, "deliveryStatus") ?? "";
   const deliveryText = delivery === "indeterminate" ? "delivery indeterminate" : humanWords(delivery);
   let inputLine = `Input ${writeId}${result.replayed === true ? " (replayed)" : ""} ${deliveryText}`;
-  const detail = str(result, "detail");
+  const detail = str(result, "detail")?.replace(/\.$/u, "");
   if (detail !== undefined && detail.length > 0) inputLine += `: ${detail}`;
   const status = str(result, "status");
   if (status === "running" || status === "starting") {

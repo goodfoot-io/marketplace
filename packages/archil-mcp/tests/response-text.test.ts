@@ -457,7 +457,7 @@ describe("compact input states", () => {
     ).toBe(
       [
         `Execution: ${EXECUTION_ID}`,
-        "Input wr-2 failed: The execution ended before the input was delivered.; exited with code 1 in 0.4s",
+        "Input wr-2 failed: The execution ended before the input was delivered; exited with code 1 in 0.4s",
       ].join("\n"),
     );
     expect(
@@ -480,7 +480,7 @@ describe("compact input states", () => {
         ...compactState({ status: "running", exitCode: null, stdinOpen: true, elapsedSeconds: 0.7 }),
       }),
     ).toContain(
-      "Input wr-4 delivery indeterminate: The provider did not confirm delivery.; still running (0.7s elapsed), stdin open",
+      "Input wr-4 delivery indeterminate: The provider did not confirm delivery; still running (0.7s elapsed), stdin open",
     );
   });
 });
