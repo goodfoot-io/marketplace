@@ -43,7 +43,8 @@ import type {
   TranscriptPage,
   TranscriptSpool,
 } from "./output/transcript.js";
-import { jsonBytes } from "./result-budget.js";
+import { LIST_EMPTY_EXECUTIONS, LIST_EXECUTIONS_HEADER, renderListingEntry } from "./response-text.js";
+import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import { buildBootstrap } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
@@ -1651,7 +1652,7 @@ export class ExecutionManager {
               status: this.tombstones.has(input.operationId) ? "expired" : "notFound",
             };
       const result = { ...fixed, executions, operation };
-      if (jsonBytes(result) > limit)
+      if (renderedBytes(result) > limit)
         throw new DomainError("RESOURCE_UNAVAILABLE", `The operation result exceeds the ${limit}-byte result limit.`, {
           recovery: "Raise resultBytes, or request a non-verbose result.",
         });
@@ -1667,20 +1668,22 @@ export class ExecutionManager {
       .map((record) => ({ record, order: this.orderOf(record) }))
       .filter(({ order }) => order > after)
       .sort((a, b) => a.order - b.order);
-    // Reserve room for the envelope, the continuation token and the server
-    // header Codex adds around the serialized structuredContent.
+    // Reserve room for the envelope and a conservative continuation token.
+    // The empty skeleton prints "Executions: none"; a populated page replaces
+    // that line with "Executions:" plus one rendered entry block per record.
     const skeleton = {
       ...fixed,
       executions: [],
       continuationToken: TOKEN_PLACEHOLDER,
     };
-    const entryBudget = Math.max(0, limit - jsonBytes(skeleton));
+    const baseBytes = renderedBytes(skeleton);
+    const entryBudget = limit - baseBytes + textBytes(LIST_EMPTY_EXECUTIONS) - textBytes(LIST_EXECUTIONS_HEADER);
     let used = 0;
     while (executions.length < input.limit && executions.length < candidates.length) {
       const candidate = candidates[executions.length];
       if (candidate === undefined) break;
       const serialized = entry(candidate.record);
-      const cost = jsonBytes(serialized) + 1;
+      const cost = textBytes(renderListingEntry(serialized)) + 1;
       if (executions.length === 0 && cost > entryBudget)
         throw new DomainError("RESOURCE_UNAVAILABLE", `One execution record exceeds the ${limit}-byte result limit.`, {
           recovery: "Raise resultBytes, or request a non-verbose result.",
@@ -1697,7 +1700,7 @@ export class ExecutionManager {
       executions,
       ...(continuationToken === null ? {} : { continuationToken }),
     };
-    if (jsonBytes(result) > limit)
+    if (renderedBytes(result) > limit)
       throw new DomainError("RESOURCE_UNAVAILABLE", `The listing exceeds the ${limit}-byte result limit.`, {
         recovery: "Raise resultBytes, or request a non-verbose result.",
       });
@@ -1791,7 +1794,7 @@ export class ExecutionManager {
   }
 
   /**
-   * Build a page whose serialized structured result fits `limits.resultBytes`.
+   * Build a page whose rendered plain-text result fits `limits.resultBytes`.
    * Metadata is fixed, so when the requested output is too large the page
    * takes the most raw output bytes that still fit; a cursor then continues
    * from where the returned page ends. Nothing is dropped inside a page.
@@ -1813,9 +1816,9 @@ export class ExecutionManager {
         this.pageFields(record, maxOutputBytes === request.maxOutputBytes ? request : { ...request, maxOutputBytes }),
       );
     const full = build(request.maxOutputBytes);
-    if (jsonBytes(full) <= limit) return full;
+    if (renderedBytes(full) <= limit) return full;
     const empty = build(0);
-    if (jsonBytes(empty) > limit)
+    if (renderedBytes(empty) > limit)
       throw new DomainError(
         "RESOURCE_UNAVAILABLE",
         `The metadata of ${record.executionId} exceeds the ${limit}-byte result limit.`,
@@ -1828,7 +1831,7 @@ export class ExecutionManager {
     while (low <= high) {
       const middle = Math.floor((low + high) / 2);
       const candidate = middle === 0 ? empty : build(middle);
-      if (jsonBytes(candidate) <= limit) {
+      if (renderedBytes(candidate) <= limit) {
         best = candidate;
         bestBytes = middle;
         low = middle + 1;

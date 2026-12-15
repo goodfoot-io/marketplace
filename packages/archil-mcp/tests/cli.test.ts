@@ -196,7 +196,12 @@ function session(
   args: string[],
   env: Record<string, string>,
   tool: { name: string; arguments: Record<string, unknown> },
-): Promise<Outcome & { initialize: unknown; call: { result?: { isError?: boolean; structuredContent?: unknown } } }> {
+): Promise<
+  Outcome & {
+    initialize: unknown;
+    call: { result?: { isError?: boolean; content?: { type: string; text: string }[]; structuredContent?: unknown } };
+  }
+> {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
@@ -238,7 +243,9 @@ function session(
         stdout,
         stderr,
         initialize: responses.get(1),
-        call: responses.get(2) as { result?: { isError?: boolean; structuredContent?: unknown } },
+        call: responses.get(2) as {
+          result?: { isError?: boolean; content?: { type: string; text: string }[]; structuredContent?: unknown };
+        },
       }),
     );
     send({
@@ -261,13 +268,12 @@ describe("Archil check failures are tool errors", () => {
     );
     expect(outcome.initialize).toMatchObject({ result: { serverInfo: { name: "archil-mcp" } } });
     expect(outcome.call.result?.isError).toBe(true);
-    expect(outcome.call.result?.structuredContent).toMatchObject({
-      resultKind: "error",
-      error: {
-        code: "RESOURCE_UNAVAILABLE",
-        message: expect.stringMatching(/^the Archil control service could not verify disk dsk-abc123: .+/u),
-      },
-    });
+    expect(outcome.call.result?.structuredContent).toBeUndefined();
+    const text = outcome.call.result?.content?.[0]?.text ?? "";
+    expect(text).toMatch(
+      /^Error RESOURCE_UNAVAILABLE: the Archil control service could not verify disk dsk-abc123: .+/u,
+    );
+    expect(text).toContain("\nRecovery: ");
     // The operator also sees the failure on stderr; stdin closing ends the server normally.
     expect(outcome.stderr).toMatch(/archil-mcp: the Archil control service could not verify disk dsk-abc123: /u);
     expect(outcome.code).toBe(0);

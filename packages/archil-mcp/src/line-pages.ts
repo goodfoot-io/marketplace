@@ -1,22 +1,23 @@
 /**
  * Line pages for read_file: picks lines `[offset, offset + limit)` out of a
  * byte stream, starts within the first line at `charOffset`, stops at a
- * serialized-byte budget, and counts the file's lines.
+ * plain-text byte budget, and counts the file's lines.
  *
  * Lines end at `\n`; a `\r` before it stays part of the line, so the page is
  * the file's exact text. Lines are cut from the bytes before decoding (no
  * UTF-8 sequence contains the `\n` byte), and only lines in the page are
- * decoded, strictly. The budget is measured in UTF-8 bytes of JSON-escaped
- * content, so the serialized result stays within its byte limit whatever the
- * text holds. A line longer than the budget is returned in lossless segments:
+ * decoded, strictly. The budget is measured in UTF-8 bytes of the rendered
+ * plain-text content, so the model-visible result stays within its byte limit
+ * whatever the text holds. A line longer than the budget is returned in
+ * lossless segments:
  * the page ends with `cutLine` and `nextCharOffset`, and the next call resumes
  * at that character.
  *
- * @summary Byte-stream line pager with lossless character offsets and a serialized-size budget
+ * @summary Byte-stream line pager with lossless character offsets and a plain-text size budget
  */
 
 import { DomainError } from "./errors.js";
-import { escapedJsonBytes } from "./result-budget.js";
+import { textBytes } from "./result-budget.js";
 
 export interface LinePageOptions {
   /** First line to return, from 1. */
@@ -27,7 +28,7 @@ export interface LinePageOptions {
   limit: number;
   /** Prefix each returned line or line segment with its number and a tab. */
   lineNumbers: boolean;
-  /** Most UTF-8 bytes of JSON-escaped content the page may add. */
+  /** Most UTF-8 bytes of rendered content the page may add. */
   budgetBytes: number;
   /** Path named in an encoding error. */
   subject: string;
@@ -227,8 +228,8 @@ export class LinePager {
         continue;
       }
       const prefix = this.prefixEmitted ? "" : this.options.lineNumbers ? `${this.line}\t` : "";
-      const prefixCost = prefix === "" ? 0 : escapedJsonBytes(prefix);
-      const cost = escapedJsonBytes(character);
+      const prefixCost = prefix === "" ? 0 : textBytes(prefix);
+      const cost = textBytes(character);
       if (this.usedBytes + prefixCost + cost > this.options.budgetBytes) {
         if (this.lineStartReturnedLines > 0) {
           // The line does not fit after earlier lines: end the page before it

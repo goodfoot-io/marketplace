@@ -1,42 +1,30 @@
 /**
- * Serialized result budgets.
+ * Byte accounting for model-visible plain-text tool results.
  *
- * Codex serializes a tool's `structuredContent` as compact JSON, prepends its
- * `Wall time`/`Output` header, and truncates any function result over its
- * model truncation policy (10,000 tokens with a 20% serialization allowance,
- * about 48,000 bytes). A server that stays within a smaller structuredContent
- * byte budget keeps every result below that cut, so no result data is lost.
+ * Codex renders the MCP `content` text blocks directly when no
+ * `structuredContent` is present, so the configured result budget applies to
+ * the rendered plain-text payload exactly as the model receives it.
  *
- * @summary UTF-8 JSON size measurement shared by tool pagination and the server result guard
+ * @summary Plain-text result byte accounting for tool budgets
  */
+import { renderResult } from "./response-text.js";
 
 /**
- * UTF-8 bytes of the compact JSON form of `value`.
+ * Measure the UTF-8 byte length of one plain-text fragment.
  *
- * @param value - Value that will be serialized as structuredContent
- * @returns Compact JSON length in bytes, or 0 when the value has no JSON form
+ * @param text - Text fragment
+ * @returns Number of UTF-8 bytes
  */
-export function jsonBytes(value: unknown): number {
-  const text = JSON.stringify(value);
-  return text === undefined ? 0 : Buffer.byteLength(text, "utf8");
+export function textBytes(text: string): number {
+  return Buffer.byteLength(text, "utf8");
 }
 
 /**
- * UTF-8 bytes `text` adds inside a JSON string, escapes included.
+ * Measure the UTF-8 byte length of the rendered plain-text tool result.
  *
- * @param text - Text that will be placed in a JSON string value
- * @returns Length of its JSON string form without the surrounding quotes
+ * @param result - Internal structured result object
+ * @returns Number of bytes in the model-visible result text
  */
-export function escapedJsonBytes(text: string): number {
-  return Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
-}
-
-/**
- * UTF-8 bytes of the JSON string form of one Unicode code point.
- *
- * @param character - One code point from iterating a string with `for...of`
- * @returns Length of its JSON string form without the surrounding quotes
- */
-export function escapedCharacterBytes(character: string): number {
-  return escapedJsonBytes(character);
+export function resultBytes(result: Record<string, unknown>): number {
+  return textBytes(renderResult(result));
 }

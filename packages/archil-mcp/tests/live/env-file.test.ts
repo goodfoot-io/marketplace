@@ -27,7 +27,7 @@ import {
   loadCredentials,
   MAIN,
   ownerIdOf,
-  type Result,
+  parseToolResponse,
   sleep,
   teardown,
   tempDir,
@@ -130,7 +130,7 @@ async function execOverMcp(
   try {
     await client.connect(transport);
     const response = await client.callTool({ name: "exec_command", arguments: { command } }, { timeout: 120_000 });
-    let result = { ...(response.structuredContent ?? {}), isError: response.isError === true } as Result;
+    let result = parseToolResponse("exec_command", response);
     let output = textOf(result);
     const deadline = Date.now() + 120_000;
     // The default result is compact: the command is done once it has ended and its output is read.
@@ -143,7 +143,7 @@ async function execOverMcp(
         },
         { timeout: 120_000 },
       );
-      result = { ...(next.structuredContent ?? {}), isError: next.isError === true } as Result;
+      result = parseToolResponse("read_process", next);
       output += textOf(result);
     }
     expect(result.isError, stderr).toBe(false);

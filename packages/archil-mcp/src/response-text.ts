@@ -1,0 +1,894 @@
+/**
+ * Plain-text rendering of tool results for model-visible MCP content blocks.
+ *
+ * Results are kept as structured records inside the server so paging and
+ * validation stay precise, then rendered here into concise Codex-style text.
+ * Every tool's result is rendered without JSON punctuation, result envelopes
+ * or non-actionable null/false fields; errors keep their code, message,
+ * recovery and context.
+ *
+ * @summary Codex-style plain-text rendering of every tool result
+ */
+
+type Result = Record<string, unknown>;
+
+/** Line used when a list_files page has no entries. */
+export const LIST_EMPTY_ENTRY = "(empty)";
+/** Line used when a glob page has no paths. */
+export const GLOB_EMPTY_PATHS = "Paths: none";
+/** Header used when a glob page has paths. */
+export const GLOB_PATHS_HEADER = "Paths:";
+/** Line used when list_processes has no executions. */
+export const LIST_EMPTY_EXECUTIONS = "Executions: none";
+/** Header used when list_processes has executions. */
+export const LIST_EXECUTIONS_HEADER = "Executions:";
+
+/**
+ * Render one tool result as plain text.
+ *
+ * @param result - Internal structured result object
+ * @returns Model-visible plain-text result
+ */
+export function renderResult(result: Result): string {
+  const kind = str(result, "resultKind");
+  if (kind === "error") return renderError(result);
+  if (kind === "execution")
+    return isVerboseRecord(result) ? renderVerboseExecution(result) : renderCompactExecution(result);
+  if (kind === "input") return isVerboseRecord(result) ? renderVerboseInput(result) : renderCompactInput(result);
+  if (kind === "listing") return renderListing(result);
+  if (kind === "files") return Array.isArray(result.entries) ? renderFileListing(result) : renderGlob(result);
+  if (kind === "file") return renderFile(result);
+  return renderUnknown(result);
+}
+
+/**
+ * Render one compact list_files entry line.
+ *
+ * @param entry - File entry returned by list_files
+ * @returns A bullet line for the entry
+ */
+export function renderFileEntryLine(entry: unknown): string {
+  const item = isObj(entry) ? entry : {};
+  const path = str(item, "path") ?? "";
+  const kind = str(item, "kind") ?? "file";
+  const details: string[] = [kind];
+  if (kind === "file") {
+    const size = num(item, "sizeBytes");
+    if (size !== undefined && size !== null) details.push(bytesPhrase(size));
+  }
+  const modified = str(item, "lastModified");
+  if (modified !== null && modified !== undefined) details.push(`modified ${modified}`);
+  return `- ${path} — ${details.join(", ")}`;
+}
+
+/**
+ * Render one list_processes execution entry, including its indented details.
+ *
+ * @param entry - Compact or verbose execution record listed by list_processes
+ * @returns The entry's rendered text lines joined with newlines
+ */
+export function renderListingEntry(entry: unknown): string {
+  return renderListEntry(entry).join("\n");
+}
+
+/**
+ * Render the excluded-directory report line, or undefined when absent.
+ *
+ * @param report - `excluded` field from a listing or glob result
+ * @returns One line naming the excluded directories, or undefined
+ */
+export function renderExcludedReport(report: unknown): string | undefined {
+  const value = isObj(report) ? report : undefined;
+  if (value === undefined) return undefined;
+  const count = num(value, "count");
+  const directories = Array.isArray(value.directories)
+    ? value.directories.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  if (count === undefined || count <= 0) return undefined;
+  const prefix = `Excluded ${count} ${plural(count, "directory", "directories")}`;
+  if (directories.length === 0) return prefix;
+  if (directories.length === count) return `${prefix}: ${directories.join(", ")}`;
+  return `${prefix} (first ${directories.length}): ${directories.join(", ")}`;
+}
+
+/**
+ * Render a continuation-token line for list, glob or base64 results.
+ *
+ * @param token - Opaque continuation token
+ * @returns The line telling the caller how to continue
+ */
+export function renderContinuationToken(token: string): string {
+  return `Continue with continuationToken ${token}`;
+}
+
+// ── errors ─────────────────────────────────────────────────────────────────
+
+function renderError(result: Result): string {
+  const error = isObj(result.error) ? result.error : {};
+  const code = str(error, "code") ?? "OUTCOME_UNKNOWN";
+  const message = str(error, "message") ?? "The tool call failed.";
+  const recovery = str(error, "recovery");
+  const lines = [`Error ${code}: ${message}`];
+  if (recovery !== undefined && recovery.length > 0) lines.push(`Recovery: ${recovery}`);
+  for (const [key, value] of Object.entries(result)) {
+    if (key === "resultKind" || key === "error" || value === undefined) continue;
+    lines.push(...renderContextField(key, value, 0));
+  }
+  return lines.join("\n");
+}
+
+function renderContextField(key: string, value: unknown, depth: number): string[] {
+  const indent = "  ".repeat(depth);
+  if (value === null) return [`${indent}${key}: none`];
+  if (typeof value === "string") {
+    if (!value.includes("\n")) return [`${indent}${key}: ${value}`];
+    return [`${indent}${key}:`, ...value.split("\n").map((part) => `${indent}  ${part}`)];
+  }
+  if (typeof value !== "object") return [`${indent}${key}: ${String(value)}`];
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [`${indent}${key}: none`];
+    const primitive = value.every(
+      (item) => item === null || typeof item !== "object" || (typeof item === "string" && !item.includes("\n")),
+    );
+    if (primitive) {
+      return [`${indent}${key}: ${value.map((item) => (item === null ? "none" : String(item))).join(", ")}`];
+    }
+    return [
+      `${indent}${key}:`,
+      ...value.flatMap((item) =>
+        typeof item === "object" && item !== null && !Array.isArray(item)
+          ? Object.entries(item).flatMap(([childKey, child]) => renderContextField(childKey, child, depth + 2))
+          : renderContextField("", item, depth + 1).map((line) => line.replace(/^\s*: /u, " ".repeat((depth + 2) * 2))),
+      ),
+    ];
+  }
+  const entries = Object.entries(value).filter(([, item]) => item !== undefined);
+  if (entries.length === 0) return [`${indent}${key}: none`];
+  return [
+    `${indent}${key}:`,
+    ...entries.flatMap(([childKey, child]) => renderContextField(childKey, child, depth + 1)),
+  ];
+}
+
+function inlineValue(value: unknown): string {
+  if (Array.isArray(value)) return value.map((item) => inlineValue(item)).join(", ");
+  if (isObj(value))
+    return Object.entries(value)
+      .map(([key, item]) => `${key} ${inlineValue(item)}`)
+      .join("; ");
+  if (typeof value === "string") return value;
+  return String(value);
+}
+
+// ── compact execution and input ─────────────────────────────────────────────
+
+function renderCompactExecution(result: Result): string {
+  const lines: string[] = [];
+  const id = str(result, "executionId");
+  if (id !== undefined) lines.push(`Execution: ${id}${result.replayed === true ? " (replayed)" : ""}`);
+  lines.push(statusLine(result, { lowercase: false, separator: "; ", includeOutputBytes: false }));
+  lines.push(...stateDetailLines(result));
+  lines.push(...cursorLines(result, false));
+  const output = compactOutputSection(result);
+  if (output !== undefined) lines.push(output);
+  return lines.join("\n");
+}
+
+function renderCompactInput(result: Result): string {
+  const lines: string[] = [];
+  const id = str(result, "executionId");
+  if (id !== undefined) lines.push(`Execution: ${id}`);
+  const writeId = str(result, "writeId") ?? "";
+  const delivery = str(result, "deliveryStatus") ?? "";
+  const deliveryText = delivery === "indeterminate" ? "delivery indeterminate" : humanWords(delivery);
+  let inputLine = `Input ${writeId}${result.replayed === true ? " (replayed)" : ""} ${deliveryText}`;
+  const detail = str(result, "detail");
+  if (detail !== undefined && detail.length > 0) inputLine += `: ${detail}`;
+  const status = str(result, "status");
+  if (status === "running" || status === "starting") {
+    const elapsed = seconds(num(result, "elapsedSeconds") ?? 0);
+    inputLine += `; still ${status} (${elapsed} elapsed)`;
+    const stdinOpen = bool(result, "stdinOpen");
+    if (stdinOpen === true) inputLine += ", stdin open";
+    else if (stdinOpen === false) inputLine += ", stdin closed";
+  } else {
+    inputLine += `; ${statusLine(result, { lowercase: true, separator: ", ", includeOutputBytes: false })}`;
+  }
+  lines.push(inputLine);
+  lines.push(...stateDetailLines(result));
+  lines.push(...cursorLines(result, false));
+  const output = compactOutputSection(result);
+  if (output !== undefined) lines.push(output);
+  return lines.join("\n");
+}
+
+function statusLine(
+  result: Result,
+  options: { lowercase: boolean; separator: string; includeOutputBytes: boolean },
+): string {
+  const parts = statusParts(result, options.includeOutputBytes);
+  if (!options.lowercase) return parts.join(options.separator);
+  return parts.map((part, index) => (index === 0 ? lowerFirst(part) : part)).join(options.separator);
+}
+
+function statusParts(result: Result, includeOutputBytes: boolean): string[] {
+  const status = str(result, "status") ?? "unknown";
+  const elapsed = seconds(num(result, "elapsedSeconds") ?? 0);
+  const exitCode = nullableNum(result, "exitCode");
+  const stopReason = str(result, "stopReason");
+  const stopRequested = str(result, "stopRequested");
+  const startError = isObj(result.startError) ? result.startError : undefined;
+  const startingFor = num(result, "startingForSeconds");
+  const exitReason = str(result, "exitReason");
+  const parts: string[] = [];
+  if (status === "starting") {
+    if (startingFor !== undefined) parts.push(`Still starting after ${seconds(startingFor)} (likely provider fault)`);
+    else parts.push(`Starting for ${elapsed}`);
+  } else if (status === "running") {
+    parts.push(`Running for ${elapsed}`);
+  } else if (status === "failedToStart") {
+    const code = startError === undefined ? undefined : str(startError, "code");
+    const message = startError === undefined ? undefined : str(startError, "message");
+    if (code !== undefined && message !== undefined && message.length > 0)
+      parts.push(`Failed to start: ${code} — ${message}`);
+    else if (code !== undefined) parts.push(`Failed to start: ${code}`);
+    else parts.push("Failed to start");
+  } else if (status === "unknown") {
+    parts.push(
+      exitReason === undefined ? `Outcome unknown after ${elapsed}` : `Outcome unknown after ${elapsed}: ${exitReason}`,
+    );
+  } else {
+    if (stopReason !== undefined) {
+      let phrase: string;
+      if (stopReason === "user") phrase = `Stopped on request after ${elapsed}`;
+      else if (stopReason === "timeout") phrase = `Stopped on timeout after ${elapsed}`;
+      else if (stopReason === "shutdown") phrase = `Stopped by server shutdown after ${elapsed}`;
+      else if (stopReason === "interrupted") phrase = `Stopped unexpectedly after ${elapsed}`;
+      else phrase = `Stopped after ${elapsed} (${stopReason})`;
+      if (exitCode !== null && exitCode !== undefined) {
+        if (exitCode === -1) phrase += " by signal";
+        else if (exitCode >= 0) phrase += ` with exit code ${exitCode}`;
+      }
+      parts.push(phrase);
+    } else if (exitCode === -1) {
+      parts.push(
+        exitReason === undefined
+          ? `Ended by signal (exit code -1) after ${elapsed}`
+          : `Ended by signal (exit code -1) after ${elapsed}: ${exitReason}`,
+      );
+    } else if (exitCode !== null && exitCode !== undefined) {
+      parts.push(`Exited with code ${exitCode} in ${elapsed}`);
+    } else {
+      parts.push(`Exited after ${elapsed}`);
+    }
+  }
+  if (result.timeoutReached === true && stopReason !== "timeout") parts.push("timeout reached");
+  if (stopRequested !== undefined && (stopReason === undefined || stopRequested !== stopReason))
+    parts.push(`stop requested: ${stopRequested}`);
+  const stdinOpen = bool(result, "stdinOpen");
+  if (stdinOpen === true) parts.push("stdin open");
+  else if (stdinOpen === false && (status === "starting" || status === "running")) parts.push("stdin closed");
+  const skipped = num(result, "skippedBytes");
+  if (skipped !== undefined && skipped > 0) parts.push(`${skipped} earlier bytes skipped`);
+  const unread = num(result, "unreadBytes");
+  if (unread !== undefined && unread > 0) parts.push(`${unread} bytes unread`);
+  if (includeOutputBytes) {
+    const total = num(result, "totalOutputBytes");
+    if (total !== undefined && total > 0) parts.push(`${total} bytes output`);
+  }
+  return parts;
+}
+
+function stateDetailLines(result: Result, indent = ""): string[] {
+  const lines: string[] = [];
+  if (isObj(result.cleanup)) {
+    const status = humanWords(str(result.cleanup, "status") ?? "unknown");
+    const detail = str(result.cleanup, "detail");
+    lines.push(`${indent}Cleanup ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
+  }
+  if (isObj(result.durability)) {
+    const status = humanWords(str(result.durability, "status") ?? "unknown");
+    const detail = str(result.durability, "detail");
+    lines.push(`${indent}Durability ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
+  }
+  if (isObj(result.outputLoss)) {
+    const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
+    const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
+    const exact = bool(result.outputLoss, "exact");
+    lines.push(`${indent}Output loss: ${exact === false ? "~" : ""}${dropped} bytes dropped (${reason})`);
+  }
+  return lines;
+}
+
+function cursorLines(result: Result, verbose: boolean): string[] {
+  if (verbose) return [];
+  const cursor = str(result, "nextCursor");
+  if (cursor === undefined || !shouldShowCursor(result)) return [];
+  return [`Next cursor: ${cursor}`];
+}
+
+function shouldShowCursor(result: Result): boolean {
+  const status = str(result, "status");
+  if (status === "starting" || status === "running") return true;
+  if (result.hasMoreOutput === true) return true;
+  const unread = num(result, "unreadBytes");
+  if (unread !== undefined && unread > 0) return true;
+  const cleanup = isObj(result.cleanup) ? str(result.cleanup, "status") : undefined;
+  const durability = isObj(result.durability) ? str(result.durability, "status") : undefined;
+  if (cleanup === "inProgress" || cleanup === "notRequested") return true;
+  if (durability === "pending") return true;
+  return false;
+}
+
+function compactOutputSection(result: Result): string | undefined {
+  const output = result.output;
+  if (!Array.isArray(output)) return undefined;
+  const events: { stream: string; data: string }[] = [];
+  for (const item of output) {
+    if (!isObj(item)) continue;
+    const data = str(item, "data");
+    if (data === undefined || data.length === 0) continue;
+    events.push({ stream: str(item, "stream") ?? "stdout", data });
+  }
+  if (events.length === 0) return undefined;
+  const streams = new Set(events.map((event) => event.stream));
+  if (streams.size === 1) return `Output:\n${events.map((event) => event.data).join("")}`;
+  let body = "";
+  let previous: string | undefined;
+  for (const event of events) {
+    if (event.stream !== previous) {
+      if (body.length > 0 && !body.endsWith("\n")) body += "\n";
+      body += `[${event.stream}]\n`;
+      previous = event.stream;
+    }
+    body += event.data;
+  }
+  return `Output:\n${body}`;
+}
+
+// ── verbose execution and input ─────────────────────────────────────────────
+
+function renderVerboseExecution(result: Result): string {
+  const lines: string[] = [];
+  const id = str(result, "executionId");
+  if (id !== undefined) lines.push(`Execution: ${id}${result.replayed === true ? " (replayed)" : ""}`);
+  lines.push(...verboseLines(result, ""));
+  const output = verboseOutputSection(result, "");
+  if (output !== undefined) lines.push(output);
+  return lines.join("\n");
+}
+
+function renderVerboseInput(result: Result): string {
+  const lines: string[] = [];
+  const id = str(result, "executionId");
+  if (id !== undefined) lines.push(`Execution: ${id}`);
+  const writeId = str(result, "writeId") ?? "";
+  const delivery = humanWords(str(result, "deliveryStatus") ?? "");
+  let input = `Input ${writeId}${result.replayed === true ? " (replayed)" : ""} ${delivery}`;
+  const accepted = num(result, "bytesAccepted");
+  if (accepted !== undefined) input += `, ${accepted} ${plural(accepted, "byte", "bytes")} accepted`;
+  if (result.closeStdin === true) input += ", close stdin";
+  const detail = str(result, "detail");
+  if (detail !== undefined && detail.length > 0) input += ` — ${detail}`;
+  lines.push(input);
+  lines.push(...verboseLines(result, ""));
+  const output = verboseOutputSection(result, "");
+  if (output !== undefined) lines.push(output);
+  return lines.join("\n");
+}
+
+function verboseLines(result: Result, indent: string): string[] {
+  const lines: string[] = [];
+  if (result.operationId !== undefined || result.serverInstanceId !== undefined) {
+    const parts: string[] = [];
+    const operation = str(result, "operationId");
+    const server = str(result, "serverInstanceId");
+    if (operation !== undefined) parts.push(`operation ${operation}`);
+    if (server !== undefined) parts.push(`server ${server}`);
+    if (parts.length > 0) lines.push(`${indent}Record: ${parts.join("; ")}`);
+  }
+  const label = str(result, "label");
+  const command = str(result, "commandSummary");
+  if (command !== undefined) lines.push(`${indent}Command: ${command}${label ? ` (label: ${label})` : ""}`);
+  const cwd = str(result, "cwd");
+  if (cwd !== undefined) lines.push(`${indent}CWD: ${cwd}`);
+  if (isObj(result.resources)) {
+    const resources = result.resources;
+    const vcpu = num(resources, "vcpuCount");
+    const mem = num(resources, "memSizeMib");
+    const bits: string[] = [];
+    if (vcpu !== undefined) bits.push(`${vcpu} vCPU`);
+    if (mem !== undefined) bits.push(`${mem} MiB`);
+    const timeout = num(result, "timeoutSeconds");
+    if (timeout !== undefined) bits.push(`timeout ${timeout}s`);
+    if (bits.length > 0) lines.push(`${indent}Resources: ${bits.join(", ")}`);
+  }
+  const times: string[] = [];
+  const createdAt = nullableStr(result, "createdAt");
+  const startedAt = nullableStr(result, "startedAt");
+  const exitedAt = nullableStr(result, "exitedAt");
+  const deadlineAt = nullableStr(result, "deadlineAt");
+  if (createdAt !== undefined) times.push(`accepted ${createdAt ?? "unknown"}`);
+  if (startedAt !== undefined) times.push(`started ${startedAt ?? "not yet"}`);
+  if (exitedAt !== undefined) times.push(`exited ${exitedAt ?? "not yet"}`);
+  if (deadlineAt !== undefined) times.push(`deadline ${deadlineAt ?? "unknown"}`);
+  if (times.length > 0) lines.push(`${indent}Times: ${times.join("; ")}`);
+  lines.push(
+    `${indent}Status: ${statusLine(result, { lowercase: false, separator: "; ", includeOutputBytes: false })}`,
+  );
+  const exitReason = str(result, "exitReason");
+  const status = str(result, "status");
+  const exitCode = nullableNum(result, "exitCode");
+  const stopReason = str(result, "stopReason");
+  if (
+    exitReason !== undefined &&
+    status !== "unknown" &&
+    exitCode !== -1 &&
+    !(stopReason !== undefined && exitReason === "The command and its environment were stopped on request.")
+  )
+    lines.push(`${indent}Exit reason: ${exitReason}`);
+  if (isObj(result.startError) && status !== "failedToStart") {
+    const code = str(result.startError, "code");
+    const message = str(result.startError, "message");
+    const detail =
+      code !== undefined && message !== undefined && message.length > 0
+        ? `${code} — ${message}`
+        : (code ?? message ?? "unknown");
+    lines.push(`${indent}Start error: ${detail}`);
+  }
+  const flags: string[] = [];
+  if (result.terminal === true) flags.push("terminal output");
+  if (result.outputClosed === true) flags.push("output closed");
+  if (result.completionConfirmed === true) flags.push("completion confirmed");
+  if (result.invalidUtf8Observed === true) flags.push("invalid UTF-8 observed");
+  if (flags.length > 0) lines.push(`${indent}Flags: ${flags.join("; ")}`);
+  const stateVersion = num(result, "stateVersion");
+  if (stateVersion !== undefined) lines.push(`${indent}State version: ${stateVersion}`);
+  if (result.cleanup !== undefined && isObj(result.cleanup)) {
+    const cleanupStatus = humanWords(str(result.cleanup, "status") ?? "unknown");
+    const detail = str(result.cleanup, "detail");
+    lines.push(`${indent}Cleanup ${cleanupStatus}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
+  }
+  if (result.durability !== undefined && isObj(result.durability)) {
+    const durabilityStatus = humanWords(str(result.durability, "status") ?? "unknown");
+    const detail = str(result.durability, "detail");
+    lines.push(`${indent}Durability ${durabilityStatus}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
+  }
+  if (isObj(result.outputLoss)) {
+    const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
+    const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
+    const exact = bool(result.outputLoss, "exact");
+    lines.push(`${indent}Output loss: ${exact === false ? "~" : ""}${dropped} bytes dropped (${reason})`);
+  }
+  if (isObj(result.retention)) {
+    const retention = result.retention;
+    const target = num(retention, "targetSeconds");
+    const expires = str(retention, "expiresAt");
+    const expired = bool(retention, "expired");
+    const bits: string[] = [];
+    if (target !== undefined) bits.push(`${target}s`);
+    if (expires !== undefined) bits.push(`expires ${expires}`);
+    if (expired === true) bits.push("expired");
+    if (bits.length > 0) lines.push(`${indent}Retention: ${bits.join("; ")}`);
+  }
+  if (result.readFromCursor !== undefined || result.earliestCursor !== undefined || result.outputBytes !== undefined) {
+    const page: string[] = [];
+    const total = num(result, "totalOutputBytes");
+    const outputBytes = num(result, "outputBytes");
+    if (total !== undefined) page.push(`total ${bytesPhrase(total)}`);
+    if (outputBytes !== undefined) page.push(`page ${bytesPhrase(outputBytes)}`);
+    const readFrom = str(result, "readFromCursor");
+    const next = str(result, "nextCursor");
+    const earliest = str(result, "earliestCursor");
+    const latest = str(result, "latestCursor");
+    if (readFrom !== undefined) page.push(`read from ${readFrom}`);
+    if (next !== undefined) page.push(`next ${next}`);
+    if (earliest !== undefined) page.push(`earliest ${earliest}`);
+    if (latest !== undefined) page.push(`latest ${latest}`);
+    const skipped = num(result, "skippedBytes");
+    if (skipped !== undefined && skipped > 0) page.push(`skipped ${bytesPhrase(skipped)}`);
+    const unread = num(result, "unreadBytes");
+    if (unread !== undefined && unread > 0) page.push(`unread ${bytesPhrase(unread)}`);
+    const wait = num(result, "effectiveWaitSeconds");
+    if (wait !== undefined && wait > 0) page.push(`wait up to ${wait}s`);
+    if (result.observationComplete === true) page.push("observation complete");
+    if (page.length > 0) lines.push(`${indent}Page: ${page.join("; ")}`);
+  }
+  return lines;
+}
+
+function verboseOutputSection(result: Result, indent: string): string | undefined {
+  const output = result.output;
+  if (!Array.isArray(output)) return undefined;
+  const events: { stream: string; data: string; sequence?: number; offset?: number }[] = [];
+  for (const item of output) {
+    if (!isObj(item)) continue;
+    const data = str(item, "data");
+    if (data === undefined || data.length === 0) continue;
+    const sequence = num(item, "sequence");
+    const offset = num(item, "offset");
+    events.push({
+      stream: str(item, "stream") ?? "stdout",
+      data,
+      ...(sequence === undefined ? {} : { sequence }),
+      ...(offset === undefined ? {} : { offset }),
+    });
+  }
+  if (events.length === 0) return `${indent}Output: none`;
+  let section = `${indent}Output:`;
+  for (const [index, event] of events.entries()) {
+    const meta = [
+      `event ${index + 1}`,
+      event.stream,
+      ...(event.sequence === undefined ? [] : [`sequence ${event.sequence}`]),
+      ...(event.offset === undefined ? [] : [`byte offset ${event.offset}`]),
+      `${Buffer.byteLength(event.data, "utf8")} bytes`,
+    ];
+    const previous = events[index - 1];
+    if (index === 0) section += "\n";
+    else if (previous === undefined || !previous.data.endsWith("\n")) section += "\n";
+    section += `${indent}${meta.join(", ")}:\n${indent}${event.data}`;
+  }
+  return section;
+}
+
+// ── list_processes ──────────────────────────────────────────────────────────
+
+function renderListing(result: Result): string {
+  const lines: string[] = [];
+  const workspaceRoot = str(result, "workspaceRoot");
+  if (workspaceRoot !== undefined) lines.push(`Workspace root: ${workspaceRoot}`);
+  if (isObj(result.defaults)) {
+    const defaults = result.defaults;
+    const bits: string[] = [];
+    const cwd = str(defaults, "cwd");
+    const toolsDir = str(defaults, "toolsDir");
+    const vcpu = num(defaults, "vcpuCount");
+    const mem = num(defaults, "memSizeMib");
+    const timeout = num(defaults, "timeoutSeconds");
+    const user = str(defaults, "user");
+    if (cwd !== undefined) bits.push(`cwd ${cwd}`);
+    if (toolsDir !== undefined) bits.push(`tools ${toolsDir}`);
+    if (vcpu !== undefined) bits.push(`${vcpu} vCPU`);
+    if (mem !== undefined) bits.push(`${mem} MiB`);
+    if (timeout !== undefined) bits.push(`${timeout}s timeout`);
+    if (isObj(defaults.image)) {
+      const baseImage = str(defaults.image, "baseImage");
+      const imageId = str(defaults.image, "imageId");
+      if (baseImage !== undefined) bits.push(`image baseImage ${baseImage}`);
+      else if (imageId !== undefined) bits.push(`image imageId ${imageId}`);
+    }
+    if (user !== undefined) bits.push(`user ${user}`);
+    if (bits.length > 0) lines.push(`Defaults: ${bits.join("; ")}`);
+  }
+  if (isObj(result.capabilities)) {
+    const caps = result.capabilities;
+    const bits: string[] = [];
+    if (caps.stdin === true) bits.push("stdin");
+    if (isObj(caps.terminal)) {
+      const cols = num(caps.terminal, "cols");
+      const rows = num(caps.terminal, "rows");
+      if (caps.terminal.supported === true) bits.push(`terminal ${cols ?? "?"}x${rows ?? "?"}`);
+    }
+    if (bits.length > 0) lines.push(`Capabilities: ${bits.join("; ")}`);
+  }
+  if (isObj(result.limits)) {
+    const entries = Object.entries(result.limits).filter(
+      (entry): entry is [string, number] => typeof entry[1] === "number",
+    );
+    if (entries.length > 0) lines.push(`Limits: ${entries.map(([key, value]) => `${key} ${value}`).join(", ")}`);
+  }
+  if (isObj(result.operation)) {
+    const operation = result.operation;
+    const operationId = str(operation, "operationId") ?? "";
+    const status = str(operation, "status") ?? "unknown";
+    if (status === "found" && operation.execution !== undefined) {
+      lines.push(`Operation ${operationId}: found`);
+      lines.push(...renderListEntry(operation.execution));
+    } else if (status === "notFound") {
+      lines.push(`Operation ${operationId}: not found (a missing record does not prove the command never ran)`);
+    } else if (status === "expired") {
+      lines.push(
+        `Operation ${operationId}: expired (its record was discarded; this does not prove the command never ran)`,
+      );
+    } else {
+      lines.push(`Operation ${operationId}: ${status}`);
+    }
+  }
+  const executions = Array.isArray(result.executions) ? result.executions : [];
+  if (result.operation === undefined) {
+    if (executions.length === 0) {
+      lines.push(LIST_EMPTY_EXECUTIONS);
+    } else {
+      lines.push(LIST_EXECUTIONS_HEADER);
+      for (const execution of executions) lines.push(...renderListEntry(execution));
+    }
+  }
+  const continuation = str(result, "continuationToken");
+  if (continuation !== undefined) lines.push(renderContinuationToken(continuation));
+  return lines.join("\n");
+}
+
+function renderListEntry(entry: unknown): string[] {
+  const item = isObj(entry) ? entry : {};
+  if (isVerboseRecord(item)) {
+    const lines: string[] = [];
+    const id = str(item, "executionId") ?? "";
+    const label = str(item, "label");
+    const command = str(item, "commandSummary");
+    lines.push(`- ${id}${label ? ` (${label})` : ""}${command !== undefined ? `: ${command}` : ""}`);
+    const recordLines = verboseLines(item, "  ");
+    // Drop duplicate identity/command lines already shown in the bullet.
+    const status = recordLines.find((line) => line.startsWith("  Status:"));
+    const details = recordLines.filter((line) => !line.startsWith("  Command:") && !line.startsWith("  Status:"));
+    if (status !== undefined) details.unshift(status);
+    lines.push(...details);
+    return lines;
+  }
+  const id = str(item, "executionId") ?? "";
+  const label = str(item, "label");
+  const command = str(item, "commandSummary");
+  const lines = [`- ${id}${label ? ` (${label})` : ""}${command !== undefined ? `: ${command}` : ""}`];
+  lines.push(`  ${statusLine(item, { lowercase: true, separator: ", ", includeOutputBytes: true })}`);
+  lines.push(...stateDetailLines(item, "  "));
+  return lines;
+}
+
+// ── file tools ──────────────────────────────────────────────────────────────
+
+function renderFile(result: Result): string {
+  const encoding = str(result, "encoding");
+  if (encoding === "base64") return renderBase64File(result);
+  if (encoding === "utf8") return renderTextFile(result);
+  if (result.kind !== undefined) return renderStatFile(result);
+  if (Array.isArray(result.changedLines) || result.replacements !== undefined) return renderEditFile(result);
+  return renderWrittenFile(result);
+}
+
+function renderTextFile(result: Result): string {
+  const lines: string[] = [];
+  const path = str(result, "path") ?? "";
+  lines.push(`Path: ${path}`);
+  const startLine = num(result, "startLine") ?? 1;
+  const endLine = num(result, "endLine") ?? startLine - 1;
+  const totalLines = nullableNum(result, "totalLines");
+  const sizeBytes = nullableNum(result, "sizeBytes");
+  const range = formatLineRange(startLine, endLine, totalLines);
+  const size = sizeBytes === null || sizeBytes === undefined ? undefined : bytesPhrase(sizeBytes);
+  lines.push(size === undefined ? range : `${range}, ${size}`);
+  const etag = str(result, "etag");
+  if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  const modified = str(result, "lastModified");
+  if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
+  if (result.truncated === true) lines.push(...fileContinuationLines(result));
+  const content = str(result, "content") ?? "";
+  lines.push("Content:");
+  lines.push(content);
+  return lines.join("\n");
+}
+
+function formatLineRange(startLine: number, endLine: number, totalLines: number | null | undefined): string {
+  const range =
+    endLine < startLine
+      ? `Line ${startLine} (past end)`
+      : startLine === endLine
+        ? `Line ${startLine}`
+        : `Lines ${startLine}-${endLine}`;
+  if (totalLines === null || totalLines === undefined) return range;
+  if (endLine < startLine && startLine > totalLines) return `${range} of ${totalLines}`;
+  return `${range} of ${totalLines}`;
+}
+
+function fileContinuationLines(result: Result): string[] {
+  const nextOffset = num(result, "nextOffset");
+  const nextCharOffset = num(result, "nextCharOffset");
+  const cutLine = num(result, "cutLine");
+  if (nextOffset !== undefined && nextCharOffset !== undefined && cutLine !== undefined)
+    return [`Continue with offset ${nextOffset} and charOffset ${nextCharOffset} (line ${cutLine} was cut)`];
+  if (nextOffset !== undefined) return [`Continue with offset ${nextOffset}`];
+  return ["More content follows."];
+}
+
+function renderBase64File(result: Result): string {
+  const lines: string[] = [];
+  const path = str(result, "path") ?? "";
+  lines.push(`Path: ${path}`);
+  const content = str(result, "content") ?? "";
+  const chunkBytes = decodedBase64Bytes(content);
+  const offset = num(result, "offsetBytes") ?? 0;
+  const size = num(result, "sizeBytes") ?? chunkBytes;
+  if (size === 0) lines.push("Base64: 0 bytes");
+  else if (chunkBytes === 0) lines.push(`Base64: no bytes in this chunk of ${bytesPhrase(size)}`);
+  else if (offset === 0 && chunkBytes === size) lines.push(`Base64: ${bytesPhrase(size)}`);
+  else lines.push(`Base64: bytes ${offset}-${offset + chunkBytes - 1} of ${size}`);
+  const etag = str(result, "etag");
+  if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  const modified = str(result, "lastModified");
+  if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
+  const token = str(result, "continuationToken");
+  if (result.truncated === true) {
+    if (token !== undefined) lines.push(renderContinuationToken(token));
+    else lines.push("More chunks follow.");
+  }
+  lines.push("Content:");
+  lines.push(content);
+  return lines.join("\n");
+}
+
+function renderWrittenFile(result: Result): string {
+  const path = str(result, "path") ?? "";
+  const size = num(result, "sizeBytes") ?? 0;
+  const mode = num(result, "mode");
+  const lines = [`Wrote ${bytesPhrase(size)} to ${path}${mode === undefined ? "" : `; ${formatMode(mode)}`}`];
+  const etag = str(result, "etag");
+  if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  return lines.join("\n");
+}
+
+function renderEditFile(result: Result): string {
+  const path = str(result, "path") ?? "";
+  const replacements = num(result, "replacements") ?? 0;
+  const changedLines = Array.isArray(result.changedLines) ? result.changedLines : [];
+  const ranges = changedLines
+    .filter((range): range is [number, number] => Array.isArray(range) && range.length === 2)
+    .map(([first, last]) => (first === last ? `${first}` : `${first}-${last}`));
+  const replacementText = `${replacements} ${plural(replacements, "replacement", "replacements")}`;
+  let changedText = "";
+  if (ranges.length > 0) {
+    const singleLine =
+      ranges.length === 1 && !ranges[0]?.includes("-")
+        ? `changed line ${ranges[0]}`
+        : `changed lines ${ranges.join(", ")}`;
+    changedText = `, ${singleLine}`;
+  }
+  const lines = [`Edited ${path}: ${replacementText}${changedText}`];
+  const bits: string[] = [];
+  const size = num(result, "sizeBytes");
+  if (size !== undefined) bits.push(bytesPhrase(size));
+  const mode = num(result, "mode");
+  if (mode !== undefined) bits.push(formatMode(mode));
+  const etag = str(result, "etag");
+  if (etag !== null && etag !== undefined) bits.push(`ETag: ${etag}`);
+  if (bits.length > 0) lines.push(bits.join("; "));
+  return lines.join("\n");
+}
+
+function renderStatFile(result: Result): string {
+  const path = str(result, "path") ?? "";
+  const kind = str(result, "kind") ?? "file";
+  const lines: string[] = [];
+  if (kind === "directory") {
+    const modified = str(result, "lastModified");
+    lines.push(`Directory ${path}${modified !== null && modified !== undefined ? `: modified ${modified}` : ""}`);
+    return lines.join("\n");
+  }
+  const size = num(result, "sizeBytes") ?? 0;
+  const contentType = str(result, "contentType");
+  lines.push(
+    `File ${path}: ${bytesPhrase(size)}${contentType !== null && contentType !== undefined ? `, ${contentType}` : ""}`,
+  );
+  const etag = str(result, "etag");
+  if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  const modified = str(result, "lastModified");
+  if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
+  return lines.join("\n");
+}
+
+function renderFileListing(result: Result): string {
+  const path = str(result, "path") ?? "";
+  const recursive = result.recursive === true;
+  const lines = [`${recursive ? "Recursive" : "Immediate"} listing of ${path}:`];
+  const entries = Array.isArray(result.entries) ? result.entries : [];
+  if (entries.length === 0) lines.push(LIST_EMPTY_ENTRY);
+  else for (const entry of entries) lines.push(renderFileEntryLine(entry));
+  const excluded = renderExcludedReport(result.excluded);
+  if (excluded !== undefined) lines.push(excluded);
+  const token = str(result, "continuationToken");
+  if (token !== undefined) lines.push(renderContinuationToken(token));
+  return lines.join("\n");
+}
+
+function renderGlob(result: Result): string {
+  const pattern = str(result, "pattern") ?? "";
+  const directory = str(result, "directory") ?? "";
+  const scanned = num(result, "scannedEntries") ?? 0;
+  const reached = result.scanLimitReached === true;
+  const lines = [
+    `Search: ${pattern} in ${directory}`,
+    `Scanned: ${scanned} ${plural(scanned, "entry", "entries")}, limit was ${reached ? "reached" : "not reached"}`,
+  ];
+  const excluded = renderExcludedReport(result.excluded);
+  if (excluded !== undefined) lines.push(excluded);
+  const paths = Array.isArray(result.paths)
+    ? result.paths.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  if (paths.length === 0) lines.push(GLOB_EMPTY_PATHS);
+  else {
+    lines.push(GLOB_PATHS_HEADER);
+    for (const path of paths) lines.push(path);
+  }
+  const token = str(result, "continuationToken");
+  if (token !== undefined) lines.push(renderContinuationToken(token));
+  return lines.join("\n");
+}
+
+function renderUnknown(result: Result): string {
+  return Object.entries(result)
+    .filter(([key, value]) => key !== "resultKind" && value !== undefined)
+    .map(([key, value]) => `${key}: ${typeof value === "string" ? value : inlineValue(value)}`)
+    .join("\n");
+}
+
+// ── helpers ─────────────────────────────────────────────────────────────────
+
+function isVerboseRecord(result: Result): boolean {
+  return (
+    result.operationId !== undefined || result.serverInstanceId !== undefined || result.bytesAccepted !== undefined
+  );
+}
+
+function isObj(value: unknown): value is Result {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function str(result: Result, key: string): string | undefined {
+  const value = result[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function num(result: Result, key: string): number | undefined {
+  const value = result[key];
+  return typeof value === "number" ? value : undefined;
+}
+
+function nullableNum(result: Result, key: string): number | null | undefined {
+  const value = result[key];
+  if (value === null) return null;
+  return typeof value === "number" ? value : undefined;
+}
+
+function nullableStr(result: Result, key: string): string | null | undefined {
+  const value = result[key];
+  if (value === null) return null;
+  return typeof value === "string" ? value : undefined;
+}
+
+function humanWords(value: string): string {
+  if (value.length === 0) return value;
+  return value.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").toLowerCase();
+}
+
+function bool(result: Result, key: string): boolean | undefined {
+  const value = result[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function plural(count: number, singular: string, pluralForm: string): string {
+  return count === 1 ? singular : pluralForm;
+}
+
+function bytesPhrase(count: number): string {
+  return `${count} ${plural(count, "byte", "bytes")}`;
+}
+
+function seconds(value: number): string {
+  return `${String(value)}s`;
+}
+
+function formatMode(mode: number): string {
+  return `mode ${mode} (0${mode.toString(8).padStart(3, "0")})`;
+}
+
+function lowerFirst(text: string): string {
+  return text.length === 0 ? text : `${text[0]?.toLowerCase() ?? ""}${text.slice(1)}`;
+}
+
+function lowerLeadingArticle(text: string): string {
+  return text.replace(/^(The|A|An) /u, (article) => article.toLowerCase());
+}
+
+function decodedBase64Bytes(content: string): number {
+  if (content.length === 0) return 0;
+  const padding = content.endsWith("==") ? 2 : content.endsWith("=") ? 1 : 0;
+  return Math.max(0, (content.length / 4) * 3 - padding);
+}

@@ -4,8 +4,8 @@
  * the configured disk's object API through one path policy.
  *
  * Each call runs inside one operation budget shared by all of its native
- * requests. Text reads return a page of lines within the serialized result
- * byte budget. List and glob pages stop at the entry limit or the serialized
+ * requests. Text reads return a page of lines within the plain-text result
+ * byte budget. List and glob pages stop at the entry limit or the rendered
  * result byte bound, whichever comes first, and keep their scan position in bounded
  * continuation state. Recursive listings and globs leave excluded directory
  * subtrees out without reading them (see `tree-scan.ts`).
@@ -21,7 +21,8 @@ import { compileGlob } from "./glob.js";
 import { type LinePage, LinePager } from "./line-pages.js";
 import type { ObjectClient, OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
-import { jsonBytes } from "./result-budget.js";
+import { GLOB_EMPTY_PATHS, GLOB_PATHS_HEADER, LIST_EMPTY_ENTRY, renderFileEntryLine } from "./response-text.js";
+import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 import { type ScanEntry, type ScanState, startScan, TreeScan } from "./tree-scan.js";
 
@@ -368,7 +369,8 @@ export class FileTools {
       pattern: input.pattern,
       paths: [],
       scannedEntries: Number.MAX_SAFE_INTEGER,
-      scanLimitReached: true,
+      // "limit was not reached" is the longer rendered phrase, so size every page against it.
+      scanLimitReached: false,
     });
     while (paths.length < input.limit) {
       const object = scan.peek();
@@ -464,15 +466,15 @@ export class FileTools {
   }
 
   /**
-   * Fail closed when a completed result exceeds the configured serialized
-   * structuredContent budget; every paging path sizes pages to prevent it.
+   * Fail closed when a completed result exceeds the configured plain-text
+   * result budget; every paging path sizes pages to prevent it.
    *
    * @param result - Result about to be returned
    * @returns The same result when it fits
    * @throws {DomainError} RESOURCE_UNAVAILABLE when it does not fit
    */
   private assertFits(result: Record<string, unknown>): Record<string, unknown> {
-    if (jsonBytes(result) <= this.limits.resultBytes) return result;
+    if (renderedBytes(result) <= this.limits.resultBytes) return result;
     throw new DomainError(
       "RESOURCE_UNAVAILABLE",
       `The result exceeds the ${this.limits.resultBytes}-byte result limit.`,
@@ -623,12 +625,12 @@ export class FileTools {
   }
 
   /**
-   * Serialized bytes available to a page's entries after its envelope and a
+   * Rendered bytes available to a page's entries after its envelope and a
    * conservative continuation token.
    *
-   * @param skeleton - Result fields other than entries and the continuation token
-   * @returns Budget for entry JSON plus separators
-   * @throws {DomainError} RESOURCE_UNAVAILABLE when the envelope alone exceeds the result limit
+   * @param skeleton - Result fields other than entries/paths and the continuation token
+   * @returns Budget for entry line bytes plus line separators
+   * @throws {DomainError} RESOURCE_UNAVAILABLE when the envelope cannot fit one entry
    */
   private entryBudget(skeleton: Record<string, unknown>): number {
     const sized = {
@@ -636,11 +638,17 @@ export class FileTools {
       continuationToken: TOKEN_PLACEHOLDER,
       excluded: { count: Number.MAX_SAFE_INTEGER, directories: [] },
     };
-    const budget = this.limits.resultBytes - jsonBytes(sized);
+    const base = renderedBytes(sized);
+    // The empty skeleton renders either "(empty)" (list_files) or "Paths: none"
+    // (glob). Adding entries replaces that marker with entry lines; each page
+    // item cost includes its trailing newline, so derive the exact difference.
+    const budget = Array.isArray(skeleton.paths)
+      ? this.limits.resultBytes - base + textBytes(GLOB_EMPTY_PATHS) - textBytes(GLOB_PATHS_HEADER)
+      : this.limits.resultBytes - base + textBytes(LIST_EMPTY_ENTRY) + 1;
     if (budget <= 0)
       throw new DomainError(
         "RESOURCE_UNAVAILABLE",
-        `The result limit cannot fit a listing envelope for ${this.limits.resultBytes} bytes.`,
+        `The result limit cannot fit a listing entry for ${this.limits.resultBytes} bytes.`,
         { recovery: "Raise resultBytes." },
       );
     return budget;
@@ -664,14 +672,14 @@ export class FileTools {
    */
   private fitResult(result: Record<string, unknown>): Record<string, unknown> {
     const limit = this.limits.resultBytes;
-    if (jsonBytes(result) <= limit) return result;
+    if (renderedBytes(result) <= limit) return result;
     const excluded = result.excluded as { count: number; directories: string[] } | undefined;
     if (excluded !== undefined) {
       const directories = [...excluded.directories];
       while (directories.length > 0) {
         directories.pop();
         const candidate = { ...result, excluded: { count: excluded.count, directories } };
-        if (jsonBytes(candidate) <= limit) return candidate;
+        if (renderedBytes(candidate) <= limit) return candidate;
       }
     }
     return this.assertFits(result);
@@ -859,23 +867,24 @@ function isKind<K extends ContinuationState["kind"]>(
 }
 
 /**
- * Serialized bytes one page item adds to the structuredContent JSON: the
- * item's compact JSON plus one separator.
+ * Rendered bytes one page item adds to a listing or glob result: its printed
+ * line plus one newline.
  *
- * @param item - Entry or path as it will be serialized into the response
- * @returns UTF-8 length of the item's JSON plus its comma
+ * @param item - Entry or path as it will be rendered into the response
+ * @returns UTF-8 length of the item's rendered line plus its newline
  */
 export function pageItemBytes(item: unknown): number {
-  return jsonBytes(item) + 1;
+  if (typeof item === "string") return textBytes(item) + 1;
+  return textBytes(renderFileEntryLine(item)) + 1;
 }
 
 /**
- * Serialized-byte budget for a text page's escaped content, after the fixed
+ * Plain-text byte budget for a read_file page's content, after the fixed
  * result fields.
  *
- * @param resultBytes - Limit on the serialized structuredContent
+ * @param resultBytes - Limit on the rendered plain-text result
  * @param path - Absolute path that will be reported in the result
- * @returns Bytes available to the JSON-escaped content
+ * @returns Bytes available to the raw content
  * @throws {DomainError} RESOURCE_UNAVAILABLE when the limit cannot fit the fixed fields and one character
  */
 function textContentBudget(resultBytes: number, path: string): number {
@@ -896,7 +905,7 @@ function textContentBudget(resultBytes: number, path: string): number {
     nextCharOffset: placeholder,
     cutLine: placeholder,
   };
-  const budget = resultBytes - jsonBytes(probe);
+  const budget = resultBytes - renderedBytes(probe);
   if (budget < 6)
     throw new DomainError(
       "RESOURCE_UNAVAILABLE",
@@ -911,18 +920,21 @@ function textContentBudget(resultBytes: number, path: string): number {
  * continuation token. The size is a multiple of three so independently encoded
  * chunks concatenate into the file's standard padded base64.
  *
- * @param resultBytes - Limit on the serialized structuredContent
+ * @param resultBytes - Limit on the rendered plain-text result
  * @param path - Absolute path that will be reported in the result
  * @returns Raw bytes per chunk, at least 3
  * @throws {DomainError} RESOURCE_UNAVAILABLE when the limit cannot fit the fixed fields and one base64 group
  */
 function base64ChunkBytes(resultBytes: number, path: string): number {
   const placeholder = Number.MAX_SAFE_INTEGER;
+  // A nonempty sample makes the renderer emit its longest byte-range header;
+  // subtracting the sample's own base64 bytes leaves the fixed overhead.
+  const sample = "QUJD";
   const probe = {
     resultKind: "file",
     path,
     encoding: "base64",
-    content: "",
+    content: sample,
     sizeBytes: placeholder,
     etag: "x".repeat(64),
     lastModified: "2026-12-15T21:28:52.756Z",
@@ -930,7 +942,7 @@ function base64ChunkBytes(resultBytes: number, path: string): number {
     truncated: true,
     continuationToken: TOKEN_PLACEHOLDER,
   };
-  const available = resultBytes - jsonBytes(probe);
+  const available = resultBytes - (renderedBytes(probe) - textBytes(sample));
   const raw = Math.floor(available / 4) * 3;
   if (raw < 3)
     throw new DomainError(

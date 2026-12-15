@@ -1,7 +1,7 @@
 /**
- * Registers the eleven tools on an MCP server, attaching annotations, structured
- * and text results, and the bound on outgoing result size. Domain failures are
- * returned as error results rather than thrown to the protocol layer.
+ * Registers the eleven tools on an MCP server, attaching annotations and
+ * plain-text results, and the bound on outgoing result size. Domain failures
+ * are returned as error results rather than thrown to the protocol layer.
  *
  * @summary MCP registration for the eleven-tool Archil surface
  */
@@ -15,7 +15,8 @@ import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import { composeInstructions } from "./instructions.js";
 import type { Logger } from "./logging.js";
-import { jsonBytes } from "./result-budget.js";
+import { renderResult } from "./response-text.js";
+import { textBytes } from "./result-budget.js";
 import { SERVER_VERSION } from "./version.js";
 
 export const SERVER_NAME = "archil-mcp";
@@ -49,11 +50,10 @@ export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze
 export const RESULT_SIZE_CEILING = 500_000;
 
 /**
- * Characters of the largest execution page: 64 KiB of output in which every
- * byte may need a six-character JSON escape, up to 256 events with their
- * framing, and the record's other fields.
+ * Characters of the largest execution page: 64 KiB of output, up to 256
+ * events with their text framing, and the record's other fields.
  */
-const EXECUTION_PAGE_CHARS = 6 * 65_536 + 256 * 128 + 16_384;
+const EXECUTION_PAGE_CHARS = 65_536 + 256 * 128 + 16_384;
 
 /**
  * Per-tool `anthropic/maxResultSizeChars`, published in each tool's `_meta`.
@@ -92,7 +92,7 @@ export interface ServerDependencies {
   /** The `instructions` setting, sent after the built-in instructions; undefined when unset. */
   instructions?: string;
   outgoingMessageBytes: number;
-  /** Largest serialized structuredContent accepted; defaults to {@link DEFAULT_LIMITS.resultBytes}. */
+  /** Largest rendered plain-text result accepted; defaults to {@link DEFAULT_LIMITS.resultBytes}. */
   resultBytes?: number;
   logger: Logger;
 }
@@ -211,21 +211,22 @@ export function createServer(deps: ServerDependencies): McpServer {
           stopProgress();
         }
         const resultLimit = deps.resultBytes ?? DEFAULT_LIMITS.resultBytes;
-        if (jsonBytes(result) > resultLimit) {
+        let text = renderResult(result);
+        if (textBytes(text) > resultLimit) {
           isError = true;
           result = new DomainError(
             "RESOURCE_UNAVAILABLE",
             `The result would exceed the configured ${resultLimit}-byte result limit.`,
             { recovery: "Raise resultBytes for the client's result budget, or request less data." },
           ).result();
+          text = renderResult(result);
         }
-        let text = JSON.stringify(result);
-        // Structured and text forms carry the same JSON; bound the whole serialized response.
-        // A UTF-16 unit is at most three UTF-8 bytes, and the text form at most doubles in escaping:
+        // Bound the whole serialized response carrying the plain-text content block.
+        // A UTF-16 unit is at most three UTF-8 bytes and may escape to twice that:
         // a small result is far under the bound without being serialized again to measure it.
         if (
           text.length * 9 + ENVELOPE_BYTES > deps.outgoingMessageBytes &&
-          serializedBytes(text, result) > deps.outgoingMessageBytes
+          serializedBytes(text) > deps.outgoingMessageBytes
         ) {
           isError = true;
           result = new DomainError(
@@ -233,7 +234,7 @@ export function createServer(deps: ServerDependencies): McpServer {
             "The response would exceed the 16 MiB stdio message limit.",
             { recovery: "Request less output, or read the content in smaller pieces with a shell command." },
           ).result();
-          text = JSON.stringify(result);
+          text = renderResult(result);
         }
         deps.logger.event("tool.call", {
           tool: name,
@@ -243,7 +244,6 @@ export function createServer(deps: ServerDependencies): McpServer {
         });
         return {
           content: [{ type: "text" as const, text }],
-          structuredContent: result,
           ...(isError ? { isError: true } : {}),
         };
       },
@@ -361,14 +361,13 @@ function shorten(value: string): string {
 const ENVELOPE_BYTES = 1024;
 
 /**
- * Bytes of the JSON-RPC response that will carry this result, including both of its forms.
+ * Bytes of the JSON-RPC response that will carry this plain-text result.
  *
- * @param text - Text content form of the result
- * @param result - Structured content form of the result
- * @returns UTF-8 size of both forms plus a fixed allowance for the JSON-RPC envelope
+ * @param text - Text content of the result
+ * @returns UTF-8 size of the content block plus a fixed allowance for the JSON-RPC envelope
  */
-function serializedBytes(text: string, result: Record<string, unknown>): number {
-  const body = JSON.stringify({ content: [{ type: "text", text }], structuredContent: result });
+function serializedBytes(text: string): number {
+  const body = JSON.stringify({ content: [{ type: "text", text }] });
   return Buffer.byteLength(body, "utf8") + ENVELOPE_BYTES;
 }
 

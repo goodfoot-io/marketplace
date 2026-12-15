@@ -11,7 +11,7 @@ import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
 import { decodeContent, type FileToolOptions, FileTools, TEXT_SCAN_BYTES } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
-import { jsonBytes } from "../src/result-budget.js";
+import { resultBytes as renderedBytes } from "../src/result-budget.js";
 import { TokenCodec } from "../src/tokens.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 
@@ -546,7 +546,7 @@ describe("revised file contract", () => {
     expect(await code(slow.readFile({ path: "x", encoding: "utf8" }))).toBe("FILE_OPERATION_TIMEOUT");
   });
 
-  it("bounds list pages by the serialized result budget and keeps every entry across pages", async () => {
+  it("bounds list pages by the plain-text result budget and keeps every entry across pages", async () => {
     for (let index = 0; index < 6; index++) s3.put(`d/${"n".repeat(40)}${index}`, "x");
     const resultBytes = 800;
     const small = tools({ resultBytes });
@@ -561,29 +561,29 @@ describe("revised file contract", () => {
         exclude: [],
         ...(token === undefined ? {} : { continuationToken: token }),
       });
-      expect(jsonBytes(result)).toBeLessThanOrEqual(resultBytes);
+      expect(renderedBytes(result)).toBeLessThanOrEqual(resultBytes);
       const entries = result.entries as { path: string }[];
       expect(entries.length).toBeGreaterThan(0);
-      expect(entries.length).toBeLessThanOrEqual(2);
+      expect(entries.length).toBeLessThanOrEqual(3);
       seen.push(...entries.map((entry) => entry.path));
       token = result.continuationToken as string | undefined;
       pages++;
     } while (token !== undefined);
-    expect(pages).toBe(3);
+    expect(pages).toBe(2);
     expect(seen).toHaveLength(6);
     expect(new Set(seen).size).toBe(6);
   });
 
-  it("bounds glob pages by the serialized result budget and retains every match", async () => {
+  it("bounds glob pages by the plain-text result budget and retains every match", async () => {
     for (let index = 0; index < 5; index++) s3.put(`g/${"m".repeat(30)}${index}.ts`, "x");
     const resultBytes = 600;
     const small = tools({ resultBytes });
     const first = await small.glob({ pattern: "*.ts", directory: "g", limit: 1000, exclude: [] });
-    expect(jsonBytes(first)).toBeLessThanOrEqual(resultBytes);
+    expect(renderedBytes(first)).toBeLessThanOrEqual(resultBytes);
     expect((first.paths as string[]).length).toBeGreaterThan(0);
-    expect(first.paths).toHaveLength(2);
-    // The g/ directory marker is scanned (and skipped) before the two matches.
-    expect(first.scannedEntries).toBe(3);
+    expect(first.paths).toHaveLength(3);
+    // The g/ directory marker is scanned (and skipped) before the three matches.
+    expect(first.scannedEntries).toBe(4);
     const found = [...(first.paths as string[])];
     let token = first.continuationToken as string | undefined;
     while (token !== undefined) {
@@ -594,7 +594,7 @@ describe("revised file contract", () => {
         exclude: [],
         continuationToken: token,
       });
-      expect(jsonBytes(next)).toBeLessThanOrEqual(resultBytes);
+      expect(renderedBytes(next)).toBeLessThanOrEqual(resultBytes);
       found.push(...(next.paths as string[]));
       token = next.continuationToken as string | undefined;
     }
@@ -697,7 +697,7 @@ describe("read_file line pages", () => {
         offset,
         ...(charOffset === 0 ? {} : { charOffset }),
       });
-      expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
+      expect(renderedBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
       collected += page.content as string;
       pages++;
       if (page.truncated !== true) break;
@@ -708,10 +708,10 @@ describe("read_file line pages", () => {
     expect(collected).toBe(text);
   });
 
-  it("counts JSON escapes against the serialized result budget", async () => {
+  it("counts raw UTF-8 bytes against the plain-text result budget", async () => {
     s3.put("quotes.txt", `${'"'.repeat(40)}\n`.repeat(1000));
     const page = await files.readFile({ path: "quotes.txt", encoding: "utf8" });
-    expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
+    expect(renderedBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
     expect(page.truncated).toBe(true);
   });
 
@@ -729,7 +729,7 @@ describe("read_file line pages", () => {
         offset,
         ...(charOffset === 0 ? {} : { charOffset }),
       });
-      expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
+      expect(renderedBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
       collected += page.content as string;
       pages++;
       if (page.truncated !== true) break;
@@ -762,7 +762,7 @@ describe("read_file line pages", () => {
         encoding: "base64",
         ...(token === undefined ? {} : { continuationToken: token }),
       });
-      expect(jsonBytes(page)).toBeLessThanOrEqual(resultBytes);
+      expect(renderedBytes(page)).toBeLessThanOrEqual(resultBytes);
       expect(page.sizeBytes).toBe(bytes.length);
       content += page.content as string;
       token = page.continuationToken as string | undefined;

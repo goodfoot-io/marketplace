@@ -45,7 +45,7 @@ afterEach(async () => {
  *
  * @param options - Size bounds, an optional backend failure and optional configured instructions
  * @param options.outgoingMessageBytes - Bound on one serialized response
- * @param options.resultBytes - Bound on serialized structuredContent
+ * @param options.resultBytes - Bound on the rendered plain-text result
  * @param options.instructions - The `instructions` setting passed to the server
  * @param options.backendFailure - When set, every backend request rejects with this error
  * @returns The connected client, the fakes and the recorded object requests
@@ -104,16 +104,29 @@ async function call(client: Client, name: string, args: Record<string, unknown>)
 }
 
 /**
- * The text block must carry exactly the structured result.
+ * Assert the result is plain text only: one text block, no structured content.
  *
- * @param result - Tool call result expected to hold one text block that mirrors its structured content
- * @returns The structured content, or an empty object when absent
+ * @param result - Tool call result from the MCP client
+ * @returns The model-visible plain text
  */
-function expectMirrored(result: ToolResult): Record<string, unknown> {
+function textOf(result: ToolResult): string {
   expect(result.content).toHaveLength(1);
   expect(result.content[0]?.type).toBe("text");
-  expect(JSON.parse(result.content[0]?.text ?? "null")).toEqual(result.structuredContent);
-  return result.structuredContent ?? {};
+  expect(result.structuredContent).toBeUndefined();
+  expect(typeof result.content[0]?.text).toBe("string");
+  return result.content[0]?.text ?? "";
+}
+
+/**
+ * Read an execution ID from a rendered plain-text result.
+ *
+ * @param text - Rendered tool result
+ * @returns The execution ID on the first line
+ */
+function executionIdOf(text: string): string {
+  const match = /^Execution: (\S+)/mu.exec(text);
+  expect(match, text).not.toBeNull();
+  return match?.[1] ?? "";
 }
 
 describe("initialize", () => {
@@ -145,10 +158,9 @@ describe("preparation gate", () => {
     ] as const) {
       const result = await call(client, name, args);
       expect(result.isError).toBe(true);
-      expect(expectMirrored(result)).toMatchObject({
-        resultKind: "error",
-        error: { code: "PROVIDER_REJECTED", message: failure.message, recovery: failure.recovery },
-      });
+      const text = textOf(result);
+      expect(text).toContain(`Error PROVIDER_REJECTED: ${failure.message}`);
+      expect(text).toContain(`Recovery: ${failure.recovery}`);
     }
     expect(backendCalls()).toBe(2);
   });
@@ -209,8 +221,8 @@ describe("tools/list", () => {
     }
     // A base64 read of a 1 MiB file is larger than the ceiling, so read_file asks for the ceiling itself.
     expect(published.read_file).toBe(RESULT_SIZE_CEILING);
-    // The largest execution page: 64 KiB of output, every byte escaped, plus event framing.
-    expect(Number(published.exec_command)).toBeGreaterThan(6 * 65_536);
+    // The largest execution page: 64 KiB of output, plus event framing and metadata.
+    expect(Number(published.exec_command)).toBeGreaterThan(65_536);
     expect(published.stat_file).toBeUndefined();
   });
 
@@ -269,38 +281,38 @@ describe("tools/list", () => {
 });
 
 describe("tools/call", () => {
-  it("returns an execution record in matching structured and text forms", async () => {
+  it("returns a plain-text execution result without structuredContent", async () => {
     const { client, harness } = await connect();
     harness.serverless.onStart = () =>
       new FakeProcess().emit("stdout", "hello\n").finishLater({ status: "completed", exitCode: 7, reason: null });
     const result = await call(client, "exec_command", { command: "echo hello; exit 7", timeoutSeconds: 60 });
     expect(result.isError).toBeUndefined();
-    const record = expectMirrored(result);
+    const text = textOf(result);
     // A nonzero exit is a successful observation of a failed command.
-    expect(record).toMatchObject({ resultKind: "execution", status: "exited", exitCode: 7 });
+    expect(text).toMatch(/^Execution: \S+\nExited with code 7 in \d+(?:\.\d+)?s\nOutput:\nhello\n$/u);
+    expect(text).not.toMatch(/resultKind|"status"/u);
   });
 
-  it("returns a domain error with isError and the error contract", async () => {
+  it("returns a domain error as concise plain text with isError", async () => {
     const { client } = await connect();
     const result = await call(client, "read_process", { executionId: "exe-0123456789ab-0011223344556677" });
     expect(result.isError).toBe(true);
-    const error = expectMirrored(result);
-    expect(error).toMatchObject({ resultKind: "error", error: { code: "EXECUTION_NOT_FOUND" } });
-    expect(typeof (error.error as { recovery: unknown }).recovery).toBe("string");
+    const text = textOf(result);
+    expect(text).toContain("Error EXECUTION_NOT_FOUND: ");
+    expect(text).toContain("\nRecovery: ");
   });
 
   it("carries error context such as the execution an error is about", async () => {
     const { client, harness } = await connect();
     const process = new FakeProcess();
     harness.serverless.onStart = () => process;
-    const started = expectMirrored(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
-    const result = await call(client, "write_stdin", { executionId: started.executionId, data: "x" });
+    const started = textOf(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
+    const executionId = executionIdOf(started);
+    const result = await call(client, "write_stdin", { executionId, data: "x" });
     expect(result.isError).toBe(true);
-    expect(expectMirrored(result)).toMatchObject({
-      resultKind: "error",
-      error: { code: "STDIN_UNAVAILABLE" },
-      executionId: started.executionId,
-    });
+    const text = textOf(result);
+    expect(text).toContain("Error STDIN_UNAVAILABLE: ");
+    expect(text).toContain(`executionId: ${executionId}`);
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
@@ -308,17 +320,16 @@ describe("tools/call", () => {
     const { client, harness } = await connect();
     const process = new FakeProcess().killDisconnects();
     harness.serverless.onStart = () => process;
-    const started = expectMirrored(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
-    const result = await call(client, "terminate_process", { executionId: started.executionId, waitSeconds: 2 });
+    const started = textOf(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60 }));
+    const executionId = executionIdOf(started);
+    const result = await call(client, "terminate_process", { executionId, waitSeconds: 2 });
     expect(result.isError).not.toBe(true);
+    const text = textOf(result);
     // A stopped command's writes are unconfirmed, which the compact result shows; cleanup was not required.
-    expect(expectMirrored(result)).toMatchObject({
-      status: "exited",
-      stopReason: "user",
-      exitCode: null,
-      durability: { status: "unverified" },
-    });
-    expect(expectMirrored(result)).not.toHaveProperty("cleanup");
+    expect(text).toContain("Stopped on request after ");
+    expect(text).toContain("Durability unverified: ");
+    expect(text).not.toContain("Cleanup");
+    expect(text).not.toContain("Next cursor:");
     expect(process.killed).toBe(1);
   });
 
@@ -326,43 +337,49 @@ describe("tools/call", () => {
     const { client, harness } = await connect();
     harness.serverless.onStart = () =>
       new FakeProcess().emit("stdout", "hi\n").finishLater({ status: "completed", exitCode: 0, reason: null });
-    const compact = expectMirrored(await call(client, "exec_command", { command: "echo hi", timeoutSeconds: 60 }));
-    expect(compact).toMatchObject({ status: "exited", exitCode: 0, output: [{ stream: "stdout", data: "hi\n" }] });
-    expect(compact).not.toHaveProperty("serverInstanceId");
-    const verbose = expectMirrored(
-      await call(client, "read_process", { executionId: compact.executionId, verbose: true }),
-    );
-    expect(verbose).toMatchObject({ serverInstanceId: harness.instanceId, completionConfirmed: true });
+    const compact = textOf(await call(client, "exec_command", { command: "echo hi", timeoutSeconds: 60 }));
+    expect(compact).toContain("Exited with code 0 in ");
+    expect(compact).toContain("Output:\nhi\n");
+    expect(compact).not.toContain("serverInstanceId");
+    expect(compact).not.toContain("Next cursor:");
+    const executionId = executionIdOf(compact);
+    const verbose = textOf(await call(client, "read_process", { executionId, verbose: true }));
+    expect(verbose).toContain(`server ${harness.instanceId}`);
+    expect(verbose).toContain("completion confirmed");
+    expect(verbose).toContain("State version: ");
     const refused = await call(client, "read_process", {
-      executionId: compact.executionId,
-      cursor: compact.nextCursor,
+      executionId,
+      cursor: "cursor-from-result",
       from: "end",
     });
-    expect(expectMirrored(refused)).toMatchObject({ error: { code: "INVALID_ARGUMENT" } });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("Error INVALID_ARGUMENT: ");
   });
 
-  it("serializes a default page of ordinary text to well under 40,000 characters", async () => {
+  it("keeps a default page of ordinary text well under 40,000 plain-text bytes", async () => {
     const { client, harness } = await connect();
-    // Typical test-runner output: quotes, paths and newlines, which JSON escaping lengthens.
+    // Typical test-runner output: quotes, paths and newlines, shown raw in plain text.
     const line = '  ✓ tests/server.test.ts > tools/call > returns "an execution" record (12 ms)\n';
     harness.serverless.onStart = () =>
       new FakeProcess()
         .emit("stdout", line.repeat(2000))
         .finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = await call(client, "exec_command", { command: "npm test", timeoutSeconds: 60 });
-    expect(expectMirrored(result).hasMoreOutput).toBe(true);
-    expect(result.content[0]?.text.length).toBeLessThan(40_000);
+    const text = textOf(result);
+    expect(text).toContain("bytes unread");
+    expect(text).toContain("Next cursor: ");
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
   });
 
   it("delivers control characters sent as JSON string escapes byte for byte", async () => {
     const { client, harness } = await connect();
     const process = new FakeProcess();
     harness.serverless.onStart = () => process;
-    const started = expectMirrored(
-      await call(client, "exec_command", { command: "cat", terminal: true, timeoutSeconds: 60 }),
-    );
-    const sent = await call(client, "write_stdin", { executionId: started.executionId, data: "\u0003\u0004" });
-    expect(expectMirrored(sent)).toMatchObject({ resultKind: "input", deliveryStatus: "handedOff" });
+    const started = textOf(await call(client, "exec_command", { command: "cat", terminal: true, timeoutSeconds: 60 }));
+    const executionId = executionIdOf(started);
+    const sent = await call(client, "write_stdin", { executionId, data: "\u0003\u0004" });
+    expect(sent.isError).not.toBe(true);
+    expect(textOf(sent)).toContain("handed off");
     expect(process.rawInputs.map((bytes) => [...bytes])).toEqual([[3, 4]]);
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
@@ -380,7 +397,7 @@ describe("tools/call", () => {
     const { client, harness, requests } = await connect();
     const result = await call(client, name, args);
     expect(result.isError).toBe(true);
-    expect(expectMirrored(result)).toMatchObject({ resultKind: "error", error: { code: "INVALID_ARGUMENT" } });
+    expect(textOf(result)).toContain("Error INVALID_ARGUMENT: ");
     expect(harness.serverless.starts).toHaveLength(0);
     expect(harness.dedicated.creates).toHaveLength(0);
     expect(requests).toHaveLength(0);
@@ -395,14 +412,15 @@ describe("tools/call", () => {
 
   it("replaces a response above the outgoing message bound with RESOURCE_UNAVAILABLE", async () => {
     const { client, harness } = await connect({ outgoingMessageBytes: 64 * 1024 });
-    // Quotes double under JSON escaping, and the text block is escaped once more inside the message.
+    // The raw quotes fit the result budget, but escaping them inside the JSON-RPC text block exceeds the message bound.
     harness.serverless.onStart = () =>
       new FakeProcess()
-        .emit("stdout", '"'.repeat(30_000))
+        .emit("stdout", '"'.repeat(35_000))
         .finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = await call(client, "exec_command", { command: "big", timeoutSeconds: 60, maxOutputBytes: 65_536 });
     expect(result.isError).toBe(true);
-    expect(expectMirrored(result)).toMatchObject({ error: { code: "RESOURCE_UNAVAILABLE" } });
+    expect(textOf(result)).toContain("Error RESOURCE_UNAVAILABLE: ");
+    expect(textOf(result)).toContain("stdio message limit");
   });
 
   it("replaces a response above the result byte bound with RESOURCE_UNAVAILABLE", async () => {
@@ -413,15 +431,16 @@ describe("tools/call", () => {
         .finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = await call(client, "exec_command", { command: "big", timeoutSeconds: 60, maxOutputBytes: 65_536 });
     expect(result.isError).toBe(true);
-    expect(expectMirrored(result)).toMatchObject({
-      error: { code: "RESOURCE_UNAVAILABLE", message: expect.stringContaining("result limit") },
-    });
+    const text = textOf(result);
+    expect(text).toContain("Error RESOURCE_UNAVAILABLE: ");
+    expect(text).toContain("result limit");
   });
 
   it("serves file tools without compute", async () => {
     const { client, harness } = await connect();
     const result = await call(client, "stat_file", { path: "/mnt/archil" });
-    expect(expectMirrored(result)).toMatchObject({ resultKind: "file", path: "/mnt/archil", kind: "directory" });
+    expect(result.isError).not.toBe(true);
+    expect(textOf(result)).toMatch(/^Directory \/mnt\/archil/iu);
     expect(harness.serverless.starts).toHaveLength(0);
   });
 
@@ -429,7 +448,7 @@ describe("tools/call", () => {
     const { client } = await connect();
     const result = await call(client, "read_file", { path: "notes.txt" });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).not.toContain("key-secret-value");
+    expect(textOf(result)).not.toContain("key-secret-value");
   });
 
   it("reports progress with the command while a call outlasts the delay", async () => {

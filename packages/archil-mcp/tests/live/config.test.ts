@@ -29,6 +29,7 @@ import {
   loadCredentials,
   MAIN,
   ownerIdOf,
+  parseToolResponse,
   type Result,
   sleep,
   teardown,
@@ -98,7 +99,7 @@ async function connect(project: string, env: Record<string, string>): Promise<Se
   await client.connect(transport);
   const call = async (name: string, args: Record<string, unknown>): Promise<Result> => {
     const response = await client.callTool({ name, arguments: args }, { timeout: 120_000 });
-    return { ...(response.structuredContent ?? {}), isError: response.isError === true } as Result;
+    return parseToolResponse(name, response);
   };
   return {
     call,
@@ -219,7 +220,7 @@ describe("archil-mcp.json drives real runs", () => {
         { name: "exec_command", arguments: { command: "cat cfg/hello.txt" } },
         { timeout: 120_000 },
       );
-      let result = { ...(response.structuredContent ?? {}), isError: response.isError === true } as Result;
+      let result = parseToolResponse("exec_command", response);
       let output = textOf(result);
       const deadline = Date.now() + 120_000;
       // The default result is compact: the command is done once it has ended and its output is read.
@@ -232,7 +233,7 @@ describe("archil-mcp.json drives real runs", () => {
           },
           { timeout: 120_000 },
         );
-        result = { ...(next.structuredContent ?? {}), isError: next.isError === true } as Result;
+        result = parseToolResponse("read_process", next);
         output += textOf(result);
       }
       expect(result.isError, stderr).toBe(false);

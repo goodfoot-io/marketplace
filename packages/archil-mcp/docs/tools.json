@@ -106,7 +106,7 @@
         "additionalProperties": false
       },
       "_meta": {
-        "anthropic/maxResultSizeChars": 442368
+        "anthropic/maxResultSizeChars": 114688
       }
     },
     {
@@ -191,7 +191,7 @@
         }
       },
       "_meta": {
-        "anthropic/maxResultSizeChars": 442368
+        "anthropic/maxResultSizeChars": 114688
       }
     },
     {
@@ -303,7 +303,7 @@
         ]
       },
       "_meta": {
-        "anthropic/maxResultSizeChars": 442368
+        "anthropic/maxResultSizeChars": 114688
       }
     },
     {
@@ -382,7 +382,7 @@
         }
       },
       "_meta": {
-        "anthropic/maxResultSizeChars": 442368
+        "anthropic/maxResultSizeChars": 114688
       }
     },
     {

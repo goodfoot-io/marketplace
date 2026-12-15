@@ -16,6 +16,10 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Archil, type Disk, type Sandbox } from "disk";
+import { parseToolResponse, type Result } from "./plain-text.js";
+
+export type { Result } from "./plain-text.js";
+export { parseToolResponse } from "./plain-text.js";
 
 export const PACKAGE_ROOT = new URL("../../", import.meta.url).pathname;
 export const MAIN = join(PACKAGE_ROOT, "build/dist/src/main.js");
@@ -126,8 +130,6 @@ export function ownerIdOf(stateDir: string): string {
   return parsed.ownerId;
 }
 
-export type Result = Record<string, unknown> & { isError: boolean };
-
 /** Tools whose results the live gates read in their verbose form by default. */
 const VERBOSE_BY_DEFAULT = new Set(["exec_command", "read_process", "write_stdin", "terminate_process"]);
 
@@ -190,13 +192,12 @@ export class LiveServer {
    *
    * @param name - Tool to call
    * @param args - Tool arguments
-   * @returns The structured result with its isError flag
+   * @returns The parsed plain-text result with its isError flag
    */
   async call(name: string, args: Record<string, unknown>): Promise<Result> {
     const verbose = VERBOSE_BY_DEFAULT.has(name) && !("verbose" in args) ? { verbose: true } : {};
     const response = await this.client.callTool({ name, arguments: { ...args, ...verbose } }, { timeout: 120_000 });
-    const structured = (response.structuredContent ?? {}) as Record<string, unknown>;
-    return { ...structured, isError: response.isError === true };
+    return parseToolResponse(name, response);
   }
 
   /**
@@ -328,12 +329,11 @@ export class RawServer {
     return response;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async callTool(name: string, args: Record<string, unknown>): Promise<Result> {
     const response = await this.request("tools/call", { name, arguments: args });
-    const result = response.result as { structuredContent?: Record<string, unknown> } | undefined;
-    if (result?.structuredContent === undefined)
-      throw new Error(`tools/call ${name} failed: ${JSON.stringify(response)}`);
-    return result.structuredContent;
+    const result = response.result as { content?: unknown; isError?: unknown } | undefined;
+    if (result === undefined) throw new Error(`tools/call ${name} failed: ${JSON.stringify(response)}`);
+    return parseToolResponse(name, result);
   }
 
   endInput(): void {

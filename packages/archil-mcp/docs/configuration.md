@@ -158,7 +158,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
 | `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
 | `maxWaitSeconds` | integer (0–50) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `50` | yes | Longest wait for an observation in seconds. |
-| `resultBytes` | integer (4096–16777216) | `--result-bytes` | `ARCHIL_MCP_RESULT_BYTES` | `40000` | yes | Largest serialized structuredContent of one tool result in bytes; large results are paged losslessly below this size. |
+| `resultBytes` | integer (4096–16777216) | `--result-bytes` | `ARCHIL_MCP_RESULT_BYTES` | `40000` | yes | Largest plain-text tool result in bytes; large results are paged losslessly below this size. |
 | `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledgers. Servers may share it. |
 | `spoolDir` | string | `--spool-dir` | `ARCHIL_MCP_SPOOL_DIR` | — | yes | Local directory for execution output. |
 | `log` | string | `--log` | `ARCHIL_MCP_LOG` | — | yes | Append private JSONL diagnostics to this local file. |
@@ -475,9 +475,9 @@ When a client connects, the server's `initialize` response carries instructions:
 |---|---|---|---|---|
 | Result byte budget | `--result-bytes=<n>` | `ARCHIL_MCP_RESULT_BYTES` | 40000 | 4096–16777216 |
 
-**Byte budget.** Every tool result is kept within `resultBytes` bytes of serialized `structuredContent`, which is what MCP clients count and what Codex serializes; the text content block carries the same JSON. The default of 40,000 bytes stays below Codex's roughly 48,000-byte result truncation limit. Raise it when the client holds larger results, or lower it for a client with a tighter limit. `list_processes` with `includeServerInfo` reports the active value as `limits.resultBytes`.
+**Byte budget.** Every tool result is kept within `resultBytes` UTF-8 bytes of rendered plain text in `content[0].text`, which is what Codex and other clients show to the model; results include no `structuredContent` and the budget has no JSON escaping overhead. The default of 40,000 bytes stays below Codex's roughly 48,000-byte result truncation limit. Raise it when the client holds larger results, or lower it for a client with a tighter limit. `list_processes` with `includeServerInfo` prints the active value on its `Limits:` line.
 
-**Lossless paging.** Execution output, `read_file` text and base64 content, `list_files`, `glob` and `list_processes` pages are sized to fit the budget and continue with a cursor or continuation token, so no data is cut at the client. A result that cannot be paged to fit, such as a status record or error whose fixed fields alone exceed the budget, fails closed with `RESOURCE_UNAVAILABLE` instead of returning a result the client would truncate. The separate 16 MiB stdio message bound still applies. See [results.md](results.md#how-results-arrive).
+**Lossless paging.** Execution output, `read_file` text and base64 content, `list_files`, `glob` and `list_processes` pages are sized to fit the budget and continue with a cursor or continuation token, so no data is cut at the client. A result that cannot be paged to fit, such as a status record or error whose fixed text alone exceeds the budget, fails closed with `RESOURCE_UNAVAILABLE` instead of returning a result the client would truncate. The separate 16 MiB stdio message bound still applies. See [results.md](results.md#how-results-arrive).
 
 ## Local state and cleanup ownership
 
@@ -661,10 +661,9 @@ Execution and local storage
   --max-wait-seconds=<n>        Longest wait for an observation (default 50,
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
-  --result-bytes=<n>            Largest serialized structuredContent of one
-                                tool result in bytes (default 40000,
-                                4096–16777216). Large results are paged
-                                losslessly below this size.
+  --result-bytes=<n>            Largest plain-text tool result in bytes
+                                (default 40000, 4096–16777216). Large results
+                                are paged losslessly below this size.
                                 Environment ARCHIL_MCP_RESULT_BYTES.
   --state-dir=<path>            Local directory for the cleanup owner and
                                 orphan ledgers. Servers may share it. Bound

@@ -1,0 +1,12 @@
+packages/archil-mcp/docs/results.md#L19-L36 rk64:f401bb1c04fcec29
+packages/archil-mcp/docs/results.md#L38-L235 rk64:56c61d7d70e7c46d
+packages/archil-mcp/docs/results.md#L236-L370 rk64:eebac30ed07fd86a
+packages/archil-mcp/docs/results.md#L416-L465 rk64:1b36f55553f89354
+packages/archil-mcp/scripts/docs/guide.ts rk64:7057b07946f74888
+packages/archil-mcp/src/response-text.ts rk64:cdf8e1d8ffe384d0
+packages/archil-mcp/src/server.ts#L213-L248 rk64:55d0db6e12a695cf
+packages/archil-mcp/tests/live/plain-text.ts rk64:a71a52a50d47342a
+packages/archil-mcp/tests/response-text.test.ts rk64:4940a09c57b3e819
+packages/archil-mcp/tests/server.test.ts#L107-L116 rk64:5b340457a2b0044c
+
+The model-facing tool-result format is a plain-text rendering of internal structured results with no structuredContent, produced by the renderer at the server boundary; the server boundary, guide prose and docs explain the same line layout that tests/response-text.test.ts asserts exactly and tests/live/plain-text.ts inverts to verify live responses. The renderer is authoritative and generated-docs freshness checks cover only mechanical fields, so changing labels, omitted filler, paging lines or error layout requires updating the boundary, hand-written prose, examples and both parsers together.

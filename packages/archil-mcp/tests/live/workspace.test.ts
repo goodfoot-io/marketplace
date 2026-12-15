@@ -291,11 +291,12 @@ describe("gate 8: output pressure", () => {
         executionId: started.executionId,
         maxOutputBytes: 65_536,
         waitSeconds: 0,
+        verbose: false,
         ...(typeof cursor === "string" ? { cursor } : {}),
       });
       expect(page.isError).toBe(false);
-      expect(Number(page.outputBytes)).toBeLessThanOrEqual(65_536);
       const text = textOf(page);
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(65_536);
       expect(text.includes("�")).toBe(false);
       collected += text;
       pages++;

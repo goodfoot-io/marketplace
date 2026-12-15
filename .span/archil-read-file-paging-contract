@@ -1,12 +1,13 @@
-packages/archil-mcp/docs/results.md#L230-L238 rk64:a09817a1fd250faa
-packages/archil-mcp/scripts/docs/guide.ts#L45-L49 rk64:d15525e27e2f39d8
+packages/archil-mcp/docs/results.md#L240-L277 rk64:9f3dc9d9fd4baa92
+packages/archil-mcp/scripts/docs/guide.ts#L45-L49 rk64:c27ce32446d43bff
 packages/archil-mcp/src/contracts.ts#L40-L41 rk64:0b3231d8a0bb36cb
 packages/archil-mcp/src/contracts.ts#L286-L320 rk64:0c7e474a844470a1
 packages/archil-mcp/src/contracts.ts#L675-L705 rk64:ed525fa16c8fd4c2
-packages/archil-mcp/src/files.ts#L110-L176 rk64:d00b39ef4ebf5ba2
-packages/archil-mcp/src/files.ts#L418-L464 rk64:1c2e774fd770a983
-packages/archil-mcp/src/files.ts#L872-L942 rk64:20150cfe0ed87360
-packages/archil-mcp/src/instructions.ts#L18-L18 rk64:12c0d7f03dcba6e0
-packages/archil-mcp/src/line-pages.ts rk64:2668f35e57af78f9
+packages/archil-mcp/src/files.ts#L111-L177 rk64:d00b39ef4ebf5ba2
+packages/archil-mcp/src/files.ts#L420-L466 rk64:1c2e774fd770a983
+packages/archil-mcp/src/files.ts#L881-L954 rk64:be336f009e6dfc84
+packages/archil-mcp/src/instructions.ts#L18-L18 rk64:d2ce1b45e1c76be2
+packages/archil-mcp/src/line-pages.ts rk64:0bd17fe9e1fcd1bc
+packages/archil-mcp/src/response-text.ts#L648-L717 rk64:52148986946035f2
 
-The read_file contract in contracts.ts, instructions.ts, docs/results.md and scripts/docs/guide.ts states the line-page and base64 fields implemented by files.ts and line-pages.ts: charOffset, nextOffset, nextCharOffset and cutLine lossless continuations, result-budget-sized text segments, and base64 offsetBytes/truncated/continuationToken chunks that resume with FILE_CHANGED detection. The implementation is authoritative, and generated-docs freshness tests check only mechanical rendering, so changing a paging field, budget rule or resume semantic without updating these model-facing descriptions leaves callers with the wrong recovery instructions.
+The read_file model-facing contract in response-text.ts, contracts.ts, instructions.ts, docs/results.md and scripts/docs/guide.ts states the plain-text line-page and base64 continuation labels implemented by files.ts and line-pages.ts: Continue with offset/charOffset and cut-line text for lossless text pages sized to the rendered result budget, and Base64 byte ranges with Continue with continuationToken chunks that resume with FILE_CHANGED detection. The implementation is authoritative, and generated-docs freshness tests check only mechanical rendering, so changing a paging label, budget rule or resume semantic without updating these model-facing descriptions leaves callers with the wrong recovery instructions.

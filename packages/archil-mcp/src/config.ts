@@ -73,7 +73,7 @@ export interface Limits {
   envBytes: number;
   outputDefaultBytes: number;
   outputMaxBytes: number;
-  /** Largest serialized structuredContent of one tool result in bytes. */
+  /** Largest rendered plain-text tool result in bytes. */
   resultBytes: number;
   outputEventsPerPage: number;
   transcriptBytesPerExecution: number;
@@ -102,11 +102,12 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   commandBytes: 65_536,
   envEntries: 128,
   envBytes: 65_536,
-  // A default page of ordinary text serializes to well under the ~40,000 characters MCP clients show inline.
+  // A default page of ordinary text renders to well under the ~40,000 bytes MCP clients show inline.
   outputDefaultBytes: 24_576,
   outputMaxBytes: 65_536,
-  // Codex truncates a structured result over its ~48,000-byte model budget
+  // Codex truncates a tool result over its ~48,000-byte model budget
   // (10,000 tokens, 20% allowance, plus its header); 40,000 leaves headroom.
+  // The budget measures the rendered plain-text result the model receives.
   resultBytes: 40_000,
   outputEventsPerPage: 256,
   transcriptBytesPerExecution: 256 * 1024 * 1024,
@@ -185,7 +186,7 @@ export interface ServerConfig extends ArchilConnection {
   timeoutSeconds: number;
   maxConcurrentExecutions: number;
   maxWaitSeconds: number;
-  /** Largest serialized structuredContent of one tool result in bytes. */
+  /** Largest rendered plain-text tool result in bytes. */
   resultBytes: number;
   stateDir: string;
   spoolDir?: string;
@@ -283,10 +284,9 @@ Execution and local storage
   --max-wait-seconds=<n>        Longest wait for an observation (default 50,
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
-  --result-bytes=<n>            Largest serialized structuredContent of one
-                                tool result in bytes (default 40000,
-                                4096–16777216). Large results are paged
-                                losslessly below this size.
+  --result-bytes=<n>            Largest plain-text tool result in bytes
+                                (default 40000, 4096–16777216). Large results
+                                are paged losslessly below this size.
                                 Environment ARCHIL_MCP_RESULT_BYTES.
   --state-dir=<path>            Local directory for the cleanup owner and
                                 orphan ledgers. Servers may share it. Bound

@@ -1,9 +1,10 @@
 /**
  * Validates real tool results against the internal result schemas in
  * `contracts.ts`, so the result contract and the results cannot drift apart,
- * and asserts that `tools/list` publishes no `outputSchema`. Every result kind
- * of the file tools is produced through an in-memory MCP client against a fake
- * object API; the execution tools run against the scripted provider fakes.
+ * and asserts that `tools/list` publishes no `outputSchema`. Handlers run
+ * through the same parsed inputs the MCP server passes them: file tools
+ * against a fake object API and execution tools against the scripted provider
+ * fakes. The MCP server test covers their plain-text surface.
  *
  * To cover another result shape, add a case to `CASES` under its tool name.
  *
@@ -13,7 +14,8 @@
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS } from "../src/config.js";
-import { OUTPUT_SCHEMAS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
+import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
+import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
 import { createServer } from "../src/server.js";
@@ -174,6 +176,9 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
 let s3: FakeS3;
 let harness: Harness;
 let client: Client;
+let files: FileTools;
+const serverDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
+const schemas = buildInputSchemas(serverDefaults);
 
 beforeAll(async () => {
   s3 = new FakeS3();
@@ -188,10 +193,10 @@ beforeAll(async () => {
   s3.put(".git/HEAD", "x");
   harness = createHarness();
   const objects = new ObjectClient({ baseUrl: s3.baseUrl, diskId: s3.diskId, apiKey: "key-test" });
-  const files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
+  files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
   const server = createServer({
     backend: async () => ({ manager: harness.manager, files }),
-    defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 },
+    defaults: serverDefaults,
     outgoingMessageBytes: 16 * 1024 * 1024,
     logger: harness.logger,
   });
@@ -209,9 +214,43 @@ afterAll(async () => {
   await s3?.stop();
 });
 
+async function invoke(name: ToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  try {
+    switch (name) {
+      case "exec_command":
+        return await harness.manager.execCommand(schemas.exec_command.parse(args));
+      case "read_process":
+        return await harness.manager.readProcess(schemas.read_process.parse(args));
+      case "write_stdin":
+        return await harness.manager.writeStdin(schemas.write_stdin.parse(args));
+      case "terminate_process":
+        return await harness.manager.terminateProcess(schemas.terminate_process.parse(args));
+      case "list_processes":
+        return await harness.manager.listProcesses(schemas.list_processes.parse(args));
+      case "read_file":
+        return await files.readFile(schemas.read_file.parse(args));
+      case "write_file":
+        return await files.writeFile(schemas.write_file.parse(args));
+      case "edit_file":
+        return await files.editFile(schemas.edit_file.parse(args));
+      case "list_files":
+        return await files.listFiles(schemas.list_files.parse(args));
+      case "stat_file":
+        return await files.statFile(schemas.stat_file.parse(args));
+      case "glob":
+        return await files.glob(schemas.glob.parse(args));
+    }
+  } catch (error) {
+    if (error instanceof DomainError) return error.result();
+    if (typeof error === "object" && error !== null && "issues" in error)
+      return new DomainError("INVALID_ARGUMENT", "The arguments are invalid.").result();
+    throw error;
+  }
+}
+
 async function call(name: ToolName, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const result = await client.callTool({ name, arguments: args });
-  return { ...(result.structuredContent ?? {}), isError: result.isError === true };
+  const result = await invoke(name, args);
+  return { ...result, isError: result.resultKind === "error" };
 }
 
 describe("internal output schemas", () => {
