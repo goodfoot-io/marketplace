@@ -155,6 +155,9 @@ dist/
 # Exception: the span namespace is not build output
 !.span/build/
 
+# Span tooling context temp files
+.span/.context-*.tmp
+
 # Additional logs
 npm-debug.log*
 yarn-debug.log*
