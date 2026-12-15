@@ -348,6 +348,57 @@ describe("env from config files", () => {
   });
 });
 
+describe("instructions from config files", () => {
+  it("keeps the text without surrounding whitespace and leaves instructions unset without it", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", instructions: "  Run tests with $TEST_CMD.\nThen lint.\n" });
+    expect(parseConfig([], env, project).instructions).toBe("Run tests with $TEST_CMD.\nThen lint.");
+    writeJson(projectFile(), { diskId: "dsk-1" });
+    expect(parseConfig([], env, project)).not.toHaveProperty("instructions");
+  });
+
+  it("takes the project file's text in place of the user file's", () => {
+    writeJson(userFile(), { diskId: "dsk-1", instructions: "From the user file." });
+    expect(parseConfig([], env, project).instructions).toBe("From the user file.");
+    writeJson(projectFile(), { instructions: "From the project file." });
+    expect(parseConfig([], env, project).instructions).toBe("From the project file.");
+  });
+
+  it("sets no length limit", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", instructions: "x".repeat(100_000) });
+    expect(parseConfig([], env, project).instructions).toHaveLength(100_000);
+  });
+
+  it.each([
+    ["an empty string", "", "instructions (from FILE) must be a nonempty string."],
+    ["a non-string", ["a"], "instructions (from FILE) must be a nonempty string."],
+    ["blank text", " \n\t", "instructions (from FILE) must not be blank."],
+    ["a NUL", "a\0b", "instructions (from FILE) contains NUL."],
+  ])("refuses %s, naming the key and file", (_name, instructions, message) => {
+    writeJson(projectFile(), { diskId: "dsk-1", instructions });
+    expect(() => parseConfig([], env, project)).toThrow(message.replace("FILE", projectFile()));
+  });
+
+  it("is not checked for text that looks like an API key, unlike other values", () => {
+    writeJson(projectFile(), { diskId: "dsk-1", instructions: "key-value stores are preferred." });
+    expect(parseConfig([], env, project).instructions).toBe("key-value stores are preferred.");
+    writeJson(projectFile(), { diskId: "dsk-1", instructions: "Notes.", workdir: "key-abc" });
+    expect(() => parseConfig([], env, project)).toThrow(`${projectFile()} must not hold credentials`);
+  });
+
+  it("is reported by archil-mcp config with its opening, length and file", () => {
+    const text = `${"a".repeat(60)}bcd`;
+    writeJson(projectFile(), { diskId: "dsk-1", instructions: text });
+    const row = explainConfig([], env, project).rows.find((entry) => entry.key === "instructions");
+    expect(row).toEqual({ key: "instructions", value: `"${"a".repeat(60)}…" (63 characters)`, source: projectFile() });
+    writeJson(projectFile(), { diskId: "dsk-1" });
+    expect(explainConfig([], env, project).rows.find((entry) => entry.key === "instructions")).toEqual({
+      key: "instructions",
+      value: "not set",
+      source: "default",
+    });
+  });
+});
+
 describe("cp settings from config files", () => {
   it("reads connection settings, the parallel default and exclude patterns", () => {
     writeJson(userFile(), { diskId: "dsk-user", cp: { parallel: 16, exclude: ["*.log"] } });

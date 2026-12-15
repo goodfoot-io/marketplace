@@ -18,6 +18,7 @@ import {
 import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
+import { composeInstructions } from "./instructions.js";
 import type { Logger } from "./logging.js";
 import { SERVER_VERSION } from "./version.js";
 
@@ -79,20 +80,6 @@ export const MAX_RESULT_SIZE_CHARS: Readonly<Partial<Record<ToolName, number>>> 
   glob: RESULT_SIZE_CEILING,
 });
 
-/**
- * Server instructions sent at initialization. Clients that search their tools
- * match against these words, so the ones a search would use come first.
- * Kept under the 4,096 characters Claude Code accepts.
- */
-export const SERVER_INSTRUCTIONS = [
-  "Shell and files on a remote Archil disk: run commands (Bash) in a cloud sandbox, and read, write, edit, list and search files at /mnt/archil.",
-  "Run a command with exec_command. Each command starts in a fresh environment, so only files under /mnt/archil persist between commands; follow a command that is still running with read_process.",
-  "The file tools (read_file, edit_file, write_file, list_files, glob, stat_file) start no compute. Their relative paths resolve from /mnt/archil, never from a command's cwd.",
-  "read_file returns a page of lines: continue from nextOffset when truncated is true. Change part of a file with edit_file rather than rewriting it with write_file.",
-  "Recursive list_files and glob skip .git and node_modules unless exclude says otherwise, and report skipped directories in excluded.",
-  "Reuse operationId, writeId and cursors exactly when recovering a lost response.",
-].join(" ");
-
 /** The services tool calls need; obtained per call, so the server can answer before Archil is checked. */
 export interface ToolBackend {
   manager: ExecutionManager;
@@ -106,6 +93,8 @@ export interface ServerDependencies {
    */
   backend: () => Promise<ToolBackend>;
   defaults: StartupDefaults;
+  /** The `instructions` setting, sent after the built-in instructions; undefined when unset. */
+  instructions?: string;
   outgoingMessageBytes: number;
   logger: Logger;
 }
@@ -124,7 +113,7 @@ export function createServer(deps: ServerDependencies): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
-      instructions: SERVER_INSTRUCTIONS,
+      instructions: composeInstructions(deps.instructions),
     },
   );
   const schemas = buildInputSchemas(deps.defaults);

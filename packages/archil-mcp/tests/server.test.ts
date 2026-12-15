@@ -11,6 +11,7 @@ import { DEFAULT_LIMITS } from "../src/config.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
+import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { ObjectClient } from "../src/object-client.js";
 import {
   createServer,
@@ -18,7 +19,6 @@ import {
   PROGRESS_DELAY_MS,
   progressMessage,
   RESULT_SIZE_CEILING,
-  SERVER_INSTRUCTIONS,
   SERVER_NAME,
 } from "../src/server.js";
 import { TokenCodec } from "../src/tokens.js";
@@ -43,13 +43,14 @@ afterEach(async () => {
 /**
  * Build the server over fakes and connect an in-memory client.
  *
- * @param options - Outgoing size bound and an optional backend failure
+ * @param options - Outgoing size bound, an optional backend failure and optional configured instructions
  * @param options.outgoingMessageBytes - Bound on one serialized response
+ * @param options.instructions - The `instructions` setting passed to the server
  * @param options.backendFailure - When set, every backend request rejects with this error
  * @returns The connected client, the fakes and the recorded object requests
  */
 async function connect(
-  options: { outgoingMessageBytes?: number; backendFailure?: DomainError } = {},
+  options: { outgoingMessageBytes?: number; backendFailure?: DomainError; instructions?: string } = {},
 ): Promise<Connected & { backendCalls: () => number }> {
   const harness = createHarness();
   const requests: string[] = [];
@@ -72,6 +73,7 @@ async function connect(
       return backend;
     },
     defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
+    ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
     outgoingMessageBytes: options.outgoingMessageBytes ?? 16 * 1024 * 1024,
     logger: harness.logger,
   });
@@ -161,6 +163,17 @@ describe("initialize instructions", () => {
     const opening = instructions.slice(0, 160).toLowerCase();
     for (const word of ["shell", "run commands", "remote", "sandbox", "files", "/mnt/archil"])
       expect(opening, word).toContain(word);
+  });
+
+  it("send the configured instructions after the built-in text and a blank line", async () => {
+    const { client } = await connect({ instructions: "Run tests with yarn test from /mnt/archil/app." });
+    expect(client.getInstructions()).toBe(`${SERVER_INSTRUCTIONS}\n\nRun tests with yarn test from /mnt/archil/app.`);
+  });
+
+  it("send configured text of any length whole", async () => {
+    const long = "x".repeat(20_000);
+    const { client } = await connect({ instructions: long });
+    expect(client.getInstructions()).toBe(`${SERVER_INSTRUCTIONS}\n\n${long}`);
   });
 });
 

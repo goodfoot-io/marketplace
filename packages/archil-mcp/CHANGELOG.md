@@ -1,5 +1,8 @@
 # @goodfoot/archil-mcp npm package changelog
 
+## 0.7.2
+- Added `instructions` to `archil-mcp.json`: text the server sends after its built-in instructions in the `initialize` response, which Claude Code adds to the session context. The project file's text replaces the user file's; it is used as written without surrounding whitespace, with no length limit, as in the MCP specification. `archil-mcp config` shows its start, length and file
+
 ## 0.7.1
 - Raised the longest budget that runs as a serverless execution from 600 to 1800 seconds. Commands of up to 30 minutes now start in about half a second; only a longer budget gets a dedicated sandbox. Serverless executions with 600- and 1800-second budgets ran their full length and were stopped at their deadlines, but Archil documents 5 minutes, so this relies on behaviour Archil has not yet published
 

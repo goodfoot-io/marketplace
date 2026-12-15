@@ -45,6 +45,7 @@ export async function startServer(
     const server = createServer({
       backend: runtime.backend,
       defaults: { vcpuCount: config.vcpuCount, memSizeMib: config.memSizeMib, timeoutSeconds: config.timeoutSeconds },
+      ...(config.instructions === undefined ? {} : { instructions: config.instructions }),
       outgoingMessageBytes: config.limits.outgoingMessageBytes,
       logger,
     });

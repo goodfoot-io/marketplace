@@ -1,5 +1,5 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -272,6 +272,30 @@ describe("Archil check failures are tool errors", () => {
     expect(outcome.stderr).toMatch(/archil-mcp: the Archil control service could not verify disk dsk-abc123: /u);
     expect(outcome.code).toBe(0);
     expect(`${outcome.stdout}${outcome.stderr}`).not.toContain(SECRET);
+  });
+});
+
+describe("configured instructions", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("sends the config file's instructions after the built-in text in the initialize response", async () => {
+    const file = join(scratch(), "archil-mcp.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ diskId: "dsk-abc123", instructions: "Build with make from /mnt/archil/app." }),
+    );
+    const outcome = await session(
+      [`--config=${file}`, `--state-dir=${scratch()}`, ...unreachable],
+      { ARCHIL_API_KEY: SECRET },
+      { name: "list_processes", arguments: {} },
+    );
+    expect(outcome.initialize).toMatchObject({
+      result: {
+        instructions: expect.stringMatching(
+          /^Shell and files on a remote Archil disk.*\n\nBuild with make from \/mnt\/archil\/app\.$/su,
+        ),
+      },
+    });
   });
 });
 

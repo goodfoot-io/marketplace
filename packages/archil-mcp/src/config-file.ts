@@ -248,6 +248,13 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     projectFile: true,
   },
   {
+    key: "instructions",
+    type: "string",
+    description:
+      "Text the server sends to the client at startup after its own instructions; Claude Code adds it to the session context. Used exactly as written, without surrounding whitespace.",
+    projectFile: true,
+  },
+  {
     key: "cp.parallel",
     flag: "--parallel",
     type: "integer",
@@ -410,7 +417,8 @@ export function parseConfigFile(text: string, path: string, origin: ConfigOrigin
     );
   }
   if (!isObject(parsed)) throw new ConfigError(`config file ${path} must contain a JSON object.`);
-  if (containsApiKey(parsed))
+  // `instructions` is free text for the model, so it is not checked for key-shaped values.
+  if (containsApiKey(Object.entries(parsed).filter(([name]) => name !== "instructions")))
     throw new ConfigError(
       `${path} must not hold credentials; set ARCHIL_API_KEY in the environment or in a .env.archil file.`,
     );

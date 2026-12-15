@@ -15,6 +15,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 - [Resources and routing](#resources-and-routing)
 - [Working directory and shared tools](#working-directory-and-shared-tools)
 - [File owner](#file-owner)
+- [Instructions for the model](#instructions-for-the-model)
 - [Concurrency and waits](#concurrency-and-waits)
 - [Local state and cleanup ownership](#local-state-and-cleanup-ownership)
 - [Diagnostics log](#diagnostics-log)
@@ -124,7 +125,7 @@ The project file is merged over the user file key by key, so the user file can h
 
 **Paths.** Relative `stateDir`, `spoolDir` and `log` values resolve from the directory of the file that sets them. `workdir` and `toolsDir` are absolute guest paths, as on the command line. A `stateDir` from a file is used as written by the shell too, so a shell and a server sharing one cannot run at the same time.
 
-**No secrets.** The API key comes only from `ARCHIL_API_KEY`, in the environment or an [env file](#env-files). A config file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`).
+**No secrets.** The API key comes only from `ARCHIL_API_KEY`, in the environment or an [env file](#env-files). A config file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`), except in `instructions`.
 
 **Endpoints.** `baseUrl` and `s3BaseUrl` decide where the API key is sent. A project file cannot set them: otherwise running `archil-mcp` inside a cloned repository could send your key to a server that repository chose. Put them in the user file, or in a file you name with `--config`.
 
@@ -159,6 +160,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledgers. Servers may share it. |
 | `spoolDir` | string | `--spool-dir` | `ARCHIL_MCP_SPOOL_DIR` | — | yes | Local directory for execution output. |
 | `log` | string | `--log` | `ARCHIL_MCP_LOG` | — | yes | Append private JSONL diagnostics to this local file. |
+| `instructions` | string | — | — | — | yes | Text the server sends to the client at startup after its own instructions; Claude Code adds it to the session context. Used exactly as written, without surrounding whitespace. |
 | `cp.parallel` | integer (1–64) | `--parallel` | — | `8` | yes | archil-mcp cp: requests in flight at once. |
 | `cp.exclude` | string[] | `--exclude` | — | — | yes | archil-mcp cp: globs to skip, applied before any --exclude options. |
 
@@ -199,7 +201,7 @@ Config files
   replaces a variable of the same name. ARCHIL_ names and PATH are refused.
 
   Files never hold credentials: unknown keys, credential-like keys and values
-  that look like an Archil API key are refused. A project file cannot set
+  other than instructions that look like an Archil API key are refused. A project file cannot set
   baseUrl or s3BaseUrl, because they decide where the API key is sent; put
   them in the user file or in a file named with --config.
 
@@ -433,6 +435,23 @@ Running as another account has the usual limits:
 - **Root-owned directories are read-only to it**, including `/mnt/archil` itself on a new disk. Create the directories it works in with the file tools, which give them the same owner, or with a root command (`commandUser` root) and `chown`.
 - **System changes need root**: `apt-get install` and writes under `/usr` fail, and `sudo` asks for a password unless the image allows it. Keep `commandUser` at root for a workspace that installs system packages, or build an image that has them.
 - **Files created earlier by root commands** stay root's; `chown -R` them once as root to hand them over.
+
+## Instructions for the model
+
+When a client connects, the server's `initialize` response carries instructions: a short built-in text saying what the tools do, such as that each command starts in a fresh environment and that relative file paths resolve from `/mnt/archil`. Claude Code adds them to the session context next to the tool names. The `instructions` key in `archil-mcp.json` adds your own text after the built-in text, separated by a blank line:
+
+```json
+{ "instructions": "The app lives in /mnt/archil/app. Run its tests with `yarn test` there, and put build output in /mnt/archil/out." }
+```
+
+- **Added, not replaced.** The built-in text always comes first. The model relies on it to use the tools correctly, and Claude Code's tool search matches its opening words.
+- **Config files only.** It has no option or environment variable. A project file's `instructions` replaces the user file's as a whole, so keep guidance for every disk in the user file and override it per project. A project file may set it, like a repository's `CLAUDE.md` adds to the context; Claude Code asks before it starts a server from a project's `.mcp.json`.
+- **Used as written.** Nothing is expanded. Whitespace around the text is dropped, and newlines inside it are kept. Text that is blank or contains NUL is refused. Unlike every other value, it is not checked for text that looks like an API key, so keep keys out of it yourself.
+- **No length limit.** The MCP specification sets none and neither does archil-mcp. A client may still shorten long instructions; the built-in text comes first, so any cut falls on the end of yours.
+- **Read once per connection.** Claude Code reads the instructions when the server connects, so an edit takes effect after `/mcp` reconnects the server or in a new session.
+- **Guidance, not enforcement.** Some clients ignore instructions, and the model may not follow them. Use `env`, `path`, `commandUser` and the other settings for anything that must hold.
+
+`archil-mcp config` shows the start of the text, its length and the file it came from.
 
 ## Concurrency and waits
 

@@ -153,6 +153,11 @@
       "type": "string",
       "minLength": 1
     },
+    "instructions": {
+      "description": "Text the server sends to the client at startup after its own instructions; Claude Code adds it to the session context. Used exactly as written, without surrounding whitespace.",
+      "type": "string",
+      "minLength": 1
+    },
     "cp": {
       "description": "Settings for archil-mcp cp.",
       "type": "object",

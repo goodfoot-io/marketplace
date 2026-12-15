@@ -171,6 +171,8 @@ export interface ServerConfig extends ArchilConnection {
   path?: readonly string[];
   /** Variables from the config files' `env`, set for every command beneath the command's own `env`. */
   commandEnv?: Readonly<Record<string, string>>;
+  /** The `instructions` setting, sent to the client after the built-in instructions; undefined when unset. */
+  instructions?: string;
   /** The account commands run as (`commandUser` file-owner): the file owner's IDs; undefined runs them as root. */
   commandUser?: FileOwner;
   vcpuCount: number;
@@ -471,7 +473,7 @@ Config files
   replaces a variable of the same name. ARCHIL_ names and PATH are refused.
 
   Files never hold credentials: unknown keys, credential-like keys and values
-  that look like an Archil API key are refused. A project file cannot set
+  other than instructions that look like an Archil API key are refused. A project file cannot set
   baseUrl or s3BaseUrl, because they decide where the API key is sent; put
   them in the user file or in a file named with --config.
 
@@ -1037,6 +1039,7 @@ export function explainConfig(
     stateDir: config.stateDir,
     spoolDir: config.spoolDir ?? "not set (a fresh directory under the system temp directory)",
     log: config.logFile ?? "not set (off)",
+    instructions: config.instructions === undefined ? "not set" : describeInstructions(config.instructions),
     "cp.parallel": String(parallel),
     "cp.exclude": excludes.length === 0 ? "none" : excludes.join(", "),
   };
@@ -1076,6 +1079,17 @@ export function explainConfig(
     rows,
     missing,
   };
+}
+
+/**
+ * The `instructions` value as `archil-mcp config` shows it: the opening, quoted, and the length.
+ *
+ * @param text - The resolved instructions
+ * @returns The text quoted in full when short, else its first 60 characters and an ellipsis, then the character count
+ */
+function describeInstructions(text: string): string {
+  const opening = text.length <= 60 ? text : `${text.slice(0, 60)}…`;
+  return `${JSON.stringify(opening)} (${text.length} characters)`;
 }
 
 function describeSource(key: string, source: SettingSource): string {
@@ -1212,6 +1226,7 @@ function parseOptions(
   const path = resolvePath(settings, cliPath);
   const commandEnv = resolveCommandEnv(settings);
   const commandUser = resolveCommandUser(settings, connection.fileOwner);
+  const instructions = resolveInstructions(settings);
 
   const vcpuCount = settings.integer("vcpuCount");
   const memSizeMib = settings.integer("memSizeMib");
@@ -1236,6 +1251,7 @@ function parseOptions(
     ...(path === undefined ? {} : { path }),
     ...(Object.keys(commandEnv).length === 0 ? {} : { commandEnv }),
     ...(commandUser === undefined ? {} : { commandUser }),
+    ...(instructions === undefined ? {} : { instructions }),
     vcpuCount,
     memSizeMib,
     timeoutSeconds,
@@ -1279,6 +1295,23 @@ function resolveCommandEnv(settings: Settings): Readonly<Record<string, string>>
       `env holds ${bytes} UTF-8 bytes of names and values; the limit is ${DEFAULT_LIMITS.envBytes}.`,
     );
   return values;
+}
+
+/**
+ * The `instructions` setting, without surrounding whitespace. Like the MCP
+ * specification, it sets no length limit.
+ *
+ * @param settings - Settings accessor; records the source of `instructions`
+ * @returns The text, or undefined when no file sets it
+ * @throws {ConfigError} When the text is blank or contains NUL
+ */
+function resolveInstructions(settings: Settings): string | undefined {
+  const setting = settings.get("instructions");
+  if (setting === undefined) return undefined;
+  const text = setting.value.trim();
+  if (text === "") throw new ConfigError(`${setting.label} must not be blank.`);
+  if (text.includes("\0")) throw new ConfigError(`${setting.label} contains NUL.`);
+  return text;
 }
 
 /** The `path` entry that stands for the default PATH. */
