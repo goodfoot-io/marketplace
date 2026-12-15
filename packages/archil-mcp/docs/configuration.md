@@ -17,6 +17,7 @@ An MCP client starts one `archil-mcp` process over stdin and stdout. Each proces
 - [File owner](#file-owner)
 - [Instructions for the model](#instructions-for-the-model)
 - [Concurrency and waits](#concurrency-and-waits)
+- [Result size](#result-size)
 - [Local state and cleanup ownership](#local-state-and-cleanup-ownership)
 - [Diagnostics log](#diagnostics-log)
 - [Startup, shutdown and exit codes](#startup-shutdown-and-exit-codes)
@@ -157,6 +158,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
 | `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
 | `maxWaitSeconds` | integer (0–50) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `50` | yes | Longest wait for an observation in seconds. |
+| `resultBytes` | integer (4096–16777216) | `--result-bytes` | `ARCHIL_MCP_RESULT_BYTES` | `40000` | yes | Largest serialized structuredContent of one tool result in bytes; large results are paged losslessly below this size. |
 | `stateDir` | string | `--state-dir` | `ARCHIL_MCP_STATE_DIR` | — | yes | Local directory for the cleanup owner and orphan ledgers. Servers may share it. |
 | `spoolDir` | string | `--spool-dir` | `ARCHIL_MCP_SPOOL_DIR` | — | yes | Local directory for execution output. |
 | `log` | string | `--log` | `ARCHIL_MCP_LOG` | — | yes | Append private JSONL diagnostics to this local file. |
@@ -292,6 +294,7 @@ project/
 | `ARCHIL_MCP_TIMEOUT_SECONDS` | `--timeout-seconds` (`timeoutSeconds`) |
 | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `--max-concurrent-executions` (`maxConcurrentExecutions`) |
 | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `--max-wait-seconds` (`maxWaitSeconds`) |
+| `ARCHIL_MCP_RESULT_BYTES` | `--result-bytes` (`resultBytes`) |
 | `ARCHIL_MCP_STATE_DIR` | `--state-dir` (`stateDir`) |
 | `ARCHIL_MCP_SPOOL_DIR` | `--spool-dir` (`spoolDir`) |
 | `ARCHIL_MCP_LOG` | `--log` (`log`) |
@@ -465,6 +468,16 @@ When a client connects, the server's `initialize` response carries instructions:
 **Observation waits.** `--max-wait-seconds` caps the `waitSeconds` that `read_process`, `write_stdin` and `terminate_process` accept, and the initial wait in `exec_command`. The default of 50 stays below the roughly 60 seconds after which MCP clients commonly cancel a request. With 0, every call returns a snapshot immediately.
 
 **Initial wait.** `exec_command` waits up to 10 seconds, or the cap if lower, for the command to finish before it returns. A command started with `stdin` or `terminal` waits only about a second, for the program's first output, so you can start sending input.
+
+## Result size
+
+| Setting | Option | Environment | Default | Range |
+|---|---|---|---|---|
+| Result byte budget | `--result-bytes=<n>` | `ARCHIL_MCP_RESULT_BYTES` | 40000 | 4096–16777216 |
+
+**Byte budget.** Every tool result is kept within `resultBytes` bytes of serialized `structuredContent`, which is what MCP clients count and what Codex serializes; the text content block carries the same JSON. The default of 40,000 bytes stays below Codex's roughly 48,000-byte result truncation limit. Raise it when the client holds larger results, or lower it for a client with a tighter limit. `list_processes` with `includeServerInfo` reports the active value as `limits.resultBytes`.
+
+**Lossless paging.** Execution output, `read_file` text and base64 content, `list_files`, `glob` and `list_processes` pages are sized to fit the budget and continue with a cursor or continuation token, so no data is cut at the client. A result that cannot be paged to fit, such as a status record or error whose fixed fields alone exceed the budget, fails closed with `RESOURCE_UNAVAILABLE` instead of returning a result the client would truncate. The separate 16 MiB stdio message bound still applies. See [results.md](results.md#how-results-arrive).
 
 ## Local state and cleanup ownership
 
@@ -648,6 +661,11 @@ Execution and local storage
   --max-wait-seconds=<n>        Longest wait for an observation (default 50,
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
+  --result-bytes=<n>            Largest serialized structuredContent of one
+                                tool result in bytes (default 40000,
+                                4096–16777216). Large results are paged
+                                losslessly below this size.
+                                Environment ARCHIL_MCP_RESULT_BYTES.
   --state-dir=<path>            Local directory for the cleanup owner and
                                 orphan ledgers. Servers may share it. Bound
                                 to control endpoint, region and disk ID.

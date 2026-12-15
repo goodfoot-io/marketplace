@@ -24,7 +24,9 @@ Every tool returns one JSON object in MCP `structuredContent`. The same JSON app
 
 Execution results are compact unless you pass `verbose: true`; see [Execution records](#execution-records). The server never pushes output. To see new output you call `read_process` again. A response over the 16 MiB stdio limit is replaced with a `RESOURCE_UNAVAILABLE` error.
 
-**Result size hints.** Each tool that returns output, file content or listings (`exec_command`, `read_process`, `write_stdin`, `terminate_process`, `read_file`, `edit_file`, `list_files` and `glob`) carries `_meta["anthropic/maxResultSizeChars"]` in `tools/list`: the size of the largest page it can be asked for, capped at 500,000 characters. Claude Code keeps a result up to that size in the conversation instead of saving it to a file. Default pages are much smaller: a text page of `read_file` stays under about 40,000 characters, a size other clients also keep whole.
+**Result byte budget.** Every tool result is sized so its serialized `structuredContent` stays within `resultBytes` (default 40,000 bytes; set `--result-bytes` or `resultBytes` to match a client's limit). This is below Codex's roughly 48,000-byte result truncation threshold, and Codex serializes `structuredContent` rather than the text mirror, so no result data is cut. Large output, file content and listings are paged losslessly with cursors or continuation tokens; nothing is truncated inside a page. A result that cannot be paged to fit the budget fails closed with `RESOURCE_UNAVAILABLE` instead of exceeding it. See [Result size](configuration.md#result-size) for the setting.
+
+**Result size hints.** Each tool that returns output, file content or listings (`exec_command`, `read_process`, `write_stdin`, `terminate_process`, `read_file`, `edit_file`, `list_files` and `glob`) carries `_meta["anthropic/maxResultSizeChars"]` in `tools/list`: the size of the largest page it can be asked for, capped at 500,000 characters. Claude Code keeps a result up to that size in the conversation instead of saving it to a file; Codex ignores this hint.
 
 ## Execution records
 
@@ -160,7 +162,7 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 - Reading does not consume output. Any cursor can be read again, and calling without a cursor starts from the earliest retained byte and waits for output that arrives after the call begins.
 - `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when `hasMoreOutput` is true. On `read_process` it waits for output past the current end. `nextCursor` then points at the end, and `skippedBytes` counts the bytes before the page. It cannot be combined with `cursor`.
 - `terminate_process` reads the end of the output by default, since a caller stopping a command has usually seen the rest; `from: "start"` or a `cursor` reads from there instead.
-- A page holds up to `maxOutputBytes` bytes: 24 KiB by default, at most 64 KiB, and at most 256 events. The default keeps a page of ordinary text, once JSON-escaped, well under the roughly 40,000 characters that MCP clients keep in the conversation: Claude Code moves a larger result into a file, and Codex truncates around 10,000 tokens.
+- A page holds up to `maxOutputBytes` bytes: 24 KiB by default, at most 64 KiB, and at most 256 events, further reduced as needed so the serialized result fits `resultBytes` (default 40,000 bytes). The page ends at a byte boundary before the budget and `nextCursor` continues exactly from the returned bytes; a request for more than the budget allows still returns the largest lossless page that fits.
 - Pages never split a multi-byte UTF-8 character.
 
 **Terminal output.** For an execution started with `terminal: true`, pages leave out ANSI escape sequences (colour, cursor movement, window titles and the like) and show each line as it ends up after carriage-return redraws, so a progress bar appears once, at its last state. An escape sequence cut off by the end of a page is left for the next page. Pass `raw: true` for the bytes as received. Cursors, `outputBytes` and `totalOutputBytes` always count the raw bytes, and output without a terminal is never changed.
@@ -214,10 +216,10 @@ Each entry in `executions`, and the `execution` of an operation lookup, is compa
 | `serverInstanceId`, `workspaceRoot` | This server process, and `/mnt/archil` |
 | `defaults` | The working directory, tools directory, vCPUs, memory, time budget and image the server applies |
 | `capabilities` | Input and terminal support (80×24). To check for a tool in the image, run `command -v <tool>`. |
-| `limits` | Concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), input and file limits, and retention |
+| `limits` | Concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), result byte budget, input and file limits, and retention |
 | `executions` | Execution entries without output, oldest first. Active and uncleaned executions are always listed; completed ones only with `includeCompleted: true`. |
 | `operation` | Present only with `operationId`: `{operationId, status}`, plus `execution` when `status` is `found`. `status` is `found`, `notFound`, or `expired` if the record was retained and later discarded. |
-| `continuationToken` | Present when more summaries remain. Pass it back with the same `includeCompleted` and `limit`. |
+| `continuationToken` | Present when more summaries remain, including when the next entry would exceed the result byte budget. Pass it back with the same `includeCompleted` and `limit`. |
 
 Listing never creates compute.
 
@@ -225,15 +227,15 @@ Listing never creates compute.
 
 The file tools talk to the disk's object API directly. They never start compute, and every path they return is absolute under `/mnt/archil`.
 
-- **`read_file`** with `encoding: "utf8"` (the default) returns a page of lines: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag`, `lastModified`, `startLine`, `endLine`, `totalLines` and `truncated`, plus `nextOffset` when `truncated` is true.
-  - `offset` is the first line (from 1) and `limit` the most lines (default 2,000). A page also ends before its content would add more than 36,000 characters to the JSON result, escapes included, so a default page with its envelope stays under about 40,000 characters.
-  - `truncated: true` means more lines follow `endLine`; call again with `offset: nextOffset`. `nextOffset` is present only then. An `offset` past the end returns empty `content` with `endLine` one less than `startLine`.
+- **`read_file`** with `encoding: "utf8"` (the default) returns a page of lines: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag`, `lastModified`, `startLine`, `endLine`, `totalLines` and `truncated`, plus `nextOffset` when `truncated` is true and `cutLine` and `nextCharOffset` when the page ends inside a line.
+  - `offset` is the first line (from 1), `charOffset` the first character within that line (from 0), and `limit` the most lines (default 2,000). A page also ends at a line or character boundary rather than exceed `resultBytes` (default 40,000 bytes of serialized `structuredContent`).
+  - `truncated: true` means more content follows `endLine`. Call again with `offset: nextOffset`; when `cutLine` is present, `nextOffset` is that same line and `nextCharOffset` is the character offset to pass as `charOffset` to resume inside it, so every byte can be read without truncation. An `offset` past the end returns empty `content` with `endLine` one less than `startLine`.
   - `totalLines` is the file's line count, or null when the read stopped before the end of a file over 1 MiB. Lines end at `\n`; a final line without one still counts. Line endings are returned exactly as stored, so a CRLF file keeps its `\r`.
-  - `lineNumbers: true` prefixes each line with its number and a tab. The prefixes are not part of the file, so leave them out of `edit_file`'s `oldText`.
-  - A single line too long for the page is cut at the budget and is the page's only line; `cutLine` then names it. Read the rest of such a line with a shell command.
+  - `lineNumbers: true` prefixes each returned line or line segment with its number and a tab. The prefixes are not part of the file, so leave them out of `edit_file`'s `oldText`.
   - Text pages work on files of any size: a large file is read only as far as the page needs. The page must start within the file's first 64 MiB, otherwise the result is `FILE_TOO_LARGE`. Only the returned lines must be valid UTF-8; an invalid one returns `INVALID_ENCODING` naming the line.
   - `sizeBytes` is null only if the service declared no size and the read stopped early.
-- **`read_file`** with `encoding: "base64"` returns the whole file: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag` and `lastModified`. It takes no line range. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content.
+- **`read_file`** with `encoding: "base64"` returns the file in lossless chunks: `resultKind: "file"`, `path`, `encoding`, `content`, `sizeBytes`, `etag`, `lastModified`, `offsetBytes` and `truncated`, plus `continuationToken` while more remains. It takes no line range.
+  - Pass `continuationToken` back with the same path and encoding to continue. Chunk sizes are multiples of three raw bytes, so concatenating the `content` strings gives the file's standard padded base64. If the file's ETag or size changes between chunks, the read returns `FILE_CHANGED`. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content.
 
 In both forms, `etag` is the object API's ETag. Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content's MD5 as well as the current ETag. A path that is a symbolic link, or that passes through one in a parent directory, is not followed: `read_file` returns `UNSUPPORTED_FILE_TYPE` naming the link. Read the link's target path, or use a shell command such as `readlink` or `cat`.
 - **`write_file`** returns `resultKind: "file"`, `path`, `sizeBytes`, `mode` and `etag`. It does not echo the content.
@@ -267,7 +269,7 @@ In both forms, `etag` is the object API's ETag. Archil does not refresh it after
 The object API lists keys flat and ignores `start-after`. When a scan meets the first key inside an excluded directory, it stops that listing and continues with one-level listings of the directories around it, so an excluded subtree costs a few small requests and its contents are never listed. Excluded keys do not count toward `scannedEntries`. The `excluded` field is `{count, directories}`: how many excluded directories the page skipped and the first 20 of their paths, so an absent file there is not mistaken for a missing one. A continuation token is bound to the `exclude` list as to every other argument.
 
 **Paging and timing:**
-- Listing pages hold up to `limit` entries (default 200, at most 1,000) and also stop before the response gets too large. Pass `continuationToken` back with the same arguments to continue; changing them returns `CURSOR_INVALID`.
+- Listing pages hold up to `limit` entries (default 200, at most 1,000) and stop before the serialized result would exceed `resultBytes` (default 40,000 bytes); the first entry that does not fit stays for the next page. Pass `continuationToken` back with the same arguments to continue; changing them returns `CURSOR_INVALID`.
 - Listings reflect the disk as it changes, so entries added or removed during paging may or may not appear.
 - Each file-tool call has a 30-second budget across all its requests. Reads are retried up to three times on transient failures. A read that runs out of time returns `FILE_OPERATION_TIMEOUT`, or a partial page with a continuation token for list and glob.
 

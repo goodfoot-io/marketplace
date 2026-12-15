@@ -52,6 +52,7 @@ The server reads its settings from command-line options, environment variables, 
 | Region | `--region=<region>` or `ARCHIL_REGION` | `aws-us-east-1` |
 | Image | `--base-image=<ref>` or `--image-id=<id>` (or `ARCHIL_BASE_IMAGE` / `ARCHIL_IMAGE_ID`) | `node:24-bookworm`, pinned by digest |
 | Command size and budget | `--vcpu-count`, `--mem-size-mib`, `--timeout-seconds` | 2 vCPU, 4096 MiB, 120 s |
+| Result size | `--result-bytes=<n>` or `ARCHIL_MCP_RESULT_BYTES` | 40,000 bytes |
 
 The API key is deliberately not accepted as a command-line option, because arguments are visible to other processes and are often saved in shared config files. Give it to the server through your client's `env` setting, or put it in the project's [`.env.archil`](#env-files). Where the client can, reference a variable from your own environment rather than pasting the key into a config file; each client section below shows how.
 
@@ -281,7 +282,7 @@ Any client that launches stdio MCP servers can use the same three parts: the com
 - **Non-interactive by default:** pagers are set to `cat`, Git does not prompt for credentials, apt does not ask questions, pip and tqdm draw no progress bars, and colour is off outside a terminal. A command's `env` can replace any of these.
 - **Installed tools:** `npm install --global` installs under `/mnt/archil/.tools`, which is on `PATH` in every later command. uv and Cargo use the same directory when the image provides them; the default image does not. To put your own disk directories on `PATH`, set `"path": ["$PATH", "/mnt/archil/bin"]` in `archil-mcp.json` (see [configuration](docs/configuration.md)).
 - **Long commands:** `exec_command` waits up to 10 seconds, then returns a handle. Use `read_process` to follow the output (`from: "end"` reads the last part, where failures usually are), and `terminate_process` to stop an execution.
-- **Small results:** execution results are compact by default and a page holds 24 KiB of output, which keeps a result within what MCP clients show inline. `verbose: true` returns the full record; terminal output is shown without escape sequences unless `raw: true` is set.
+- **Small results:** every tool result stays within the server's result byte budget (40,000 bytes by default, set with `--result-bytes`), which keeps it within what MCP clients show inline. Execution results are compact by default and a page holds up to 24 KiB of output; large output, file reads and listings are paged losslessly with cursors or continuation tokens. `verbose: true` returns the full record; terminal output is shown without escape sequences unless `raw: true` is set.
 - **Finished means saved:** the full record reports `durability: confirmed` once the command's writes to the disk are known to be committed (for a serverless command, Archil commits them before it returns the exit), and `cleanup: confirmed` once its sandbox is deleted. A compact result leaves both out when they reach that outcome and shows them whenever they have not.
 - **Cleanup after a crash:** the server records each sandbox it creates and, on its next start, deletes any it left behind. It only ever deletes sandboxes that it labelled itself.
 
@@ -367,27 +368,27 @@ Pass the same `operationId` when retrying after a lost reply: the server returns
 
 **Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
-> Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program's first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start; while status is starting after 30 seconds, startingForSeconds reports how long Archil has not confirmed the start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.
+> Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `command` | string, 1–65,536 chars | **required** | Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution. |
-| `label` | string, 1–128 chars | — | Optional short description of what the command does, such as "Run the test suite". Shown in execution listings and in the client's progress display while the command runs. |
-| `cwd` | string, 1–4,096 chars | — | Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem. |
-| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace the server's configured defaults and shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total, counting the configured defaults; ARCHIL_MCP_INTERNAL_ names are reserved. |
-| `vcpuCount` | integer, 1–32 | server default, initially `2` | Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size. |
-| `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Allocated memory in MiB. Omission uses the startup default, initially 4096. The account and region must support the requested size. |
-| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 1800 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget. |
-| `stdin` | boolean | `false` | Keep standard input open so write_stdin can send text. The call then waits only about a second for the program's first output. False closes nonterminal input before the command runs. |
-| `terminal` | boolean | `false` | Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input, so the call waits only about a second for first output, and combines output into a terminal channel, which results show cleaned of escape sequences unless raw is set. A program ended by Ctrl-C usually reports exitCode -1, which means a signal ended it. |
-| `operationId` | string, 1–128 chars | — | Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted. |
-| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
-| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
-| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+| `command` | string, 1–65,536 chars | **required** | Bash source to execute. |
+| `label` | string, 1–128 chars | — | Short command label shown in listings and progress. |
+| `cwd` | string, 1–4,096 chars | — | Defaults to the configured workdir; relative paths resolve from /mnt/archil. |
+| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Merged over server defaults; the MCP host's environment is not forwarded. |
+| `vcpuCount` | integer, 1–32 | server default, initially `2` | Virtual CPUs. |
+| `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Memory in MiB. |
+| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Time budget in seconds including environment startup; over 1800 uses a dedicated sandbox. |
+| `stdin` | boolean | `false` | Keep standard input open for write_stdin. |
+| `terminal` | boolean | `false` | Allocate a pseudo-terminal; implies stdin. Output is cleaned unless raw. |
+| `operationId` | string, 1–128 chars | — | Reusing the same ID and arguments returns the original execution; conflicting arguments fail. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
+| `raw` | boolean | `false` | Return terminal output exactly as received, including escapes and redraws. |
+| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
 
 ### `read_process`
 
-Reports an execution's state and returns a page of its retained output. Reading never consumes output: pass `nextCursor` from the previous result to continue, or omit `cursor` to start again from the earliest retained byte. With `from: "end"` it returns the last part of the output instead, starting at a whole line, which is where a failing build or test run usually says what went wrong; `skippedBytes` counts what came before.
+Reports an execution's state and returns a page of its retained output. Reading never consumes output: pass `nextCursor` from the previous result to continue, or omit `cursor` to start again from the earliest retained byte. Pages are sized to the result byte budget, ending at a byte boundary so output is never truncated inside a page. With `from: "end"` it returns the last part of the output instead, starting at a whole line, which is where a failing build or test run usually says what went wrong; `skippedBytes` counts what came before.
 
 Use `waitSeconds` (at most 50) to wait for output new to this call or a state change. A read with no cursor waits for output that arrives after the call begins, even when earlier output is already present; a cursor read returns at once when unread output already follows the cursor, and a `from: "end"` read waits for output past the current end. Once output arrives the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call returns a whole burst rather than its first line. When output remains after the page, `unreadBytes` reports how much is already retained there; a no-cursor read that returns a full first page with a large `unreadBytes` has shown only the beginning, so continue with `nextCursor` or read `from: "end"`. A wait that times out, or a cancelled MCP request, ends only the wait; the command keeps running. After the command has ended, a read returns once cleanup and durability are final, not for each step on the way.
 
@@ -395,18 +396,18 @@ Results are compact by default: the status, exit code, output and the few fields
 
 **Description** sent to the model, with title "Read output" (read-only, non-destructive, idempotent):
 
-> Wait for output or a state change from an execution and return a page of its output. A read with no cursor returns its page from the earliest retained output but waits for output that arrives after the call begins; a cursor read returns at once when unread output already follows the cursor and otherwise waits for output past it; from "end" waits for output past the current end. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response's nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. When more output is retained after the page, unreadBytes gives how many bytes are waiting; a read with no cursor that returns a full first page with a large unreadBytes has only shown the beginning, so follow it with nextCursor or read from "end". Once the command has ended, the call returns when cleanup and durability are final.
+> Wait for output or a state change from an execution and return a page of output; reading does not consume output.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution handle returned by exec_command in this server instance. |
-| `cursor` | string, 1–4,096 chars | — | Short opaque output cursor from this server for this execution, normally the previous response's nextCursor. Unread output already past it is returned at once; otherwise the call waits for output past it. Omitting cursor begins at the earliest retained output, repeating output already returned, and waits for output that arrives after the call begins; any earlier output loss is reported explicitly. |
-| `from` | `"start"` or `"end"` | — | Where to read when no cursor is given. "start", the default, begins at the earliest retained output and waits for output that arrives after the call begins. "end" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; it waits for output past the current end, skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor. |
-| `waitSeconds` | integer, 0–50 | `10` | Longest time in seconds to wait for output new to this call or a state change. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline. |
-| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
-| `knownStateVersion` | integer, 0–9,007,199,254,740,991 | — | Last observed stateVersion, from a verbose result. The wait ends early when the state changes past this version; a value older than the version at the call's start is treated as the starting version, so it does not end the wait before a new change. |
-| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
-| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+| `executionId` | string, 1–128 chars | **required** | Execution ID to inspect. |
+| `cursor` | string, 1–4,096 chars | — | Cursor to continue from; omission starts at the earliest retained output and waits for new output or a state change. |
+| `from` | `"start"` or `"end"` | — | Defaults to start. |
+| `waitSeconds` | integer, 0–50 | `10` | Waiting does not extend the execution deadline. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
+| `knownStateVersion` | integer, 0–9,007,199,254,740,991 | — | State version from a verbose record; the wait ends when it changes. |
+| `raw` | boolean | `false` | Return terminal output exactly as received, including escapes and redraws. |
+| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
 
 Do not combine `cursor` and `from`.
 
@@ -418,20 +419,20 @@ Input written before the environment is ready is queued and delivered in order. 
 
 **Description** sent to the model, with title "Send input" (changes state, destructive, not idempotent):
 
-> Send text to an execution started with stdin or terminal, or close its standard input, then wait briefly and return the output that follows, so one call covers one exchange with an interactive program. Use read_process for output that comes later.
+> Send input to an execution started with stdin or terminal and return the output that follows.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution handle whose standard input is still open. |
-| `data` | string, up to 87,384 chars | `""` | Text to send, including any newline the program expects. For terminal control characters such as Ctrl-C, prefer encoding base64: many clients strip or rewrite control characters in strings. At most 65,536 bytes after decoding. |
-| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | How data is encoded. Use base64 for terminal control characters and for bytes that are not valid UTF-8: Aw== is Ctrl-C and BA== is Ctrl-D. A control character that does arrive intact in a utf8 string, such as U+0003, is delivered as that byte. |
-| `closeStdin` | boolean | `false` | After sending the text, close nonterminal standard input. Closing a terminal this way is unsupported and rejects the whole write before any bytes are sent. |
-| `writeId` | string, 1–128 chars | — | Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write. |
-| `cursor` | string, 1–4,096 chars | — | Short opaque output cursor from this server for this execution, normally the previous response's nextCursor; the page starts there. Omission begins at the output position when this input was accepted, so the page holds the program's response. |
-| `waitSeconds` | integer, 0–50 | `1` | Longest time in seconds to wait for the program's response after the input is handed off. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline. |
-| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
-| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
-| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+| `executionId` | string, 1–128 chars | **required** | Execution ID with open standard input. |
+| `data` | string, up to 87,384 chars | `""` | Text to send, including any newline the program expects. |
+| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Use base64 for control characters or non-UTF-8 bytes. |
+| `closeStdin` | boolean | `false` | Close stdin after sending data; nonterminal executions only. |
+| `writeId` | string, 1–128 chars | — | Reusing the same ID with identical data and closeStdin recovers the original result. |
+| `cursor` | string, 1–4,096 chars | — | Omit to start when the input was accepted; a cursor can include unread earlier output. |
+| `waitSeconds` | integer, 0–50 | `1` | Wait starts after input is handed off and does not extend the execution deadline. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
+| `raw` | boolean | `false` | Return terminal output exactly as received, including escapes and redraws. |
+| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
 
 At least one must hold: `data` is non-empty, or `closeStdin` is `true`.
 
@@ -443,17 +444,17 @@ The stop is a hard one: the command receives no signal it could handle, so it ca
 
 **Description** sent to the model, with title "Stop execution" (changes state, destructive, idempotent):
 
-> Stop a running execution and report whether the stop is confirmed. The stop is immediate, with no grace signal, so the command cannot clean up. Returns a page of output as read_process does: from cursor when one is given, otherwise the last part of the output. With waitSeconds 0 the result can still show running; stopRequested shows the stop was accepted.
+> Stop an execution immediately with no signal it can handle and return a page of its output.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution handle to terminate. A completed execution is an idempotent no-op. |
-| `cursor` | string, 1–4,096 chars | — | Short opaque output cursor from this server for this execution, normally the previous response's nextCursor, so the result holds only output not yet seen. Omission returns the last part of the output; see from. |
-| `from` | `"start"` or `"end"` | — | Where to read when no cursor is given. "end", the default for a stop, returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one; skippedBytes reports the earlier output left out. "start" begins at the earliest retained output, repeating output already returned. Cannot be combined with cursor. |
-| `waitSeconds` | integer, 0–50 | `10` | Longest time in seconds to wait for the stop and any cleanup to be confirmed. Zero returns immediately after requesting the stop. A server started with a lower maximum uses that instead. |
-| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor. |
-| `raw` | boolean | `false` | For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered. |
-| `verbose` | boolean | `false` | Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it. |
+| `executionId` | string, 1–128 chars | **required** | Execution ID to stop; stopping a finished execution is a no-op. |
+| `cursor` | string, 1–4,096 chars | — | Output cursor from a previous result. |
+| `from` | `"start"` or `"end"` | — | Defaults to end. |
+| `waitSeconds` | integer, 0–50 | `10` | Waits for stop and cleanup confirmation; zero returns after requesting the stop. |
+| `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
+| `raw` | boolean | `false` | Return terminal output exactly as received, including escapes and redraws. |
+| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
 
 Do not combine `cursor` and `from`.
 
@@ -461,42 +462,44 @@ Do not combine `cursor` and `from`.
 
 Lists this server's executions. Each entry is compact by default: the execution handle, its label and the first line of its command, then its status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome. `verbose: true` returns full records instead. With `includeServerInfo` it also reports the server's configuration: the shared workspace root, default resources and image, input and terminal support, and the server's limits. It never starts compute, so it is a safe first call.
 
-Pass an `operationId` to find out what happened to a start whose reply was lost.
+A page fits the result byte budget; when `continuationToken` is present, call again with the same arguments and that token for the remaining entries. Pass an `operationId` to find out what happened to a start whose reply was lost.
 
 **Description** sent to the model, with title "List executions" (read-only, non-destructive, idempotent):
 
-> List active executions and inspect retained execution results. Each entry gives the execution's status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome; set verbose for full records. Set includeServerInfo to also get the server's defaults, image capabilities and limits.
+> List executions with status, exit code, output size and timing.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `includeCompleted` | boolean | `false` | Include recently completed executions in addition to active or unresolved executions. Executions are listed oldest first. |
-| `includeServerInfo` | boolean | `false` | Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image, and the account commands run as), input and terminal support, and the server's limits. |
-| `operationId` | string, 1–128 chars | — | Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran. |
+| `includeCompleted` | boolean | `false` | Include recently completed executions. |
+| `includeServerInfo` | boolean | `false` | Include server defaults, capabilities and limits. |
+| `operationId` | string, 1–128 chars | — | Retry ID to look up, including completed results; not found does not prove the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
-| `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
-| `verbose` | boolean | `false` | Return each execution's full record: operationId, timestamps, directory, resources, deadline, retention, state version, and cleanup and durability detail. By default each entry keeps only what is needed to choose an execution and act on it. |
+| `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
+| `verbose` | boolean | `false` | Return full records, including timestamps and stateVersion. |
 
 Do not combine `operationId` and `continuationToken`.
 
 ### `read_file`
 
-Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends early rather than exceed about 36,000 characters, so a default read stays small enough for any client to keep in the conversation. `truncated` is true and `nextOffset` gives the offset to continue from when more lines follow; `totalLines` gives the file's length when the read reached its end. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The returned `etag` is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
+Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends rather than exceed the server's result byte budget, so every page stays below the client's result truncation limit. `truncated` is true and `nextOffset` gives the offset to continue from when more lines follow; when a page ends inside a long line, `cutLine` and `nextCharOffset` name the line and the character offset to resume from with `offset` and `charOffset`, so even a single oversized line is read losslessly. `totalLines` gives the file's length when the read reached its end. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The returned `etag` is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
 
 A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails with `UNSUPPORTED_FILE_TYPE` naming the link, because the object API does not expose a link's target. Read the link's target path, or use a shell command such as `cat` on the path through the link.
 
-For binary data, `encoding: "base64"` returns the whole file instead, up to 1 MiB.
+For binary data, `encoding: "base64"` returns the file, up to 1 MiB, in lossless chunks within the result byte budget. Pass `continuationToken` from each result until `truncated` is false; chunks are aligned so their base64 content concatenates to the complete file, and a file that changes between chunks returns `FILE_CHANGED`.
 
 **Description** sent to the model, with title "Read file" (read-only, non-destructive, idempotent):
 
-> Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag; Archil does not refresh an ETag after an in-place write through the mount, so edit_file verifies expectedEtag against the content's MD5 and refuses a file whose content no longer matches it. A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails instead, and the error names the link; read the link's target path or use a shell command.
+> Read a UTF-8 text file page by page, or binary content as base64 chunks up to 1 MiB. Symlinks are not followed.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | File path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
-| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Represent the complete file as strict UTF-8 text or standard padded base64. |
-| `offset` | integer, 1–100,000,000 | — | First line to return, counting from 1. Default 1. Text reads only. |
-| `limit` | integer, 1–100,000 | — | Most lines to return. Default 2,000. A page also ends before it would exceed about 36,000 characters. Text reads only. |
-| `lineNumbers` | boolean | — | Prefix each line with its number and a tab, as cat -n does. Default false. Text reads only. |
+| `path` | string, 1–4,096 chars | **required** | File path relative to /mnt/archil, or absolute within it. |
+| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Text reads require valid UTF-8. |
+| `offset` | integer, 1–100,000,000 | — | First line to return, starting at 1. |
+| `limit` | integer, 1–100,000 | — | Maximum lines to return. |
+| `lineNumbers` | boolean | — | Prefix each line with its number and tab; prefixes are not part of the file. |
+| `charOffset` | integer, 0–1,000,000,000 | — | Character offset within the line selected by offset. |
+| `continuationToken` | string, 1–4,096 chars | — | Continue a base64 read from the previous chunk; repeat other arguments unchanged. |
 
 ### `write_file`
 
@@ -506,14 +509,14 @@ The object API does not wait for commands that have the file open. A running com
 
 **Description** sent to the model, with title "Write file" (changes state, destructive, idempotent):
 
-> Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error. When the object service fails ambiguously (a 5xx, transport failure or exhausted budget), the server reads the file back: it reports success if the new content landed, resends once if the file proves the write did not apply, and otherwise returns OUTCOME_UNKNOWN or, when proven not applied, WRITE_NOT_APPLIED.
+> Create or replace a file up to 1 MiB. Missing parent directories are created; symlinks are not followed, and writing over one replaces it.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | Destination file path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
-| `content` | string, up to 1,398,104 chars | **required** | Complete replacement contents in the selected encoding. At most 1,048,576 decoded bytes; empty content creates an empty file. |
-| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Represent the complete file as strict UTF-8 text or standard padded base64. |
-| `mode` | integer, 0–511 | `420` | Unix permission bits as a decimal integer, such as 420 for 0644 or 493 for 0755. The replacement receives these permissions; existing permissions are not preserved. |
+| `path` | string, 1–4,096 chars | **required** | Destination path relative to /mnt/archil, or absolute within it. |
+| `content` | string, up to 1,398,104 chars | **required** | Complete replacement contents in the selected encoding. |
+| `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Content encoding. |
+| `mode` | integer, 0–511 | `420` | Unix permission bits in decimal (420 = 0644, 493 = 0755); existing permissions are not preserved. |
 
 ### `edit_file`
 
@@ -525,32 +528,32 @@ A path that passes through a symbolic link in a parent directory is not followed
 
 **Description** sent to the model, with title "Edit file" (changes state, destructive, not idempotent):
 
-> Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \r\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since: the current ETag must match and the content's MD5 must equal it, so an ETag left stale by an in-place write through the mount is refused, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused; omit expectedEtag to edit such a file. The check and the write are separate requests, so a write that lands between them is overwritten. A path that passes through a symbolic link in a parent directory is not followed and returns UNSUPPORTED_FILE_TYPE naming the link; use the link's target path or a shell command. When the write fails ambiguously, the server reads the file back and resends once only if the file still matches the content that was read; otherwise it returns OUTCOME_UNKNOWN or WRITE_NOT_APPLIED. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.
+> Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none are written, and symlinks are not followed.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | File to edit, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
-| `edits` | array | **required** | Replacements, applied in order, each to the text the previous ones produced. Either all apply or nothing is written. |
-| `expectedEtag` | string, 1–256 chars | — | ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs or its content's MD5 no longer matches it; a non-MD5 ETag is refused because the content cannot be verified. |
-| `mode` | integer, 0–511 | — | Unix permission bits for the edited file as a decimal integer, such as 420 for 0644 or 493 for 0755. The file's current permissions cannot be read through the object API, so omission writes 493 (0755) when the edited text begins with #!, as a script does, and 420 (0644) otherwise. Pass 493 to keep any other executable file executable. |
+| `path` | string, 1–4,096 chars | **required** | File path relative to /mnt/archil, or absolute within it. |
+| `edits` | array | **required** | Replacements applied in order; each matches the text left by the previous. |
+| `expectedEtag` | string, 1–256 chars | — | ETag from read_file; stale or non-MD5 ETags are refused (omit for non-MD5). |
+| `mode` | integer, 0–511 | — | Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644. |
 
 ### `list_files`
 
-Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. A symbolic link or special file is listed as an empty file; `stat_file` and `read_file` report it as `UNSUPPORTED_FILE_TYPE`. Results are paged: pass `continuationToken` with otherwise identical arguments to continue.
+Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. A symbolic link or special file is listed as an empty file; `stat_file` and `read_file` report it as `UNSUPPORTED_FILE_TYPE`. Results are paged to fit the result byte budget: pass `continuationToken` with otherwise identical arguments to continue until every entry is returned.
 
 A recursive listing leaves out `.git` and `node_modules` directories at any depth unless `exclude` names other directories, or is empty to include everything. Excluded directories are skipped without being read, and the page's `excluded` field counts and names the ones it met, so their files are not mistaken for missing.
 
 **Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
 
-> List the files and directories directly inside a workspace directory, or every file beneath it with recursive. A recursive listing leaves out .git and node_modules directories unless exclude says otherwise, and its excluded field lists the directories it left out. A symbolic link or special file is listed as an empty file.
+> List a directory's immediate entries, or recursively list only files; symlinks are listed as empty files.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | `"."` | Directory to list, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
-| `recursive` | boolean | `false` | List every file beneath the directory. A recursive listing holds files only; their paths imply the directories. False returns the immediate children, directories included. |
-| `limit` | integer, 1–1,000 | `200` | Maximum returned entries. |
-| `exclude` | array | `[".git","node_modules"]` | Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Applies only to a recursive listing. |
-| `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
+| `path` | string, 1–4,096 chars | `"."` | Directory path relative to /mnt/archil, or absolute within it. |
+| `recursive` | boolean | `false` | List files recursively. |
+| `limit` | integer, 1–1,000 | `200` | Maximum entries to return. |
+| `exclude` | array | `[".git","node_modules"]` | Directory names or wildcard patterns to skip in recursive listings. |
+| `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
 
 ### `stat_file`
 
@@ -560,29 +563,29 @@ A symbolic link, or a path that passes through one in a parent directory, is not
 
 **Description** sent to the model, with title "Inspect file" (read-only, non-destructive, idempotent):
 
-> Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools, whether the path is the link itself or passes through one in a parent directory; the error names the link. Inspect it with exec_command.
+> Return file or directory metadata, including ETag; symlinks are not supported.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `path` | string, 1–4,096 chars | **required** | File or directory path, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported. |
+| `path` | string, 1–4,096 chars | **required** | File or directory path relative to /mnt/archil, or absolute within it. |
 
 ### `glob`
 
-Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call; when it stops early it says so and returns a continuation token, even if nothing has matched yet. `scannedEntries` counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern.
+Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call and stops before the result exceeds the result byte budget; when it stops early it says so and returns a continuation token, even if nothing has matched yet. `scannedEntries` counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern.
 
 `.git` and `node_modules` directories are left out unless `exclude` says otherwise, except where the pattern names them in its literal leading part (`node_modules/react/**` searches that package). The `excluded` field names the directories that were skipped.
 
 **Description** sent to the model, with title "Find files" (read-only, non-destructive, idempotent):
 
-> Find files matching a glob pattern in the shared workspace. .git and node_modules directories are not searched unless exclude says otherwise or the pattern names them in its literal leading part; the excluded field lists the directories that were skipped. Directories are never returned; a symbolic link is matched as if it were an empty file.
+> Find files matching a glob pattern; returns files only and treats symlinks as empty files.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `pattern` | string, 1–4,096 chars | **required** | Glob pattern relative to directory, or an absolute pattern within /mnt/archil. Supports *, ** (whole path segments), ?, character classes and brace alternatives. Dotfiles match like any other name. |
-| `directory` | string, 1–4,096 chars | `"."` | Directory to search, relative to /mnt/archil or absolute within it; relative paths resolve from /mnt/archil, never from a command's cwd. Leave it out when the pattern is absolute. |
-| `limit` | integer, 1–1,000 | `200` | Maximum matching file paths to return. |
-| `exclude` | array | `[".git","node_modules"]` | Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. Directories named in the pattern's literal leading part, such as node_modules in node_modules/**/*.js, are searched anyway. |
-| `continuationToken` | string, 1–4,096 chars | — | Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance. |
+| `pattern` | string, 1–4,096 chars | **required** | Glob pattern relative to directory or absolute; supports ** (whole segments) and brace alternatives; matches dotfiles. |
+| `directory` | string, 1–4,096 chars | `"."` | Directory for relative patterns, resolved from /mnt/archil; omit for absolute patterns. |
+| `limit` | integer, 1–1,000 | `200` | Maximum matching paths to return. |
+| `exclude` | array | `[".git","node_modules"]` | Directory names or wildcard patterns to skip. |
+| `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
 
 <!-- END GENERATED: tools -->
 

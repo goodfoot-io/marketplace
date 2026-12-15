@@ -10,6 +10,7 @@ import {
   reconcileLedger,
   SIGNALLED_EXIT_REASON,
 } from "../src/execution-manager.js";
+import { jsonBytes } from "../src/result-budget.js";
 import {
   createHarness,
   execInput,
@@ -983,6 +984,33 @@ describe("output", () => {
 });
 
 describe("observation", () => {
+  it("sizes pages to the serialized result budget and pages losslessly, compact and verbose", async () => {
+    const h = harness({ limits: { resultBytes: 4096 } });
+    const text = `${'"'.repeat(6000)}\n${"z".repeat(3000)}`;
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", text).finishLater({ status: "completed", exitCode: 0, reason: null });
+    for (const verbose of [false, true]) {
+      const started = (await h.manager.execCommand(
+        execInput({ command: `echo ${String(verbose)}`, maxOutputBytes: 65_536, verbose }),
+      )) as Execution;
+      let result: Record<string, unknown> = started;
+      let collected = "";
+      for (;;) {
+        expect(jsonBytes(result)).toBeLessThanOrEqual(4096);
+        collected += outputText(result);
+        if (result.hasMoreOutput !== true) break;
+        result = await h.manager.readProcess(
+          read(started.executionId, {
+            cursor: String(result.nextCursor),
+            maxOutputBytes: 65_536,
+            verbose,
+          }),
+        );
+      }
+      expect(collected).toBe(text);
+    }
+  });
+
   it("pages with cursors without consuming output", async () => {
     const h = harness();
     h.serverless.onStart = () =>
@@ -1123,6 +1151,35 @@ describe("listing", () => {
     );
     expect(mismatch.code).toBe("CURSOR_INVALID");
     running.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("pages listings to the serialized result budget", async () => {
+    const h = harness({ limits: { resultBytes: 1000 } });
+    h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    for (let index = 0; index < 5; index++)
+      await h.manager.execCommand(execInput({ command: `echo ${index}`, verbose: false }));
+    const seen: string[] = [];
+    let token: string | undefined;
+    let pages = 0;
+    do {
+      const result = await h.manager.listProcesses(
+        list({
+          includeCompleted: true,
+          limit: 100,
+          verbose: false,
+          ...(token === undefined ? {} : { continuationToken: token }),
+        }),
+      );
+      expect(jsonBytes(result)).toBeLessThanOrEqual(1000);
+      const executions = result.executions as Execution[];
+      expect(executions.length).toBeGreaterThan(0);
+      seen.push(...executions.map((execution) => execution.executionId));
+      token = result.continuationToken as string | undefined;
+      pages++;
+    } while (token !== undefined);
+    expect(pages).toBeGreaterThan(1);
+    expect(seen).toHaveLength(5);
+    expect(new Set(seen).size).toBe(5);
   });
 
   it("looks up operations as found, notFound, or expired after eviction", async () => {

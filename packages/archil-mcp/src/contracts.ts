@@ -31,26 +31,22 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in the shared workspace at /mnt/archil. Every command starts in a fresh environment: no working directory, variables or background processes carry over, and only files under /mnt/archil persist between commands. The call waits up to 10 seconds for the command to finish and returns its output and exit code. If status is still starting or running, call read_process with nextCursor until it has exited. With stdin or terminal set, the call waits only about a second for the program\'s first output, so that input can be sent. A page holds the first maxOutputBytes of output; when hasMoreOutput is true, failures and summaries are usually at the end, so read_process with from "end" before paging through the rest. The first command with a new image or after a long idle period can take tens of seconds to start; while status is starting after 30 seconds, startingForSeconds reports how long Archil has not confirmed the start. Commands run as root unless the server is set to run them as the owner of the files it writes; list_processes with includeServerInfo reports the account as defaults.user ("root" or "uid:gid"). On the disk, a symbolic link can report a size of 4096 in commands after the one that created it, so git status may list an unchanged symlink as modified while git diff is empty; readlink is unaffected.',
+    "Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running.",
   read_process:
-    'Wait for output or a state change from an execution and return a page of its output. A read with no cursor returns its page from the earliest retained output but waits for output that arrives after the call begins; a cursor read returns at once when unread output already follows the cursor and otherwise waits for output past it; from "end" waits for output past the current end. Once new output arrives, the call keeps collecting until the output has been quiet for about a second, the page is full, the wait ends or the execution finishes, so one call usually returns a whole burst. Reading does not consume output: pass the previous response\'s nextCursor to receive only what is new, or from "end" to read the last part of the output, where failures and summaries usually are. When more output is retained after the page, unreadBytes gives how many bytes are waiting; a read with no cursor that returns a full first page with a large unreadBytes has only shown the beginning, so follow it with nextCursor or read from "end". Once the command has ended, the call returns when cleanup and durability are final.',
-  write_stdin:
-    "Send text to an execution started with stdin or terminal, or close its standard input, then wait briefly and return the output that follows, so one call covers one exchange with an interactive program. Use read_process for output that comes later.",
-  terminate_process:
-    "Stop a running execution and report whether the stop is confirmed. The stop is immediate, with no grace signal, so the command cannot clean up. Returns a page of output as read_process does: from cursor when one is given, otherwise the last part of the output. With waitSeconds 0 the result can still show running; stopRequested shows the stop was accepted.",
-  list_processes:
-    "List active executions and inspect retained execution results. Each entry gives the execution's status, exit code, elapsed time and output size, with stop, start-failure, cleanup and durability details only when they are not the expected outcome; set verbose for full records. Set includeServerInfo to also get the server's defaults, image capabilities and limits.",
+    "Wait for output or a state change from an execution and return a page of output; reading does not consume output.",
+  write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
+  terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",
+  list_processes: "List executions with status, exit code, output size and timing.",
   read_file:
-    "Read a text file from the shared workspace at /mnt/archil, a page of lines at a time: up to limit lines (default 2,000) and about 36,000 characters per call. When truncated is true, call again with offset set to nextOffset. totalLines is the file's line count; it is null only when the file is over 1 MiB and the read stopped before its end. lineNumbers prefixes each line with its number and a tab, which are not part of the file. With encoding base64 the whole file, at most 1 MiB, is returned instead, for binary data. Pass the returned etag to edit_file as expectedEtag; Archil does not refresh an ETag after an in-place write through the mount, so edit_file verifies expectedEtag against the content's MD5 and refuses a file whose content no longer matches it. A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails instead, and the error names the link; read the link's target path or use a shell command.",
+    "Read a UTF-8 text file page by page, or binary content as base64 chunks up to 1 MiB. Symlinks are not followed.",
   write_file:
-    "Create or replace a file in the shared workspace. Missing parent directories are created. The file and any directories created for it are owned by the user and group the server is configured with, root by default; replacing a file resets its owner to that user. Writing to a path that is a symbolic link replaces the link with a regular file. If a running command has the file open for writing, its later writes through that open file never reach the new file: they are lost or fail with an I/O error. When the object service fails ambiguously (a 5xx, transport failure or exhausted budget), the server reads the file back: it reports success if the new content landed, resends once if the file proves the write did not apply, and otherwise returns OUTCOME_UNKNOWN or, when proven not applied, WRITE_NOT_APPLIED.",
+    "Create or replace a file up to 1 MiB. Missing parent directories are created; symlinks are not followed, and writing over one replaces it.",
   edit_file:
-    "Replace exact text in a UTF-8 file of at most 1 MiB in the shared workspace, without rewriting the rest by hand. Each oldText must match the file exactly, byte for byte: the same whitespace, indentation and line endings (a file with CRLF line endings needs \\r\\n), without the line-number prefixes read_file adds. It must occur exactly once, unless replaceAll is set. Edits apply in order, each to the text the previous ones produced, and either all apply or nothing is written; a miss reports the nearest lines. Pass the etag from read_file as expectedEtag to refuse the edit if the file has changed since: the current ETag must match and the content's MD5 must equal it, so an ETag left stale by an in-place write through the mount is refused, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused; omit expectedEtag to edit such a file. The check and the write are separate requests, so a write that lands between them is overwritten. A path that passes through a symbolic link in a parent directory is not followed and returns UNSUPPORTED_FILE_TYPE naming the link; use the link's target path or a shell command. When the write fails ambiguously, the server reads the file back and resends once only if the file still matches the content that was read; otherwise it returns OUTCOME_UNKNOWN or WRITE_NOT_APPLIED. The file is written whole, owned by the user and group the server is configured with (root by default), and the object API cannot report its current owner or permissions: without mode, a file that begins with #! is written as 0755 and any other as 0644.",
+    "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none are written, and symlinks are not followed.",
   list_files:
-    "List the files and directories directly inside a workspace directory, or every file beneath it with recursive. A recursive listing leaves out .git and node_modules directories unless exclude says otherwise, and its excluded field lists the directories it left out. A symbolic link or special file is listed as an empty file.",
-  stat_file:
-    "Inspect metadata for a file or directory in the shared workspace. Symbolic links are not supported by the file tools, whether the path is the link itself or passes through one in a parent directory; the error names the link. Inspect it with exec_command.",
-  glob: "Find files matching a glob pattern in the shared workspace. .git and node_modules directories are not searched unless exclude says otherwise or the pattern names them in its literal leading part; the excluded field lists the directories that were skipped. Directories are never returned; a symbolic link is matched as if it were an empty file.",
+    "List a directory's immediate entries, or recursively list only files; symlinks are listed as empty files.",
+  stat_file: "Return file or directory metadata, including ETag; symlinks are not supported.",
+  glob: "Find files matching a glob pattern; returns files only and treats symlinks as empty files.",
 });
 
 export interface StartupDefaults {
@@ -73,59 +69,25 @@ const outputBytes = z
   .min(4)
   .max(DEFAULT_LIMITS.outputMaxBytes)
   .default(DEFAULT_LIMITS.outputDefaultBytes)
-  .describe(
-    "Maximum output bytes returned in this response. The default keeps a page of ordinary text small enough for MCP clients to show inline; ask for more only when needed. Retained output remains available through a cursor.",
-  );
-const waitSeconds = (defaultSeconds: number, subject: string) =>
-  z
-    .number()
-    .int()
-    .min(0)
-    .max(MAX_WAIT_SECONDS)
-    .default(defaultSeconds)
-    .describe(
-      `Longest time in seconds to wait for ${subject}. Once output arrives, the call keeps collecting until it has been quiet for about a second, the page is full or this wait ends. Zero returns immediately. A server started with a lower maximum uses that instead. Waiting never extends the execution deadline.`,
-    );
+  .describe("Maximum output bytes in this page.");
+const waitSeconds = (defaultSeconds: number, description: string) =>
+  z.number().int().min(0).max(MAX_WAIT_SECONDS).default(defaultSeconds).describe(description);
 const outputCursor = z
   .string()
   .min(1)
   .max(4096)
   .optional()
   .describe(
-    "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor. Unread output already past it is returned at once; otherwise the call waits for output past it. Omitting cursor begins at the earliest retained output, repeating output already returned, and waits for output that arrives after the call begins; any earlier output loss is reported explicitly.",
+    "Cursor to continue from; omission starts at the earliest retained output and waits for new output or a state change.",
   );
-const readFrom = z
-  .enum(["start", "end"])
-  .optional()
-  .describe(
-    'Where to read when no cursor is given. "start", the default, begins at the earliest retained output and waits for output that arrives after the call begins. "end" returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one, which is where errors and summaries usually are; it waits for output past the current end, skippedBytes reports the earlier output left out, and nextCursor points at the end. Cannot be combined with cursor.',
-  );
-const stopCursor = z
-  .string()
-  .min(1)
-  .max(4096)
-  .optional()
-  .describe(
-    "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor, so the result holds only output not yet seen. Omission returns the last part of the output; see from.",
-  );
-const stopFrom = z
-  .enum(["start", "end"])
-  .optional()
-  .describe(
-    'Where to read when no cursor is given. "end", the default for a stop, returns the last maxOutputBytes of retained output, beginning at a line boundary when there is one; skippedBytes reports the earlier output left out. "start" begins at the earliest retained output, repeating output already returned. Cannot be combined with cursor.',
-  );
+const readFrom = z.enum(["start", "end"]).optional().describe("Defaults to start.");
+const stopCursor = z.string().min(1).max(4096).optional().describe("Output cursor from a previous result.");
+const stopFrom = z.enum(["start", "end"]).optional().describe("Defaults to end.");
 const raw = z
   .boolean()
   .default(false)
-  .describe(
-    "For an execution with a terminal, return the output exactly as received. By default terminal output is cleaned: escape sequences are removed and each line shows only its final state after carriage-return redraws. Cursors and byte counts always refer to the raw output. Executions without a terminal are never altered.",
-  );
-const verbose = z
-  .boolean()
-  .default(false)
-  .describe(
-    "Return the full execution record: timestamps, resources, retention, all cursors, the state version, event offsets, and cleanup and durability detail. By default the result keeps only what is needed to act on it.",
-  );
+  .describe("Return terminal output exactly as received, including escapes and redraws.");
+const verbose = z.boolean().default(false).describe("Return the full execution record, including stateVersion.");
 
 /**
  * Reject a read that names both a cursor and a `from` position.
@@ -140,17 +102,17 @@ const oneStart = (value: { cursor?: string | undefined; from?: "start" | "end" |
 const oneStartMeta = {
   not: { required: ["cursor", "from"], type: "object", properties: { cursor: {}, from: {} } },
 };
-const continuationToken = z
+const previousPageToken = z
   .string()
   .min(1)
   .max(4096)
-  .describe(
-    "Opaque continuation token from the preceding matching request. Repeat all other query arguments unchanged; tokens expire with this server instance.",
-  );
-const encoding = z
-  .enum(["utf8", "base64"])
-  .default("utf8")
-  .describe("Represent the complete file as strict UTF-8 text or standard padded base64.");
+  .describe("Previous page token; repeat all other arguments unchanged.");
+const base64ContinuationToken = z
+  .string()
+  .min(1)
+  .max(4096)
+  .describe("Continue a base64 read from the previous chunk; repeat other arguments unchanged.");
+const encoding = (description: string) => z.enum(["utf8", "base64"]).default("utf8").describe(description);
 /**
  * A file-tool path parameter.
  *
@@ -158,13 +120,7 @@ const encoding = z
  * @returns The string schema with the shared path rules in its description
  */
 const workspacePath = (role: string) =>
-  z
-    .string()
-    .min(1)
-    .max(4096)
-    .describe(
-      `${role}, relative to /mnt/archil or absolute within it. Relative paths resolve from /mnt/archil, never from a command's cwd; paths outside /mnt/archil are unsupported.`,
-    );
+  z.string().min(1).max(4096).describe(`${role} relative to /mnt/archil, or absolute within it.`);
 const fileMode = (effect: string) =>
   z
     .number()
@@ -172,17 +128,15 @@ const fileMode = (effect: string) =>
     .min(0)
     .max(511)
     .default(420)
-    .describe(`Unix permission bits as a decimal integer, such as 420 for 0644 or 493 for 0755. ${effect}`);
+    .describe(`Unix permission bits in decimal (420 = 0644, 493 = 0755); ${effect}`);
 /** Directory names a recursive listing or glob leaves out by default. */
 export const DEFAULT_EXCLUDE: readonly string[] = Object.freeze([".git", "node_modules"]);
-const exclude = (scope: string) =>
+const exclude = (description: string) =>
   z
     .array(z.string().min(1).max(255))
     .max(64)
     .default([...DEFAULT_EXCLUDE])
-    .describe(
-      `Directory names whose subtrees are left out, at any depth below the searched directory. A name may use *, ? and character classes, such as *.egg-info. An empty list leaves nothing out. Excluded subtrees are skipped without being read; the result's excluded field lists those met. ${scope}`,
-    );
+    .describe(description);
 
 /**
  * Build the input schema of every tool. Defaults for resource and timeout
@@ -196,78 +150,36 @@ export function buildInputSchemas(defaults: StartupDefaults) {
   return {
     exec_command: z
       .object({
-        command: z
-          .string()
-          .min(1)
-          .max(65_536)
-          .describe(
-            "Bash source to execute once. At most 65,536 UTF-8 bytes; a fresh shell is used for each new execution.",
-          ),
-        label: z
-          .string()
-          .min(1)
-          .max(128)
-          .optional()
-          .describe(
-            'Optional short description of what the command does, such as "Run the test suite". Shown in execution listings and in the client\'s progress display while the command runs.',
-          ),
+        command: z.string().min(1).max(65_536).describe("Bash source to execute."),
+        label: z.string().min(1).max(128).optional().describe("Short command label shown in listings and progress."),
         cwd: z
           .string()
           .min(1)
           .max(4096)
           .optional()
-          .describe(
-            "Working directory for the command. Omission uses the startup workdir, initially /mnt/archil. Relative paths start at /mnt/archil; absolute paths use the command's filesystem.",
-          ),
+          .describe("Defaults to the configured workdir; relative paths resolve from /mnt/archil."),
         env: z
           .record(z.string().regex(/^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$/u), z.string())
           .refine((value) => Object.keys(value).length <= 128, { message: "env allows at most 128 entries." })
           .meta({ maxProperties: 128 })
           .default({})
-          .describe(
-            "Explicit string environment overrides for this command. The MCP host's environment is not forwarded. Overrides also replace the server's configured defaults and shared-tool defaults if their names match. At most 128 entries and 65,536 UTF-8 bytes in total, counting the configured defaults; ARCHIL_MCP_INTERNAL_ names are reserved.",
-          ),
-        vcpuCount: z
-          .number()
-          .int()
-          .min(1)
-          .max(32)
-          .default(defaults.vcpuCount)
-          .describe(
-            "Allocated vCPUs. Omission uses the startup default, initially 2. The account and region must support the requested size.",
-          ),
-        memSizeMib: z
-          .number()
-          .int()
-          .min(256)
-          .max(65_536)
-          .default(defaults.memSizeMib)
-          .describe(
-            "Allocated memory in MiB. Omission uses the startup default, initially 4096. The account and region must support the requested size.",
-          ),
+          .describe("Merged over server defaults; the MCP host's environment is not forwarded."),
+        vcpuCount: z.number().int().min(1).max(32).default(defaults.vcpuCount).describe("Virtual CPUs."),
+        memSizeMib: z.number().int().min(256).max(65_536).default(defaults.memSizeMib).describe("Memory in MiB."),
         timeoutSeconds: z
           .number()
           .int()
           .min(1)
           .max(86_400)
           .default(defaults.timeoutSeconds)
-          .describe(
-            "Seconds the command may take, counted from acceptance and including environment startup. Omission uses the startup default, initially 120. A budget over 1800 seconds runs in a dedicated environment that takes a few seconds to create and remove. The provider enforces the remaining time from the moment the command starts, so a slow start can let the command run past deadlineAt. Polling never renews the budget.",
-          ),
-        stdin: z
-          .boolean()
-          .default(false)
-          .describe(
-            "Keep standard input open so write_stdin can send text. The call then waits only about a second for the program's first output. False closes nonterminal input before the command runs.",
-          ),
+          .describe("Time budget in seconds including environment startup; over 1800 uses a dedicated sandbox."),
+        stdin: z.boolean().default(false).describe("Keep standard input open for write_stdin."),
         terminal: z
           .boolean()
           .default(false)
-          .describe(
-            "Allocate a pseudo-terminal for terminal-aware programs. Implies open standard input, so the call waits only about a second for first output, and combines output into a terminal channel, which results show cleaned of escape sequences unless raw is set. A program ended by Ctrl-C usually reports exitCode -1, which means a signal ended it.",
-          ),
+          .describe("Allocate a pseudo-terminal; implies stdin. Output is cleaned unless raw."),
         operationId: identity(
-          "Optional caller-chosen retry identity. Reusing it with the same execution arguments returns the existing execution; conflicting arguments fail. A new identity is generated when omitted.",
+          "Reusing the same ID and arguments returns the original execution; conflicting arguments fail.",
         ).optional(),
         maxOutputBytes: outputBytes,
         raw,
@@ -276,10 +188,10 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .strict(),
     read_process: z
       .object({
-        executionId: executionId("Execution handle returned by exec_command in this server instance."),
+        executionId: executionId("Execution ID to inspect."),
         cursor: outputCursor,
         from: readFrom,
-        waitSeconds: waitSeconds(10, "output new to this call or a state change"),
+        waitSeconds: waitSeconds(10, "Waiting does not extend the execution deadline."),
         maxOutputBytes: outputBytes,
         knownStateVersion: z
           .number()
@@ -287,9 +199,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(0)
           .max(Number.MAX_SAFE_INTEGER)
           .optional()
-          .describe(
-            "Last observed stateVersion, from a verbose result. The wait ends early when the state changes past this version; a value older than the version at the call's start is treated as the starting version, so it does not end the wait before a new change.",
-          ),
+          .describe("State version from a verbose record; the wait ends when it changes."),
         raw,
         verbose,
       })
@@ -298,38 +208,26 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .meta(oneStartMeta),
     write_stdin: z
       .object({
-        executionId: executionId("Execution handle whose standard input is still open."),
-        data: z
-          .string()
-          .max(87_384)
-          .default("")
-          .describe(
-            "Text to send, including any newline the program expects. For terminal control characters such as Ctrl-C, prefer encoding base64: many clients strip or rewrite control characters in strings. At most 65,536 bytes after decoding.",
-          ),
+        executionId: executionId("Execution ID with open standard input."),
+        data: z.string().max(87_384).default("").describe("Text to send, including any newline the program expects."),
         encoding: z
           .enum(["utf8", "base64"])
           .default("utf8")
-          .describe(
-            "How data is encoded. Use base64 for terminal control characters and for bytes that are not valid UTF-8: Aw== is Ctrl-C and BA== is Ctrl-D. A control character that does arrive intact in a utf8 string, such as U+0003, is delivered as that byte.",
-          ),
-        closeStdin: z
-          .boolean()
-          .default(false)
-          .describe(
-            "After sending the text, close nonterminal standard input. Closing a terminal this way is unsupported and rejects the whole write before any bytes are sent.",
-          ),
+          .describe("Use base64 for control characters or non-UTF-8 bytes."),
+        closeStdin: z.boolean().default(false).describe("Close stdin after sending data; nonterminal executions only."),
         writeId: identity(
-          "Optional caller-chosen identity for this input mutation. Repeating it with identical text and close intent recovers its acknowledgment without another write.",
+          "Reusing the same ID with identical data and closeStdin recovers the original result.",
         ).optional(),
         cursor: z
           .string()
           .min(1)
           .max(4096)
           .optional()
-          .describe(
-            "Short opaque output cursor from this server for this execution, normally the previous response's nextCursor; the page starts there. Omission begins at the output position when this input was accepted, so the page holds the program's response.",
-          ),
-        waitSeconds: waitSeconds(1, "the program's response after the input is handed off"),
+          .describe("Omit to start when the input was accepted; a cursor can include unread earlier output."),
+        waitSeconds: waitSeconds(
+          1,
+          "Wait starts after input is handed off and does not extend the execution deadline.",
+        ),
         maxOutputBytes: outputBytes,
         raw,
         verbose,
@@ -346,7 +244,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       }),
     terminate_process: z
       .object({
-        executionId: executionId("Execution handle to terminate. A completed execution is an idempotent no-op."),
+        executionId: executionId("Execution ID to stop; stopping a finished execution is a no-op."),
         cursor: stopCursor,
         from: stopFrom,
         waitSeconds: z
@@ -355,9 +253,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(0)
           .max(MAX_WAIT_SECONDS)
           .default(10)
-          .describe(
-            "Longest time in seconds to wait for the stop and any cleanup to be confirmed. Zero returns immediately after requesting the stop. A server started with a lower maximum uses that instead.",
-          ),
+          .describe("Waits for stop and cleanup confirmation; zero returns after requesting the stop."),
         maxOutputBytes: outputBytes,
         raw,
         verbose,
@@ -367,29 +263,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .meta(oneStartMeta),
     list_processes: z
       .object({
-        includeCompleted: z
-          .boolean()
-          .default(false)
-          .describe(
-            "Include recently completed executions in addition to active or unresolved executions. Executions are listed oldest first.",
-          ),
-        includeServerInfo: z
-          .boolean()
-          .default(false)
-          .describe(
-            "Also return the workspace root, the defaults applied to new commands (directory, tools directory, size, time budget, image, and the account commands run as), input and terminal support, and the server's limits.",
-          ),
+        includeCompleted: z.boolean().default(false).describe("Include recently completed executions."),
+        includeServerInfo: z.boolean().default(false).describe("Include server defaults, capabilities and limits."),
         operationId: identity(
-          "Look up one retry identity, including its retained completed result regardless of includeCompleted. A missing result does not prove that the command never ran.",
+          "Retry ID to look up, including completed results; not found does not prove the command never ran.",
         ).optional(),
         limit: z.number().int().min(1).max(100).default(100).describe("Maximum execution records to return."),
-        continuationToken: continuationToken.optional(),
-        verbose: z
-          .boolean()
-          .default(false)
-          .describe(
-            "Return each execution's full record: operationId, timestamps, directory, resources, deadline, retention, state version, and cleanup and durability detail. By default each entry keeps only what is needed to choose an execution and act on it.",
-          ),
+        continuationToken: previousPageToken.optional(),
+        verbose: z.boolean().default(false).describe("Return full records, including timestamps and stateVersion."),
       })
       .strict()
       .refine((value) => value.operationId === undefined || value.continuationToken === undefined, {
@@ -405,51 +286,49 @@ export function buildInputSchemas(defaults: StartupDefaults) {
     read_file: z
       .object({
         path: workspacePath("File path"),
-        encoding,
-        offset: z
-          .number()
-          .int()
-          .min(1)
-          .max(100_000_000)
-          .optional()
-          .describe("First line to return, counting from 1. Default 1. Text reads only."),
-        limit: z
-          .number()
-          .int()
-          .min(1)
-          .max(100_000)
-          .optional()
-          .describe(
-            "Most lines to return. Default 2,000. A page also ends before it would exceed about 36,000 characters. Text reads only.",
-          ),
+        encoding: encoding("Text reads require valid UTF-8."),
+        offset: z.number().int().min(1).max(100_000_000).optional().describe("First line to return, starting at 1."),
+        limit: z.number().int().min(1).max(100_000).optional().describe("Maximum lines to return."),
         lineNumbers: z
           .boolean()
           .optional()
-          .describe("Prefix each line with its number and a tab, as cat -n does. Default false. Text reads only."),
+          .describe("Prefix each line with its number and tab; prefixes are not part of the file."),
+        charOffset: z
+          .number()
+          .int()
+          .min(0)
+          .max(1_000_000_000)
+          .optional()
+          .describe("Character offset within the line selected by offset."),
+        continuationToken: base64ContinuationToken.optional(),
       })
       .strict()
       .refine(
         (value) =>
           value.encoding === "utf8" ||
-          (value.offset === undefined && value.limit === undefined && value.lineNumbers === undefined),
-        { message: "offset, limit and lineNumbers apply only to encoding utf8; a base64 read returns the whole file." },
-      ),
+          (value.offset === undefined &&
+            value.limit === undefined &&
+            value.lineNumbers === undefined &&
+            value.charOffset === undefined),
+        {
+          message:
+            "offset, limit, lineNumbers and charOffset apply only to encoding utf8; a base64 read advances with continuationToken.",
+        },
+      )
+      .refine((value) => value.encoding === "base64" || value.continuationToken === undefined, {
+        message: "continuationToken applies only to encoding base64; a text read advances with offset and charOffset.",
+      }),
     write_file: z
       .object({
-        path: workspacePath("Destination file path"),
-        content: z
-          .string()
-          .max(1_398_104)
-          .describe(
-            "Complete replacement contents in the selected encoding. At most 1,048,576 decoded bytes; empty content creates an empty file.",
-          ),
-        encoding,
-        mode: fileMode("The replacement receives these permissions; existing permissions are not preserved."),
+        path: workspacePath("Destination path"),
+        content: z.string().max(1_398_104).describe("Complete replacement contents in the selected encoding."),
+        encoding: encoding("Content encoding."),
+        mode: fileMode("existing permissions are not preserved."),
       })
       .strict(),
     edit_file: z
       .object({
-        path: workspacePath("File to edit"),
+        path: workspacePath("File path"),
         edits: z
           .array(
             z
@@ -458,30 +337,21 @@ export function buildInputSchemas(defaults: StartupDefaults) {
                   .string()
                   .min(1)
                   .max(1_048_576)
-                  .describe(
-                    "Exact text to replace, matched byte for byte, including whitespace and line endings. It must occur exactly once unless replaceAll is true.",
-                  ),
-                newText: z.string().max(1_048_576).describe("Replacement text. Empty deletes oldText."),
-                replaceAll: z
-                  .boolean()
-                  .default(false)
-                  .describe("Replace every occurrence of oldText instead of requiring exactly one."),
+                  .describe("Exact text to replace, including line endings; must be unique unless replaceAll."),
+                newText: z.string().max(1_048_576).describe("Replacement text."),
+                replaceAll: z.boolean().default(false).describe("Replace all matches."),
               })
               .strict(),
           )
           .min(1)
           .max(100)
-          .describe(
-            "Replacements, applied in order, each to the text the previous ones produced. Either all apply or nothing is written.",
-          ),
+          .describe("Replacements applied in order; each matches the text left by the previous."),
         expectedEtag: z
           .string()
           .min(1)
           .max(256)
           .optional()
-          .describe(
-            "ETag from read_file or stat_file. The edit is refused with FILE_CHANGED when the file's current ETag differs or its content's MD5 no longer matches it; a non-MD5 ETag is refused because the content cannot be verified.",
-          ),
+          .describe("ETag from read_file; stale or non-MD5 ETags are refused (omit for non-MD5)."),
         mode: z
           .number()
           .int()
@@ -489,22 +359,17 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(511)
           .optional()
           .describe(
-            "Unix permission bits for the edited file as a decimal integer, such as 420 for 0644 or 493 for 0755. The file's current permissions cannot be read through the object API, so omission writes 493 (0755) when the edited text begins with #!, as a script does, and 420 (0644) otherwise. Pass 493 to keep any other executable file executable.",
+            "Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644.",
           ),
       })
       .strict(),
     list_files: z
       .object({
-        path: workspacePath("Directory to list").default("."),
-        recursive: z
-          .boolean()
-          .default(false)
-          .describe(
-            "List every file beneath the directory. A recursive listing holds files only; their paths imply the directories. False returns the immediate children, directories included.",
-          ),
-        limit: z.number().int().min(1).max(1000).default(200).describe("Maximum returned entries."),
-        exclude: exclude("Applies only to a recursive listing."),
-        continuationToken: continuationToken.optional(),
+        path: workspacePath("Directory path").default("."),
+        recursive: z.boolean().default(false).describe("List files recursively."),
+        limit: z.number().int().min(1).max(1000).default(200).describe("Maximum entries to return."),
+        exclude: exclude("Directory names or wildcard patterns to skip in recursive listings."),
+        continuationToken: previousPageToken.optional(),
       })
       .strict(),
     stat_file: z
@@ -519,21 +384,17 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(1)
           .max(4096)
           .describe(
-            "Glob pattern relative to directory, or an absolute pattern within /mnt/archil. Supports *, ** (whole path segments), ?, character classes and brace alternatives. Dotfiles match like any other name.",
+            "Glob pattern relative to directory or absolute; supports ** (whole segments) and brace alternatives; matches dotfiles.",
           ),
         directory: z
           .string()
           .min(1)
           .max(4096)
           .default(".")
-          .describe(
-            "Directory to search, relative to /mnt/archil or absolute within it; relative paths resolve from /mnt/archil, never from a command's cwd. Leave it out when the pattern is absolute.",
-          ),
-        limit: z.number().int().min(1).max(1000).default(200).describe("Maximum matching file paths to return."),
-        exclude: exclude(
-          "Directories named in the pattern's literal leading part, such as node_modules in node_modules/**/*.js, are searched anyway.",
-        ),
-        continuationToken: continuationToken.optional(),
+          .describe("Directory for relative patterns, resolved from /mnt/archil; omit for absolute patterns."),
+        limit: z.number().int().min(1).max(1000).default(200).describe("Maximum matching paths to return."),
+        exclude: exclude("Directory names or wildcard patterns to skip."),
+        continuationToken: previousPageToken.optional(),
       })
       .strict(),
   };
@@ -566,6 +427,7 @@ export const SERVER_LIMIT_NAMES = [
   "envBytes",
   "outputDefaultBytes",
   "outputMaxBytes",
+  "resultBytes",
   "inputBytes",
   "fileBytes",
   "listingResults",
@@ -824,6 +686,7 @@ const textPage = z
     totalLines: count.nullable(),
     truncated: z.boolean(),
     nextOffset: z.number().int().min(1).optional(),
+    nextCharOffset: z.number().int().min(0).optional(),
     cutLine: z.number().int().min(1).optional(),
   })
   .strict();
@@ -835,6 +698,9 @@ const wholeFile = z
     content: z.string(),
     sizeBytes: count,
     ...fileStamp,
+    offsetBytes: count,
+    truncated: z.boolean(),
+    continuationToken: z.string().optional(),
   })
   .strict();
 const writtenFile = {

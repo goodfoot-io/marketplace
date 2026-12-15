@@ -1,29 +1,34 @@
 /**
  * Line pages for read_file: picks lines `[offset, offset + limit)` out of a
- * byte stream, stops at a character budget, and counts the file's lines.
+ * byte stream, starts within the first line at `charOffset`, stops at a
+ * serialized-byte budget, and counts the file's lines.
  *
  * Lines end at `\n`; a `\r` before it stays part of the line, so the page is
  * the file's exact text. Lines are cut from the bytes before decoding (no
- * UTF-8 sequence contains the `\n` byte), and only the lines returned are
- * decoded, strictly. The budget is measured as the characters the content
- * adds to the JSON result, escapes included, so the serialized page stays
- * predictable whatever the text holds. A line that alone exceeds the budget
- * is returned cut, and is then the page's only line.
+ * UTF-8 sequence contains the `\n` byte), and only lines in the page are
+ * decoded, strictly. The budget is measured in UTF-8 bytes of JSON-escaped
+ * content, so the serialized result stays within its byte limit whatever the
+ * text holds. A line longer than the budget is returned in lossless segments:
+ * the page ends with `cutLine` and `nextCharOffset`, and the next call resumes
+ * at that character.
  *
- * @summary Byte-stream line pager with strict per-line UTF-8 decoding and a serialized-size budget
+ * @summary Byte-stream line pager with lossless character offsets and a serialized-size budget
  */
 
 import { DomainError } from "./errors.js";
+import { escapedJsonBytes } from "./result-budget.js";
 
 export interface LinePageOptions {
   /** First line to return, from 1. */
   offset: number;
+  /** First character of `offset`'s line to return, from 0. */
+  charOffset: number;
   /** Most lines to return. */
   limit: number;
-  /** Prefix each line with its number and a tab. */
+  /** Prefix each returned line or line segment with its number and a tab. */
   lineNumbers: boolean;
-  /** Most JSON-escaped characters the content may add to the result. */
-  budgetChars: number;
+  /** Most UTF-8 bytes of JSON-escaped content the page may add. */
+  budgetBytes: number;
   /** Path named in an encoding error. */
   subject: string;
 }
@@ -35,62 +40,75 @@ export interface LinePage {
   endLine: number;
   /** Lines in the file, or null when the read stopped before its end. */
   totalLines: number | null;
-  /** More lines follow `endLine`. */
+  /** More output follows the returned page. */
   truncated: boolean;
   nextOffset: number | null;
-  /** The line that was too long for the budget and was cut, or null. */
+  /** Character offset within `nextOffset`'s line to resume from, when a line was cut. */
+  nextCharOffset: number | null;
+  /** The line that did not fit and was cut, or null. */
   cutLine: number | null;
 }
 
-type Phase = "before" | "collecting" | "restOfCutLine" | "after";
+type Phase = "before" | "collecting" | "after" | "cut";
 
 export class LinePager {
   private phase: Phase;
-  /** Number of the line whose bytes arrive next. */
+  /** Line whose bytes arrive next. */
   private line = 1;
-  /** Whether the line being received has any bytes yet. */
-  private lineHasBytes = false;
-  private readonly chunks: Uint8Array[] = [];
-  private chunkBytes = 0;
-  private readonly lines: string[] = [];
-  private usedChars = 0;
+  private decoder: TextDecoder | undefined;
+  /** File characters of the current line skipped or returned so far. */
+  private lineCharPos = 0;
+  /** File characters of the first returned line still to skip. */
+  private skipRemaining = 0;
+  private prefixEmitted = false;
+  private returnedLines = 0;
+  private usedBytes = 0;
+  /** Snapshot at the start of the current line so a line that does not fit can be dropped whole. */
+  private lineStartReturnedLines = 0;
+  private lineStartUsedBytes = 0;
+  private lineStartContentLength = 0;
   private cutLine: number | null = null;
-  /** A byte after the page's last line has been seen. */
+  private nextCharOffset: number | null = null;
+  private content = "";
   private beyond = false;
-  private received = 0;
-  /** Bytes of one line that are enough to prove it exceeds the budget (a character is at most four bytes). */
-  private readonly lineCap: number;
+  private cut = false;
+  private bytesReceived = 0;
+  private newlineCount = 0;
+  private lastByteWasNewline = true;
 
   constructor(private readonly options: LinePageOptions) {
     this.phase = options.offset <= 1 ? "collecting" : "before";
-    this.lineCap = options.budgetChars * 4 + 4;
+    if (this.phase === "collecting") this.beginLine();
   }
 
   /**
    * Whether reading on can change the page.
    *
-   * @returns True once the page is complete and it is known that more lines follow it
+   * @returns True once the page is complete and it is known that more output follows
    */
   get settled(): boolean {
-    return this.phase === "after" && this.beyond;
+    return this.cut || (this.phase === "after" && this.beyond);
   }
 
   get bytesRead(): number {
-    return this.received;
+    return this.bytesReceived;
   }
 
   /**
    * Feed the next bytes of the file.
    *
    * @param chunk - Bytes following everything written before
-   * @throws {DomainError} INVALID_ENCODING when a line of the page is not valid UTF-8
+   * @throws {DomainError} INVALID_ENCODING when a returned line is not valid UTF-8
    */
   write(chunk: Uint8Array): void {
-    this.received += chunk.byteLength;
+    if (chunk.byteLength === 0) return;
+    this.bytesReceived += chunk.byteLength;
+    this.lastByteWasNewline = chunk[chunk.byteLength - 1] === 10;
     let start = 0;
     while (start < chunk.byteLength) {
       const newline = chunk.indexOf(10, start);
       const end = newline === -1 ? chunk.byteLength : newline + 1;
+      if (newline !== -1) this.newlineCount++;
       this.receive(chunk.subarray(start, end), newline !== -1);
       start = end;
     }
@@ -101,138 +119,171 @@ export class LinePager {
    *
    * @param complete - True when the whole file was written, false when the read stopped early
    * @returns The page and what is known about the rest of the file
-   * @throws {DomainError} INVALID_ENCODING when the final line is not valid UTF-8
+   * @throws {DomainError} INVALID_ENCODING when a returned line is not valid UTF-8
    */
   finish(complete: boolean): LinePage {
-    if (complete && this.phase === "collecting" && this.lineHasBytes) this.closeLine();
+    if (complete && this.phase === "collecting") {
+      const tail = this.flushDecoder();
+      this.consumeText(tail, false);
+      if (this.phase === "collecting" && this.skipRemaining > 0)
+        throw new DomainError(
+          "INVALID_ARGUMENT",
+          `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+          { recovery: "Pass a charOffset within the line, or omit it." },
+        );
+    }
     const startLine = this.options.offset;
-    const endLine = startLine + this.lines.length - 1;
-    const truncated = complete ? this.beyond : true;
+    const endLine = startLine + this.returnedLines - 1;
+    const totalLines = complete
+      ? this.newlineCount + (this.bytesReceived > 0 && !this.lastByteWasNewline ? 1 : 0)
+      : null;
+    let truncated: boolean;
+    if (!complete) truncated = true;
+    else if (this.cut) truncated = true;
+    else if (totalLines !== null && endLine < totalLines) truncated = true;
+    else truncated = false;
+    const nextOffset = truncated ? (this.cutLine ?? endLine + 1) : null;
     return {
-      content: this.lines.join(""),
+      content: this.content,
       startLine,
       endLine,
-      totalLines: complete ? this.line - 1 + (this.lineHasBytes ? 1 : 0) : null,
+      totalLines,
       truncated,
-      nextOffset: truncated ? endLine + 1 : null,
+      nextOffset,
+      nextCharOffset: this.cutLine === null ? null : this.nextCharOffset,
       cutLine: this.cutLine,
     };
   }
 
+  private beginLine(): void {
+    this.decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    this.lineCharPos = 0;
+    this.skipRemaining = this.line === this.options.offset ? this.options.charOffset : 0;
+    this.prefixEmitted = false;
+    this.lineStartReturnedLines = this.returnedLines;
+    this.lineStartUsedBytes = this.usedBytes;
+    this.lineStartContentLength = this.content.length;
+  }
+
   private receive(part: Uint8Array, endsLine: boolean): void {
-    if (part.byteLength > 0) this.lineHasBytes = true;
+    if (this.phase === "before") {
+      if (endsLine) {
+        this.line++;
+        if (this.line === this.options.offset) {
+          this.phase = "collecting";
+          this.beginLine();
+        }
+      }
+      return;
+    }
     if (this.phase === "after") {
       if (part.byteLength > 0) this.beyond = true;
-    } else if (this.phase === "collecting") {
-      this.collect(part);
-      if (endsLine && this.phase === "collecting") this.closeLine();
-    }
-    if (endsLine) {
-      this.line++;
-      this.lineHasBytes = false;
-      if (this.phase === "before" && this.line >= this.options.offset) this.phase = "collecting";
-      else if (this.phase === "restOfCutLine") this.phase = "after";
-    }
-  }
-
-  private collect(part: Uint8Array): void {
-    this.chunks.push(part);
-    this.chunkBytes += part.byteLength;
-    if (this.chunkBytes <= this.lineCap) return;
-    // Too long for the budget whatever it decodes to.
-    if (this.lines.length > 0) {
-      this.endPageBefore();
       return;
     }
-    this.cutAndEnd(this.takeLine(), false);
+    if (this.phase === "cut") return;
+    const text = this.decode(part, endsLine);
+    this.consumeText(text, endsLine);
+    if (endsLine && this.phase === "collecting") this.consumeLineEnd(true);
   }
 
-  /** Decode the line just completed and add it to the page, or end the page before it. */
-  private closeLine(): void {
-    const bytes = this.takeLine();
-    const text = this.decode(bytes, true);
-    const prefixed = this.prefix() + text;
-    const cost = escapedLength(prefixed);
-    if (this.usedChars + cost > this.options.budgetChars) {
-      if (this.lines.length > 0) {
-        this.endPageBefore();
+  private decode(part: Uint8Array, endsLine: boolean): string {
+    const decoder = this.decoder;
+    if (decoder === undefined) return "";
+    try {
+      return decoder.decode(part, { stream: !endsLine });
+    } catch {
+      throw this.encodingError();
+    }
+  }
+
+  private flushDecoder(): string {
+    const decoder = this.decoder;
+    if (decoder === undefined) return "";
+    try {
+      return decoder.decode();
+    } catch {
+      throw this.encodingError();
+    }
+  }
+
+  private encodingError(): DomainError {
+    return new DomainError("INVALID_ENCODING", `Line ${this.line} of ${this.options.subject} is not valid UTF-8.`, {
+      recovery: "Read the file with encoding base64, or inspect it with a shell command.",
+    });
+  }
+
+  private consumeText(text: string, lineEnds: boolean): void {
+    for (const character of text) {
+      if (this.phase !== "collecting") break;
+      if (this.skipRemaining > 0) {
+        if (character === "\n")
+          throw new DomainError(
+            "INVALID_ARGUMENT",
+            `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+            { recovery: "Pass a charOffset within the line, or omit it." },
+          );
+        this.skipRemaining--;
+        this.lineCharPos++;
+        continue;
+      }
+      const prefix = this.prefixEmitted ? "" : this.options.lineNumbers ? `${this.line}\t` : "";
+      const prefixCost = prefix === "" ? 0 : escapedJsonBytes(prefix);
+      const cost = escapedJsonBytes(character);
+      if (this.usedBytes + prefixCost + cost > this.options.budgetBytes) {
+        if (this.lineStartReturnedLines > 0) {
+          // The line does not fit after earlier lines: end the page before it
+          // and let the next call start this line with a fresh budget.
+          this.content = this.content.slice(0, this.lineStartContentLength);
+          this.usedBytes = this.lineStartUsedBytes;
+          this.returnedLines = this.lineStartReturnedLines;
+          this.prefixEmitted = false;
+          this.phase = "after";
+          this.beyond = true;
+          return;
+        }
+        this.cutAtCharacter();
         return;
       }
-      this.cutAndEnd(bytes, true);
+      if (!this.prefixEmitted) {
+        this.content += prefix;
+        this.usedBytes += prefixCost;
+        this.prefixEmitted = true;
+        this.returnedLines++;
+      }
+      this.content += character;
+      this.usedBytes += cost;
+      this.lineCharPos++;
+      if (character === "\n") return;
+    }
+    if (lineEnds && this.phase === "collecting" && this.skipRemaining > 0)
+      throw new DomainError(
+        "INVALID_ARGUMENT",
+        `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+        { recovery: "Pass a charOffset within the line, or omit it." },
+      );
+  }
+
+  private cutAtCharacter(): void {
+    const startChar = this.line === this.options.offset ? this.options.charOffset : 0;
+    if (this.returnedLines === 0 && this.lineCharPos === startChar)
+      throw new DomainError(
+        "RESOURCE_UNAVAILABLE",
+        `The result limit cannot fit one character of ${this.options.subject}.`,
+        { recovery: "Raise resultBytes." },
+      );
+    this.cut = true;
+    this.cutLine = this.line;
+    this.nextCharOffset = this.lineCharPos;
+    this.phase = "cut";
+  }
+
+  private consumeLineEnd(endedByNewline: boolean): void {
+    if (!endedByNewline) return;
+    this.line++;
+    if (this.returnedLines >= this.options.limit) {
+      this.phase = "after";
       return;
     }
-    this.lines.push(prefixed);
-    this.usedChars += cost;
-    if (this.lines.length >= this.options.limit) this.phase = "after";
+    this.beginLine();
   }
-
-  /** The line being received does not fit: the page ends before it, and it proves more lines follow. */
-  private endPageBefore(): void {
-    this.chunks.length = 0;
-    this.chunkBytes = 0;
-    this.phase = "after";
-    this.beyond = true;
-  }
-
-  /**
-   * Return the page's first line cut to the budget, ending the page.
-   *
-   * @param bytes - The line's bytes received so far
-   * @param whole - True when `bytes` is the complete line, including its newline
-   */
-  private cutAndEnd(bytes: Uint8Array, whole: boolean): void {
-    const text = this.decode(bytes, whole);
-    const prefix = this.prefix();
-    let used = escapedLength(prefix);
-    let cut = "";
-    for (const character of text) {
-      const cost = escapedLength(character);
-      if (used + cost > this.options.budgetChars) break;
-      cut += character;
-      used += cost;
-    }
-    this.lines.push(prefix + cut);
-    this.usedChars = used;
-    this.cutLine = this.line;
-    this.phase = whole ? "after" : "restOfCutLine";
-  }
-
-  private takeLine(): Uint8Array {
-    const bytes = Buffer.concat(this.chunks);
-    this.chunks.length = 0;
-    this.chunkBytes = 0;
-    return bytes;
-  }
-
-  private prefix(): string {
-    return this.options.lineNumbers ? `${this.line}\t` : "";
-  }
-
-  /**
-   * Strictly decode one line; a byte-order mark is kept as text.
-   *
-   * @param bytes - Raw content of one line, up to and including its newline
-   * @param whole - False when `bytes` may end inside a character, which is then dropped rather than refused
-   * @returns The line as text, byte-order mark included
-   * @throws {DomainError} INVALID_ENCODING when the bytes are not valid UTF-8
-   */
-  private decode(bytes: Uint8Array, whole: boolean): string {
-    try {
-      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes, { stream: !whole });
-    } catch {
-      throw new DomainError("INVALID_ENCODING", `Line ${this.line} of ${this.options.subject} is not valid UTF-8.`, {
-        recovery: "Read the file with encoding base64, or inspect it with a shell command.",
-      });
-    }
-  }
-}
-
-/**
- * Characters `text` adds inside a JSON string, escapes included.
- *
- * @param text - Text to measure
- * @returns Length of its JSON string form without the quotes
- */
-export function escapedLength(text: string): number {
-  return JSON.stringify(text).length - 2;
 }

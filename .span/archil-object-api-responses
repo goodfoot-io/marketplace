@@ -1,5 +1,6 @@
 packages/archil-mcp/src/copy.ts#L477-L480 rk64:7c5fa5d461d2366a
-packages/archil-mcp/src/object-client.ts#L949-L994 rk64:02d432c5edd699dc
-packages/archil-mcp/tests/helpers/fake-s3.ts rk64:95a660cbe72d9c56
+packages/archil-mcp/src/object-client.ts#L247-L344 rk64:ea31bb472564057f
+packages/archil-mcp/src/object-client.ts#L1043-L1088 rk64:02d432c5edd699dc
+packages/archil-mcp/tests/helpers/fake-s3.ts rk64:1db25fe29e3bd019
 
-The object client classifies Archil's S3 responses by status, error code and message text probed from the live service: 409 OperationAborted whose message says 'blocks the path' means a parent is a file, otherwise an existing directory; 501 means a symlink or special file; 412 answers If-None-Match. The fake S3 server must mirror those responses for unit tests to mean anything, and the 0o777 upload mask exists because Archil rejects x-archil-mode values with setuid, setgid or sticky bits (HTTP 400).
+The object client classifies Archil's S3 responses by status, error code and message text probed from the live service: 409 OperationAborted whose message says 'blocks the path' means a parent is a file, otherwise an existing directory; 501 means a symlink or special file; 412 answers If-None-Match. Ranged GETs in readRange rely on 206 partial responses with a Content-Range total, 412 when If-Match no longer matches, and 416 for an offset at or past the end. The fake S3 server must mirror those responses for unit tests to mean anything, and the 0o777 upload mask exists because Archil rejects x-archil-mode values with setuid, setgid or sticky bits (HTTP 400).

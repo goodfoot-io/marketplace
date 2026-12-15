@@ -15,7 +15,7 @@ export const SERVER_INSTRUCTIONS = [
   "Shell and files on a remote Archil disk: run commands (Bash) in a cloud sandbox, and read, write, edit, list and search files at /mnt/archil.",
   "Run a command with exec_command. Each command starts in a fresh environment, so only files under /mnt/archil persist between commands; follow a command that is still running with read_process.",
   "The file tools (read_file, edit_file, write_file, list_files, glob, stat_file) start no compute. Their relative paths resolve from /mnt/archil, never from a command's cwd.",
-  "read_file returns a page of lines: continue from nextOffset when truncated is true. Change part of a file with edit_file rather than rewriting it with write_file.",
+  "read_file returns a page of lines: continue from nextOffset when truncated is true, add charOffset from nextCharOffset when cutLine names a split line, and pass continuationToken for base64 chunks. Change part of a file with edit_file rather than rewriting it with write_file.",
   "Recursive list_files and glob skip .git and node_modules unless exclude says otherwise, and report skipped directories in excluded.",
   "Reuse operationId, writeId and cursors exactly when recovering a lost response.",
 ].join(" ");

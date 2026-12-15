@@ -8,12 +8,14 @@
 
 import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import type { z } from "zod";
+import { DEFAULT_LIMITS } from "./config.js";
 import { buildInputSchemas, type StartupDefaults, TOOL_DESCRIPTIONS, type ToolName } from "./contracts.js";
 import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import { composeInstructions } from "./instructions.js";
 import type { Logger } from "./logging.js";
+import { jsonBytes } from "./result-budget.js";
 import { SERVER_VERSION } from "./version.js";
 
 export const SERVER_NAME = "archil-mcp";
@@ -90,6 +92,8 @@ export interface ServerDependencies {
   /** The `instructions` setting, sent after the built-in instructions; undefined when unset. */
   instructions?: string;
   outgoingMessageBytes: number;
+  /** Largest serialized structuredContent accepted; defaults to {@link DEFAULT_LIMITS.resultBytes}. */
+  resultBytes?: number;
   logger: Logger;
 }
 
@@ -205,6 +209,15 @@ export function createServer(deps: ServerDependencies): McpServer {
           result = toErrorResult(error);
         } finally {
           stopProgress();
+        }
+        const resultLimit = deps.resultBytes ?? DEFAULT_LIMITS.resultBytes;
+        if (jsonBytes(result) > resultLimit) {
+          isError = true;
+          result = new DomainError(
+            "RESOURCE_UNAVAILABLE",
+            `The result would exceed the configured ${resultLimit}-byte result limit.`,
+            { recovery: "Raise resultBytes for the client's result budget, or request less data." },
+          ).result();
         }
         let text = JSON.stringify(result);
         // Structured and text forms carry the same JSON; bound the whole serialized response.

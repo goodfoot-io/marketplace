@@ -245,6 +245,100 @@ export class ObjectClient {
   }
 
   /**
+   * Read at most `maxBytes` starting at byte `offset`, optionally only while
+   * the object's ETag still matches `ifMatch`. Uses an open-ended range and
+   * stops reading the body once `maxBytes` arrive. Transient failures retry
+   * from the same range.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param offset - First byte to read, from 0
+   * @param maxBytes - Largest number of bytes to return
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @param ifMatch - ETag the object must still have; null or omitted disables the check
+   * @returns The bytes, their starting offset, the whole object's declared size when known, metadata, `notFound`, or `changed`
+   */
+  async readRange(
+    key: string,
+    offset: number,
+    maxBytes: number,
+    budget: OperationBudget,
+    ifMatch?: string | null,
+  ): Promise<
+    | { kind: "ok"; bytes: Uint8Array; offset: number; totalBytes: number | null; metadata: ObjectMetadata }
+    | { kind: "notFound" }
+    | { kind: "changed" }
+  > {
+    return this.withReadRetries("GetObject", key, budget, async () => {
+      const headers: Record<string, string> = {};
+      if (offset > 0) headers.range = `bytes=${offset}-`;
+      if (ifMatch !== undefined && ifMatch !== null) headers["if-match"] = `"${ifMatch}"`;
+      const response = await this.request("GET", key, budget.signal(), { headers });
+      if (response.status === 404) {
+        await discard(response);
+        return { kind: "notFound" } as const;
+      }
+      if (response.status === 412) {
+        await discard(response);
+        return { kind: "changed" } as const;
+      }
+      if (response.status === 416) {
+        await discard(response);
+        const totalBytes = offset;
+        return {
+          kind: "ok",
+          bytes: new Uint8Array(),
+          offset,
+          totalBytes,
+          metadata: { sizeBytes: totalBytes, etag: ifMatch ?? null, contentType: null, lastModified: null },
+        } as const;
+      }
+      if (!response.ok) throw await this.failure("GetObject", key, response);
+      const partial = response.status === 206;
+      if (offset > 0 && !partial) {
+        await discard(response);
+        throw new DomainError("PROVIDER_REJECTED", `The object service ignored the byte range for ${displayKey(key)}.`);
+      }
+      const range = partial ? /\/(\d+)$/u.exec(response.headers.get("content-range") ?? "") : null;
+      const declared = parseLength(response.headers.get("content-length"));
+      const total = partial ? Number(range?.[1] ?? Number.NaN) : (declared ?? Number.NaN);
+      const totalBytes = Number.isNaN(total) ? null : total;
+      const chunks: Uint8Array[] = [];
+      let received = 0;
+      const reader = response.body?.getReader();
+      if (reader !== undefined) {
+        let done = false;
+        while (received < maxBytes) {
+          const next = await reader.read();
+          if (next.done) {
+            done = true;
+            break;
+          }
+          const value = next.value;
+          const take = Math.min(value.byteLength, maxBytes - received);
+          chunks.push(take === value.byteLength ? value : value.subarray(0, take));
+          received += take;
+          if (take < value.byteLength) break;
+        }
+        if (!done) await reader.cancel().catch(() => undefined);
+      }
+      const bytes = new Uint8Array(received);
+      let position = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, position);
+        position += chunk.byteLength;
+      }
+      const metadata = metadataFrom(response.headers, totalBytes ?? received);
+      return {
+        kind: "ok",
+        bytes,
+        offset,
+        totalBytes: totalBytes ?? (received < maxBytes ? received : null),
+        metadata,
+      } as const;
+    });
+  }
+
+  /**
    * Stream an object's body into a sink that may end the read early. A
    * transient failure is retried from the start with a fresh sink, so a sink
    * never sees the same bytes twice.

@@ -73,6 +73,8 @@ export interface Limits {
   envBytes: number;
   outputDefaultBytes: number;
   outputMaxBytes: number;
+  /** Largest serialized structuredContent of one tool result in bytes. */
+  resultBytes: number;
   outputEventsPerPage: number;
   transcriptBytesPerExecution: number;
   transcriptBytesGlobal: number;
@@ -103,6 +105,9 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   // A default page of ordinary text serializes to well under the ~40,000 characters MCP clients show inline.
   outputDefaultBytes: 24_576,
   outputMaxBytes: 65_536,
+  // Codex truncates a structured result over its ~48,000-byte model budget
+  // (10,000 tokens, 20% allowance, plus its header); 40,000 leaves headroom.
+  resultBytes: 40_000,
   outputEventsPerPage: 256,
   transcriptBytesPerExecution: 256 * 1024 * 1024,
   transcriptBytesGlobal: 2 * 1024 * 1024 * 1024,
@@ -180,6 +185,8 @@ export interface ServerConfig extends ArchilConnection {
   timeoutSeconds: number;
   maxConcurrentExecutions: number;
   maxWaitSeconds: number;
+  /** Largest serialized structuredContent of one tool result in bytes. */
+  resultBytes: number;
   stateDir: string;
   spoolDir?: string;
   logFile?: string;
@@ -276,6 +283,11 @@ Execution and local storage
   --max-wait-seconds=<n>        Longest wait for an observation (default 50,
                                 0–50). Zero requests an immediate snapshot.
                                 Environment ARCHIL_MCP_MAX_WAIT_SECONDS.
+  --result-bytes=<n>            Largest serialized structuredContent of one
+                                tool result in bytes (default 40000,
+                                4096–16777216). Large results are paged
+                                losslessly below this size.
+                                Environment ARCHIL_MCP_RESULT_BYTES.
   --state-dir=<path>            Local directory for the cleanup owner and
                                 orphan ledgers. Servers may share it. Bound
                                 to control endpoint, region and disk ID.
@@ -1036,6 +1048,7 @@ export function explainConfig(
     timeoutSeconds: String(config.timeoutSeconds),
     maxConcurrentExecutions: String(config.maxConcurrentExecutions),
     maxWaitSeconds: String(config.maxWaitSeconds),
+    resultBytes: String(config.resultBytes),
     stateDir: config.stateDir,
     spoolDir: config.spoolDir ?? "not set (a fresh directory under the system temp directory)",
     log: config.logFile ?? "not set (off)",
@@ -1233,6 +1246,7 @@ function parseOptions(
   const timeoutSeconds = settings.integer("timeoutSeconds");
   const maxConcurrentExecutions = settings.integer("maxConcurrentExecutions");
   const maxWaitSeconds = settings.integer("maxWaitSeconds");
+  const resultBytes = settings.integer("resultBytes");
 
   const stateSetting = settings.get("stateDir");
   const stateName = diskId === "" ? "<disk-id>" : diskId;
@@ -1257,10 +1271,11 @@ function parseOptions(
     timeoutSeconds,
     maxConcurrentExecutions,
     maxWaitSeconds,
+    resultBytes,
     stateDir,
     ...(spoolSetting === undefined ? {} : { spoolDir: resolve(spoolSetting.base, spoolSetting.value) }),
     ...(logSetting === undefined ? {} : { logFile: resolve(logSetting.base, logSetting.value) }),
-    limits: { ...DEFAULT_LIMITS },
+    limits: { ...DEFAULT_LIMITS, resultBytes },
   };
   const command = cli.get("--command");
   return {

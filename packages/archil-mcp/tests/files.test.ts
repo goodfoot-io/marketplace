@@ -9,16 +9,9 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
-import {
-  decodeContent,
-  type FileToolOptions,
-  FileTools,
-  pageEntryBudget,
-  pageItemBytes,
-  TEXT_PAGE_CHARS,
-  TEXT_SCAN_BYTES,
-} from "../src/files.js";
+import { decodeContent, type FileToolOptions, FileTools, TEXT_SCAN_BYTES } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
+import { jsonBytes } from "../src/result-budget.js";
 import { TokenCodec } from "../src/tokens.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 
@@ -33,18 +26,6 @@ function tools(overrides: Partial<Limits> = {}, options: FileToolOptions = {}, b
     operationBudgetMs: budgetMs,
   });
   return new FileTools(objects, { ...DEFAULT_LIMITS, ...overrides }, new TokenCodec(), options);
-}
-
-/**
- * Build an outgoing-message bound whose page entry budget is exactly `bytes`.
- *
- * @param bytes - Desired per-page entry budget in bytes
- * @returns Outgoing-message limit in bytes to configure on the tools under test
- */
-function outgoingFor(bytes: number): number {
-  const base = 4096 + 2 * 16 * 1024;
-  expect(pageEntryBudget(base + bytes)).toBe(bytes);
-  return base + bytes;
 }
 
 beforeEach(async () => {
@@ -565,15 +546,10 @@ describe("revised file contract", () => {
     expect(await code(slow.readFile({ path: "x", encoding: "utf8" }))).toBe("FILE_OPERATION_TIMEOUT");
   });
 
-  it("bounds list pages by serialized bytes and keeps the first omitted entry", async () => {
+  it("bounds list pages by the serialized result budget and keeps every entry across pages", async () => {
     for (let index = 0; index < 6; index++) s3.put(`d/${"n".repeat(40)}${index}`, "x");
-    const oneEntry = pageItemBytes({
-      path: `/mnt/archil/d/${"n".repeat(40)}0`,
-      kind: "file",
-      sizeBytes: 1,
-      lastModified: "2026-12-09T01:21:33.000Z",
-    });
-    const small = tools({ outgoingMessageBytes: outgoingFor(2 * oneEntry + 5) });
+    const resultBytes = 800;
+    const small = tools({ resultBytes });
     const seen: string[] = [];
     let token: string | undefined;
     let pages = 0;
@@ -585,7 +561,9 @@ describe("revised file contract", () => {
         exclude: [],
         ...(token === undefined ? {} : { continuationToken: token }),
       });
+      expect(jsonBytes(result)).toBeLessThanOrEqual(resultBytes);
       const entries = result.entries as { path: string }[];
+      expect(entries.length).toBeGreaterThan(0);
       expect(entries.length).toBeLessThanOrEqual(2);
       seen.push(...entries.map((entry) => entry.path));
       token = result.continuationToken as string | undefined;
@@ -596,11 +574,13 @@ describe("revised file contract", () => {
     expect(new Set(seen).size).toBe(6);
   });
 
-  it("bounds glob pages by serialized bytes and retains the first omitted match", async () => {
+  it("bounds glob pages by the serialized result budget and retains every match", async () => {
     for (let index = 0; index < 5; index++) s3.put(`g/${"m".repeat(30)}${index}.ts`, "x");
-    const oneMatch = pageItemBytes(`/mnt/archil/g/${"m".repeat(30)}0.ts`);
-    const small = tools({ outgoingMessageBytes: outgoingFor(2 * oneMatch) });
+    const resultBytes = 600;
+    const small = tools({ resultBytes });
     const first = await small.glob({ pattern: "*.ts", directory: "g", limit: 1000, exclude: [] });
+    expect(jsonBytes(first)).toBeLessThanOrEqual(resultBytes);
+    expect((first.paths as string[]).length).toBeGreaterThan(0);
     expect(first.paths).toHaveLength(2);
     // The g/ directory marker is scanned (and skipped) before the two matches.
     expect(first.scannedEntries).toBe(3);
@@ -614,6 +594,7 @@ describe("revised file contract", () => {
         exclude: [],
         continuationToken: token,
       });
+      expect(jsonBytes(next)).toBeLessThanOrEqual(resultBytes);
       found.push(...(next.paths as string[]));
       token = next.continuationToken as string | undefined;
     }
@@ -706,35 +687,102 @@ describe("read_file line pages", () => {
     const text = numbered(1500, 60);
     s3.put("long.txt", text);
     let offset = 1;
+    let charOffset = 0;
     let collected = "";
     let pages = 0;
     for (;;) {
-      const page = await files.readFile({ path: "long.txt", encoding: "utf8", offset });
-      expect(JSON.stringify(page).length).toBeLessThan(40_000);
+      const page = await files.readFile({
+        path: "long.txt",
+        encoding: "utf8",
+        offset,
+        ...(charOffset === 0 ? {} : { charOffset }),
+      });
+      expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
       collected += page.content as string;
       pages++;
       if (page.truncated !== true) break;
       offset = page.nextOffset as number;
+      charOffset = (page.nextCharOffset as number | undefined) ?? 0;
     }
     expect(pages).toBeGreaterThan(2);
     expect(collected).toBe(text);
   });
 
-  it("counts JSON escapes against the budget", async () => {
+  it("counts JSON escapes against the serialized result budget", async () => {
     s3.put("quotes.txt", `${'"'.repeat(40)}\n`.repeat(1000));
     const page = await files.readFile({ path: "quotes.txt", encoding: "utf8" });
-    expect(JSON.stringify(page.content).length).toBeLessThanOrEqual(TEXT_PAGE_CHARS + 2);
+    expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
     expect(page.truncated).toBe(true);
   });
 
-  it("cuts a line longer than the whole budget and continues after it", async () => {
-    s3.put("minified.js", `${"m".repeat(100_000)}\nnext\n`);
-    const page = await files.readFile({ path: "minified.js", encoding: "utf8" });
-    expect(page).toMatchObject({ startLine: 1, endLine: 1, cutLine: 1, truncated: true, nextOffset: 2, totalLines: 2 });
-    expect((page.content as string).length).toBe(TEXT_PAGE_CHARS);
-    expect(await files.readFile({ path: "minified.js", encoding: "utf8", offset: 2 })).toMatchObject({
-      content: "next\n",
-    });
+  it("returns a line longer than the result budget in lossless character segments", async () => {
+    const longLine = `${"m".repeat(100_000)}\n`;
+    s3.put("minified.js", `${longLine}next\n`);
+    let offset = 1;
+    let charOffset = 0;
+    let collected = "";
+    let pages = 0;
+    for (;;) {
+      const page = await files.readFile({
+        path: "minified.js",
+        encoding: "utf8",
+        offset,
+        ...(charOffset === 0 ? {} : { charOffset }),
+      });
+      expect(jsonBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
+      collected += page.content as string;
+      pages++;
+      if (page.truncated !== true) break;
+      if (page.cutLine === page.startLine) {
+        expect(page.nextOffset).toBe(page.startLine);
+        expect(typeof page.nextCharOffset).toBe("number");
+        offset = page.nextOffset as number;
+        charOffset = page.nextCharOffset as number;
+      } else {
+        offset = page.nextOffset as number;
+        charOffset = 0;
+      }
+    }
+    expect(pages).toBeGreaterThan(1);
+    expect(collected).toBe(`${longLine}next\n`);
+  });
+
+  it("pages base64 content losslessly within the result budget and detects a changed file", async () => {
+    const bytes = Buffer.alloc(40_000);
+    for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+    s3.put("bin.dat", bytes);
+    const resultBytes = 4096;
+    const small = tools({ resultBytes });
+    let content = "";
+    let token: string | undefined;
+    let pages = 0;
+    do {
+      const page = await small.readFile({
+        path: "bin.dat",
+        encoding: "base64",
+        ...(token === undefined ? {} : { continuationToken: token }),
+      });
+      expect(jsonBytes(page)).toBeLessThanOrEqual(resultBytes);
+      expect(page.sizeBytes).toBe(bytes.length);
+      content += page.content as string;
+      token = page.continuationToken as string | undefined;
+      expect(page.truncated).toBe(token !== undefined);
+      pages++;
+    } while (token !== undefined);
+    expect(pages).toBeGreaterThan(1);
+    expect(content).toBe(bytes.toString("base64"));
+
+    const first = await small.readFile({ path: "bin.dat", encoding: "base64" });
+    s3.put("bin.dat", Buffer.from("changed"));
+    expect(
+      await code(
+        small.readFile({
+          path: "bin.dat",
+          encoding: "base64",
+          continuationToken: first.continuationToken as string,
+        }),
+      ),
+    ).toBe("FILE_CHANGED");
   });
 
   it("reads lines from a file beyond the whole-file limit without reading all of it", async () => {

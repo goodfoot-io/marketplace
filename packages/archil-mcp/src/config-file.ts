@@ -221,6 +221,18 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     projectFile: true,
   },
   {
+    key: "resultBytes",
+    flag: "--result-bytes",
+    env: "ARCHIL_MCP_RESULT_BYTES",
+    type: "integer",
+    description:
+      "Largest serialized structuredContent of one tool result in bytes; large results are paged losslessly below this size.",
+    minimum: 4096,
+    maximum: 16_777_216,
+    default: 40_000,
+    projectFile: true,
+  },
+  {
     key: "stateDir",
     flag: "--state-dir",
     env: "ARCHIL_MCP_STATE_DIR",

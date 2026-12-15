@@ -43,14 +43,20 @@ afterEach(async () => {
 /**
  * Build the server over fakes and connect an in-memory client.
  *
- * @param options - Outgoing size bound, an optional backend failure and optional configured instructions
+ * @param options - Size bounds, an optional backend failure and optional configured instructions
  * @param options.outgoingMessageBytes - Bound on one serialized response
+ * @param options.resultBytes - Bound on serialized structuredContent
  * @param options.instructions - The `instructions` setting passed to the server
  * @param options.backendFailure - When set, every backend request rejects with this error
  * @returns The connected client, the fakes and the recorded object requests
  */
 async function connect(
-  options: { outgoingMessageBytes?: number; backendFailure?: DomainError; instructions?: string } = {},
+  options: {
+    outgoingMessageBytes?: number;
+    resultBytes?: number;
+    backendFailure?: DomainError;
+    instructions?: string;
+  } = {},
 ): Promise<Connected & { backendCalls: () => number }> {
   const harness = createHarness();
   const requests: string[] = [];
@@ -75,6 +81,7 @@ async function connect(
     defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
     ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
     outgoingMessageBytes: options.outgoingMessageBytes ?? 16 * 1024 * 1024,
+    ...(options.resultBytes === undefined ? {} : { resultBytes: options.resultBytes }),
     logger: harness.logger,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -396,6 +403,19 @@ describe("tools/call", () => {
     const result = await call(client, "exec_command", { command: "big", timeoutSeconds: 60, maxOutputBytes: 65_536 });
     expect(result.isError).toBe(true);
     expect(expectMirrored(result)).toMatchObject({ error: { code: "RESOURCE_UNAVAILABLE" } });
+  });
+
+  it("replaces a response above the result byte bound with RESOURCE_UNAVAILABLE", async () => {
+    const { client, harness } = await connect({ resultBytes: 4096 });
+    harness.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", "x".repeat(5000))
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await call(client, "exec_command", { command: "big", timeoutSeconds: 60, maxOutputBytes: 65_536 });
+    expect(result.isError).toBe(true);
+    expect(expectMirrored(result)).toMatchObject({
+      error: { code: "RESOURCE_UNAVAILABLE", message: expect.stringContaining("result limit") },
+    });
   });
 
   it("serves file tools without compute", async () => {

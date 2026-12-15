@@ -139,13 +139,13 @@ describe("file tool defaults", () => {
     });
   });
 
-  it("say in every file path description that paths resolve from /mnt/archil, not a command's cwd", () => {
+  it("say in every file path description that paths resolve from /mnt/archil", () => {
     for (const name of ["read_file", "write_file", "edit_file", "list_files", "stat_file"] as const) {
       const path = (published(name).properties as Record<string, JsonObject>).path;
-      expect(String(path?.description), name).toContain("never from a command's cwd");
+      expect(String(path?.description), name).toContain("relative to /mnt/archil");
     }
     const directory = (published("glob").properties as Record<string, JsonObject>).directory;
-    expect(String(directory?.description)).toContain("never from a command's cwd");
+    expect(String(directory?.description)).toContain("resolved from /mnt/archil");
   });
 });
 

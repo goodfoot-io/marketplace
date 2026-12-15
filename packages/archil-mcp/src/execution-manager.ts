@@ -43,6 +43,7 @@ import type {
   TranscriptPage,
   TranscriptSpool,
 } from "./output/transcript.js";
+import { jsonBytes } from "./result-budget.js";
 import { buildBootstrap } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
@@ -69,6 +70,8 @@ const SLOW_START_HINT_MS = 30_000;
 /** How long exec_command with input or a terminal waits for the program's first output. */
 const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
+/** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
+const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
 const SIGNALLED_EXIT_CODE = -1;
 /** What a result says about that exit code, since the provider gives no reason of its own. */
@@ -1462,29 +1465,31 @@ export class ExecutionManager {
       verbose: input.verbose,
       effectiveWait: waitSeconds,
     };
-    if (input.verbose)
-      return {
-        resultKind: "input",
-        executionId: record.executionId,
-        writeId: write.writeId,
-        replayed,
-        bytesAccepted: write.bytes.byteLength,
-        closeStdin: write.closeStdin,
-        deliveryStatus: write.deliveryStatus,
-        detail: write.detail,
-        ...this.summaryState(record),
-        ...this.pageFields(record, page),
-      };
-    return {
-      resultKind: "input",
-      executionId: record.executionId,
-      writeId: write.writeId,
-      deliveryStatus: write.deliveryStatus,
-      ...(replayed ? { replayed: true } : {}),
-      // Delivery details matter only when the input was not handed off.
-      ...(write.deliveryStatus === "handedOff" ? {} : { detail: write.detail }),
-      ...this.pageFields(record, page),
-    };
+    return this.fittedPage(record, page, (fields) =>
+      input.verbose
+        ? {
+            resultKind: "input",
+            executionId: record.executionId,
+            writeId: write.writeId,
+            replayed,
+            bytesAccepted: write.bytes.byteLength,
+            closeStdin: write.closeStdin,
+            deliveryStatus: write.deliveryStatus,
+            detail: write.detail,
+            ...this.summaryState(record),
+            ...fields,
+          }
+        : {
+            resultKind: "input",
+            executionId: record.executionId,
+            writeId: write.writeId,
+            deliveryStatus: write.deliveryStatus,
+            ...(replayed ? { replayed: true } : {}),
+            // Delivery details matter only when the input was not handed off.
+            ...(write.deliveryStatus === "handedOff" ? {} : { detail: write.detail }),
+            ...fields,
+          },
+    );
   }
 
   private async pumpInput(record: ExecutionRecord): Promise<void> {
@@ -1625,10 +1630,16 @@ export class ExecutionManager {
   async listProcesses(input: ListInput): Promise<Record<string, unknown>> {
     this.expireRecords();
     let operation: Record<string, unknown> | null = null;
-    let executions: Record<string, unknown>[] = [];
+    const executions: Record<string, unknown>[] = [];
     let continuationToken: string | null = null;
     const entry = (record: ExecutionRecord): Record<string, unknown> =>
       input.verbose ? this.summary(record) : this.listEntry(record);
+    const limit = this.deps.config.limits.resultBytes;
+    const fixed = {
+      resultKind: "listing",
+      serverInstanceId: this.deps.instanceId,
+      ...(input.includeServerInfo ? this.serverInfo() : {}),
+    };
     if (input.operationId !== undefined) {
       const executionId = this.operations.get(input.operationId);
       const record = executionId === undefined ? undefined : this.records.get(executionId);
@@ -1639,31 +1650,58 @@ export class ExecutionManager {
               operationId: input.operationId,
               status: this.tombstones.has(input.operationId) ? "expired" : "notFound",
             };
-    } else {
-      const query = JSON.stringify([input.includeCompleted, input.limit]);
-      const after =
-        input.continuationToken === undefined
-          ? -1
-          : this.listings.resolve("list_processes", query, input.continuationToken);
-      const candidates = [...this.records.values()]
-        .filter((record) => input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld)
-        .map((record) => ({ record, order: this.orderOf(record) }))
-        .filter(({ order }) => order > after)
-        .sort((a, b) => a.order - b.order);
-      const page = candidates.slice(0, input.limit);
-      executions = page.map(({ record }) => entry(record));
-      const last = page.at(-1);
-      if (candidates.length > page.length && last !== undefined)
-        continuationToken = this.listings.issue("list_processes", query, last.order);
+      const result = { ...fixed, executions, operation };
+      if (jsonBytes(result) > limit)
+        throw new DomainError("RESOURCE_UNAVAILABLE", `The operation result exceeds the ${limit}-byte result limit.`, {
+          recovery: "Raise resultBytes, or request a non-verbose result.",
+        });
+      return result;
     }
-    return {
-      resultKind: "listing",
-      serverInstanceId: this.deps.instanceId,
-      ...(input.includeServerInfo ? this.serverInfo() : {}),
+    const query = JSON.stringify([input.includeCompleted, input.limit]);
+    const after =
+      input.continuationToken === undefined
+        ? -1
+        : this.listings.resolve("list_processes", query, input.continuationToken);
+    const candidates = [...this.records.values()]
+      .filter((record) => input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld)
+      .map((record) => ({ record, order: this.orderOf(record) }))
+      .filter(({ order }) => order > after)
+      .sort((a, b) => a.order - b.order);
+    // Reserve room for the envelope, the continuation token and the server
+    // header Codex adds around the serialized structuredContent.
+    const skeleton = {
+      ...fixed,
+      executions: [],
+      continuationToken: TOKEN_PLACEHOLDER,
+    };
+    const entryBudget = Math.max(0, limit - jsonBytes(skeleton));
+    let used = 0;
+    while (executions.length < input.limit && executions.length < candidates.length) {
+      const candidate = candidates[executions.length];
+      if (candidate === undefined) break;
+      const serialized = entry(candidate.record);
+      const cost = jsonBytes(serialized) + 1;
+      if (executions.length === 0 && cost > entryBudget)
+        throw new DomainError("RESOURCE_UNAVAILABLE", `One execution record exceeds the ${limit}-byte result limit.`, {
+          recovery: "Raise resultBytes, or request a non-verbose result.",
+        });
+      if (used + cost > entryBudget) break;
+      executions.push(serialized);
+      used += cost;
+    }
+    const last = candidates[executions.length - 1];
+    if (candidates.length > executions.length && last !== undefined)
+      continuationToken = this.listings.issue("list_processes", query, last.order);
+    const result = {
+      ...fixed,
       executions,
-      ...(operation === null ? {} : { operation }),
       ...(continuationToken === null ? {} : { continuationToken }),
     };
+    if (jsonBytes(result) > limit)
+      throw new DomainError("RESOURCE_UNAVAILABLE", `The listing exceeds the ${limit}-byte result limit.`, {
+        recovery: "Raise resultBytes, or request a non-verbose result.",
+      });
+    return result;
   }
 
   /**
@@ -1683,6 +1721,7 @@ export class ExecutionManager {
       envBytes: config.limits.envBytes,
       outputDefaultBytes: config.limits.outputDefaultBytes,
       outputMaxBytes: config.limits.outputMaxBytes,
+      resultBytes: config.limits.resultBytes,
       inputBytes: config.limits.inputBytes,
       fileBytes: config.limits.fileBytes,
       listingResults: config.limits.listingResults,
@@ -1735,18 +1774,79 @@ export class ExecutionManager {
    * @returns The execution result
    */
   private view(record: ExecutionRecord, page: PageRequest, replayed?: boolean): Record<string, unknown> {
-    if (page.verbose)
-      return {
-        ...this.summary(record),
-        ...(replayed === undefined ? {} : { replayed }),
-        ...this.pageFields(record, page),
-      };
-    return {
-      resultKind: "execution",
-      executionId: record.executionId,
-      ...(replayed === true ? { replayed: true } : {}),
-      ...this.pageFields(record, page),
-    };
+    return this.fittedPage(record, page, (fields) =>
+      page.verbose
+        ? {
+            ...this.summary(record),
+            ...(replayed === undefined ? {} : { replayed }),
+            ...fields,
+          }
+        : {
+            resultKind: "execution",
+            executionId: record.executionId,
+            ...(replayed === true ? { replayed: true } : {}),
+            ...fields,
+          },
+    );
+  }
+
+  /**
+   * Build a page whose serialized structured result fits `limits.resultBytes`.
+   * Metadata is fixed, so when the requested output is too large the page
+   * takes the most raw output bytes that still fit; a cursor then continues
+   * from where the returned page ends. Nothing is dropped inside a page.
+   *
+   * @param record - Execution being reported
+   * @param request - Requested page and form
+   * @param assemble - Wraps the page fields in the result's other fixed fields
+   * @returns The largest page that fits the result budget
+   * @throws {DomainError} RESOURCE_UNAVAILABLE when even the fixed metadata exceeds the budget
+   */
+  private fittedPage(
+    record: ExecutionRecord,
+    request: PageRequest,
+    assemble: (fields: Record<string, unknown>) => Record<string, unknown>,
+  ): Record<string, unknown> {
+    const limit = this.deps.config.limits.resultBytes;
+    const build = (maxOutputBytes: number): Record<string, unknown> =>
+      assemble(
+        this.pageFields(record, maxOutputBytes === request.maxOutputBytes ? request : { ...request, maxOutputBytes }),
+      );
+    const full = build(request.maxOutputBytes);
+    if (jsonBytes(full) <= limit) return full;
+    const empty = build(0);
+    if (jsonBytes(empty) > limit)
+      throw new DomainError(
+        "RESOURCE_UNAVAILABLE",
+        `The metadata of ${record.executionId} exceeds the ${limit}-byte result limit.`,
+        { recovery: "Raise resultBytes, or request a non-verbose result." },
+      );
+    let low = 0;
+    let high = request.maxOutputBytes;
+    let best = empty;
+    let bestBytes = 0;
+    while (low <= high) {
+      const middle = Math.floor((low + high) / 2);
+      const candidate = middle === 0 ? empty : build(middle);
+      if (jsonBytes(candidate) <= limit) {
+        best = candidate;
+        bestBytes = middle;
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    const remaining =
+      request.tail === true
+        ? record.transcript.retainedBytes > 0
+        : record.transcript.latest > Math.max(request.position, record.transcript.earliest);
+    if (request.maxOutputBytes > 0 && remaining && bestBytes === 0)
+      throw new DomainError(
+        "RESOURCE_UNAVAILABLE",
+        `The ${limit}-byte result limit cannot fit any output from ${record.executionId}.`,
+        { recovery: "Raise resultBytes, or request a non-verbose result." },
+      );
+    return best;
   }
 
   /**

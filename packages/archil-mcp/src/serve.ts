@@ -47,6 +47,7 @@ export async function startServer(
       defaults: { vcpuCount: config.vcpuCount, memSizeMib: config.memSizeMib, timeoutSeconds: config.timeoutSeconds },
       ...(config.instructions === undefined ? {} : { instructions: config.instructions }),
       outgoingMessageBytes: config.limits.outgoingMessageBytes,
+      resultBytes: config.limits.resultBytes,
       logger,
     });
 

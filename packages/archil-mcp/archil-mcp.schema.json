@@ -138,6 +138,13 @@
       "maximum": 50,
       "default": 50
     },
+    "resultBytes": {
+      "description": "Largest serialized structuredContent of one tool result in bytes; large results are paged losslessly below this size. Same as --result-bytes or ARCHIL_MCP_RESULT_BYTES.",
+      "type": "integer",
+      "minimum": 4096,
+      "maximum": 16777216,
+      "default": 40000
+    },
     "stateDir": {
       "description": "Local directory for the cleanup owner and orphan ledgers. Servers may share it. Same as --state-dir or ARCHIL_MCP_STATE_DIR.",
       "type": "string",
