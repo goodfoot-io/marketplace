@@ -387,6 +387,19 @@ describe("ObjectClient", () => {
     expect((await failure(client.list({ prefix: "", delimiter: true }))).code).toBe("PROVIDER_REJECTED");
   });
 
+  it("maps a write refused by an active checkout delegation to DELEGATION_CONFLICT", async () => {
+    s3.intercept = (_request, response) => {
+      response.writeHead(409, { "content-type": "application/xml" });
+      response.end(
+        "<Error><Code>OperationAborted</Code><Message>The path /lock cannot be written because another client holds a write delegation. Release the delegation before retrying.</Message></Error>",
+      );
+      return true;
+    };
+    const error = await failure(client.put("lock/new.txt", Buffer.from("x"), 0o644));
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    expect(error.message).toContain("write delegation");
+  });
+
   it("maps a delegation conflict without forcing a checkout", async () => {
     s3.intercept = (_request, response) => {
       response.writeHead(409, { "content-type": "application/xml" });

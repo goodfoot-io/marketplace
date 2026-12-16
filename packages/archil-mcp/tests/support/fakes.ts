@@ -13,6 +13,8 @@ import {
   type CreateSandboxSpec,
   type DedicatedBackend,
   type DedicatedSandbox,
+  type Delegation,
+  type DelegationBackend,
   type LaunchSpec,
   ProviderError,
   type RemoteExit,
@@ -293,14 +295,71 @@ export class FakeDedicated implements DedicatedBackend {
   }
 }
 
+export class FakeDelegations implements DelegationBackend {
+  delegations: Delegation[] = [];
+  listCalls = 0;
+  readonly revokes: { clientId: string; inodeId: number }[] = [];
+  listFailure: Error | null = null;
+  revokeFailure: Error | null = null;
+  /** Whether a successful revoke removes the entry; false simulates a revocation that did not take effect. */
+  removeOnRevoke = true;
+
+  async list(): Promise<Delegation[]> {
+    this.listCalls++;
+    if (this.listFailure !== null) throw this.listFailure;
+    return this.delegations.map((delegation) => ({ ...delegation }));
+  }
+
+  async revoke(target: { clientId: string; inodeId: number }): Promise<void> {
+    this.revokes.push({ ...target });
+    if (this.revokeFailure !== null) throw this.revokeFailure;
+    if (this.removeOnRevoke)
+      this.delegations = this.delegations.filter(
+        (delegation) => !(delegation.clientId === target.clientId && delegation.inodeId === target.inodeId),
+      );
+  }
+}
+
 export class MemoryLedger implements OwnershipLedger {
   readonly ownerId = "own-0123456789abcdef01234567";
-  readonly entries = new Map<string, { sandboxId: string | null; status: string; failures: string[] }>();
+  readonly entries = new Map<
+    string,
+    {
+      route?: "serverless" | "dedicated";
+      sandboxId: string | null;
+      checkoutPaths?: string[];
+      delegations?: { clientId: string; inodeId: number }[];
+      baselineClientIds?: string[];
+      status: string;
+      failures: string[];
+    }
+  >();
   readonly events: string[] = [];
 
-  recordIntent(executionId: string): void {
-    this.entries.set(executionId, { sandboxId: null, status: "intent", failures: [] });
+  recordIntent(
+    executionId: string,
+    _deadlineAt?: string,
+    options?: {
+      route?: "serverless" | "dedicated";
+      checkoutPaths?: readonly string[];
+      baselineClientIds?: readonly string[];
+    },
+  ): void {
+    this.entries.set(executionId, {
+      route: options?.route ?? "dedicated",
+      sandboxId: null,
+      checkoutPaths: [...(options?.checkoutPaths ?? [])],
+      delegations: [],
+      baselineClientIds: [...(options?.baselineClientIds ?? [])],
+      status: "intent",
+      failures: [],
+    });
     this.events.push(`intent:${executionId}`);
+  }
+  recordDelegations(executionId: string, delegations: readonly { clientId: string; inodeId: number }[]): void {
+    const entry = this.entries.get(executionId);
+    if (entry !== undefined) entry.delegations = delegations.map((delegation) => ({ ...delegation }));
+    this.events.push(`delegations:${executionId}`);
   }
   recordSandbox(executionId: string, sandboxId: string): void {
     const entry = this.entries.get(executionId);
@@ -335,6 +394,7 @@ export interface Harness {
   manager: ExecutionManager;
   serverless: FakeServerless;
   dedicated: FakeDedicated;
+  delegations: FakeDelegations;
   ledger: MemoryLedger;
   logger: SilentLogger;
   spool: TranscriptSpool;
@@ -373,6 +433,7 @@ export function createHarness(
   const spool = new TranscriptSpool(join(directory, "spool"), options.globalSpoolBytes ?? limits.transcriptBytesGlobal);
   const serverless = new FakeServerless();
   const dedicated = new FakeDedicated();
+  const delegations = new FakeDelegations();
   const ledger = new MemoryLedger();
   const logger = new SilentLogger();
   const instanceId = "srv-0123456789abcdef";
@@ -393,6 +454,7 @@ export function createHarness(
     config,
     serverless,
     dedicated,
+    delegations,
     ownership: ledger,
     spool,
     codec: new TokenCodec(),
@@ -408,6 +470,7 @@ export function createHarness(
     manager,
     serverless,
     dedicated,
+    delegations,
     ledger,
     logger,
     spool,

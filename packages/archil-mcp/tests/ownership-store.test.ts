@@ -51,7 +51,10 @@ function ledgerOf(pid: number, instanceId: string): string {
 function entry(executionId: string, sandboxId: string | null = null): Record<string, unknown> {
   return {
     executionId,
+    route: "dedicated",
     sandboxId,
+    checkoutPaths: [],
+    delegations: [],
     status: sandboxId === null ? "intent" : "created",
     deadlineAt: "2026-12-09T00:00:00.000Z",
     cleanupAttempts: 0,
@@ -145,7 +148,11 @@ describe("OwnershipStore", () => {
 
   it("persists ledger transitions atomically and without payloads", () => {
     const store = OwnershipStore.open(state, "srv-1", TARGET);
-    store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z");
+    store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z", {
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/src"],
+    });
+    store.recordDelegations("exe-1", [{ clientId: "client-1", inodeId: 42 }]);
     store.recordIntent("exe-2", "2026-12-09T00:00:00.000Z");
     store.recordSandbox("exe-1", "sbx-1");
     store.recordRetiring("exe-1");
@@ -158,7 +165,10 @@ describe("OwnershipStore", () => {
     expect(saved.entries).toEqual([
       expect.objectContaining({
         executionId: "exe-1",
+        route: "serverless",
         sandboxId: "sbx-1",
+        checkoutPaths: ["/mnt/archil/src"],
+        delegations: [{ clientId: "client-1", inodeId: 42 }],
         status: "retiring",
         deadlineAt: "2026-12-09T00:00:00.000Z",
         cleanupAttempts: 2,
@@ -166,7 +176,18 @@ describe("OwnershipStore", () => {
       }),
     ]);
     expect(Object.keys((saved.entries[0] ?? {}) as object).sort()).toEqual(
-      ["cleanupAttempts", "deadlineAt", "executionId", "lastCleanupError", "sandboxId", "status", "updatedAt"].sort(),
+      [
+        "checkoutPaths",
+        "cleanupAttempts",
+        "deadlineAt",
+        "delegations",
+        "executionId",
+        "lastCleanupError",
+        "route",
+        "sandboxId",
+        "status",
+        "updatedAt",
+      ].sort(),
     );
     expect(readdirSync(join(state, "ledgers")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });

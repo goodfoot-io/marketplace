@@ -6,6 +6,7 @@ This page is for anyone writing an agent or client against `archil-mcp`. It expl
 
 - [How results arrive](#how-results-arrive)
 - [Execution results](#execution-results)
+- [Checkout paths](#checkout-paths)
 - [Cleanup and durability](#cleanup-and-durability)
 - [Following output](#following-output)
 - [Sending input](#sending-input)
@@ -119,24 +120,38 @@ starting ──► running ──► exited
 
 | Start error code | Cause |
 |---|---|
-| `BOOTSTRAP_FAILED` | Setup inside the guest failed. Causes: the working directory does not exist, the tools directory cannot be prepared, or the image lacks `bash`, `cat` or `env`. The message says which. |
+| `BOOTSTRAP_FAILED` | Setup inside the guest failed. Causes: the working directory does not exist, the tools directory cannot be prepared, the image lacks `bash`, `cat` or `env`, or the guest checkout CLI could not check out or check in a requested path. The message says which. |
+| `NOT_FOUND` | A requested `checkoutPaths` entry does not exist on the disk. The command was not started. |
+| `INVALID_ARGUMENT` | The `checkoutPaths` argument was invalid, or Archil could not initialize the serverless mount with the requested checkouts (for example because a path is missing). The command was not started. |
+| `DELEGATION_CONFLICT` | A requested `checkoutPaths` entry stayed held by another client past the 5-second acquisition wait. The command was not started. |
 | `DEADLINE_EXCEEDED` | The time budget ran out before the command could start |
 | `CANCELLED` | `terminate_process` or shutdown stopped it before it started |
 | `PROVIDER_REJECTED` | Archil refused the request for a reason in the request (size, image, quota or permissions), or the sandbox did not match what was requested. Only a known refusal code is reported this way. |
 | `RESOURCE_UNAVAILABLE` | Archil could not provide capacity or failed transiently before the command started, for example with an internal server error or an unreachable VM; submitting again may succeed. |
 | `OUTCOME_UNKNOWN` | The start request had no clear answer, including a connection that closed before Archil confirmed the start. The command may have run, and an unrecognized provider error is reported this way rather than as a definite refusal. |
 
+## Checkout paths
+
+`exec_command` accepts an optional `checkoutPaths` array of up to 16 existing paths, each up to 4,096 characters; an empty array is the same as omitting it. A checkout takes an Archil delegation over the path and acts as an exclusive write lock over its subtree for the life of the command:
+
+- While an execution holds a checkout, another execution that tries to write beneath that path fails with a read-only file system (`EROFS`), and `write_file` or `edit_file` beneath it fails with `DELEGATION_CONFLICT`. Reads and writes outside the checked-out subtree are unaffected.
+- Acquisition may wait up to 5 seconds for another client's conflicting delegation to be released. If a path cannot be acquired in that time or the checkout fails, the command does not run: the result is `Failed to start` with `DELEGATION_CONFLICT`, `NOT_FOUND`, `INVALID_ARGUMENT` or `BOOTSTRAP_FAILED`. Acquisition and startup count toward `timeoutSeconds`.
+- A serverless execution (a budget of at most 1800 seconds) passes the paths to Archil's mount setup, which acquires them before the command starts and releases them when the command finishes normally.
+- A dedicated sandbox (a longer budget) runs `archil checkout` for each path as root before the command, including when commands run as another account with `commandUser: file-owner`. If the guest lacks the Archil CLI or it has no `checkout` command, the bootstrap runs the documented installer once and retries; it does not install for conflicts, missing paths or permission failures. After the command finishes, including a non-zero exit, it runs `archil checkin` for every path it acquired. That check-in waits for writes beneath the path and releases the delegation.
+- At most one shared 5-second wait budget applies to conflicts across all paths on a dedicated sandbox. Any paths already acquired are checked in before a failed acquisition returns, and the user command never starts.
+- Cleanup after an abnormal end (forced stop, timeout, sandbox failure or server crash) or a failed guest check-in falls back to host-side delegation revocation. Only orphaned delegations belonging to the execution are revoked, after the sandbox or client is confirmed gone. Revocation is a forced release and can lose unsent writes; a clean stop still flushes the workspace before revocation. If both the guest check-in and the host fallback fail, the result and record show `Cleanup unverified` with the reason, and the server retries cleanup. A successful fallback keeps the command result and logs the original check-in failure.
+
 ## Cleanup and durability
 
-`cleanup` describes the compute environment; text results print its status words on a `Cleanup` line:
+`cleanup` describes the compute environment and any checkout delegations; text results print its status words on a `Cleanup` line:
 
 | Status | Meaning |
 |---|---|
-| `notRequired` (`not required`) | Serverless execution, or no environment was created. Archil retires serverless environments itself. |
+| `notRequired` (`not required`) | Serverless execution without an abnormal checkout cleanup, or no environment was created. Archil retires serverless environments and their normal-completion checkouts itself. |
 | `notRequested` (`not requested`) | A dedicated sandbox is being prepared or is active |
-| `inProgress` (`in progress`) | The sandbox is being stopped and deleted |
-| `confirmed` | The server saw the sandbox stopped and deleted |
-| `unverified` | Deletion could not be confirmed. The execution keeps its concurrency slot, and the server retries every 30 seconds and on its next start. |
+| `inProgress` (`in progress`) | The sandbox is being stopped and deleted, or its checkout cleanup is pending |
+| `confirmed` | The server saw the sandbox stopped and deleted, and any checkout delegation was released by guest check-in or confirmed orphaned revocation |
+| `unverified` | Deletion or checkout delegation cleanup could not be confirmed. The execution keeps its concurrency slot, and the server retries every 30 seconds and on its next start. |
 | `failed` | Deletion failed; the server keeps retrying and reports the failure detail. |
 
 `durability` describes whether the command's writes to `/mnt/archil` are known to be committed; text results print its status on a `Durability` line:
@@ -149,7 +164,7 @@ starting ──► running ──► exited
 | `failed` | **Serverless:** stderr ends with `archil: command output may not have been durably committed`, which Archil prints when committing the command's writes failed; the command then exits nonzero. Some of its writes may be missing. |
 | `notApplicable` (`not applicable`) | The command never ran |
 
-A stopped or timed-out command reports `Durability unverified` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command.
+A stopped or timed-out command reports `Durability unverified` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command. Host-side revocation of orphaned checkout delegations is a forced release; it runs only after the client is gone and after a clean stop has flushed the sandbox, and it cannot recover unsent writes.
 
 **Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 1800 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the result says `Stopped on request` (or the applicable stop reason) with no exit code. If the stop itself could not be sent, the result reports `Outcome unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
 
@@ -364,19 +379,24 @@ The object API lists keys flat and ignores `start-after`. When a scan meets the 
 - Listings reflect the disk as it changes, so entries added or removed during paging may or may not appear.
 - Each file-tool call has a 30-second budget across all its requests. Reads are retried up to three times on transient failures. A read that runs out of time returns `FILE_OPERATION_TIMEOUT`, or a partial page with a continuation line for list and glob.
 
-**Writes and running commands.** Writes a command makes to `/mnt/archil` are visible to the file tools as soon as the command has ended. A `write_file` or `edit_file` on a file that a running command still has open for writing succeeds and replaces the file; the command's later writes through its open descriptor never reach the new file. In testing they were either silently lost or failed with an I/O error, so stop such a command first, or make the change with a shell command instead. Archil documents a `409 Conflict` for a conflicting write delegation, which the tools report as `DELEGATION_CONFLICT`, but it has not been observed in these cases.
+**Writes and running commands.** Writes a command makes to `/mnt/archil` are visible to the file tools as soon as the command has ended. A `write_file` or `edit_file` on a file that a running command still has open for writing succeeds and replaces the file; the command's later writes through its open descriptor never reach the new file. In testing they were either silently lost or failed with an I/O error, so stop such a command first, or make the change with a shell command instead. While an execution holds an explicit `checkoutPaths` checkout, the object API rejects `write_file` and `edit_file` beneath that path with `DELEGATION_CONFLICT`, and other executions writing there fail with `EROFS`. Archil also documents a `409 Conflict` for a conflicting write delegation, which the tools report as `DELEGATION_CONFLICT`.
 
 **Unsupported entries.** Symlinks, FIFOs and other special files return `UNSUPPORTED_FILE_TYPE` on read and stat. A path that passes through a symbolic link in a parent directory is not followed either: `read_file`, `edit_file` and `stat_file` name the link in the error, because the object API does not expose a link's target. Read the link's resolved target path instead, or use a shell command such as `readlink` or `cat`. A path beneath a regular file returns `NOT_DIRECTORY`. Writing to a path whose parent is a symbolic link is refused with `NOT_DIRECTORY` and leaves the link and disk unchanged.
 
 ## Path rules
 
-These rules apply to the file tools. Shell commands can reach any path in the guest.
+These rules apply to the file tools. Shell commands can reach any path in the guest; `checkoutPaths` follows the checkout rules below.
 
 **Resolving paths:**
 - Relative paths resolve from `/mnt/archil`, regardless of any execution's `cwd`.
 - Absolute paths must be `/mnt/archil` or below it. `/mnt/archil-other`, `/etc` and the like return `UNSUPPORTED_PATH`.
 - `.` and repeated slashes are collapsed. `..` is allowed only while it stays at or below `/mnt/archil`; climbing above it returns `UNSUPPORTED_PATH`.
 - Spaces and Unicode are kept as they are. NUL returns `INVALID_ARGUMENT`. There is no URL decoding and no shell expansion.
+
+**Checkout paths:**
+- Relative `checkoutPaths` entries resolve from `/mnt/archil`; absolute entries must be `/mnt/archil` or below it. Repeated slashes and `.` are collapsed, and `..` is allowed only while the result remains under `/mnt/archil`.
+- The mount root itself, `.archil` directly under the disk root, NUL, duplicates after normalization, and paths nested under another requested path are rejected with `INVALID_ARGUMENT`. The list allows at most 16 paths and each path at most 4,096 characters; the embedded dedicated bootstrap must also fit the provider's 100 KiB command limit.
+- The path must already exist on the disk when the command starts; the server does not pre-stat it from the host. Canonical paths are part of `operationId` argument equivalence, so retrying with the same ID and equivalent path spellings replays, while different paths return `OPERATION_CONFLICT`.
 
 **Writing:**
 - `read_file`, `write_file` and `edit_file` need a file path. The root, a directory, or a path ending in `/` returns `IS_DIRECTORY`.
@@ -397,7 +417,7 @@ Hidden files match like any others. Patterns are limited to 4,096 UTF-8 bytes. A
 
 ## Retries and retention
 
-**Starting a command safely.** Pass an `operationId` to `exec_command`. If the reply is lost, call again with the same `operationId` and the same arguments: you get the original execution with `(replayed)` after its handle, and nothing new runs. The same `operationId` with different arguments returns `OPERATION_CONFLICT`. The arguments compared are the command, working directory, environment, size, time budget, input and terminal. `label`, `maxOutputBytes`, `raw` and `verbose` are not compared.
+**Starting a command safely.** Pass an `operationId` to `exec_command`. If the reply is lost, call again with the same `operationId` and the same arguments: you get the original execution with `(replayed)` after its handle, and nothing new runs. The same `operationId` with different arguments returns `OPERATION_CONFLICT`. The arguments compared are the command, working directory, environment, size, time budget, input, terminal and canonical `checkoutPaths`. `label`, `maxOutputBytes`, `raw` and `verbose` are not compared.
 
 **Sending input safely.** Pass a `writeId` to `write_stdin`. Repeating it with the same data and `closeStdin` returns the original delivery result, marked `(replayed)`; different input returns `WRITE_CONFLICT`. The last 256 settled `writeId`s per execution are remembered.
 
@@ -456,7 +476,7 @@ Each code and its default recovery text:
 | `CAPACITY_EXCEEDED` | The server is already running its maximum number of executions. Nothing was queued. | Wait for an active execution to finish, then retry. |
 | `RESOURCE_UNAVAILABLE` | Archil or the account cannot provide what was requested right now, including a transient provider fault reported while starting a command (such as an internal server error or an unreachable VM). Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again. | Check the account, region, image and requested size, then retry. |
 | `PROVIDER_REJECTED` | Archil refused the request, for example because of permissions, region, image or size. Only a known refusal is reported this way; an unrecognized provider error at start is treated as an unknown outcome instead. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration. | Check the account permissions, region, image and requested size. |
-| `DELEGATION_CONFLICT` | A mounted client holds the path, so the object API cannot change it now. | Retry after the other client releases it, or use exec_command in the holding execution. |
+| `DELEGATION_CONFLICT` | Another client holds an exclusive checkout or conflicting delegation over the path, so a file write or checkout could not proceed. A checkout may also have timed out waiting for the holder during `exec_command`; the command did not run. | Retry after the other client releases its checkout or finishes, or use exec_command in the holding execution. |
 | `FILE_OPERATION_TIMEOUT` | A file operation ran out of its 30-second budget before completing. Nothing was changed. | Retry, narrow the request, or use the returned continuation token. |
 | `WRITE_NOT_APPLIED` | A file write failed and a verification read confirmed that it did not land, or it could not be resent within the remaining budget. | Retry the call. |
 | `OUTCOME_UNKNOWN` | A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back cannot tell the sent content apart from another state. | Inspect the current state before retrying. |

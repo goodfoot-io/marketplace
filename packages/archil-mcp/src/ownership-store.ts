@@ -33,10 +33,25 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
+export interface LedgerDelegation {
+  clientId: string;
+  inodeId: number;
+}
+
+export interface LedgerIntentOptions {
+  route?: "serverless" | "dedicated";
+  /** Canonical workspace paths this execution checked out. */
+  checkoutPaths?: readonly string[];
+}
+
 export interface LedgerEntry {
   executionId: string;
+  route: "serverless" | "dedicated";
   /** Provider sandbox ID once creation was accepted. */
   sandboxId: string | null;
+  checkoutPaths: string[];
+  /** Delegation identities recorded from the provider when available. */
+  delegations: LedgerDelegation[];
   status: "intent" | "created" | "retiring";
   deadlineAt: string;
   cleanupAttempts: number;
@@ -144,10 +159,13 @@ export class OwnershipStore {
     return [...this.ledger.values()].map((entry) => ({ ...entry }));
   }
 
-  recordIntent(executionId: string, deadlineAt: string): void {
+  recordIntent(executionId: string, deadlineAt: string, options: LedgerIntentOptions = {}): void {
     this.ledger.set(executionId, {
       executionId,
+      route: options.route ?? "dedicated",
       sandboxId: null,
+      checkoutPaths: [...(options.checkoutPaths ?? [])],
+      delegations: [],
       status: "intent",
       deadlineAt,
       cleanupAttempts: 0,
@@ -159,6 +177,12 @@ export class OwnershipStore {
 
   recordSandbox(executionId: string, sandboxId: string): void {
     this.update(executionId, { sandboxId, status: "created" });
+  }
+
+  recordDelegations(executionId: string, delegations: readonly LedgerDelegation[]): void {
+    this.update(executionId, {
+      delegations: delegations.map((delegation) => ({ clientId: delegation.clientId, inodeId: delegation.inodeId })),
+    });
   }
 
   recordRetiring(executionId: string): void {
@@ -339,13 +363,24 @@ function isLedgerEntry(value: unknown): value is LedgerEntry {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.executionId === "string" &&
+    (entry.route === "serverless" || entry.route === "dedicated") &&
     (entry.sandboxId === null || typeof entry.sandboxId === "string") &&
+    Array.isArray(entry.checkoutPaths) &&
+    entry.checkoutPaths.every((path) => typeof path === "string") &&
+    Array.isArray(entry.delegations) &&
+    entry.delegations.every(isLedgerDelegation) &&
     (entry.status === "intent" || entry.status === "created" || entry.status === "retiring") &&
     typeof entry.deadlineAt === "string" &&
     typeof entry.cleanupAttempts === "number" &&
     (entry.lastCleanupError === null || typeof entry.lastCleanupError === "string") &&
     typeof entry.updatedAt === "string"
   );
+}
+
+function isLedgerDelegation(value: unknown): value is LedgerDelegation {
+  if (typeof value !== "object" || value === null) return false;
+  const delegation = value as Record<string, unknown>;
+  return typeof delegation.clientId === "string" && typeof delegation.inodeId === "number";
 }
 
 /**

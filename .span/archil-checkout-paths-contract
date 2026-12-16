@@ -1,0 +1,19 @@
+packages/archil-mcp/docs/results.md rk64:8d845180e9f64a75
+packages/archil-mcp/scripts/docs/guide.ts rk64:357d9a9fbc0c7d3c
+packages/archil-mcp/src/adapters/archil.ts rk64:44b5f6dd4a7351c0
+packages/archil-mcp/src/adapters/types.ts rk64:3b59d1c707a847de
+packages/archil-mcp/src/checkout.ts rk64:caf606cd0d0190b1
+packages/archil-mcp/src/contracts.ts rk64:6af681c16feb13b0
+packages/archil-mcp/src/delegation-cleanup.ts rk64:f4077137a97ec85c
+packages/archil-mcp/src/execution-manager.ts rk64:5697964b46e91ca8
+packages/archil-mcp/src/instructions.ts rk64:b0944a077daf5e0f
+packages/archil-mcp/src/ownership-store.ts rk64:b67070d2ec08ec60
+packages/archil-mcp/src/runtime.ts rk64:3dbcca0a53b5042f
+packages/archil-mcp/tests/adapters-checkout.test.ts rk64:de7269ef3929f4a0
+packages/archil-mcp/tests/checkout-manager.test.ts rk64:b5253bd67e7cdc17
+packages/archil-mcp/tests/checkout.test.ts rk64:28bcc0fba16df214
+packages/archil-mcp/tests/delegation-cleanup.test.ts rk64:7ee34f9a7e19ac38
+packages/archil-mcp/tests/live/checkout.test.ts rk64:04bc4ed0b7b3cae2
+packages/archil-mcp/tests/runtime.test.ts rk64:5117a800cd144d0a
+
+exec_command checkoutPaths takes exclusive Archil delegations over normalized paths under /mnt/archil: the serverless route passes mount checkout options, while the dedicated root bootstrap runs archil checkout and checkin with a one-time CLI install, and the ownership ledger plus delegation fallback releases only orphaned delegations after the client is gone. Tool schema prose, server instructions, guide text, results docs and the runtime, manager and live tests all state the same path rules, 5-second wait, fail-closed start errors, exclusive write lock and cleanup reporting, so a semantic change must move the implementation, documentation and live evidence together.

@@ -173,6 +173,13 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(86_400)
           .default(defaults.timeoutSeconds)
           .describe("Time budget in seconds including environment startup; over 1800 uses a dedicated sandbox."),
+        checkoutPaths: z
+          .array(z.string().min(1).max(4096))
+          .max(16)
+          .optional()
+          .describe(
+            "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Acquisition may wait up to 5 s; failure prevents the command from running.",
+          ),
         stdin: z.boolean().default(false).describe("Keep standard input open for write_stdin."),
         terminal: z
           .boolean()

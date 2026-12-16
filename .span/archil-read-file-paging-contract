@@ -1,8 +1,8 @@
-packages/archil-mcp/docs/results.md#L240-L277 rk64:9f3dc9d9fd4baa92
-packages/archil-mcp/scripts/docs/guide.ts#L45-L49 rk64:c27ce32446d43bff
+packages/archil-mcp/docs/results.md#L255-L292 rk64:9f3dc9d9fd4baa92
+packages/archil-mcp/scripts/docs/guide.ts#L47-L51 rk64:c27ce32446d43bff
 packages/archil-mcp/src/contracts.ts#L40-L41 rk64:0b3231d8a0bb36cb
-packages/archil-mcp/src/contracts.ts#L286-L320 rk64:0c7e474a844470a1
-packages/archil-mcp/src/contracts.ts#L675-L705 rk64:ed525fa16c8fd4c2
+packages/archil-mcp/src/contracts.ts#L293-L327 rk64:0c7e474a844470a1
+packages/archil-mcp/src/contracts.ts#L682-L712 rk64:ed525fa16c8fd4c2
 packages/archil-mcp/src/files.ts#L111-L177 rk64:d00b39ef4ebf5ba2
 packages/archil-mcp/src/files.ts#L420-L466 rk64:1c2e774fd770a983
 packages/archil-mcp/src/files.ts#L881-L954 rk64:be336f009e6dfc84

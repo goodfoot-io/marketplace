@@ -13,7 +13,7 @@
  */
 export const SERVER_INSTRUCTIONS = [
   "Shell and files on a remote Archil disk: run commands (Bash) in a cloud sandbox, and read, write, edit, list and search files at /mnt/archil.",
-  "Run a command with exec_command. Each command starts in a fresh environment, so only files under /mnt/archil persist between commands; follow a command that is still running with read_process.",
+  "Run a command with exec_command. Each command starts in a fresh environment, so only files under /mnt/archil persist between commands; follow a command that is still running with read_process. Optional checkoutPaths takes an exclusive write lock over those paths, waiting up to 5 s before the command starts; while held, other executions writing beneath them fail with EROFS and write_file or edit_file fails with DELEGATION_CONFLICT.",
   "The file tools (read_file, edit_file, write_file, list_files, glob, stat_file) start no compute. Their relative paths resolve from /mnt/archil, never from a command's cwd.",
   "read_file returns a page of lines and says which offset or charOffset continues when more remains, or gives a continuationToken for base64 chunks. Change part of a file with edit_file rather than rewriting it with write_file.",
   "Recursive list_files and glob skip .git and node_modules unless exclude says otherwise, and report skipped directories as excluded.",

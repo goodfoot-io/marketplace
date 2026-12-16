@@ -1064,6 +1064,11 @@ export class ObjectClient {
           recovery: "Choose a path whose parent directories are real directories, or remove what blocks it first.",
         },
       );
+    if (response.status === 409 && code === "OperationAborted" && /delegation/iu.test(message))
+      return new DomainError(
+        "DELEGATION_CONFLICT",
+        `${subject} is held by a conflicting mounted-client delegation (${code}): ${message}`,
+      );
     if (response.status === 409 && code === "OperationAborted")
       return new DomainError("IS_DIRECTORY", `${subject} names an existing directory.`);
     if (response.status === 409)

@@ -18,9 +18,17 @@
  *    receives the configured PATH (the `path` setting, with "$PATH" expanded
  *    to the default PATH of step 2) and then the caller's environment
  *    overrides, so a caller's PATH still wins;
- * 5. exits with the command's status. Nothing runs after the command: a
- *    serverless command's writes are committed by Archil before it reports
- *    the command finished, and a dedicated sandbox's by its clean stop.
+ * 5. when the caller requested checkout paths on a dedicated execution, runs
+ *    `archil checkout` for each path as root before the user's shell, installing
+ *    the Archil CLI once when it is missing or lacks `checkout`, with one shared
+ *    5-second wait budget for conflicts; after the command it runs
+ *    `archil checkin` for every acquired path, including on non-zero exits;
+ * 6. exits with the command's status after check-in (including non-zero
+ *    exits). A check-in failure is reported behind a second sentinel and
+ *    stripped from the visible output by the execution manager, which then
+ *    runs the host-side delegation cleanup fallback. A serverless command's
+ *    writes are committed by Archil before it reports the command finished;
+ *    a dedicated sandbox's are flushed by its clean stop.
  *
  * Bootstrap failures go to stderr behind a per-execution sentinel and exit
  * before the caller's source runs, so they are never mistaken for, or
@@ -38,6 +46,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { CHECKOUT_QUEUE_MS } from "./checkout.js";
 import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
 
@@ -71,12 +80,18 @@ export interface BootstrapInput {
   runAs?: { uid: number; gid: number };
   /** Guest mount of the shared disk; overridable only to exercise the wrapper outside a guest. */
   mountRoot?: string;
+  /** Absolute guest checkout paths to acquire as root before the command and release after it. */
+  checkoutPaths?: readonly string[];
+  /** Shared checkout wait budget in milliseconds; defaults to {@link CHECKOUT_QUEUE_MS}. */
+  checkoutQueueMs?: number;
 }
 
 export interface Bootstrap {
   script: string;
   /** Prefix of a bootstrap failure line on stderr. */
   sentinel: string;
+  /** Prefix of a single-line guest check-in failure report on stderr. */
+  cleanupSentinel: string;
   /** The complete provider environment for the launch: caller overrides under their inert transport names. */
   env: Record<string, string>;
 }
@@ -143,10 +158,13 @@ export function toolPathDirectories(toolsDir: string): string[] {
  */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
   const sentinel = `__ARCHIL_MCP_BOOTSTRAP_${nonce}__`;
+  const cleanupSentinel = `__ARCHIL_MCP_CLEANUP_${nonce}__`;
   const outer = `__ARCHIL_MCP_OUTER_${nonce}`;
   const source = `__ARCHIL_MCP_SOURCE_${nonce}`;
   const tools = input.toolsDir;
   const mount = input.mountRoot ?? WORKSPACE_ROOT;
+  const checkoutPaths = input.checkoutPaths ?? [];
+  const checkoutQueueMs = Math.max(1, Math.floor(input.checkoutQueueMs ?? CHECKOUT_QUEUE_MS));
 
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(input.envOverrides)) {
@@ -192,6 +210,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     ...exports,
     ...userPath,
     `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
+    ...(checkoutPaths.length === 0 ? [] : checkoutPhase(checkoutPaths, sentinel, cleanupSentinel, checkoutQueueMs)),
     `__amcp_source=$(cat <<'${source}'`,
     input.command,
     source,
@@ -207,7 +226,14 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `  done`,
     `  exec ${runAs?.launch ?? ""}"$__amcp_envbin"${runAs?.environment ?? ""}${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
     `)${redirect}`,
-    `exit $?`,
+    ...(checkoutPaths.length === 0
+      ? [`exit $?`]
+      : [
+          `__amcp_status=$?`,
+          `__amcp_checkin_acquired`,
+          `if [ -n "$__amcp_cleanup_message" ]; then printf '%s %s\\n' ${shellQuote(cleanupSentinel)} "$__amcp_cleanup_message" >&2; fi`,
+          `exit "$__amcp_status"`,
+        ]),
   ].join("\n");
 
   const script = [
@@ -218,7 +244,86 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `)" archil-mcp`,
   ].join("\n");
 
-  return { script, sentinel, env };
+  return { script, sentinel, cleanupSentinel, env };
+}
+
+/**
+ * The root checkout phase: acquire every path before the user's shell and
+ * check the acquired paths in when acquisition fails. A check-in failure is
+ * buffered until the failure line or the end of the command prints it.
+ *
+ * @param paths - Canonical absolute guest paths to check out
+ * @param sentinel - Bootstrap failure line prefix
+ * @param cleanupSentinel - Check-in failure marker prefix
+ * @param queueMs - Shared conflict wait budget across all paths
+ * @returns Bash lines that define the checkout helpers, acquire every path and fail closed on error
+ */
+function checkoutPhase(paths: readonly string[], sentinel: string, cleanupSentinel: string, queueMs: number): string[] {
+  const quotedPaths = paths.map(shellQuote).join(" ");
+  return [
+    `__amcp_checkout_paths=(${quotedPaths})`,
+    `__amcp_archil=""`,
+    `__amcp_install_tried=0`,
+    `__amcp_install_output=""`,
+    `__amcp_deadline_ms=0`,
+    `__amcp_backoff=200`,
+    `__amcp_last_out=""`,
+    `__amcp_last_status=0`,
+    `__amcp_kind=other`,
+    `__amcp_remaining=0`,
+    `__amcp_sleep_ms=0`,
+    `__amcp_cleanup_message=""`,
+    `__amcp_acquired=()`,
+    `__amcp_short() { local text=$1; text=\${text//$'\r'/ }; text=\${text//$'\n'/ }; printf '%s' "\${text:0:400}"; }`,
+    `__amcp_now_ms() { if [ -n "\${EPOCHREALTIME:-}" ]; then local t=\${EPOCHREALTIME//[!0-9]/}; printf '%s' $((t / 1000)); else printf '%s' $((SECONDS * 1000)); fi; }`,
+    `__amcp_resolve_archil() { local found; found=$(command -v archil 2>/dev/null) || found=""; if [ -z "$found" ] && [ -x /usr/bin/archil ]; then found=/usr/bin/archil; fi; if [ -z "$found" ] && [ -x /usr/local/bin/archil ]; then found=/usr/local/bin/archil; fi; __amcp_archil=$found; }`,
+    `__amcp_install_cli() { local script out status; if ! command -v curl >/dev/null 2>&1; then __amcp_install_output="curl is not installed"; return 1; fi; script=$(curl -s https://archil.com/install 2>&1); status=$?; if [ "$status" -ne 0 ] || [ -z "$script" ]; then __amcp_install_output=$script; [ -n "$script" ] || __amcp_install_output="curl exited $status"; return 1; fi; out=$(printf '%s' "$script" | sh 2>&1); status=$?; __amcp_install_output=$out; [ "$status" -eq 0 ]; }`,
+    `__amcp_install_and_refresh() { local previous=$__amcp_archil candidate; if ! __amcp_install_cli; then return 1; fi; hash -r 2>/dev/null || true; __amcp_resolve_archil; if [ -z "$__amcp_archil" ] || [ "$__amcp_archil" = "$previous" ]; then for candidate in /usr/bin/archil /usr/local/bin/archil /opt/archil/archil-client; do if [ -x "$candidate" ] && [ "$candidate" != "$previous" ]; then __amcp_archil=$candidate; break; fi; done; fi; __amcp_deadline_ms=0; return 0; }`,
+    `__amcp_try_checkout() { __amcp_last_out=$("$__amcp_archil" --quiet checkout "$1" 2>&1); __amcp_last_status=$?; }`,
+    `__amcp_classify_failure() { local low=\${1,,}; if [[ $low == *"does not exist"* || $low == *"no such file or directory"* ]]; then __amcp_kind=missing; elif [[ $low == *"permission denied"* || $low == *"not permitted"* || $low == *"operation not permitted"* || $low == *"authentication"* || $low == *"unauthorized"* || $low == *"access denied"* ]]; then __amcp_kind=permission; elif [[ $low == *"delegation"* ]]; then __amcp_kind=conflict; elif [[ $low == *"isn't installed"* || $low == *"not installed"* || $low == *"not supported"* || $low == *"unsupported"* || $low == *"unrecognized subcommand"* || $low == *"unknown subcommand"* || $low == *"unknown command"* || $low == *"unexpected argument"* || $low == *"invalid subcommand"* || $low == *"no such command"* || $low == *"command not found"* || $low == *": not found"* ]]; then __amcp_kind=unsupported; else __amcp_kind=other; fi; }`,
+    `__amcp_checkin_acquired() { local path out status failure=""; for path in "\${__amcp_acquired[@]}"; do out=$("$__amcp_archil" --quiet checkin "$path" 2>&1); status=$?; if [ "$status" -ne 0 ]; then out=$(__amcp_short "$out"); [ -n "$out" ] || out="exit status $status"; if [ -z "$failure" ]; then failure="checkin $path failed: $out"; else failure="$failure; checkin $path failed: $out"; fi; fi; done; __amcp_acquired=(); __amcp_cleanup_message=$(__amcp_short "$failure"); }`,
+    `__amcp_fail_checkout() { __amcp_checkin_acquired; printf '%s [%s] %s\\n' ${shellQuote(sentinel)} "$1" "$(__amcp_short "$2")" >&2; if [ -n "$__amcp_cleanup_message" ]; then printf '%s %s\\n' ${shellQuote(cleanupSentinel)} "$__amcp_cleanup_message" >&2; fi; exit 125; }`,
+    `__amcp_resolve_archil`,
+    `for __amcp_path in "\${__amcp_checkout_paths[@]}"; do`,
+    `  while :; do`,
+    `    if [ -z "$__amcp_archil" ]; then`,
+    `      if [ "$__amcp_install_tried" = 0 ]; then`,
+    `        __amcp_install_tried=1`,
+    `        if ! __amcp_install_and_refresh; then __amcp_fail_checkout BOOTSTRAP_FAILED "installing the Archil CLI failed: $(__amcp_short "$__amcp_install_output")"; fi`,
+    `        if [ -z "$__amcp_archil" ]; then __amcp_fail_checkout BOOTSTRAP_FAILED "the Archil CLI installer did not provide archil checkout"; fi`,
+    `        continue`,
+    `      fi`,
+    `      __amcp_fail_checkout BOOTSTRAP_FAILED "archil checkout is not available"`,
+    `    fi`,
+    `    if [ "$__amcp_deadline_ms" -eq 0 ]; then __amcp_deadline_ms=$(( $(__amcp_now_ms) + ${String(queueMs)} )); fi`,
+    `    __amcp_try_checkout "$__amcp_path"`,
+    `    if [ "$__amcp_last_status" -eq 0 ]; then __amcp_acquired+=("$__amcp_path"); break; fi`,
+    `    if [ "$__amcp_last_status" -eq 127 ]; then __amcp_kind=unsupported; else __amcp_classify_failure "$__amcp_last_out"; fi`,
+    `    case "$__amcp_kind" in`,
+    `      missing) __amcp_fail_checkout NOT_FOUND "checkout $__amcp_path failed: $(__amcp_short "$__amcp_last_out")" ;;`,
+    `      permission) __amcp_fail_checkout BOOTSTRAP_FAILED "checkout $__amcp_path failed: $(__amcp_short "$__amcp_last_out")" ;;`,
+    `      conflict)`,
+    `        __amcp_remaining=$(( __amcp_deadline_ms - $(__amcp_now_ms) ))`,
+    `        if [ "$__amcp_remaining" -le 0 ]; then __amcp_fail_checkout DELEGATION_CONFLICT "checkout $__amcp_path timed out waiting for the current holder: $(__amcp_short "$__amcp_last_out")"; fi`,
+    `        __amcp_sleep_ms=$__amcp_backoff`,
+    `        if [ "$__amcp_sleep_ms" -gt "$__amcp_remaining" ]; then __amcp_sleep_ms=$__amcp_remaining; fi`,
+    `        sleep "$(printf '%d.%03d' $((__amcp_sleep_ms / 1000)) $((__amcp_sleep_ms % 1000)))" 2>/dev/null || sleep 1`,
+    `        __amcp_backoff=$(( __amcp_backoff * 2 ))`,
+    `        if [ "$__amcp_backoff" -gt 1000 ]; then __amcp_backoff=1000; fi`,
+    `        ;;`,
+    `      unsupported)`,
+    `        if [ "$__amcp_install_tried" = 0 ]; then`,
+    `          __amcp_install_tried=1`,
+    `          if ! __amcp_install_and_refresh; then __amcp_fail_checkout BOOTSTRAP_FAILED "installing the Archil CLI failed: $(__amcp_short "$__amcp_install_output")"; fi`,
+    `          if [ -z "$__amcp_archil" ]; then __amcp_fail_checkout BOOTSTRAP_FAILED "the Archil CLI installer did not provide archil checkout"; fi`,
+    `          continue`,
+    `        fi`,
+    `        __amcp_fail_checkout BOOTSTRAP_FAILED "archil checkout is not supported: $(__amcp_short "$__amcp_last_out")" ;;`,
+    `      *) __amcp_fail_checkout BOOTSTRAP_FAILED "checkout $__amcp_path failed: $(__amcp_short "$__amcp_last_out")" ;;`,
+    `    esac`,
+    `  done`,
+    `done`,
+  ];
 }
 
 /**

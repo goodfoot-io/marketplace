@@ -63,7 +63,8 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   CAPACITY_EXCEEDED: "Wait for an active execution to finish, then retry.",
   RESOURCE_UNAVAILABLE: "Check the account, region, image and requested size, then retry.",
   PROVIDER_REJECTED: "Check the account permissions, region, image and requested size.",
-  DELEGATION_CONFLICT: "Retry after the other client releases it, or use exec_command in the holding execution.",
+  DELEGATION_CONFLICT:
+    "Retry after the other client releases its checkout or finishes, or use exec_command in the holding execution.",
   FILE_OPERATION_TIMEOUT: "Retry, narrow the request, or use the returned continuation token.",
   WRITE_NOT_APPLIED: "Retry the call.",
   OUTCOME_UNKNOWN: "Inspect the current state before retrying.",

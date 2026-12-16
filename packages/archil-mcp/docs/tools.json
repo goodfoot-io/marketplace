@@ -66,6 +66,16 @@
             "minimum": 1,
             "maximum": 86400
           },
+          "checkoutPaths": {
+            "description": "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Acquisition may wait up to 5 s; failure prevents the command from running.",
+            "maxItems": 16,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            }
+          },
           "stdin": {
             "default": false,
             "description": "Keep standard input open for write_stdin.",

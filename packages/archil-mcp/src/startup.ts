@@ -156,9 +156,10 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
     logger.event(`${role}.verified`, { elapsedMs: Date.now() - verifying, sinceStartMs: Date.now() - startedAt });
 
     const dedicated = new adapters.ArchilDedicated(client, config.diskId);
+    const delegationBackend = new adapters.ArchilDelegations(client, config.diskId);
     // New work waits for this; file tools do not, since they never touch sandboxes.
     const reconciled = executions
-      .reconcileLedger(inherited, ownership, dedicated, logger)
+      .reconcileLedger(inherited, ownership, dedicated, logger, delegationBackend)
       .then((outcome) => {
         logger.event(`${role}.reconciled`, { retired: outcome.retired, unresolved: outcome.unresolved });
         if (outcome.unresolved > 0)
@@ -171,6 +172,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       config,
       serverless: new adapters.ArchilServerless(client, config.diskId),
       dedicated,
+      delegations: delegationBackend,
       ownership,
       spool,
       codec,

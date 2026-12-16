@@ -9,13 +9,16 @@
  * @summary Archil SDK implementations of serverless and dedicated execution with error classification
  */
 
-import { type Archil, ArchilError, type Sandbox, type SandboxProcess } from "disk";
+import { type Archil, ArchilError, type Disk, type Sandbox, type SandboxProcess } from "disk";
+import { CHECKOUT_QUEUE_MS } from "../checkout.js";
 import type { ImageSelection } from "../config.js";
 import { boundErrorDetail } from "../errors.js";
 import {
   type CreateSandboxSpec,
   type DedicatedBackend,
   type DedicatedSandbox,
+  type Delegation,
+  type DelegationBackend,
   type LaunchSpec,
   ProviderError,
   type RemoteExit,
@@ -37,9 +40,13 @@ export class ArchilServerless implements ServerlessBackend {
 
   async start(spec: LaunchSpec): Promise<RemoteProcess> {
     try {
+      const checkout =
+        spec.checkoutPaths !== undefined && spec.checkoutPaths.length > 0
+          ? { checkoutPaths: [...spec.checkoutPaths], queueMs: CHECKOUT_QUEUE_MS }
+          : {};
       const process = await this.client.exec({
         stream: true,
-        disks: { "": { disk: this.diskId, conditional: true } },
+        disks: { "": { disk: this.diskId, conditional: true, ...checkout } },
         command: spec.script,
         env: spec.env,
         vcpuCount: spec.vcpuCount,
@@ -51,8 +58,52 @@ export class ArchilServerless implements ServerlessBackend {
       });
       return new SdkProcess(process);
     } catch (error) {
+      throw classify(error, { checkout: spec.checkoutPaths !== undefined && spec.checkoutPaths.length > 0 });
+    }
+  }
+}
+
+/** Host-side delegation listing and revocation for cleanup fallback only. */
+export class ArchilDelegations implements DelegationBackend {
+  private disk: Promise<Disk> | null = null;
+
+  constructor(
+    private readonly client: Archil,
+    private readonly diskId: string,
+  ) {}
+
+  async list(): Promise<Delegation[]> {
+    try {
+      const delegations = await (await this.diskHandle()).listDelegations();
+      return delegations.map((entry) => ({
+        clientId: entry.clientId,
+        inodeId: entry.inodeId,
+        ...(entry.path === undefined ? {} : { path: entry.path }),
+        isPending: entry.isPending,
+        isOrphaned: entry.isOrphaned,
+      }));
+    } catch (error) {
       throw classify(error);
     }
+  }
+
+  async revoke(delegation: { clientId: string; inodeId: number }): Promise<void> {
+    try {
+      await (await this.diskHandle()).revokeDelegation({
+        clientId: delegation.clientId,
+        inodeId: delegation.inodeId,
+      });
+    } catch (error) {
+      throw classify(error);
+    }
+  }
+
+  private diskHandle(): Promise<Disk> {
+    this.disk ??= this.client.disks.get(this.diskId).catch((error: unknown) => {
+      this.disk = null;
+      throw error;
+    });
+    return this.disk;
   }
 }
 
@@ -304,11 +355,17 @@ const RUNTIME_ERROR = /^([a-z][a-z0-9_]*): /u;
  * start, so it is a transport failure. Anything unrecognized is transport too.
  *
  * @param error - Value thrown by the SDK or an earlier classification
- * @returns A `ProviderError` of kind notFound, unavailable, rejected or transport; an existing one is returned as is
+ * @param options - Launch context; `checkout` marks a serverless start that requested mount checkouts
+ * @param options.checkout - Whether the failed start requested mount checkoutPaths
+ * @returns A `ProviderError` of kind notFound, unavailable, rejected, conflict, invalid or transport; an existing one is returned as is
  */
-export function classify(error: unknown): ProviderError {
+export function classify(error: unknown, options: { checkout?: boolean } = {}): ProviderError {
   if (error instanceof ProviderError) return error;
   const message = boundErrorDetail(error instanceof Error ? error.message : String(error));
+  if (/delegation checkout timed out|delegation\b.*\bconflict|conflicts with the checkout/iu.test(message))
+    return new ProviderError("conflict", message);
+  if (options.checkout === true && /initialization failed/iu.test(message))
+    return new ProviderError("invalid", message);
   if (error instanceof ArchilError) {
     const status = error.status;
     if (status === 404) return new ProviderError("notFound", message, status);

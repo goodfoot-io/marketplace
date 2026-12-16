@@ -6,7 +6,16 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -40,6 +49,7 @@ interface Run {
   stdout: string;
   stderr: string;
   sentinel: string;
+  cleanupSentinel: string;
 }
 
 function run(
@@ -74,7 +84,19 @@ function run(
     stdout: result.stdout,
     stderr: result.stderr,
     sentinel: bootstrap.sentinel,
+    cleanupSentinel: bootstrap.cleanupSentinel,
   };
+}
+
+/**
+ * Create an executable script in a temporary fake bin directory.
+ *
+ * @param directory - Directory placed first on the image PATH so fakes override system tools
+ * @param name - Filename the fake is installed under
+ * @param body - Shell commands to run after the generated shebang
+ */
+function writeExecutable(directory: string, name: string, body: string): void {
+  writeFileSync(join(directory, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
 }
 
 describe("buildBootstrap", () => {
@@ -318,6 +340,212 @@ describe("buildBootstrap", () => {
     });
     expect(script).not.toContain("sync");
     expect(script).not.toContain(".archil-mcp");
+  });
+
+  it("checks out and checks in guest paths as root around the user command", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    const log = join(outside, "archil.log");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(
+      bin,
+      "archil",
+      [
+        `printf '%s\\n' "$*" >> ${shellQuote(log)}`,
+        `cd=${shellQuote(`${mount}/project`)}`,
+        'for arg in "$@"; do case "$arg" in --quiet) ;; checkout|checkin) cmd="$arg" ;; *) target="$arg" ;; esac; done',
+        `if [ "$cmd" = checkout ] && [ ! -e "$target" ]; then echo "'checkout' operation failed because '$target' does not exist" >&2; exit 1; fi`,
+        "exit 0",
+      ].join("\n"),
+    );
+    const result = run(
+      `echo command >> ${shellQuote(log)}; echo out; echo err >&2; exit 7`,
+      { checkoutPaths: [project] },
+      undefined,
+      { PATH: `${bin}:${HOST_PATH}` },
+    );
+    expect(result.status).toBe(7);
+    expect(result.stdout).toBe("out\n");
+    expect(result.stderr).toBe("err\n");
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    expect(lines).toEqual([`--quiet checkout ${project}`, "command", `--quiet checkin ${project}`]);
+  });
+
+  it("fails bootstrap with NOT_FOUND for a missing checkout path without running the command", () => {
+    const bin = join(outside, "bin");
+    const log = join(outside, "archil.log");
+    mkdirSync(bin);
+    writeExecutable(
+      bin,
+      "archil",
+      [
+        `printf '%s\\n' "$*" >> ${shellQuote(log)}`,
+        'for arg in "$@"; do case "$arg" in --quiet) ;; checkout|checkin) cmd="$arg" ;; *) target="$arg" ;; esac; done',
+        `if [ "$cmd" = checkout ] && [ ! -e "$target" ]; then echo "'checkout' operation failed because '$target' does not exist" >&2; exit 1; fi`,
+        "exit 0",
+      ].join("\n"),
+    );
+    const ran = join(outside, "ran");
+    const result = run(`touch ${shellQuote(ran)}`, { checkoutPaths: [join(mount, "missing")] }, undefined, {
+      PATH: `${bin}:${HOST_PATH}`,
+    });
+    expect(result.status).toBe(125);
+    expect(result.stderr).toContain(`${result.sentinel} [NOT_FOUND]`);
+    expect(existsSync(ran)).toBe(false);
+    expect(readFileSync(log, "utf8")).toContain(`--quiet checkout ${join(mount, "missing")}`);
+    expect(readFileSync(log, "utf8")).not.toContain("checkin");
+  });
+
+  it("waits for conflicting checkout paths within the shared budget and checks in acquired paths", () => {
+    const bin = join(outside, "bin");
+    const first = join(mount, "first");
+    const second = join(mount, "second");
+    const log = join(outside, "archil.log");
+    mkdirSync(bin);
+    mkdirSync(first);
+    mkdirSync(second);
+    writeExecutable(
+      bin,
+      "archil",
+      [
+        `printf '%s\\n' "$*" >> ${shellQuote(log)}`,
+        `for arg in "$@"; do case "$arg" in --quiet) ;; checkout|checkin) cmd="$arg" ;; *) target="$arg" ;; esac; done`,
+        `if [ "$cmd" = checkout ] && [ "$target" = ${shellQuote(second)} ]; then echo "We were unable to checkout the inode at '$target' because another client has an outstanding delegation which conflicts with the checkout" >&2; exit 1; fi`,
+        "exit 0",
+      ].join("\n"),
+    );
+    const ran = join(outside, "ran");
+    const started = Date.now();
+    const result = run(
+      `touch ${shellQuote(ran)}`,
+      { checkoutPaths: [first, second], checkoutQueueMs: 120 },
+      undefined,
+      { PATH: `${bin}:${HOST_PATH}` },
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.status).toBe(125);
+    expect(result.stderr).toContain(`${result.sentinel} [DELEGATION_CONFLICT]`);
+    expect(existsSync(ran)).toBe(false);
+    const lines = readFileSync(log, "utf8").trim().split("\n");
+    expect(lines.filter((line) => line.includes(`checkout ${first}`))).toHaveLength(1);
+    expect(lines.filter((line) => line.includes(`checkout ${second}`)).length).toBeGreaterThanOrEqual(2);
+    expect(lines).toContain(`--quiet checkin ${first}`);
+  });
+
+  it("installs the Archil CLI once when it is missing and retries checkout", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    const log = join(outside, "archil.log");
+    const installer = join(outside, "installer.sh");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(
+      bin,
+      "curl",
+      `[ "$1" = -s ] && [ "$2" = https://archil.com/install ] || exit 9\ncat ${shellQuote(installer)}`,
+    );
+    writeFileSync(
+      installer,
+      `#!/bin/sh\nprintf 'install\\n' >> ${shellQuote(log)}\ncat > ${shellQuote(join(bin, "archil"))} <<'ARCHIL'\n#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0\nARCHIL\nchmod +x ${shellQuote(join(bin, "archil"))}\n`,
+      { mode: 0o755 },
+    );
+    const result = run(`echo command >> ${shellQuote(log)}; echo done`, { checkoutPaths: [project] }, undefined, {
+      PATH: `${bin}:${HOST_PATH}`,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("done\n");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      "install",
+      `--quiet checkout ${project}`,
+      "command",
+      `--quiet checkin ${project}`,
+    ]);
+  });
+
+  it("reinstalls once when the existing CLI lacks checkout and fails closed if installation fails", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    const log = join(outside, "archil.log");
+    const installer = join(outside, "installer.sh");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(
+      bin,
+      "archil",
+      [`printf 'old-checkout\\n' >> ${shellQuote(log)}`, "echo \"unknown command 'checkout'\" >&2", "exit 1"].join(
+        "\n",
+      ),
+    );
+    writeExecutable(
+      bin,
+      "curl",
+      `[ "$1" = -s ] && [ "$2" = https://archil.com/install ] || exit 9\ncat ${shellQuote(installer)}`,
+    );
+    writeFileSync(
+      installer,
+      `#!/bin/sh\nprintf 'install\\n' >> ${shellQuote(log)}\ncat > ${shellQuote(join(bin, "archil"))} <<'ARCHIL'\n#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0\nARCHIL\nchmod +x ${shellQuote(join(bin, "archil"))}\n`,
+      { mode: 0o755 },
+    );
+    const result = run("echo done", { checkoutPaths: [project] }, undefined, { PATH: `${bin}:${HOST_PATH}` });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("done\n");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      "old-checkout",
+      "install",
+      `--quiet checkout ${project}`,
+      `--quiet checkin ${project}`,
+    ]);
+
+    writeFileSync(installer, `#!/bin/sh\necho 'installer exploded' >&2\nexit 1\n`, { mode: 0o755 });
+    writeExecutable(bin, "archil", "echo \"unknown command 'checkout'\" >&2\nexit 1");
+    const failed = run(`touch ${shellQuote(join(outside, "ran"))}`, { checkoutPaths: [project] }, undefined, {
+      PATH: `${bin}:${HOST_PATH}`,
+    });
+    expect(failed.status).toBe(125);
+    expect(failed.stderr).toContain(`${failed.sentinel} [BOOTSTRAP_FAILED]`);
+    expect(failed.stderr).toContain("installer exploded");
+    expect(existsSync(join(outside, "ran"))).toBe(false);
+  });
+
+  it("runs check-in after a non-zero exit and reports its failure behind the cleanup sentinel", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(
+      bin,
+      "archil",
+      [
+        'for arg in "$@"; do case "$arg" in --quiet) ;; checkout|checkin) cmd="$arg" ;; esac; done',
+        'if [ "$cmd" = checkin ]; then echo "checkin exploded" >&2; exit 1; fi',
+        "exit 0",
+      ].join("\n"),
+    );
+    const result = run("echo out; exit 3", { checkoutPaths: [project] }, undefined, {
+      PATH: `${bin}:${HOST_PATH}`,
+    });
+    expect(result.status).toBe(3);
+    expect(result.stdout).toBe("out\n");
+    expect(result.stderr).toContain(`${result.cleanupSentinel} checkin ${project} failed: checkin exploded`);
+  });
+
+  it("acquires dedicated checkout paths before the privilege drop", () => {
+    const project = join(mount, "project");
+    const { script } = buildBootstrap({
+      executionId: "e",
+      command: "id",
+      cwd: mount,
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: `${mount}/.tools`,
+      runAs: { uid: 1000, gid: 1001 },
+      checkoutPaths: [project],
+    });
+    expect(script.indexOf("__amcp_resolve_archil")).toBeLessThan(script.indexOf("__amcp_source=$(cat"));
+    expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf('"$__amcp_setpriv" --reuid'));
+    expect(script).toContain(`__amcp_checkout_paths=(${shellQuote(project)})`);
   });
 
   it("uses unguessable per-execution delimiters", () => {

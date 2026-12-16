@@ -172,3 +172,53 @@ describe("safeUtf8End", () => {
     expect(safeUtf8End(new Uint8Array(input), end)).toBe(expected);
   });
 });
+
+describe("Transcript marker removal", () => {
+  it("removes an exact trailing marker and frees its spool bytes", () => {
+    const spool = new TranscriptSpool(join(root, "spool"), 1 << 20);
+    const transcript = spool.create("exe-marker", 1 << 20);
+    transcript.append("stdout", bytes("visible\n"));
+    transcript.append("stderr", bytes("__MARK__ failure\n"));
+    transcript.close();
+    expect(spool.usedBytes).toBe(Buffer.byteLength("visible\n__MARK__ failure\n"));
+    expect(transcript.stripTrailingBytes(bytes("__MARK__ failure\n"))).toBe(true);
+    expect(transcript.latest).toBe(Buffer.byteLength("visible\n"));
+    expect(spool.usedBytes).toBe(Buffer.byteLength("visible\n"));
+    expect(transcript.read(0, 100, 100).events).toEqual([
+      { sequence: 0, offset: 0, stream: "stdout", data: "visible\n" },
+    ]);
+    expect(transcript.stripTrailingBytes(bytes("visible\n"))).toBe(true);
+    expect(transcript.latest).toBe(0);
+    expect(spool.usedBytes).toBe(0);
+  });
+
+  it("leaves the transcript unchanged when the bytes are not its suffix", () => {
+    const spool = new TranscriptSpool(join(root, "spool"), 1 << 20);
+    const transcript = spool.create("exe-marker2", 1 << 20);
+    transcript.append("stdout", bytes("visible\nmarker\n"));
+    expect(transcript.stripTrailingBytes(bytes("absent\n"))).toBe(false);
+    expect(transcript.stripTrailingBytes(bytes("marker"))).toBe(false);
+    expect(transcript.latest).toBe(Buffer.byteLength("visible\nmarker\n"));
+    expect(spool.usedBytes).toBe(transcript.latest);
+  });
+});
+
+describe("Transcript interleaved marker removal", () => {
+  it("removes a marker that another stream's output followed", () => {
+    const spool = new TranscriptSpool(join(root, "spool"), 1 << 20);
+    const transcript = spool.create("exe-marker3", 1 << 20);
+    transcript.append("stdout", bytes("before\n"));
+    transcript.append("stderr", bytes("__MARK__ failure\n"));
+    transcript.append("stdout", bytes("after\n"));
+    expect(transcript.stripTrailingBytes(bytes("__MARK__ failure\n"))).toBe(false);
+    expect(transcript.removeLastOccurrence(bytes("__MARK__ failure\n"))).toBe(true);
+    expect(
+      transcript
+        .read(0, 100, 100)
+        .events.map((event) => event.data)
+        .join(""),
+    ).toBe("before\nafter\n");
+    expect(transcript.latest).toBe(Buffer.byteLength("before\nafter\n"));
+    expect(spool.usedBytes).toBe(transcript.latest);
+  });
+});

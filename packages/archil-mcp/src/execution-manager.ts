@@ -22,6 +22,7 @@ import {
   asProviderError,
   type DedicatedBackend,
   type DedicatedSandbox,
+  type DelegationBackend,
   type LaunchSpec,
   type ProviderError,
   type RemoteExit,
@@ -29,8 +30,10 @@ import {
   type SandboxSnapshot,
   type ServerlessBackend,
 } from "./adapters/types.js";
+import { normalizeCheckoutPaths } from "./checkout.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
+import { type DelegationReleaseResult, releaseOrphanedDelegations } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
@@ -43,6 +46,7 @@ import type {
   TranscriptPage,
   TranscriptSpool,
 } from "./output/transcript.js";
+import type { LedgerDelegation, LedgerIntentOptions } from "./ownership-store.js";
 import { LIST_EMPTY_EXECUTIONS, LIST_EXECUTIONS_HEADER, renderListingEntry } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import { buildBootstrap } from "./runtime.js";
@@ -80,7 +84,7 @@ export const SIGNALLED_EXIT_REASON =
   "A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.";
 const HEAD_BYTES = 512;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
-const ERROR_TAIL_BYTES = 1024;
+const ERROR_TAIL_BYTES = 2048;
 /**
  * The line Archil ends a serverless command's stderr with when committing the
  * command's writes failed. Archil's serverless execution documentation
@@ -163,6 +167,23 @@ interface ExecutionRecord {
   headState: "pending" | "output" | "bootstrap";
   heldOutput: { stream: OutputStream; data: Uint8Array }[];
   sentinel: string;
+  cleanupSentinel: string;
+  /** Canonical workspace paths this execution requested checkout for. */
+  checkoutPaths: string[];
+  /** Disk-root-relative checkout paths for the serverless mount. */
+  checkoutRelative: string[];
+  /** Delegation IDs recorded for this execution when the provider exposed them. */
+  delegationIds: LedgerDelegation[];
+  /** Whether this execution has a live ownership-ledger entry. */
+  ledgerRecorded: boolean;
+  /** Provider-reported status of the command process, when an exit was observed. */
+  providerExitStatus: RemoteExit["status"] | null;
+  /** Guest `archil checkin` failure reported by the bootstrap, if any. */
+  checkinFailure: string | null;
+  /** Dedicated sandbox deletion was confirmed; only delegation cleanup remains. */
+  environmentDeleted: boolean;
+  /** Do not retry background cleanup before this time (unknown provider outcome). */
+  cleanupRetryAfter: number | null;
   /** The last bytes of the command's stderr (its terminal output with a terminal), where Archil reports a failed commit. */
   errorTail: Uint8Array;
   watchdog: NodeJS.Timeout | null;
@@ -217,8 +238,9 @@ export interface ManagerConfig {
 
 export interface OwnershipLedger {
   readonly ownerId: string;
-  recordIntent(executionId: string, deadlineAt: string): void;
+  recordIntent(executionId: string, deadlineAt: string, options?: LedgerIntentOptions): void;
   recordSandbox(executionId: string, sandboxId: string): void;
+  recordDelegations?(executionId: string, delegations: readonly LedgerDelegation[]): void;
   recordRetiring(executionId: string): void;
   recordCleanupFailure(executionId: string, reason: string): void;
   remove(executionId: string): void;
@@ -228,6 +250,8 @@ export interface ManagerDependencies {
   config: ManagerConfig;
   serverless: ServerlessBackend;
   dedicated: DedicatedBackend;
+  /** Host-side delegation listing and revocation for checkout cleanup fallback. */
+  delegations?: DelegationBackend;
   ownership: OwnershipLedger;
   spool: TranscriptSpool;
   codec: TokenCodec;
@@ -330,6 +354,7 @@ export class ExecutionManager {
       throw new DomainError("INVALID_ARGUMENT", `env exceeds ${limits.envBytes} UTF-8 bytes in total.`);
     const commandEnv = withConfiguredEnv(config.commandEnv, input.env, limits);
     const cwd = resolveCwd(input.cwd ?? config.workdir);
+    const checkoutPaths = normalizeCheckoutPaths(input.checkoutPaths);
 
     const terminal = input.terminal;
     const stdinRequested = input.stdin || terminal;
@@ -345,6 +370,7 @@ export class ExecutionManager {
       timeoutSeconds: input.timeoutSeconds,
       stdin: stdinRequested,
       terminal,
+      checkoutPaths: checkoutPaths.map((path) => path.absolute),
     });
 
     this.expireRecords();
@@ -386,6 +412,9 @@ export class ExecutionManager {
       toolsDir: config.toolsDir,
       ...(config.path === undefined ? {} : { path: config.path }),
       ...(config.commandUser === undefined ? {} : { runAs: config.commandUser }),
+      ...(route === "dedicated" && checkoutPaths.length > 0
+        ? { checkoutPaths: checkoutPaths.map((path) => path.absolute) }
+        : {}),
     });
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
     if (scriptBytes > PROVIDER_COMMAND_BYTES)
@@ -446,6 +475,15 @@ export class ExecutionManager {
       headState: "pending",
       heldOutput: [],
       sentinel: bootstrap.sentinel,
+      cleanupSentinel: bootstrap.cleanupSentinel,
+      checkoutPaths: checkoutPaths.map((path) => path.absolute),
+      checkoutRelative: checkoutPaths.map((path) => path.relative),
+      delegationIds: [],
+      ledgerRecorded: false,
+      providerExitStatus: null,
+      checkinFailure: null,
+      environmentDeleted: false,
+      cleanupRetryAfter: null,
       errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),
@@ -463,6 +501,7 @@ export class ExecutionManager {
       memSizeMib: input.memSizeMib,
       stdin: stdinRequested,
       terminal,
+      ...(checkoutPaths.length > 0 ? { checkoutPaths: checkoutPaths.length } : {}),
     });
 
     const launch: LaunchSpec = {
@@ -473,6 +512,9 @@ export class ExecutionManager {
       timeoutSeconds: input.timeoutSeconds,
       terminal,
       image: config.image,
+      ...(route === "serverless" && checkoutPaths.length > 0
+        ? { checkoutPaths: checkoutPaths.map((path) => path.relative) }
+        : {}),
     };
     const driver = route === "serverless" ? this.runServerless(record, launch) : this.runDedicated(record, launch);
     driver.catch((error: unknown) => this.driverFailed(record, error));
@@ -552,6 +594,7 @@ export class ExecutionManager {
   // ── serverless driver ────────────────────────────────────────────────────
 
   private async runServerless(record: ExecutionRecord, launch: LaunchSpec): Promise<void> {
+    const checkout = record.checkoutPaths.length > 0;
     const remaining = this.remainingSeconds(record);
     if (remaining <= 0) {
       this.failStart(record, "DEADLINE_EXCEEDED", "The execution budget expired before the command could start.");
@@ -559,6 +602,7 @@ export class ExecutionManager {
       this.finalize(record);
       return;
     }
+    if (checkout) this.recordServerlessIntent(record);
     let process: RemoteProcess;
     try {
       process = await this.deps.serverless.start({ ...launch, timeoutSeconds: remaining });
@@ -567,22 +611,30 @@ export class ExecutionManager {
       if (failure.kind === "transport") {
         this.markUnknown(record, `Starting the execution failed with an unknown outcome: ${failure.message}`);
         record.durability = { status: "unverified", detail: "The execution may have run; its writes are unconfirmed." };
+        if (checkout)
+          this.markServerlessCheckoutPending(
+            record,
+            "The start outcome is unknown; checkout cleanup is pending.",
+            record.deadlineAt + 60_000,
+          );
         this.releaseUnknownAtDeadline(record);
         return;
       }
-      this.failStart(record, startErrorCode(failure), failure.message);
+      this.failStart(record, serverlessStartErrorCode(record, failure), serverlessStartErrorMessage(record, failure));
       record.durability = { status: "notApplicable", detail: "The command never ran." };
+      if (checkout) await this.cleanupServerlessDelegations(record, "start_failure", { ignoreActive: true });
       this.finalize(record);
       return;
     }
     if (this.abandoned(record)) {
       // The watchdog gave up on this start; a command that begins now must not run unobserved.
-      void process.disconnect().catch((error: unknown) =>
+      await process.disconnect().catch((error: unknown) =>
         this.deps.logger.event("execution.disconnect_failed", {
           executionId: record.executionId,
           reason: errorMessage(error),
         }),
       );
+      if (checkout) await this.cleanupServerlessDelegations(record, "abandoned");
       return;
     }
     record.process = process;
@@ -610,6 +662,7 @@ export class ExecutionManager {
       // An accepted kill closes the stream without an exit frame: the provider stops the command and its environment.
       if (record.kill !== null && (await record.kill)) {
         this.recordStopped(record);
+        if (checkout) await this.cleanupServerlessDelegations(record, "stopped");
         this.finalize(record);
         return;
       }
@@ -617,13 +670,97 @@ export class ExecutionManager {
       record.stopReason = "interrupted";
       record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
       this.failQueuedInput(record, "The connection to the execution was lost.");
+      if (checkout)
+        this.markServerlessCheckoutPending(
+          record,
+          "The connection was lost before the exit was observed; checkout cleanup is pending.",
+          record.deadlineAt + 60_000,
+        );
       this.releaseUnknownAtDeadline(record);
       return;
     }
     this.recordExit(record, exit);
     this.failQueuedInput(record, "The execution ended before the input was delivered.");
     if (exit.status === "completed" && record.status === "exited") this.recordCommit(record);
+    if (checkout) {
+      if (exit.status === "completed") this.releaseLedger(record);
+      else await this.cleanupServerlessDelegations(record, "abnormal_exit");
+    }
     this.finalize(record);
+  }
+
+  private recordServerlessIntent(record: ExecutionRecord): void {
+    if (record.ledgerRecorded) return;
+    this.deps.ownership.recordIntent(record.executionId, new Date(record.deadlineAt).toISOString(), {
+      route: "serverless",
+      checkoutPaths: record.checkoutPaths,
+    });
+    record.ledgerRecorded = true;
+  }
+
+  private releaseLedger(record: ExecutionRecord): void {
+    if (!record.ledgerRecorded) return;
+    this.deps.ownership.remove(record.executionId);
+    record.ledgerRecorded = false;
+  }
+
+  private markServerlessCheckoutPending(record: ExecutionRecord, detail: string, retryAfter: number | null): void {
+    record.cleanup = { status: "unverified", detail };
+    record.cleanupRetryAfter = retryAfter;
+    this.touch(record);
+  }
+
+  private recordDelegationCleanupFailure(record: ExecutionRecord, reason: string): void {
+    const detail = boundErrorDetail(reason);
+    record.cleanup = { status: "unverified", detail };
+    record.cleanupRetryAfter = null;
+    if (record.ledgerRecorded) this.deps.ownership.recordCleanupFailure(record.executionId, detail);
+    this.deps.logger.event("delegation.cleanup_failed", { executionId: record.executionId, reason: detail });
+    this.touch(record);
+  }
+
+  private async cleanupServerlessDelegations(
+    record: ExecutionRecord,
+    reason: string,
+    options: { ignoreActive?: boolean } = {},
+  ): Promise<void> {
+    if (record.checkoutPaths.length === 0) return;
+    const backend = this.deps.delegations;
+    if (backend === undefined) {
+      this.recordDelegationCleanupFailure(record, "host delegation cleanup is unavailable");
+      return;
+    }
+    const result = await releaseOrphanedDelegations(backend, {
+      route: "serverless",
+      checkoutPaths: record.checkoutPaths,
+      recordedIds: record.delegationIds,
+      ...(options.ignoreActive === true ? { ignoreActive: true } : {}),
+    });
+    if (result.ok) {
+      record.cleanup = {
+        status: "confirmed",
+        detail: `The serverless execution ended abnormally (${reason}); checkout cleanup confirmed: ${result.detail}.`,
+      };
+      record.cleanupRetryAfter = null;
+      this.releaseLedger(record);
+      if (record.durability.status === "confirmed")
+        record.durability = {
+          status: "unverified",
+          detail:
+            "The serverless execution's environment ended abnormally; its writes may not have been durably committed.",
+        };
+      this.deps.logger.event("delegation.cleanup_succeeded", {
+        executionId: record.executionId,
+        reason,
+        revoked: result.revoked,
+      });
+      this.touch(record);
+      return;
+    }
+    this.recordDelegationCleanupFailure(
+      record,
+      `The serverless execution ended abnormally (${reason}) and its checkout delegations could not be released: ${result.detail}`,
+    );
   }
 
   // ── dedicated driver ─────────────────────────────────────────────────────
@@ -631,7 +768,11 @@ export class ExecutionManager {
   private async runDedicated(record: ExecutionRecord, launch: LaunchSpec): Promise<void> {
     const { ownership, dedicated } = this.deps;
     const remaining = this.remainingSeconds(record);
-    ownership.recordIntent(record.executionId, new Date(record.deadlineAt).toISOString());
+    ownership.recordIntent(record.executionId, new Date(record.deadlineAt).toISOString(), {
+      route: "dedicated",
+      checkoutPaths: record.checkoutPaths,
+    });
+    record.ledgerRecorded = true;
     const labels = { [OWNER_LABEL]: ownership.ownerId, [EXECUTION_LABEL]: record.executionId };
     let sandbox: DedicatedSandbox | null = null;
     try {
@@ -646,6 +787,7 @@ export class ExecutionManager {
       const failure = asProviderError(error);
       if (failure.kind !== "transport") {
         ownership.remove(record.executionId);
+        record.ledgerRecorded = false;
         this.failStart(record, startErrorCode(failure), failure.message);
         record.cleanup = { status: "notRequired", detail: "No execution environment was created." };
         record.durability = { status: "notApplicable", detail: "The command never ran." };
@@ -837,65 +979,119 @@ export class ExecutionManager {
     this.deps.ownership.recordRetiring(record.executionId);
     record.cleanup = { status: "inProgress", detail: "Stopping the execution environment." };
     this.touch(record);
-    let stopped = false;
-    let flushed = false;
-    try {
-      const state = await sandbox.stop();
-      stopped = ["stopped", "exited", "failed", "deleted", "absent"].includes(state.status);
-      flushed = state.status === "stopped";
-      if (!stopped) throw new Error(`the environment is ${state.status} after the stop request`);
-    } catch (error) {
-      const reason = errorMessage(error);
-      this.deps.ownership.recordCleanupFailure(record.executionId, reason);
-      record.cleanup = { status: "unverified", detail: `Stopping the environment was not confirmed: ${reason}` };
-      if (record.durability.status === "pending")
-        record.durability = {
+    if (!record.environmentDeleted) {
+      let stopped = false;
+      let flushed = false;
+      try {
+        const state = await sandbox.stop();
+        stopped = ["stopped", "exited", "failed", "deleted", "absent"].includes(state.status);
+        flushed = state.status === "stopped";
+        if (!stopped) throw new Error(`the environment is ${state.status} after the stop request`);
+      } catch (error) {
+        const reason = errorMessage(error);
+        this.deps.ownership.recordCleanupFailure(record.executionId, reason);
+        record.cleanup = { status: "unverified", detail: `Stopping the environment was not confirmed: ${reason}` };
+        if (record.durability.status === "pending")
+          record.durability = {
+            status: "unverified",
+            detail: "The clean stop that flushes the workspace was not observed.",
+          };
+        this.touch(record);
+        this.deps.logger.event("sandbox.stop_failed", { executionId: record.executionId, reason });
+        return;
+      }
+      if (record.status === "running" || record.status === "unknown") {
+        // The environment is stopped, so the command is gone; its exit status was not observed.
+        record.status = "exited";
+        record.exitedAt ??= Date.now();
+        record.stopReason ??= record.stopRequested ?? "interrupted";
+        record.exitCode = null;
+      }
+      record.stdinClosed = true;
+      this.closeOutput(record);
+      record.resolveProcessDone();
+      if (record.durability.status === "pending" || record.durability.status === "unverified") {
+        const completedNormally =
+          record.stopRequested === null && record.status === "exited" && record.stopReason === null;
+        record.durability =
+          flushed && completedNormally
+            ? { status: "confirmed", detail: "A clean stop flushed the shared workspace before deletion." }
+            : flushed
+              ? {
+                  status: "unverified",
+                  detail:
+                    "The environment stopped cleanly, but the command was interrupted; not all of its writes may be committed.",
+                }
+              : { status: "unverified", detail: "The environment ended without an observed clean stop." };
+      }
+      try {
+        await sandbox.delete();
+        await this.awaitDeletion(sandbox);
+        record.environmentDeleted = true;
+      } catch (error) {
+        const reason = errorMessage(error);
+        this.deps.ownership.recordCleanupFailure(record.executionId, reason);
+        record.cleanup = {
           status: "unverified",
-          detail: "The clean stop that flushes the workspace was not observed.",
+          detail: `The environment is stopped; deletion was not confirmed: ${reason}`,
         };
-      this.touch(record);
-      this.deps.logger.event("sandbox.stop_failed", { executionId: record.executionId, reason });
-      return;
+        this.deps.logger.event("sandbox.delete_failed", { executionId: record.executionId, reason });
+        this.finalize(record);
+        return;
+      }
     }
-    if (record.status === "running" || record.status === "unknown") {
-      // The environment is stopped, so the command is gone; its exit status was not observed.
-      record.status = "exited";
-      record.exitedAt ??= Date.now();
-      record.stopReason ??= record.stopRequested ?? "interrupted";
-      record.exitCode = null;
+
+    if (record.checkoutPaths.length > 0 && this.dedicatedDelegationCleanupNeeded(record)) {
+      const result = await this.releaseDedicatedDelegations(record);
+      if (!result.ok) {
+        const checkin =
+          record.checkinFailure === null
+            ? "its checkout delegations could not be released"
+            : `guest check-in failed (${record.checkinFailure}) and host revocation could not release its checkout delegations`;
+        const reason = boundErrorDetail(`The environment is stopped and deleted, but ${checkin}: ${result.detail}`);
+        this.deps.ownership.recordCleanupFailure(record.executionId, reason);
+        record.cleanup = { status: "unverified", detail: reason };
+        this.touch(record);
+        this.deps.logger.event("delegation.cleanup_failed", {
+          executionId: record.executionId,
+          route: "dedicated",
+          reason,
+        });
+        this.finalize(record);
+        return;
+      }
+      if (result.revoked > 0)
+        this.deps.logger.event("delegation.cleanup_succeeded", {
+          executionId: record.executionId,
+          route: "dedicated",
+          revoked: result.revoked,
+        });
     }
-    record.stdinClosed = true;
-    this.closeOutput(record);
-    record.resolveProcessDone();
-    if (record.durability.status === "pending" || record.durability.status === "unverified") {
-      const completedNormally =
-        record.stopRequested === null && record.status === "exited" && record.stopReason === null;
-      record.durability =
-        flushed && completedNormally
-          ? { status: "confirmed", detail: "A clean stop flushed the shared workspace before deletion." }
-          : flushed
-            ? {
-                status: "unverified",
-                detail:
-                  "The environment stopped cleanly, but the command was interrupted; not all of its writes may be committed.",
-              }
-            : { status: "unverified", detail: "The environment ended without an observed clean stop." };
-    }
-    try {
-      await sandbox.delete();
-      await this.awaitDeletion(sandbox);
-      record.cleanup = { status: "confirmed", detail: "The execution environment is stopped and deleted." };
-      this.deps.ownership.remove(record.executionId);
-    } catch (error) {
-      const reason = errorMessage(error);
-      this.deps.ownership.recordCleanupFailure(record.executionId, reason);
-      record.cleanup = {
-        status: "unverified",
-        detail: `The environment is stopped; deletion was not confirmed: ${reason}`,
-      };
-      this.deps.logger.event("sandbox.delete_failed", { executionId: record.executionId, reason });
-    }
+    record.cleanup = { status: "confirmed", detail: "The execution environment is stopped and deleted." };
+    this.releaseLedger(record);
     this.finalize(record);
+  }
+
+  private dedicatedDelegationCleanupNeeded(record: ExecutionRecord): boolean {
+    if (record.checkoutPaths.length === 0) return false;
+    if (record.status === "failedToStart" && record.checkinFailure === null) return false;
+    return !(
+      record.status === "exited" &&
+      record.providerExitStatus === "completed" &&
+      record.stopRequested === null &&
+      record.checkinFailure === null
+    );
+  }
+
+  private releaseDedicatedDelegations(record: ExecutionRecord): Promise<DelegationReleaseResult> {
+    const backend = this.deps.delegations;
+    if (backend === undefined)
+      return Promise.resolve({ ok: false, detail: "host delegation cleanup is unavailable", revoked: 0 });
+    return releaseOrphanedDelegations(backend, {
+      route: "dedicated",
+      checkoutPaths: record.checkoutPaths,
+      recordedIds: record.delegationIds,
+    });
   }
 
   /**
@@ -1044,6 +1240,8 @@ export class ExecutionManager {
   private recordExit(record: ExecutionRecord, exit: RemoteExit): void {
     if (record.headState !== "bootstrap") this.releaseHeldOutput(record);
     record.exitedAt = Date.now();
+    record.providerExitStatus = exit.status;
+    this.consumeCheckinMarker(record);
     this.deps.logger.event("execution.exited", {
       executionId: record.executionId,
       status: exit.status,
@@ -1052,9 +1250,18 @@ export class ExecutionManager {
     record.stdinClosed = true;
     const head = Buffer.from(record.head).toString("utf8");
     if (head.startsWith(record.sentinel)) {
-      const message = head.slice(record.sentinel.length).split("\n", 1)[0]?.trim() ?? "";
+      const line = head.slice(record.sentinel.length).split("\n", 1)[0]?.trim() ?? "";
+      const tagged = /^\[([A-Z_]+)\](?:\s+(.*))?$/u.exec(line);
+      const candidate = tagged?.[1];
+      const knownCode =
+        candidate === "NOT_FOUND" ||
+        candidate === "DELEGATION_CONFLICT" ||
+        candidate === "INVALID_ARGUMENT" ||
+        candidate === "BOOTSTRAP_FAILED";
+      const code = knownCode ? candidate : "BOOTSTRAP_FAILED";
+      const message = knownCode ? (tagged?.[2] ?? "").trim() : line;
       record.status = "failedToStart";
-      record.startError = { code: "BOOTSTRAP_FAILED", message: message || "The guest bootstrap failed." };
+      record.startError = { code, message: message || "The guest bootstrap failed." };
       record.exitCode = null;
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       this.touch(record);
@@ -1071,6 +1278,44 @@ export class ExecutionManager {
         status: "unverified",
         detail: "The command was stopped before completing; writes it had not flushed with fsync may be lost.",
       };
+    this.touch(record);
+  }
+
+  /**
+   * Parse the bootstrap's internal check-in failure marker from the end of
+   * stderr and remove it from the visible transcript so the command's own
+   * output and exit status remain intact.
+   *
+   * @param record - Dedicated execution whose command output has ended
+   */
+  private consumeCheckinMarker(record: ExecutionRecord): void {
+    if (record.route !== "dedicated" || record.checkoutPaths.length === 0 || record.checkinFailure !== null) return;
+    const tail = Buffer.from(record.errorTail);
+    const prefix = Buffer.from(record.cleanupSentinel, "utf8");
+    const at = tail.lastIndexOf(prefix);
+    if (at === -1) return;
+    const after = at + prefix.length;
+    if (tail[after] !== 0x20) return;
+    const lineEnd = tail.indexOf(0x0a, after);
+    const lineStopRaw = lineEnd === -1 ? tail.length : lineEnd;
+    const lineStop = lineStopRaw > after && tail[lineStopRaw - 1] === 0x0d ? lineStopRaw - 1 : lineStopRaw;
+    const message =
+      tail
+        .subarray(after + 1, lineStop)
+        .toString("utf8")
+        .trim() || "archil checkin failed";
+    const withNewline = tail.subarray(at, lineEnd === -1 ? tail.length : lineEnd + 1);
+    if (!record.transcript.stripTrailingBytes(withNewline)) {
+      if (!record.transcript.removeLastOccurrence(withNewline)) {
+        if (!record.transcript.stripTrailingBytes(tail.subarray(at, lineStop)))
+          record.transcript.removeLastOccurrence(tail.subarray(at, lineStop));
+      }
+    }
+    record.checkinFailure = boundErrorDetail(message);
+    this.deps.logger.event("execution.checkin_failed", {
+      executionId: record.executionId,
+      reason: record.checkinFailure,
+    });
     this.touch(record);
   }
 
@@ -1148,8 +1393,16 @@ export class ExecutionManager {
     this.deps.logger.event("execution.driver_failed", { executionId: record.executionId, reason });
     if (record.status === "starting" || record.status === "running")
       this.markUnknown(record, `Internal failure: ${reason}`);
-    if (record.cleanup.status === "inProgress" || record.cleanup.status === "notRequested")
+    if (record.route === "serverless" && record.checkoutPaths.length > 0 && record.cleanup.status !== "confirmed") {
+      record.cleanup = {
+        status: "unverified",
+        detail: `An internal failure interrupted checkout cleanup: ${reason}`,
+      };
+      record.cleanupRetryAfter = record.deadlineAt + 60_000;
+      if (record.ledgerRecorded) this.deps.ownership.recordCleanupFailure(record.executionId, record.cleanup.detail);
+    } else if (record.cleanup.status === "inProgress" || record.cleanup.status === "notRequested") {
       record.cleanup = { status: record.sandbox === null ? "notRequired" : "unverified", detail: reason };
+    }
     record.resolveProcessDone();
     this.touch(record);
   }
@@ -2102,6 +2355,10 @@ export class ExecutionManager {
     return payload.position;
   }
 
+  private cleanupConfirmed(record: ExecutionRecord): boolean {
+    return record.cleanup.status === "confirmed" || record.cleanup.status === "notRequired";
+  }
+
   private completionConfirmed(record: ExecutionRecord): boolean {
     return (
       (record.status === "exited" || record.status === "failedToStart") &&
@@ -2352,6 +2609,13 @@ export class ExecutionManager {
     for (const record of [...this.records.values()]) {
       if (record.cleanup.status !== "unverified" && record.cleanup.status !== "failed") continue;
       if (record.retirement !== null) continue;
+      if (record.route === "serverless") {
+        if (record.checkoutPaths.length === 0) continue;
+        if (record.cleanupRetryAfter !== null && Date.now() < record.cleanupRetryAfter) continue;
+        await this.cleanupServerlessDelegations(record, "reconciliation");
+        if (this.cleanupConfirmed(record)) this.finalize(record);
+        continue;
+      }
       if (record.sandbox === null) {
         const found = await this.findByLabels({
           [OWNER_LABEL]: this.deps.ownership.ownerId,
@@ -2361,7 +2625,7 @@ export class ExecutionManager {
           if (Date.now() > record.deadlineAt + SANDBOX_CLEANUP_MARGIN_SECONDS * 1000) {
             // The sandbox TTL has passed: an unseen creation has been deleted by the provider.
             record.cleanup = { status: "confirmed", detail: "No owned environment exists for this execution." };
-            this.deps.ownership.remove(record.executionId);
+            this.releaseLedger(record);
             this.finalize(record);
           }
           continue;
@@ -2419,54 +2683,90 @@ export class ExecutionManager {
       }
     }
     await Promise.race([Promise.allSettled(pending), sleep(Math.max(0, deadline - Date.now()))]);
-    const unresolved = [...this.records.values()].filter(
-      (record) => record.route === "dedicated" && record.sandbox !== null && record.cleanup.status !== "confirmed",
-    ).length;
+    const unresolved = [...this.records.values()].filter((record) => {
+      if (record.route === "dedicated") return record.sandbox !== null && record.cleanup.status !== "confirmed";
+      return (
+        record.checkoutPaths.length > 0 &&
+        record.cleanup.status !== "confirmed" &&
+        record.cleanup.status !== "notRequired"
+      );
+    }).length;
     for (const record of this.records.values()) if (record.watchdog !== null) clearTimeout(record.watchdog);
     return { unresolved };
   }
 }
 
 /**
- * Startup reconciliation: retire every sandbox the ledger still attributes to this owner.
+ * Startup reconciliation: retire every sandbox and release every checkout the
+ * ledger still attributes to this owner.
  *
- * @param entries - Ledger entries left by an earlier run, each with its execution ID and recorded sandbox ID if any
+ * @param entries - Ledger entries left by an earlier run, each with its execution ID and recorded ownership
  * @param ownership - Ledger operations: the owner ID used for label matching, entry removal and failure recording
  * @param dedicated - Backend used to find and delete sandboxes by ID or by ownership labels
  * @param logger - Receives a diagnostic event for each failed reconciliation
+ * @param delegations - Host-side delegation backend used for checkout cleanup fallback
  * @returns Counts of entries retired and entries whose cleanup remained unresolved
  */
 export async function reconcileLedger(
-  entries: readonly { executionId: string; sandboxId: string | null }[],
+  entries: readonly {
+    executionId: string;
+    sandboxId: string | null;
+    route?: "serverless" | "dedicated";
+    checkoutPaths?: readonly string[];
+    delegations?: readonly LedgerDelegation[];
+  }[],
   ownership: Pick<OwnershipLedger, "ownerId" | "remove" | "recordCleanupFailure">,
   dedicated: DedicatedBackend,
   logger: Logger,
+  delegations?: DelegationBackend,
 ): Promise<{ retired: number; unresolved: number }> {
   let retired = 0;
   let unresolved = 0;
   for (const entry of entries) {
+    const route = entry.route ?? "dedicated";
+    const checkoutPaths = [...(entry.checkoutPaths ?? [])];
     const labels = { [OWNER_LABEL]: ownership.ownerId, [EXECUTION_LABEL]: entry.executionId };
     try {
-      const candidates: DedicatedSandbox[] = [];
-      if (entry.sandboxId !== null) {
-        const sandbox = await dedicated.get(entry.sandboxId);
-        if (sandbox !== null) candidates.push(sandbox);
-      } else {
-        candidates.push(...(await dedicated.list(labels)));
-      }
-      for (const sandbox of candidates) {
-        const state = await sandbox.refresh();
-        if (state.status === "absent" || state.status === "deleted") continue;
-        if (state.labels[OWNER_LABEL] !== ownership.ownerId || state.labels[EXECUTION_LABEL] !== entry.executionId) {
-          logger.event("reconcile.ownership_mismatch", { executionId: entry.executionId, sandboxId: sandbox.id });
-          throw new Error("the recorded sandbox does not carry this owner's labels");
+      if (route === "dedicated") {
+        const candidates: DedicatedSandbox[] = [];
+        if (entry.sandboxId !== null) {
+          const sandbox = await dedicated.get(entry.sandboxId);
+          if (sandbox !== null) candidates.push(sandbox);
+        } else {
+          candidates.push(...(await dedicated.list(labels)));
         }
-        if (state.status !== "stopped" && state.status !== "exited" && state.status !== "failed") await sandbox.stop();
-        await sandbox.delete();
-        const after = await sandbox.refresh();
-        if (after.status !== "absent" && after.status !== "deleted" && after.status !== "deleting")
-          throw new Error(`the sandbox is still ${after.status} after deletion`);
-        retired++;
+        for (const sandbox of candidates) {
+          const state = await sandbox.refresh();
+          if (state.status === "absent" || state.status === "deleted") continue;
+          if (state.labels[OWNER_LABEL] !== ownership.ownerId || state.labels[EXECUTION_LABEL] !== entry.executionId) {
+            logger.event("reconcile.ownership_mismatch", { executionId: entry.executionId, sandboxId: sandbox.id });
+            throw new Error("the recorded sandbox does not carry this owner's labels");
+          }
+          if (state.status !== "stopped" && state.status !== "exited" && state.status !== "failed")
+            await sandbox.stop();
+          await sandbox.delete();
+          const after = await sandbox.refresh();
+          if (after.status !== "absent" && after.status !== "deleted") {
+            if (checkoutPaths.length > 0 || after.status !== "deleting")
+              throw new Error(`the sandbox is still ${after.status} after deletion`);
+          }
+          retired++;
+        }
+      }
+      if (checkoutPaths.length > 0) {
+        if (delegations === undefined) throw new Error("host delegation cleanup is unavailable");
+        const released = await releaseOrphanedDelegations(delegations, {
+          route,
+          checkoutPaths,
+          recordedIds: entry.delegations ?? [],
+        });
+        if (!released.ok) throw new Error(`checkout delegation cleanup failed: ${released.detail}`);
+        if (released.revoked > 0)
+          logger.event("reconcile.delegations_released", {
+            executionId: entry.executionId,
+            route,
+            revoked: released.revoked,
+          });
       }
       ownership.remove(entry.executionId);
     } catch (error) {
@@ -2509,6 +2809,18 @@ function sandboxTtl(remainingSeconds: number): number {
 function startErrorCode(failure: ProviderError): string {
   if (failure.kind === "unavailable") return "RESOURCE_UNAVAILABLE";
   return "PROVIDER_REJECTED";
+}
+
+function serverlessStartErrorCode(record: ExecutionRecord, failure: ProviderError): string {
+  if (failure.kind === "conflict") return "DELEGATION_CONFLICT";
+  if (failure.kind === "invalid" && record.checkoutPaths.length > 0) return "INVALID_ARGUMENT";
+  return startErrorCode(failure);
+}
+
+function serverlessStartErrorMessage(record: ExecutionRecord, failure: ProviderError): string {
+  if (failure.kind === "invalid" && record.checkoutPaths.length > 0)
+    return `Archil could not initialize the workspace mount with the requested checkoutPaths; a requested path may not exist on the disk. ${failure.message}`;
+  return failure.message;
 }
 
 function resolveCwd(cwd: string): string {

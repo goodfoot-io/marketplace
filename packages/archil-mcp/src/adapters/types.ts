@@ -42,11 +42,33 @@ export interface LaunchSpec {
   timeoutSeconds: number;
   terminal: boolean;
   image: ImageSelection;
+  /**
+   * Disk-root-relative checkout paths for the serverless workspace mount.
+   * Dedicated launches acquire their checkouts through the guest bootstrap.
+   */
+  checkoutPaths?: readonly string[];
 }
 
 export interface ServerlessBackend {
   /** Start a streamed execution with the workspace disk at /mnt/archil. */
   start(spec: LaunchSpec): Promise<RemoteProcess>;
+}
+
+/** One delegation in Archil's listDelegations response. */
+export interface Delegation {
+  clientId: string;
+  inodeId: number;
+  /** Server-resolved path, best-effort; absent when the provider could not resolve it. */
+  path?: string;
+  isPending: boolean;
+  /** True when the client holding it is no longer connected to the disk. */
+  isOrphaned: boolean;
+}
+
+/** Host-side access to delegation ownership, used only as a cleanup fallback. */
+export interface DelegationBackend {
+  list(): Promise<Delegation[]>;
+  revoke(delegation: { clientId: string; inodeId: number }): Promise<void>;
 }
 
 export type SandboxStatus =
@@ -111,7 +133,7 @@ export class ProviderError extends Error {
   override readonly name = "ProviderError";
 
   constructor(
-    readonly kind: "rejected" | "unavailable" | "notFound" | "transport",
+    readonly kind: "rejected" | "unavailable" | "notFound" | "transport" | "conflict" | "invalid",
     message: string,
     readonly status: number | null = null,
   ) {
