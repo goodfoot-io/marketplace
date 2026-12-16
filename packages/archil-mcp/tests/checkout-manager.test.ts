@@ -210,6 +210,30 @@ describe("serverless checkout ownership", () => {
     expect(h.ledger.entries.size).toBe(1);
     expect(h.delegations.listCalls).toBe(0);
   });
+
+  it("marks checkout cleanup pending when the watchdog gives up on a running command", async () => {
+    const h = harness({
+      serverlessOverdueMs: 150,
+      killSettleMs: 50,
+      limits: { initialObservationSeconds: 0 },
+    });
+    const silent = new FakeProcess();
+    silent.onKill = () => undefined;
+    h.serverless.onStart = () => silent;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "sleep 1", timeoutSeconds: 1, checkoutPaths: ["project"] }),
+    )) as Record<string, unknown>;
+    const executionId = started.executionId as string;
+    let page: Record<string, unknown> = {};
+    await until(async () => {
+      page = await h.manager.readProcess(read(executionId));
+      return page.status === "unknown";
+    }, 5000);
+    expect(page.cleanup).toMatchObject({ status: "unverified" });
+    expect((page.cleanup as { detail: string }).detail).toContain("checkout cleanup is pending");
+    expect(h.ledger.entries.size).toBe(1);
+    expect(h.delegations.listCalls).toBe(0);
+  });
 });
 
 describe("dedicated checkout ownership", () => {

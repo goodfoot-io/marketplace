@@ -101,14 +101,17 @@ jobs:
           NPM_NAME=$(node -p "require('./package.json').name")
           DESCRIPTION=$(node -p "require('./package.json').description || 'No description available'")
           IS_PRIVATE=$(node -p "require('./package.json').private || false")
+          NODE_ENGINE=$(node -p "require('./package.json').engines?.node || ''")
 
           echo "npm_name=${NPM_NAME}" >> $GITHUB_OUTPUT
           echo "description=${DESCRIPTION}" >> $GITHUB_OUTPUT
           echo "is_private=${IS_PRIVATE}" >> $GITHUB_OUTPUT
+          echo "node_engine=${NODE_ENGINE}" >> $GITHUB_OUTPUT
 
           echo "NPM Package Name: ${NPM_NAME}"
           echo "Description: ${DESCRIPTION}"
           echo "Private: ${IS_PRIVATE}"
+          echo "Node: ${NODE_ENGINE}"
 
       - name: Check if package is private
         if: steps.metadata.outputs.is_private == 'true'
@@ -255,8 +258,11 @@ jobs:
 
           **Package:** ${NPM_NAME}
           **Version:** ${VERSION}
-          **Node:** >=20.0.0
           EOF
+
+          if [ -n "${{ steps.metadata.outputs.node_engine }}" ]; then
+            echo "**Node:** ${{ steps.metadata.outputs.node_engine }}" >> release-notes.md
+          fi
 
           # Append CHANGELOG content if it exists
           if [ -f "CHANGELOG.md" ]; then

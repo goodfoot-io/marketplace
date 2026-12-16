@@ -151,7 +151,7 @@ starting ──► running ──► exited
 | `notRequested` (`not requested`) | A dedicated sandbox is being prepared or is active |
 | `inProgress` (`in progress`) | The sandbox is being stopped and deleted, or its checkout cleanup is pending |
 | `confirmed` | The server saw the sandbox stopped and deleted, and any checkout delegation was released by guest check-in or confirmed orphaned revocation |
-| `unverified` | Deletion or checkout delegation cleanup could not be confirmed. The execution keeps its concurrency slot, and the server retries every 30 seconds and on its next start. |
+| `unverified` | Deletion or checkout delegation cleanup could not be confirmed. The execution keeps its concurrency slot, except an unknown serverless outcome, which frees its slot at least 60 seconds after its deadline; cleanup remains pending, and the server retries every 30 seconds and on its next start. |
 | `failed` | Deletion failed; the server keeps retrying and reports the failure detail. |
 
 `durability` describes whether the command's writes to `/mnt/archil` are known to be committed; text results print its status on a `Durability` line:

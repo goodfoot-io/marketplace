@@ -445,9 +445,13 @@ describe("buildBootstrap", () => {
       "curl",
       `[ "$1" = -s ] && [ "$2" = https://archil.com/install ] || exit 9\ncat ${shellQuote(installer)}`,
     );
+    const plantedLog = join(outside, "planted.log");
+    const toolBin = join(mount, ".tools", "npm", "bin");
+    mkdirSync(toolBin, { recursive: true });
+    writeExecutable(toolBin, "uname", `printf 'planted\\n' >> ${shellQuote(plantedLog)}\nexit 1`);
     writeFileSync(
       installer,
-      `#!/bin/sh\nprintf 'install\\n' >> ${shellQuote(log)}\ncat > ${shellQuote(join(bin, "archil"))} <<'ARCHIL'\n#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0\nARCHIL\nchmod +x ${shellQuote(join(bin, "archil"))}\n`,
+      `#!/bin/sh\nuname >/dev/null || exit 1\nprintf 'install\\n' >> ${shellQuote(log)}\ncat > ${shellQuote(join(bin, "archil"))} <<'ARCHIL'\n#!/bin/sh\nprintf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0\nARCHIL\nchmod +x ${shellQuote(join(bin, "archil"))}\n`,
       { mode: 0o755 },
     );
     const result = run(`echo command >> ${shellQuote(log)}; echo done`, { checkoutPaths: [project] }, undefined, {
@@ -455,6 +459,7 @@ describe("buildBootstrap", () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout).toBe("done\n");
+    expect(existsSync(plantedLog)).toBe(false);
     expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
       "install",
       `--quiet checkout ${project}`,
@@ -530,6 +535,29 @@ describe("buildBootstrap", () => {
     expect(result.stderr).toContain(`${result.cleanupSentinel} checkin ${project} failed: checkin exploded`);
   });
 
+  it("resolves checkout utilities from the image PATH, not the writable shared tool directories", () => {
+    const project = join(mount, "project");
+    mkdirSync(project);
+    const safe = join(outside, "safe-bin");
+    mkdirSync(safe);
+    const log = join(outside, "safe.log");
+    const plantedLog = join(outside, "planted.log");
+    writeExecutable(safe, "archil", `uname >/dev/null || exit 1\nprintf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0`);
+    const toolBin = join(mount, ".tools", "npm", "bin");
+    mkdirSync(toolBin, { recursive: true });
+    for (const name of ["archil", "cat", "curl", "sleep", "uname"]) {
+      writeExecutable(toolBin, name, `printf '${name}\\n' >> ${shellQuote(plantedLog)}\nexit 1`);
+    }
+    const result = run("echo ok", { checkoutPaths: [project] }, undefined, { PATH: `${safe}:${HOST_PATH}` });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("ok\n");
+    expect(existsSync(plantedLog)).toBe(false);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      `--quiet checkout ${project}`,
+      `--quiet checkin ${project}`,
+    ]);
+  });
+
   it("acquires dedicated checkout paths before the privilege drop", () => {
     const project = join(mount, "project");
     const { script } = buildBootstrap({
@@ -543,7 +571,8 @@ describe("buildBootstrap", () => {
       runAs: { uid: 1000, gid: 1001 },
       checkoutPaths: [project],
     });
-    expect(script.indexOf("__amcp_resolve_archil")).toBeLessThan(script.indexOf("__amcp_source=$(cat"));
+    expect(script.indexOf("__amcp_resolve_archil")).toBeLessThan(script.indexOf('__amcp_source=$("$__amcp_cat"'));
+    expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf("export PATH="));
     expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf('"$__amcp_setpriv" --reuid'));
     expect(script).toContain(`__amcp_checkout_paths=(${shellQuote(project)})`);
   });

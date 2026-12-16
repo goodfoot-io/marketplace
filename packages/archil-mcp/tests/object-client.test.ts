@@ -1,5 +1,5 @@
 /**
- * Runs the object API client against a local fake S3: streaming transfers, status-to-error mapping, read retries, the unretried PUT, the operation budget and listing parsing.
+ * Runs the object API client against a local fake S3: streaming transfers, status-to-error mapping, read retries, verified write settlement, the operation budget and listing parsing.
  *
  * @summary Unit tests for the bounded object API client
  */

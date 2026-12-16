@@ -1403,6 +1403,7 @@ export class ExecutionManager {
     } else if (record.cleanup.status === "inProgress" || record.cleanup.status === "notRequested") {
       record.cleanup = { status: record.sandbox === null ? "notRequired" : "unverified", detail: reason };
     }
+    if (record.route === "serverless" && record.status === "unknown") this.releaseUnknownAtDeadline(record);
     record.resolveProcessDone();
     this.touch(record);
   }
@@ -1506,6 +1507,12 @@ export class ExecutionManager {
     );
     record.stopReason = "timeout";
     record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
+    if (record.checkoutPaths.length > 0 && record.cleanup.status !== "confirmed")
+      this.markServerlessCheckoutPending(
+        record,
+        "The provider did not confirm the stop; checkout cleanup is pending.",
+        record.deadlineAt + 60_000,
+      );
     record.resolveProcessDone();
     this.failQueuedInput(record, "The execution was given up on after its deadline.");
     this.releaseUnknownAtDeadline(record);

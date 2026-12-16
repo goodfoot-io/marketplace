@@ -1,6 +1,6 @@
 # archil-mcp
 
-This package is a stdio MCP server for one existing Archil disk. It is a software project and a member of the Yarn 4 workspace at `/workspace`. Its ten tools are backed by two kinds of compute, Archil serverless executions and dedicated sandboxes, plus the disk's object (S3) API. The user-facing overview is [README.md](README.md). This file covers how to work on the package.
+This package is a stdio MCP server for one existing Archil disk. It is a software project and a member of the Yarn 4 workspace at `/workspace`. Its eleven tools are backed by two kinds of compute, Archil serverless executions and dedicated sandboxes, plus the disk's object (S3) API. The user-facing overview is [README.md](README.md). This file covers how to work on the package.
 
 ## Sources of truth
 
@@ -13,31 +13,35 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 
 | Path | Owns |
 |---|---|
-| `src/main.ts` | CLI exit codes: help and version exit 0, a usage error exits 2, a local startup failure (log, state lock, spool) or unconfirmed cleanup exits 1. Imports each command's module only when it runs and enables Node's compile cache. Also wires SIGINT and SIGTERM. |
+| `src/main.ts` | CLI exit codes: help and version exit 0, a usage error exits 2, a local startup failure (log, state directory, spool) or unconfirmed cleanup exits 1. Imports each command's module only when it runs and enables Node's compile cache. Also wires SIGINT and SIGTERM. |
 | `src/config.ts` | Option, environment and config-file precedence, region endpoints, `DEFAULT_BASE_IMAGE`, `DEFAULT_LIMITS`, the usage texts and `explainConfig` |
 | `src/config-file.ts` | `archil-mcp.json`: `CONFIG_FILE_KEYS` (the single key table for parsing, the `config` command, docs and schema), discovery, merging and the secret and endpoint refusals |
 | `src/env-file.ts` | `.env.archil` and `.env`: discovery beside the project or the `--config` file, the strict and shared parsers, the endpoint, `ARCHIL_MCP_CONFIG` and permission refusals, and the readable-file warning |
 | `src/config-error.ts`, `src/config-cli.ts` | `ConfigError`, `HelpRequested`, `VersionRequested` (kept apart to avoid an import cycle); the `archil-mcp config` command |
-| `src/startup.ts` | `openRuntime`, shared by the server and the shell: the local steps (logger, state lock, spool) up front, then the preparation gate. `prepare()` starts it in the background: it loads the `disk` SDK and execution manager, runs the control and object checks together, and reconciles the ledger, which only new executions and shutdown wait for. `backend()` awaits the gate. It keeps a definitive failure (`PROVIDER_REJECTED`) and retries a transient one (`RESOURCE_UNAVAILABLE`). `close` releases everything. `openObjectAccess` runs only the two checks and returns the `ObjectClient`, for `cp`. |
+| `src/startup.ts` | `openRuntime`, shared by the server and the shell: the local steps (logger, state directory, spool) up front, then the preparation gate. `prepare()` starts it in the background: it loads the `disk` SDK and execution manager, runs the control and object checks together, and reconciles the ledger, including checkout delegation cleanup, which only new executions and shutdown wait for. `backend()` awaits the gate. It keeps a definitive failure (`PROVIDER_REJECTED`) and retries a transient one (`RESOURCE_UNAVAILABLE`). `close` releases everything. `openObjectAccess` runs only the two checks and returns the `ObjectClient`, for `cp`. |
 | `src/serve.ts`, `src/version.ts` | `startServer`: connects the stdio transport, then calls `prepare()`, and handles shutdown. `SERVER_VERSION` lives apart, so the CLI commands can print it without loading the MCP SDK. |
 | `src/shell.ts`, `src/shell-cli.ts` | `archil-mcp shell`: line parsing, built-in commands, output streaming and status mapping (`shell.ts`); modes, prompt, Ctrl-C and process wiring (`shell-cli.ts`). It runs every line through `ExecutionManager`, so a behavior change there affects the shell and the MCP tools alike. |
 | `src/copy.ts`, `src/copy-cli.ts` | `archil-mcp cp`: operand parsing, planning, uploads (single PUT or multipart), resumable downloads, retries and interrupt cleanup (`copy.ts`); reporting, progress line and exit status (`copy-cli.ts`). Its arguments are parsed by `parseCopyConfig` in `config.ts`, whose `COPY_USAGE` feeds the generated `copy-help` block. Streaming, conditional and multipart requests live in `ObjectClient`. |
 | `src/init.ts`, `src/prompt.ts` | `archil-mcp init`: the setup wizard (key check, disk choice or creation, in-place updates of `./archil-mcp.json` and `./.env.archil`, `.gitignore` offer, post-write check) with injectable account and check dependencies (`init.ts`); the terminal prompter with hidden input, menus, confirmations and Ctrl-C handling (`prompt.ts`). Its `INIT_USAGE` lives in `config.ts` and feeds the generated `init-help` block. |
 | `src/instructions.ts` | The built-in server instructions, and the configured `instructions` appended after them |
-| `src/server.ts` | Tool registration, annotations (short titles shown by Claude Code), structured and text results, progress notifications for slow calls, the 16 MiB outgoing bound |
+| `src/server.ts` | Tool registration, annotations (short titles shown by Claude Code), rendered plain-text results, the result byte budget, progress notifications for slow calls and the 16 MiB outgoing bound |
+| `src/response-text.ts` | Codex-style plain-text rendering of every tool result and error |
+| `src/result-budget.ts` | UTF-8 byte accounting for rendered plain-text results |
 | `src/contracts.ts` | Tool names, descriptions, input and output schemas |
 | `src/errors.ts` | `ErrorCode`, `DomainError`, credential redaction (`sanitize`) |
-| `src/execution-manager.ts` (large; read by section) | Routing, admission, records, deadlines, input, cursors, termination, sandbox retirement, durability, retention |
-| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, tool-prefix environment and the optional switch to the file owner's account |
-| `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification |
-| `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and the unretried PUT |
-| `src/files.ts`, `src/paths.ts`, `src/glob.ts` | The five file tools, the `/mnt/archil` path policy and the glob compiler |
+| `src/checkout.ts` | `checkoutPaths` normalization, validation and provider delegation path mapping |
+| `src/delegation-cleanup.ts` | Conservative selection and verified revocation of orphaned checkout delegations |
+| `src/execution-manager.ts` (large; read by section) | Routing, admission, records, checkout ownership, deadlines, input, cursors, termination, sandbox retirement, delegation cleanup, durability, retention |
+| `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, root checkout/checkin phase, tool-prefix environment and the optional switch to the file owner's account |
+| `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification and host delegation listing/revocation for cleanup fallback |
+| `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and verified write settlement |
+| `src/files.ts`, `src/edit.ts`, `src/line-pages.ts`, `src/paths.ts`, `src/glob.ts`, `src/tree-scan.ts` | The six file tools, edit application, text line paging, the `/mnt/archil` path policy, the glob compiler and recursive tree scanning |
 | `src/tokens.ts` | HMAC token codec and the bounded continuation store |
-| `src/output/transcript.ts` | Per-execution transcript spool with loss accounting |
-| `src/ownership-store.ts` | State lock, owner ID, and the orphan ledger (atomic writes) |
+| `src/output/transcript.ts`, `src/output/terminal.ts` | Per-execution transcript spool with loss accounting and marker removal; terminal escape and redraw cleaning |
+| `src/ownership-store.ts` | Shared state directory, owner ID, and the atomic orphan ledger for sandboxes and checkout delegations |
 | `src/logging.ts` | Optional private JSONL diagnostics |
 | `tests/*.test.ts` | Unit tests. They use fakes and need no network. |
-| `tests/live/` | Live suites that create and delete real Archil resources (`shell.test.ts` covers the shell, `copy.test.ts` the copy command). Run them only through `test:live`. |
+| `tests/live/` | Live suites that create and delete real Archil resources (`checkout.test.ts` covers checkout paths, `shell.test.ts` the shell, `copy.test.ts` the copy command). Run them only through `test:live`. |
 | `scripts/docs/` | The documentation generator (`render.ts`, `generate.ts`) and its hand-written prose (`guide.ts`) |
 | `scripts/smoke-pack.ts` | The `smoke:pack` check: packs the package and runs the tarball through `npx` in an isolated environment |
 | `docs/` | Usage documentation: configuration, results and errors, and the generated `tools.json` |
@@ -68,6 +72,8 @@ yarn workspace @goodfoot/archil-mcp run smoke:pack
 - **Never manufacture outcomes.** Do not invent exit codes, `signal` values or confirmed durability or cleanup. Only provider evidence moves `cleanup` or `durability` to `confirmed`. For a serverless command that evidence is Archil's completed exit together with its documented commit-before-return guarantee, read with the commit-failure notice at the end of stderr (`COMMIT_FAILURE_NOTICE`); the detail says so, and the server makes no request of its own after the command.
 - **Writes are verified before any resend.** `ObjectClient.put` (used by `write_file` and `edit_file`) reads the object back after an ambiguous byte PUT and resends it once only when that read proves the write did not apply and, for an edit, that the file still holds the content that was read. Streaming PUTs, multipart completion and command submission are not replayed; an ambiguous result that cannot be settled is `OUTCOME_UNKNOWN` or a `failedToStart`/`unknown` record.
 - **Only delete what this server owns.** Sandbox cleanup requires the exact `goodfoot-archil-mcp-owner` and `goodfoot-archil-mcp-execution` labels together with a ledger entry. Never delete by disk or name.
+- **Delegation cleanup is fallback only.** Guest `archil checkin` and normal serverless teardown release checkout delegations. Host cleanup uses only `listDelegations`/`revokeDelegation`, only revokes orphaned entries after the sandbox or client is confirmed gone, matches paths conservatively, and never calls `revokeAllDelegations` or force-checkout.
+- **Root bootstrap utilities come from the image PATH.** The dedicated checkout phase runs as root before `commandUser` privilege drop, while the shared tool directories are writable by the command user. Resolve `bash`, `env`, `cat`, `archil`, `curl`, `sh` and `sleep` from the pre-export image PATH or trusted system paths, never from the tool-prefixed PATH.
 - **Keep credentials out of output.** The API key never reaches the guest, responses, transcripts, logs or the ledger. Pass any new error text through `sanitize`.
 - **Keep CLI tests away from the package's `.env`.** The package directory holds the live `.env`, and the CLI loads `.env` and `.env.archil` from its working directory. Unit tests that run the CLI or parse config use a scratch working directory (as `tests/cli.test.ts` and `tests/config.test.ts` do) or `--no-env-file`, so they never pick up the real key.
 - **The server validates tool arguments itself.** `src/server.ts` publishes the zod schemas in `tools/list` but parses arguments in each handler, so invalid input returns the documented `INVALID_ARGUMENT` result. Do not switch to the MCP SDK's built-in input validation: it answers with plain-text errors outside the error contract.

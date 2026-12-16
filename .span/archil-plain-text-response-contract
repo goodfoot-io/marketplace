@@ -1,11 +1,11 @@
 packages/archil-mcp/docs/results.md#L20-L37 rk64:f401bb1c04fcec29
-packages/archil-mcp/docs/results.md#L39-L250 rk64:f9899806b025b058
+packages/archil-mcp/docs/results.md#L39-L250 rk64:322846c5b1a1a98c
 packages/archil-mcp/docs/results.md#L251-L385 rk64:5df0e31228117912
 packages/archil-mcp/docs/results.md#L436-L484 rk64:84020f1fec01ea9e
-packages/archil-mcp/scripts/docs/guide.ts rk64:357d9a9fbc0c7d3c
+packages/archil-mcp/scripts/docs/guide.ts rk64:f60e20b5468c4af8
 packages/archil-mcp/src/response-text.ts rk64:ed89ca353ad9a59a
 packages/archil-mcp/src/server.ts#L213-L248 rk64:55d0db6e12a695cf
-packages/archil-mcp/tests/live/plain-text.ts rk64:a71a52a50d47342a
+packages/archil-mcp/tests/live/plain-text.ts rk64:d4837d668a9331f3
 packages/archil-mcp/tests/response-text.test.ts rk64:4e27ff3d9d0ddf23
 packages/archil-mcp/tests/server.test.ts#L107-L116 rk64:5b340457a2b0044c
 

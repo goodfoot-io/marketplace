@@ -182,11 +182,27 @@ describe.concurrent("gate 7: native file behaviour", () => {
   });
 
   it("reads exactly 1 MiB and refuses one byte more without partial content", async ({ expect }) => {
-    const exact = await server.call("read_file", { path: "nf/exact.bin", encoding: "base64" });
-    expect(exact.sizeBytes).toBe(1_048_576);
-    const local = createHash("sha256")
-      .update(Buffer.from(String(exact.content), "base64"))
-      .digest("hex");
+    const first = await server.call("read_file", { path: "nf/exact.bin", encoding: "base64" });
+    expect(first).toMatchObject({ isError: false, sizeBytes: 1_048_576, truncated: true });
+    expect(typeof first.continuationToken).toBe("string");
+    const chunks = [String(first.content).trim()];
+    let token = first.continuationToken;
+    while (typeof token === "string") {
+      const page = await server.call("read_file", {
+        path: "nf/exact.bin",
+        encoding: "base64",
+        continuationToken: token,
+      });
+      expect(page.isError).toBe(false);
+      chunks.push(String(page.content).trim());
+      token = page.continuationToken;
+    }
+    expect(chunks.length).toBeGreaterThan(1);
+    const encoded = chunks.join("");
+    const bytes = Buffer.from(encoded, "base64");
+    expect(bytes.length).toBe(1_048_576);
+    expect(bytes.toString("base64")).toBe(encoded);
+    const local = createHash("sha256").update(bytes).digest("hex");
     const guest = (await serverless("sha256sum nf/exact.bin | cut -d' ' -f1")).output.trim();
     expect(local).toBe(guest);
     const over = await server.call("read_file", { path: "nf/over.bin", encoding: "base64" });

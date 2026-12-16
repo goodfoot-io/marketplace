@@ -189,7 +189,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     .map((relative) => shellQuote(`${tools}/${relative}`))
     .join(" ");
   const redirect = input.stdinOpen ? "" : " </dev/null";
-  // The bootstrap shell keeps the default PATH for its own utilities; only the user's shell gets the configured one.
+  // The bootstrap shell keeps the image's PATH for its own utilities; only the user's shell gets the configured one.
   const userPath =
     input.path === undefined
       ? []
@@ -199,19 +199,21 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
 
   const body = [
     `__amcp_fail() { printf '%s %s\\n' ${shellQuote(sentinel)} "$1" >&2; exit 125; }`,
-    // Resolve the utilities that launch the user shell from the image's own PATH.
-    `__amcp_bash=$(command -v bash) && __amcp_envbin=$(command -v env) || __amcp_fail "cannot resolve bash and env"`,
+    // Resolve the utilities that launch the user shell and read the command from the image's own PATH.
+    `__amcp_system_path=$PATH`,
+    `__amcp_bash=$(command -v bash) && __amcp_envbin=$(command -v env) && __amcp_cat=$(command -v cat) || __amcp_fail "cannot resolve bash, env and cat"`,
     `__amcp_tools=${shellQuote(tools)}`,
     `mkdir -p -- "$__amcp_tools" 2>/dev/null || __amcp_fail "cannot create the tools directory $__amcp_tools"`,
     `__amcp_real=$(cd -P -- "$__amcp_tools" 2>/dev/null && pwd -P) || __amcp_fail "cannot resolve the tools directory $__amcp_tools"`,
     `case "$__amcp_real/" in ${caseLiteral(mount)}/?*) ;; *) __amcp_fail ${shellQuote(`the tools directory ${tools} resolves outside ${mount}`)};; esac`,
     `mkdir -p -- ${directories} 2>/dev/null || __amcp_fail "cannot create the shared tool directories under $__amcp_tools"`,
     ...(runAs?.prepare ?? []),
+    `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
+    // Root checkout runs with the image's PATH, before the shared tool directories enter PATH for the user shell.
+    ...(checkoutPaths.length === 0 ? [] : checkoutPhase(checkoutPaths, sentinel, cleanupSentinel, checkoutQueueMs)),
     ...exports,
     ...userPath,
-    `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
-    ...(checkoutPaths.length === 0 ? [] : checkoutPhase(checkoutPaths, sentinel, cleanupSentinel, checkoutQueueMs)),
-    `__amcp_source=$(cat <<'${source}'`,
+    `__amcp_source=$("$__amcp_cat" <<'${source}'`,
     input.command,
     source,
     `)`,
@@ -230,6 +232,8 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
       ? [`exit $?`]
       : [
           `__amcp_status=$?`,
+          // Root check-in runs after the user command, so restore the image PATH before its tools execute.
+          `PATH=$__amcp_system_path`,
           `__amcp_checkin_acquired`,
           `if [ -n "$__amcp_cleanup_message" ]; then printf '%s %s\\n' ${shellQuote(cleanupSentinel)} "$__amcp_cleanup_message" >&2; fi`,
           `exit "$__amcp_status"`,
@@ -275,10 +279,12 @@ function checkoutPhase(paths: readonly string[], sentinel: string, cleanupSentin
     `__amcp_cleanup_message=""`,
     `__amcp_acquired=()`,
     `__amcp_short() { local text=$1; text=\${text//$'\r'/ }; text=\${text//$'\n'/ }; printf '%s' "\${text:0:400}"; }`,
+    `__amcp_in_system_path() { local name=$1 rest=$__amcp_system_path dir; while [ -n "$rest" ]; do dir=\${rest%%:*}; if [ "$rest" = "$dir" ]; then rest=""; else rest=\${rest#*:}; fi; if [ -n "$dir" ] && [ "\${dir#/}" != "$dir" ] && [ -x "$dir/$name" ] && [ ! -d "$dir/$name" ]; then printf '%s' "$dir/$name"; return 0; fi; done; return 1; }`,
+    `__amcp_sleep=$(__amcp_in_system_path sleep) || __amcp_sleep=""`,
     `__amcp_now_ms() { if [ -n "\${EPOCHREALTIME:-}" ]; then local t=\${EPOCHREALTIME//[!0-9]/}; printf '%s' $((t / 1000)); else printf '%s' $((SECONDS * 1000)); fi; }`,
-    `__amcp_resolve_archil() { local found; found=$(command -v archil 2>/dev/null) || found=""; if [ -z "$found" ] && [ -x /usr/bin/archil ]; then found=/usr/bin/archil; fi; if [ -z "$found" ] && [ -x /usr/local/bin/archil ]; then found=/usr/local/bin/archil; fi; __amcp_archil=$found; }`,
-    `__amcp_install_cli() { local script out status; if ! command -v curl >/dev/null 2>&1; then __amcp_install_output="curl is not installed"; return 1; fi; script=$(curl -s https://archil.com/install 2>&1); status=$?; if [ "$status" -ne 0 ] || [ -z "$script" ]; then __amcp_install_output=$script; [ -n "$script" ] || __amcp_install_output="curl exited $status"; return 1; fi; out=$(printf '%s' "$script" | sh 2>&1); status=$?; __amcp_install_output=$out; [ "$status" -eq 0 ]; }`,
-    `__amcp_install_and_refresh() { local previous=$__amcp_archil candidate; if ! __amcp_install_cli; then return 1; fi; hash -r 2>/dev/null || true; __amcp_resolve_archil; if [ -z "$__amcp_archil" ] || [ "$__amcp_archil" = "$previous" ]; then for candidate in /usr/bin/archil /usr/local/bin/archil /opt/archil/archil-client; do if [ -x "$candidate" ] && [ "$candidate" != "$previous" ]; then __amcp_archil=$candidate; break; fi; done; fi; __amcp_deadline_ms=0; return 0; }`,
+    `__amcp_resolve_archil() { local found; found=$(__amcp_in_system_path archil) || found=""; if [ -z "$found" ] && [ -x /usr/bin/archil ]; then found=/usr/bin/archil; fi; if [ -z "$found" ] && [ -x /usr/local/bin/archil ]; then found=/usr/local/bin/archil; fi; if [ -z "$found" ] && [ -x /opt/archil/archil-client ]; then found=/opt/archil/archil-client; fi; __amcp_archil=$found; }`,
+    `__amcp_install_cli() { local script out status curl sh; curl=$(__amcp_in_system_path curl) || curl=""; if [ -z "$curl" ]; then __amcp_install_output="curl is not installed"; return 1; fi; sh=$(__amcp_in_system_path sh) || sh=""; [ -n "$sh" ] || sh=/bin/sh; script=$("$curl" -s https://archil.com/install 2>&1); status=$?; if [ "$status" -ne 0 ] || [ -z "$script" ]; then __amcp_install_output=$script; [ -n "$script" ] || __amcp_install_output="curl exited $status"; return 1; fi; out=$(printf '%s' "$script" | "$sh" 2>&1); status=$?; __amcp_install_output=$out; [ "$status" -eq 0 ]; }`,
+    `__amcp_install_and_refresh() { local previous=$__amcp_archil candidate; if ! __amcp_install_cli; then return 1; fi; hash -r 2>/dev/null || true; __amcp_resolve_archil; if [ -z "$__amcp_archil" ] || [ "$__amcp_archil" = "$previous" ]; then for candidate in /usr/bin/archil /usr/local/bin/archil /opt/archil/archil-client; do if [ -x "$candidate" ] && [ "$candidate" != "$previous" ]; then __amcp_archil=$candidate; break; fi; done; fi; return 0; }`,
     `__amcp_try_checkout() { __amcp_last_out=$("$__amcp_archil" --quiet checkout "$1" 2>&1); __amcp_last_status=$?; }`,
     `__amcp_classify_failure() { local low=\${1,,}; if [[ $low == *"does not exist"* || $low == *"no such file or directory"* ]]; then __amcp_kind=missing; elif [[ $low == *"permission denied"* || $low == *"not permitted"* || $low == *"operation not permitted"* || $low == *"authentication"* || $low == *"unauthorized"* || $low == *"access denied"* ]]; then __amcp_kind=permission; elif [[ $low == *"delegation"* ]]; then __amcp_kind=conflict; elif [[ $low == *"isn't installed"* || $low == *"not installed"* || $low == *"not supported"* || $low == *"unsupported"* || $low == *"unrecognized subcommand"* || $low == *"unknown subcommand"* || $low == *"unknown command"* || $low == *"unexpected argument"* || $low == *"invalid subcommand"* || $low == *"no such command"* || $low == *"command not found"* || $low == *": not found"* ]]; then __amcp_kind=unsupported; else __amcp_kind=other; fi; }`,
     `__amcp_checkin_acquired() { local path out status failure=""; for path in "\${__amcp_acquired[@]}"; do out=$("$__amcp_archil" --quiet checkin "$path" 2>&1); status=$?; if [ "$status" -ne 0 ]; then out=$(__amcp_short "$out"); [ -n "$out" ] || out="exit status $status"; if [ -z "$failure" ]; then failure="checkin $path failed: $out"; else failure="$failure; checkin $path failed: $out"; fi; fi; done; __amcp_acquired=(); __amcp_cleanup_message=$(__amcp_short "$failure"); }`,
@@ -307,7 +313,8 @@ function checkoutPhase(paths: readonly string[], sentinel: string, cleanupSentin
     `        if [ "$__amcp_remaining" -le 0 ]; then __amcp_fail_checkout DELEGATION_CONFLICT "checkout $__amcp_path timed out waiting for the current holder: $(__amcp_short "$__amcp_last_out")"; fi`,
     `        __amcp_sleep_ms=$__amcp_backoff`,
     `        if [ "$__amcp_sleep_ms" -gt "$__amcp_remaining" ]; then __amcp_sleep_ms=$__amcp_remaining; fi`,
-    `        sleep "$(printf '%d.%03d' $((__amcp_sleep_ms / 1000)) $((__amcp_sleep_ms % 1000)))" 2>/dev/null || sleep 1`,
+    `        if [ -z "$__amcp_sleep" ]; then __amcp_fail_checkout BOOTSTRAP_FAILED "cannot wait for checkout: sleep is not installed"; fi`,
+    `        "$__amcp_sleep" "$(printf '%d.%03d' $((__amcp_sleep_ms / 1000)) $((__amcp_sleep_ms % 1000)))" 2>/dev/null || true`,
     `        __amcp_backoff=$(( __amcp_backoff * 2 ))`,
     `        if [ "$__amcp_backoff" -gt 1000 ]; then __amcp_backoff=1000; fi`,
     `        ;;`,

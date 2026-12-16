@@ -13,9 +13,9 @@ packages/archil-mcp/src/config-file.ts#L223-L234 rk64:eda361d46be197e2
 packages/archil-mcp/src/config.ts#L99-L120 rk64:ab595b81da15519c
 packages/archil-mcp/src/config.ts#L1244-L1279 rk64:20d0cb80125b36e6
 packages/archil-mcp/src/contracts.ts#L427-L445 rk64:4159abc3e67a419a
-packages/archil-mcp/src/execution-manager.ts#L1883-L1958 rk64:b23a712a0540997f
-packages/archil-mcp/src/execution-manager.ts#L1968-L1986 rk64:374b71766becd914
-packages/archil-mcp/src/execution-manager.ts#L2049-L2106 rk64:9df1dd66990e22b7
+packages/archil-mcp/src/execution-manager.ts#L1890-L1965 rk64:b23a712a0540997f
+packages/archil-mcp/src/execution-manager.ts#L1975-L1993 rk64:374b71766becd914
+packages/archil-mcp/src/execution-manager.ts#L2056-L2113 rk64:9df1dd66990e22b7
 packages/archil-mcp/src/files.ts#L466-L480 rk64:6e51a579db7ee143
 packages/archil-mcp/src/files.ts#L625-L678 rk64:dac7ef267aab34d0
 packages/archil-mcp/src/result-budget.ts rk64:58f6d47e1ed2cd30

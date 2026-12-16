@@ -90,6 +90,7 @@ function parseVerboseExecution(name: string, text: string): Result {
     isError: false,
     status: "running",
     exitCode: null,
+    timeoutReached: false,
     stopReason: null,
     stopRequested: null,
     replayed: false,
@@ -359,8 +360,10 @@ function parseStatusText(line: string, result: Result): void {
       if (reason === "on request") {
         target.stopReason = "user";
         target.stopRequested = "user";
-      } else if (reason === "on timeout") target.stopReason = "timeout";
-      else if (reason === "by server shutdown") target.stopReason = "shutdown";
+      } else if (reason === "on timeout") {
+        target.stopReason = "timeout";
+        target.timeoutReached = true;
+      } else if (reason === "by server shutdown") target.stopReason = "shutdown";
       else target.stopReason = "interrupted";
       return text.slice(match[0].length);
     },

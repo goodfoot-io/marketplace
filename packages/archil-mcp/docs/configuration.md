@@ -124,7 +124,7 @@ The project file is merged over the user file key by key, so the user file can h
 
 **Precedence.** A command-line option beats its environment variable, which beats `.env.archil`, then `.env` (see [Env files](#env-files)), then the project file, then the user file, then the built-in default. For `cp`, `--exclude` patterns are added after the file's `exclude` list, and `-j` overrides `cp.parallel`.
 
-**Paths.** Relative `stateDir`, `spoolDir` and `log` values resolve from the directory of the file that sets them. `workdir` and `toolsDir` are absolute guest paths, as on the command line. A `stateDir` from a file is used as written by the shell too, so a shell and a server sharing one cannot run at the same time.
+**Paths.** Relative `stateDir`, `spoolDir` and `log` values resolve from the directory of the file that sets them. `workdir` and `toolsDir` are absolute guest paths, as on the command line. A `stateDir` from a file is used as written by the shell too; servers and shells may share one state directory.
 
 **No secrets.** The API key comes only from `ARCHIL_API_KEY`, in the environment or an [env file](#env-files). A config file is refused, with an error naming it, when it has an unknown key, a credential-like key such as `apiKey` or `token`, or any string value that looks like an Archil API key (starting with `key-`), except in `instructions`.
 
@@ -494,7 +494,7 @@ The state directory is created with mode 0700 and holds:
 |---|---|
 | `owner.json` | A stable owner ID (`own-…`), used as the value of the `goodfoot-archil-mcp-owner` sandbox label. |
 | `target.json` | The cleanup target (control endpoint, region and disk ID) the directory is bound to. |
-| `ledgers/<pid>-<instance>.json` | One ledger per running server, named by its process ID and instance ID, with an entry for every dedicated sandbox that is being created, running or retiring. It is written atomically with mode 0600 and removed at shutdown when empty. |
+| `ledgers/<pid>-<instance>.json` | One ledger per running server, named by its process ID and instance ID, with an entry for every dedicated sandbox that is being created, running or retiring and every execution whose `checkoutPaths` may still hold delegations (route, canonical paths and any provider delegation IDs). It is written atomically with mode 0600 and removed at shutdown when empty. |
 
 **Several servers per directory.** Any number of servers and shells can use one state directory at the same time, such as two Claude Code sessions in the same project. Each writes only its own ledger.
 
@@ -504,7 +504,7 @@ The state directory is created with mode 0700 and holds:
 archil-mcp: the requested disk differs from this state directory's cleanup target. Its ledgers were preserved. Use a separate --state-dir for this disk.
 ```
 
-**Leftover sandboxes.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its ledger stays behind. The next server to start on the directory adopts every ledger whose process is no longer running, and stops and deletes the sandboxes recorded there. A ledger is adopted by one server only, and the ledgers of running servers are left alone. It acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID. It never deletes by disk or name. If a recorded sandbox cannot be retired, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
+**Leftover sandboxes and checkout delegations.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its ledger stays behind. The next server to start on the directory adopts every ledger whose process is no longer running, stops and deletes the dedicated sandboxes recorded there, and releases recorded checkout delegations whose client is gone. A ledger is adopted by one server only, and the ledgers of running servers are left alone. Sandbox deletion acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID; it never deletes by disk or name. Delegation cleanup uses only the disk API's `listDelegations` and `revokeDelegation`, after the sandbox is confirmed deleted: it revokes only entries marked `isOrphaned`, matches recorded canonical paths (leaving pathless entries unresolved rather than guessing), and never calls `revokeAllDelegations` or force-checkout. Revocation is a forced release and can lose unsent writes. If a recorded sandbox or delegation cannot be cleaned up, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
 
 **Output spool.** The spool holds each execution's output on the machine running the server: up to 256 MiB per execution and 2 GiB in total. It is removed at shutdown.
 
@@ -521,6 +521,7 @@ Each record has `time`, `event` and event-specific fields. Events include:
 - `server.start_failed`, with the reason, when the state directory or spool cannot be set up
 - `execution.accepted`, `execution.deadline`, `execution.evicted`
 - `tool.call`, which records the tool, outcome, error code and elapsed time
+- `execution.checkin_failed` and `delegation.cleanup_failed` when guest check-in or host delegation cleanup fails, and `delegation.cleanup_succeeded` when the fallback revokes orphaned delegations
 - sandbox and reconcile failures
 
 String values are redacted and truncated to 2,000 characters. Full commands, environment values and file contents are not logged.
@@ -543,7 +544,7 @@ As soon as stdio is connected, the server prepares Archil access in the backgrou
    - `the Archil control service rejected the API key in <region>. Check ARCHIL_API_KEY and the region.`
    - `disk <id> was not found in <region>. Check the disk ID and region.`
    - `the Archil object service denied access to <disk> in <region>. Check the disk ID, region and key permissions.`
-7. **Clean up leftover sandboxes** recorded in the adopted ledgers.
+7. **Clean up leftover sandboxes and checkout delegations** recorded in the adopted ledgers.
 
 Every tool call waits for steps 5 and 6, which have usually finished by the time the first call arrives. No tool runs before both checks pass. `exec_command` also waits for step 7; the file tools do not.
 
