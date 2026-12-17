@@ -1,6 +1,9 @@
 # @goodfoot/vitest-cache npm package changelog
 
 ## 1.2.1
+- Fixed input tracking for projects built with Rolldown: the oxc runtime helpers that Rolldown embeds are now treated as toolchain inputs, not as project source files, so cache keys stay accurate
+
+## 1.2.1
 - Test files that import oxc's runtime helpers, such as the `usingCtx` helper Rolldown injects when it lowers `using` declarations, are now cacheable. Rolldown serves these helpers from its native binding as `\0@oxc-project+runtime@<version>/helpers/...`, which was rejected as an untracked virtual dependency; their bytes are covered by the `vite` toolchain closure (vite → rolldown → its platform binding), so they are now treated as toolchain inputs. In agent-origin's web unit suite this made 75 of 77 uncacheable files reusable, and an incremental `test:unit` on 32 vCPUs went from 321 s to 75 s
 
 ## 1.2.0
