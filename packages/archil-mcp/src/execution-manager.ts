@@ -50,7 +50,7 @@ import type {
 import type { LedgerDelegation, LedgerIntentOptions } from "./ownership-store.js";
 import { LIST_EMPTY_EXECUTIONS, LIST_EXECUTIONS_HEADER, renderListingEntry } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
-import { buildBootstrap } from "./runtime.js";
+import { buildBootstrap, PATH_OVERRIDE_REFUSAL } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
 /** The provider's limit on one submitted command. */
@@ -644,6 +644,8 @@ export class ExecutionManager {
     const envEntries = Object.entries(input.env);
     if (envEntries.length > limits.envEntries)
       throw new DomainError("INVALID_ARGUMENT", `env has more than ${limits.envEntries} entries.`);
+    // Callers that skip the tool schema, such as the interactive shell, are held to the same rule.
+    if (Object.hasOwn(input.env, "PATH")) throw new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL);
     let envBytes = 0;
     for (const [name, value] of envEntries) {
       if (value.includes("\0")) throw new DomainError("INVALID_ARGUMENT", `env value for ${name} contains NUL.`);

@@ -161,6 +161,10 @@ const fileMode = (effect: string) =>
     .max(511)
     .default(420)
     .describe(`Unix permission bits in decimal (420 = 0644, 493 = 0755); ${effect}`);
+/** A per-call environment name: a shell variable name outside the server's reserved prefix. */
+const ENV_NAME_BODY = "(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*";
+/** Why a per-call `env` may not hold PATH; the `path` setting owns it. */
+export const ENV_PATH_REFUSAL = "set PATH with the path setting instead.";
 /** Directory names a recursive listing or glob leaves out by default. */
 export const DEFAULT_EXCLUDE: readonly string[] = Object.freeze([".git", "node_modules"]);
 const exclude = (description: string) =>
@@ -198,12 +202,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .optional()
           .describe("Defaults to the configured workdir; relative paths resolve from /mnt/archil."),
         env: z
-          .record(z.string().regex(/^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$/u), z.string())
+          .record(z.string().regex(new RegExp(`^${ENV_NAME_BODY}$`, "u")), z.string())
           .refine((value) => Object.keys(value).length <= 128, { message: "env allows at most 128 entries." })
-          .meta({ maxProperties: 128 })
+          // A refine rather than the key pattern, so the refusal says where PATH belongs; the published pattern also excludes it.
+          .refine((value) => !Object.hasOwn(value, "PATH"), { message: ENV_PATH_REFUSAL })
+          .meta({ maxProperties: 128, propertyNames: { type: "string", pattern: `^(?!PATH$)${ENV_NAME_BODY}$` } })
           .default({})
           .describe(
-            'Merged over server defaults; the MCP host\'s environment is not forwarded. A PATH here replaces the managed PATH and drops its npm, corepack, uv and cargo tool directories: extend it inside the command instead (export PATH="$PATH:/x").',
+            "Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: set it with the path setting.",
           ),
         vcpuCount: z
           .number()

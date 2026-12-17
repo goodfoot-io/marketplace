@@ -451,6 +451,8 @@ describe("local built-ins", () => {
     ["export 1A=x", 'export: "1A" is not a valid variable name.'],
     ["export ARCHIL_MCP_INTERNAL_X=1", 'export: "ARCHIL_MCP_INTERNAL_X" is not a valid variable name.'],
     ["export NAME", "export: NAME needs a value, written as NAME=value."],
+    ["export PATH=/x", 'export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).'],
+    ["export A=1 PATH=/x", 'export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).'],
     ["unset a-b", 'unset: "a-b" is not a valid variable name.'],
   ])("rejects %j", async (line, message) => {
     const h = harness();

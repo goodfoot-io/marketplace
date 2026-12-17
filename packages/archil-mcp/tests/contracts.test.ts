@@ -94,6 +94,11 @@ describe("runtime-enforced constructs", () => {
     expect(parse({ "1BAD": "1" })).toBe(false);
     expect(parse({ "WITH-DASH": "1" })).toBe(false);
     expect(parse({ ARCHIL_MCP_INTERNALX: "1", _ok: "2" })).toBe(true);
+    expect(parse({ PATH: "/x" })).toBe(false);
+    expect(parse({ PATHX: "1", MY_PATH: "2", path: "3", BASH_ENV: "4", SHELLOPTS: "xtrace" })).toBe(true);
+    expect(schemas.exec_command.safeParse({ command: "x", env: { PATH: "/x" } }).error?.issues).toEqual([
+      expect.objectContaining({ path: ["env"], message: "set PATH with the path setting instead." }),
+    ]);
     expect(parse(Object.fromEntries(Array.from({ length: 128 }, (_, index) => [`V${index}`, ""])))).toBe(true);
     expect(parse(Object.fromEntries(Array.from({ length: 129 }, (_, index) => [`V${index}`, ""])))).toBe(false);
   });

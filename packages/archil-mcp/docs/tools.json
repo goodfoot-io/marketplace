@@ -34,11 +34,11 @@
           },
           "env": {
             "default": {},
-            "description": "Merged over server defaults; the MCP host's environment is not forwarded. A PATH here replaces the managed PATH and drops its npm, corepack, uv and cargo tool directories: extend it inside the command instead (export PATH=\"$PATH:/x\").",
+            "description": "Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: set it with the path setting.",
             "type": "object",
             "propertyNames": {
               "type": "string",
-              "pattern": "^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$"
+              "pattern": "^(?!PATH$)(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$"
             },
             "additionalProperties": {
               "type": "string"

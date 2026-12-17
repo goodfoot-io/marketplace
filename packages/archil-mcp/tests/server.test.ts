@@ -416,6 +416,16 @@ describe("tools/call", () => {
     expect(requests).toHaveLength(0);
   });
 
+  it("refuses PATH in env with a pointer to the path setting and starts nothing", async () => {
+    const { client, harness, requests } = await connect();
+    const result = await call(client, "exec_command", { command: "x", env: { PATH: "/x", BASH_ENV: "/y" } });
+    expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain("Error INVALID_ARGUMENT: env: set PATH with the path setting instead.");
+    expect(harness.serverless.starts).toHaveLength(0);
+    expect(harness.dedicated.creates).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
   it("teaches edit_file's nested shape when the edits use old_string and new_string", async () => {
     const { client, requests } = await connect();
     const result = await call(client, "edit_file", {

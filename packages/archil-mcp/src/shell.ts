@@ -269,6 +269,10 @@ export class Shell {
         this.fail(`export: ${JSON.stringify(name)} is not a valid variable name.`);
         return;
       }
+      if (name === "PATH") {
+        this.fail(`export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).`);
+        return;
+      }
       if (separator === -1) {
         this.fail(`export: ${name} needs a value, written as ${name}=value.`);
         return;

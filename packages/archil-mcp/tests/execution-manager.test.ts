@@ -228,6 +228,16 @@ describe("admission", () => {
     expect(h.dedicated.creates).toHaveLength(0);
   });
 
+  it("refuses PATH in env from a caller that skips the tool schema, before any start", async () => {
+    const h = harness();
+    const error = await rejection(h.manager.execCommand(execInput({ env: { PATH: "/x" } })));
+    expect(error.code).toBe("INVALID_ARGUMENT");
+    expect(error.message).toBe("env: set PATH with the path setting instead.");
+    expect(h.serverless.starts).toHaveLength(0);
+    await h.manager.execCommand(execInput({ env: { BASH_ENV: "/y", SHELLOPTS: "xtrace" } }));
+    expect(h.serverless.starts).toHaveLength(1);
+  });
+
   it("accepts a maximum-size command with the default paths", async () => {
     const h = harness();
     await h.manager.execCommand(execInput({ command: "x".repeat(65_536) }));
