@@ -109,12 +109,27 @@ async function classifyLocalFile(root: string, pathname: string, cache: Map<stri
   return result;
 }
 
+/**
+ * Whether `id` is one of oxc's runtime helpers that Rolldown serves from its native binding, such as the
+ * `usingCtx` helper it injects when lowering `using` declarations. Rolldown names them
+ * `\0@oxc-project+runtime@<version>/helpers/...`, or `/@id/__x00__@oxc-project+runtime@...` as a URL.
+ * Their bytes come from the installed binding, which the `vite` toolchain closure always hashes
+ * (vite → rolldown → its platform binding), so they are toolchain inputs rather than untracked virtual modules.
+ *
+ * @param id - Resolved module id or import URL.
+ * @returns True for an embedded oxc runtime helper.
+ */
+export function bundlerHelperModule(id: string) {
+  return /^(?:\0|\/@id\/__x00__)@oxc-project\+runtime@[^/]+\/helpers\//.test(id);
+}
+
 async function localFile(
   root: string,
   id: unknown,
   externalPaths: Set<string>,
   cache: Map<string, LocalClassification>
 ) {
+  if (typeof id === 'string' && bundlerHelperModule(id)) return null;
   if (typeof id !== 'string' || id.startsWith('\0') || id.startsWith('virtual:') || id.startsWith('/@id/')) {
     throw new Error(`untracked virtual test dependency: ${String(id)}`);
   }
@@ -146,7 +161,7 @@ async function resolveImport(
   // The pool synthesizes cloudflare:test with a fresh UUID for every Vitest
   // invocation. Its code comes from the versioned pool package; the caller
   // must hash the installed pool package and any Worker entrypoint/config read by it.
-  if (isBuiltin(imported) || cloudflareRuntimeModule(imported)) return null;
+  if (isBuiltin(imported) || cloudflareRuntimeModule(imported) || bundlerHelperModule(imported)) return null;
   // Vite represents files outside the project root as /@fs/<absolute path>.
   // Compare the physical path before asking Vite to resolve generated outputs.
   if (imported.startsWith('/@fs/')) {
@@ -170,7 +185,7 @@ async function resolveImport(
   if (!path.isAbsolute(id) && !id.startsWith('\0') && !id.startsWith('virtual:') && !id.startsWith('/@id/')) {
     id = createRequire(importer).resolve(id);
   }
-  return cloudflareRuntimeModule(id) ? null : id;
+  return cloudflareRuntimeModule(id) || bundlerHelperModule(id) ? null : id;
 }
 
 /**

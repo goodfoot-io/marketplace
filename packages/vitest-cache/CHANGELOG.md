@@ -1,5 +1,8 @@
 # @goodfoot/vitest-cache npm package changelog
 
+## 1.2.1
+- Test files that import oxc's runtime helpers, such as the `usingCtx` helper Rolldown injects when it lowers `using` declarations, are now cacheable. Rolldown serves these helpers from its native binding as `\0@oxc-project+runtime@<version>/helpers/...`, which was rejected as an untracked virtual dependency; their bytes are covered by the `vite` toolchain closure (vite → rolldown → its platform binding), so they are now treated as toolchain inputs. In agent-origin's web unit suite this made 75 of 77 uncacheable files reusable, and an incremental `test:unit` on 32 vCPUs went from 321 s to 75 s
+
 ## 1.2.0
 - Fixed missed inputs that could let a stale result be reused: Vite import specifiers are re-resolved each run, global setup changes are seen after setup, and files loaded through `createRequire` are tracked.
 - Improved run time and memory use: fingerprinting runs in the Vitest process instead of worker threads, cutting wall time and CPU for fully reused runs.
