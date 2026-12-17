@@ -40,6 +40,8 @@ export interface ConnectOptions {
   declareTasks?: boolean;
   /** Fakes to run against; by default a fresh harness, shut down and disposed on close. */
   harness?: Harness;
+  /** Options for the fresh harness when `harness` is not given. */
+  harnessOptions?: Parameters<typeof createHarness>[0];
   /** Backend accessor; by default the harness's manager and file tools over an object service that answers 503. */
   backend?: () => Promise<ToolBackend>;
   /** Startup defaults; 2 vCPUs, 4096 MiB and 600 seconds by default. */
@@ -98,7 +100,7 @@ function catalogFor(root: string): Promise<SkillCatalog> {
  */
 export async function connectServer(options: ConnectOptions = {}): Promise<Connection> {
   const era = options.era ?? "legacy";
-  const harness = options.harness ?? createHarness();
+  const harness = options.harness ?? createHarness(options.harnessOptions);
   const requests: string[] = [];
   const failures: string[] = [];
   const objects = new ObjectClient({

@@ -414,6 +414,8 @@ export interface Harness {
  * @param options.killSettleMs - Time a killed command is given to report its end (default 5 s)
  * @param options.outputQuietMs - Quiet period that ends a read collecting output (default 50 ms, to keep tests fast)
  * @param options.ready - Ledger-reconciliation promise new work waits for
+ * @param options.taskPinWindowMs - How long a finished task's record is pinned past each status answer (default 10 minutes)
+ * @param options.taskLimit - Most tasks outstanding at once (default 64)
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -426,6 +428,8 @@ export function createHarness(
     killSettleMs?: number;
     outputQuietMs?: number;
     ready?: Promise<void>;
+    taskPinWindowMs?: number;
+    taskLimit?: number;
   } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
@@ -465,6 +469,8 @@ export function createHarness(
     outputQuietMs: options.outputQuietMs ?? 50,
     ...(options.serverlessOverdueMs === undefined ? {} : { serverlessOverdueMs: options.serverlessOverdueMs }),
     ...(options.ready === undefined ? {} : { ready: options.ready }),
+    ...(options.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: options.taskPinWindowMs }),
+    ...(options.taskLimit === undefined ? {} : { taskLimit: options.taskLimit }),
   });
   return {
     manager,
