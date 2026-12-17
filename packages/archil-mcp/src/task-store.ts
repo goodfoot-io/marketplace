@@ -46,6 +46,16 @@ export function taskPollIntervalMs(elapsedMs: number): number {
   return Math.min(TASK_POLL_INTERVAL_MAX_MS, Math.max(TASK_POLL_INTERVAL_MS, grown));
 }
 
+/**
+ * The one form of the read that renders a completed task's result: the end of
+ * the output, as `until: "exit"` reads it, without waiting. The verdict froze
+ * when the record first came to rest, and a later cleanup retry can take it
+ * out of rest again; the result is the page as it stands then, never a wait
+ * for the retry. It is spread after the task's page options, so nothing can
+ * override it.
+ */
+const RESULT_READ = Object.freeze({ until: "exit", waitSeconds: 0 } as const);
+
 /** What the store reads executions through and renders their results with. */
 export interface ExecutionTaskStoreOptions {
   /** Resolves with the execution manager once the Archil checks pass. */
@@ -144,7 +154,8 @@ export class ExecutionTaskStore implements TaskStore {
 
   /**
    * Render a completed task's result: the `read_process {until:"exit"}` page
-   * with the task's first page options, exactly as the tool would answer.
+   * with the task's first page options, exactly as the tool would answer,
+   * read without waiting ({@link RESULT_READ}).
    *
    * @param manager - Manager holding the record the page is read from
    * @param view - The completed task
@@ -155,7 +166,7 @@ export class ExecutionTaskStore implements TaskStore {
     try {
       // Read at once, before anything else can evict the record just delivered.
       const page = await manager.readProcess(
-        readSchema.parse({ executionId: view.executionId, until: "exit", ...view.page }),
+        readSchema.parse({ executionId: view.executionId, ...view.page, ...RESULT_READ }),
       );
       return toCallToolResult(page, false, limits).result;
     } catch (error) {

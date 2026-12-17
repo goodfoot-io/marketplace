@@ -437,7 +437,7 @@ describe("rule 4: when exec_command returns a task", () => {
     const done = { result: await completedResult(tasks, first.taskId) };
     const read = (await client.callTool({
       name: "read_process",
-      arguments: { executionId: first.taskId, until: "exit", maxOutputBytes: 100 },
+      arguments: { executionId: first.taskId, until: "exit", waitSeconds: 0, maxOutputBytes: 100 },
     })) as ToolResult;
     expect(textOf(done.result)).toBe(textOf(read));
   });
@@ -622,7 +622,7 @@ describe("rule 5: task status follows the record", () => {
     const done = { result: await completedResult(tasks, task.taskId) };
     const read = (await client.callTool({
       name: "read_process",
-      arguments: { executionId: task.taskId, until: "exit", maxOutputBytes: 2048, ...page },
+      arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0, maxOutputBytes: 2048, ...page },
     })) as ToolResult;
     expect(done.result.content).toEqual(read.content);
     expect(done.result.isError).toBe(read.isError);
@@ -639,7 +639,7 @@ describe("rule 5: task status follows the record", () => {
     expect(textOf(done.result)).toContain("Failed to start: DEADLINE_EXCEEDED");
     const read = (await client.callTool({
       name: "read_process",
-      arguments: { executionId: task.taskId, until: "exit" },
+      arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
     })) as ToolResult;
     expect(done.result.content).toEqual(read.content);
     expect(done.result.isError).toBe(read.isError);
@@ -658,9 +658,33 @@ describe("rule 5: task status follows the record", () => {
     expect(textOf(done.result)).toContain("reclaimed");
     const read = (await client.callTool({
       name: "read_process",
-      arguments: { executionId: task.taskId, until: "exit" },
+      arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
     })) as ToolResult;
     expect(done.result.content).toEqual(read.content);
+  });
+
+  it("delivers a completed task at once while a cleanup retry is in progress, with the page as it stands", async () => {
+    const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
+    harness.dedicated.onCreate = (sandbox) => {
+      sandbox.deleteIneffective = true;
+    };
+    const task = await startTask(tasks, { command: "true" });
+    // The command exits 0 and deletion fails: the record rests with cleanup unverified and the verdict freezes.
+    await until(() => events(harness, "task.completed").length === 1);
+    expect(events(harness, "task.completed")[0]?.fields).toMatchObject({ status: "completed" });
+    const sandbox = harness.dedicated.sandboxes[0];
+    if (sandbox === undefined) throw new Error("no sandbox");
+    sandbox.deleteIneffective = false;
+    sandbox.deletingRefreshes = 1e6;
+    // The retry stops resting: cleanup is in progress until a deletion that never confirms in this test.
+    await client.callTool({ name: "terminate_process", arguments: { executionId: task.taskId, waitSeconds: 0 } });
+    expect((await record(harness, task.taskId)).cleanup).toMatchObject({ status: "inProgress" });
+    const started = Date.now();
+    const delivered = await tasks.get(task.taskId);
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(delivered.status).toBe("completed");
+    if (delivered.status !== "completed") return;
+    expect(textOf(delivered.result as unknown as ToolResult)).toContain("Cleanup in progress");
   });
 
   it("completes with RESOURCE_UNAVAILABLE and isError when the result exceeds resultBytes", async () => {
