@@ -30,7 +30,58 @@ import { createServer, type ServerDependencies, type ServerEra, type ToolBackend
 import { bundledSkillsRoot, loadBundledSkills } from "../../src/skills.js";
 import { TokenCodec } from "../../src/tokens.js";
 import { createHarness, type Harness, SilentLogger } from "./fakes.js";
-import { type SessionIo, sessionIo } from "./legacy-session.js";
+
+/** The two stdio ends of a session: write one line to the server, then collect lines until a response arrives. */
+export interface SessionIo {
+  /** Send one JSON-RPC message, without its trailing newline. */
+  write(line: string): void;
+  /**
+   * Wait for the response to request `id`.
+   *
+   * @returns Every line the server wrote since the previous call, in order, ending with that response
+   */
+  next(id: number): Promise<string[]>;
+}
+
+/**
+ * Collect the server's stdout as lines and hand them out per response.
+ *
+ * @param stdin - Stream the server reads
+ * @param stdout - Stream the server writes
+ * @returns The session's view of the two streams
+ */
+export function sessionIo(stdin: PassThrough, stdout: PassThrough): SessionIo {
+  const lines: string[] = [];
+  let partial = "";
+  let wake: (() => void) | null = null;
+  stdout.setEncoding("utf8");
+  stdout.on("data", (chunk: string) => {
+    const parts = (partial + chunk).split("\n");
+    partial = parts.pop() ?? "";
+    lines.push(...parts);
+    wake?.();
+  });
+  const responseIndex = (id: number): number =>
+    lines.findIndex((line) => {
+      const message = JSON.parse(line) as { id?: unknown; method?: unknown };
+      return message.id === id && message.method === undefined;
+    });
+  return {
+    write(line) {
+      stdin.write(`${line}\n`);
+    },
+    async next(id) {
+      for (;;) {
+        const index = responseIndex(id);
+        if (index >= 0) return lines.splice(0, index + 1);
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+        wake = null;
+      }
+    },
+  };
+}
 
 /** How to build and connect one server and client. */
 export interface ConnectOptions {

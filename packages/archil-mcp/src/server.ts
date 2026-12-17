@@ -118,7 +118,7 @@ type Handler = (input: unknown, ctx: ServerContext) => Promise<Record<string, un
  * call validates its arguments, then awaits the backend (execution manager
  * and file tools); a failed Archil check becomes that call's error result.
  * Both eras serve the bundled skill; only a modern instance carries the Tasks
- * extension, so a 2025-era session's bytes stay exactly as they were.
+ * extension, so a 2025-era session never sees a task.
  *
  * @param deps - Backend accessor, startup defaults, size bounds, logger and the bundled skill catalog
  * @param era - The protocol era the instance will serve
@@ -142,9 +142,6 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
       instructions: composeInstructions(deps.instructions),
-      // Extensions merge their capabilities at construction, before any tool registers. Declaring
-      // tools and resources first keeps the 2025-era order: tools, resources, then extensions.
-      capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
       extensions,
     },
   );

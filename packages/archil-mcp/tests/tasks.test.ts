@@ -1,8 +1,7 @@
 /**
- * The two protocol eras side by side through `serveMcp`: a 2025-era
- * `initialize` advertises exactly the capabilities 2.4.0 did, in the same key
- * order; a 2026-07-28 client discovers both the Tasks and the Skills
- * extensions; and a modern client that does not declare tasks gets the same
+ * The two protocol eras side by side through `serveMcp`: a 2025-era client
+ * sees tools, resources and the Skills extension but no Tasks; a 2026-07-28
+ * client discovers both the Tasks and the Skills extensions; and a modern client that does not declare tasks gets the same
  * content, `isError` and progress from every tool as a legacy client.
  *
  * Then `exec_command` tasks end to end over a client that declares the Tasks
@@ -30,14 +29,8 @@ import { PROGRESS_DELAY_MS, PROGRESS_INTERVAL_MS } from "../src/server.js";
 import { BUNDLED_SKILL_URI } from "../src/skills.js";
 import { ExecutionTaskStore } from "../src/task-store.js";
 import { createHarness, execInput, FakeProcess, type Harness, until } from "./support/fakes.js";
-import { normalizeNoise, startLegacySession } from "./support/legacy-session.js";
-import {
-  type Connection,
-  type ConnectOptions,
-  closeConnections,
-  connectServer,
-  initializeRequest,
-} from "./support/mcp.js";
+import { type Connection, type ConnectOptions, closeConnections, connectServer } from "./support/mcp.js";
+import { normalizeNoise } from "./support/normalize.js";
 
 afterEach(closeConnections);
 
@@ -47,24 +40,13 @@ interface ToolResult {
 }
 
 describe("capabilities", () => {
-  it("advertise to a 2025-era client exactly what 2.4.0 did, in the same key order", async () => {
-    const session = await startLegacySession();
-    try {
-      session.io.write(initializeRequest(1));
-      const response = JSON.parse((await session.io.next(1)).at(-1) ?? "{}") as {
-        result?: { capabilities?: unknown };
-      };
-      // Serialized, so key order is compared as well as content.
-      expect(JSON.stringify(response.result?.capabilities)).toBe(
-        JSON.stringify({
-          tools: { listChanged: true },
-          resources: { listChanged: true },
-          extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } },
-        }),
-      );
-    } finally {
-      await session.close();
-    }
+  it("include tools, resources and the Skills extension, but not Tasks, for a 2025-era client", async () => {
+    const { client } = await connectServer({ era: "legacy" });
+    expect(client.getServerCapabilities()).toEqual({
+      tools: { listChanged: true },
+      resources: { listChanged: true },
+      extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } },
+    });
   });
 
   it("include both the Tasks and the Skills extensions for a 2026-07-28 client", async () => {

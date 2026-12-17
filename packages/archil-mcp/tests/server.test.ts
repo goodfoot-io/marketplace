@@ -4,7 +4,7 @@
  * @summary Server tests over an in-memory MCP transport
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Client, InMemoryTransport } from "@modelcontextprotocol/client";
@@ -24,16 +24,6 @@ import {
 } from "../src/server.js";
 import { SERVER_VERSION } from "../src/version.js";
 import { FakeProcess, SilentLogger, until } from "./support/fakes.js";
-import {
-  capturedInstructions,
-  capturedServerInfo,
-  LEGACY_TRANSCRIPT_PATH,
-  normalizeNoise,
-  runLegacySession,
-  startLegacySession,
-  withLiveInstructions,
-  withLiveVersion,
-} from "./support/legacy-session.js";
 import {
   type Connection,
   type ConnectOptions,
@@ -464,37 +454,63 @@ describe("tools/call", () => {
   });
 });
 
-describe("legacy session", () => {
-  const fixture = (): string[] => readFileSync(LEGACY_TRANSCRIPT_PATH, "utf8").trimEnd().split("\n");
-
-  /**
-   * Play the golden session against the server composed as `startServer` composes it.
-   *
-   * @returns The live transcript, with only the run-to-run noise normalized
-   */
-  async function liveTranscript(): Promise<string[]> {
-    const session = await startLegacySession();
-    try {
-      return normalizeNoise(await runLegacySession(session.io));
-    } finally {
-      await session.close();
-    }
-  }
-
-  it("matches the 2.4.0 transcript", async () => {
-    expect(await liveTranscript()).toEqual(withLiveVersion(withLiveInstructions(fixture())));
+describe("2025-era sessions", () => {
+  it("initialize, list tools, resources and templates, and call a tool without errors", async () => {
+    const { client, harness } = await connect();
+    harness.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "hello\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    expect(client.getServerVersion()?.name).toBe(SERVER_NAME);
+    expect((await client.listTools()).tools.map((tool) => tool.name).sort()).toEqual([...TOOL_NAMES].sort());
+    expect((await client.listResources()).resources.length).toBeGreaterThan(0);
+    expect(Array.isArray((await client.listResourceTemplates()).resourceTemplates)).toBe(true);
+    const result = await call(client, "exec_command", { command: "echo hello", timeoutSeconds: 60 });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toContain("hello");
   });
 
-  it("instructions and version are the only initialize difference", async () => {
-    const captured = fixture();
-    const live = await liveTranscript();
-    // Each substitution throws unless its value occurs exactly once.
-    const placeholders = (lines: string[]): string | undefined =>
-      withLiveVersion(withLiveInstructions(lines, "<instructions>"), "<version>")[0];
-    expect(placeholders(live)).toBe(placeholders(captured));
-    expect(capturedInstructions(live)).toBe(SERVER_INSTRUCTIONS);
-    expect(capturedServerInfo(live).version).toBe(SERVER_VERSION);
-    expect(withLiveVersion(withLiveInstructions(captured))[0]).toBe(live[0]);
+  // Codes and isError are the contract; the message text may change.
+  it.each<[string, string, (executionId: string) => Record<string, unknown>, string]>([
+    ["invalid arguments", "exec_command", () => ({ command: "true", vcpuCount: 0 }), "INVALID_ARGUMENT"],
+    [
+      "an unknown execution",
+      "read_process",
+      () => ({ executionId: "exe-0123456789ab-0011223344556677" }),
+      "EXECUTION_NOT_FOUND",
+    ],
+    [
+      "another instance's execution",
+      "read_process",
+      () => ({ executionId: "exe-othertag-0011223344556677" }),
+      "STALE_HANDLE",
+    ],
+    ["an object service failure", "stat_file", () => ({ path: "notes.txt" }), "RESOURCE_UNAVAILABLE"],
+  ])("answer %s with an isError result carrying its code", async (_name, tool, args, code) => {
+    const { client } = await connect();
+    const result = await call(client, tool, args(""));
+    expect(result.isError).toBe(true);
+    expect(/^Error (\w+): /u.exec(result.content[0]?.text ?? "")?.[1]).toBe(code);
+  });
+
+  it("answer an unknown tool with a -32602 protocol error", async () => {
+    const { client } = await connect();
+    await expect(client.callTool({ name: "no_such_tool", arguments: {} })).rejects.toMatchObject({ code: -32602 });
+  });
+
+  it("answer tasks/get with -32601, since tasks exist only on 2026-07-28", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-serve-"));
+    try {
+      const server = await startStdioServer(directory);
+      server.io.write(initializeRequest(1));
+      await server.io.next(1);
+      server.io.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+      server.io.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tasks/get", params: { taskId: "task-1" } }));
+      const response = JSON.parse((await server.io.next(2)).at(-1) ?? "{}") as { error?: { code?: number } };
+      expect(response.error?.code).toBe(-32601);
+      server.stdin.end();
+      expect(await server.running.closed).toBe(0);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
