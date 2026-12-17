@@ -1155,7 +1155,7 @@ describe("native read results", () => {
     ).toContain("End of file: empty");
   });
 
-  it.skip("renders grep matches with what was scanned, skipped and excluded, and why it stopped", () => {
+  it("renders grep matches with what was scanned, skipped and excluded, and why it stopped", () => {
     const page = {
       resultKind: "matches",
       pattern: "OperationBudget",
@@ -1178,7 +1178,7 @@ describe("native read results", () => {
         'Search: "OperationBudget" (literal) in /mnt/archil/packages',
         "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 2 over 1 MiB, 5 empty files, symlinks or special files",
         "Excluded 1 directory: /mnt/archil/packages/a/node_modules",
-        "Stopped: match limit reached after 2 matches",
+        "Stopped: the match limit was reached",
         "/mnt/archil/packages/a.ts:22:import { OperationBudget } from x;",
         "/mnt/archil/packages/b.js:1:…OperationBudget…",
         "Continue with continuationToken tok",

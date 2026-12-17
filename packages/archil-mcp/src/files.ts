@@ -495,11 +495,33 @@ export class FileTools {
     limit: number;
     continuationToken?: string | undefined;
   }): Promise<Record<string, unknown>> {
-    void Grep;
-    void input;
-    throw new Error("Not Implemented");
+    const directory = resolveWorkspacePath(input.directory);
+    const query = JSON.stringify([
+      directory.key,
+      input.pattern,
+      input.regex,
+      input.ignoreCase,
+      input.include ?? null,
+      input.limit,
+      input.exclude,
+    ]);
+    const resumed =
+      input.continuationToken === undefined ? undefined : this.resume("grep", "grep", query, input.continuationToken);
+    const grep = new Grep(this.objects, this.limits, {
+      verifyRoot: (path, budget) => this.requireDirectory(path, budget),
+      excludes: (names) => this.excludeMatcher(names),
+      excludedReport,
+    });
+    const { result, state } = await grep.search(
+      { ...input, directory, exclude: input.exclude },
+      resumed === undefined ? undefined : structuredClone(resumed),
+      this.objects.budget(),
+    );
+    return this.fitResult({
+      ...result,
+      ...(state === null ? {} : { continuationToken: this.continuations.issue("grep", query, state) }),
+    });
   }
-
   /**
    * Read the last lines of a text file, or the lines before `beforeByte`.
    *

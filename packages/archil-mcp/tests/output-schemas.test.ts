@@ -52,6 +52,12 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
     },
     { label: "a cut line", args: { path: "doc/minified.js" }, expect: "file", has: ["cutLine"] },
     { label: "base64", args: { path: "doc/bin", encoding: "base64" }, expect: "file" },
+    {
+      label: "a numbered tail page",
+      args: { path: "doc/long.txt", from: "end", limit: 5, lineNumbers: true },
+      expect: "file",
+      has: ["previous", "startLine"],
+    },
     { label: "invalid UTF-8", args: { path: "doc/bin" }, expect: "error:INVALID_ENCODING" },
     { label: "a missing file", args: { path: "doc/missing" }, expect: "error:NOT_FOUND" },
     {
@@ -91,6 +97,7 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
     { label: "a directory", args: { path: "doc" }, expect: "file" },
     { label: "the root", args: { path: "/mnt/archil" }, expect: "file" },
     { label: "a missing path", args: { path: "nothing" }, expect: "error:NOT_FOUND" },
+    { label: "a symbolic link or special file", args: { path: "doc/fifo" }, expect: "file" },
   ],
   list_files: [
     { label: "an immediate listing", args: { path: "doc" }, expect: "files" },
@@ -108,7 +115,21 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
     { label: "no exclusions", args: { pattern: "**/*.txt", exclude: [] }, expect: "files" },
     { label: "an unsupported pattern", args: { pattern: "!x" }, expect: "error:INVALID_PATTERN" },
   ],
-  grep: [{ label: "an empty pattern", args: { pattern: "" }, expect: "error:INVALID_ARGUMENT" }],
+  grep: [
+    {
+      label: "a continued page of matches",
+      args: { pattern: "line", directory: "doc", limit: 2 },
+      expect: "matches",
+      has: ["continuationToken", "stoppedBy"],
+    },
+    { label: "a complete search with exclusions", args: { pattern: "x" }, expect: "matches", has: ["excluded"] },
+    { label: "an empty pattern", args: { pattern: "" }, expect: "error:INVALID_ARGUMENT" },
+    {
+      label: "a regular expression that does not compile",
+      args: { pattern: "(", regex: true },
+      expect: "error:INVALID_PATTERN",
+    },
+  ],
   exec_command: [
     { label: "a finished command", args: { command: "echo ok" }, expect: "execution" },
     { label: "a verbose record", args: { command: "echo ok", verbose: true }, expect: "execution" },
@@ -190,6 +211,7 @@ beforeAll(async () => {
   s3.put("src/index.js", "x");
   s3.put("node_modules/dep/index.js", "x");
   s3.put(".git/HEAD", "x");
+  s3.special.add("doc/fifo");
   harness = createHarness();
   const objects = new ObjectClient({ baseUrl: s3.baseUrl, diskId: s3.diskId, apiKey: "key-test" });
   files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
@@ -269,7 +291,7 @@ describe("internal output schemas", () => {
     });
   });
 
-  it.skip("accepts tail pages, grep matches and special entries", async () => {
+  it("accepts tail pages, grep matches and special entries", async () => {
     s3.put("logs/big.log", Buffer.alloc(DEFAULT_LIMITS.fileBytes + 10, 0x0a));
     s3.special.add("doc/link");
     const results: [ToolName, Record<string, unknown>][] = [

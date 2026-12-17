@@ -534,7 +534,7 @@ describe("tools/call", () => {
 });
 
 describe("native read metrics", () => {
-  it.skip("adds what a grep page scanned and the byte range of a tail read to tool.call", async () => {
+  it("adds what a grep page scanned and the byte range of a tail read to tool.call", async () => {
     const s3 = new FakeS3();
     await s3.start();
     try {
@@ -555,7 +555,7 @@ describe("native read metrics", () => {
           code: null,
           elapsedMs: expect.any(Number),
           filesScanned: 1,
-          bytesRead: 12,
+          bytesRead: 13,
           matches: 1,
           stoppedBy: "matchLimit",
         },

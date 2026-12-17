@@ -20,6 +20,8 @@ export const GLOB_EMPTY_PATHS = "Paths: none";
 export const GLOB_SPECIAL_SUFFIX = " (symlink or special file)";
 /** Header used when a glob page has paths. */
 export const GLOB_PATHS_HEADER = "Paths:";
+/** Line used when a grep page has no matches. */
+export const GREP_EMPTY_MATCHES = "No matches";
 /** Line used when list_processes has no executions. */
 export const LIST_EMPTY_EXECUTIONS = "Executions: none";
 /** Header used when list_processes has executions. */
@@ -40,6 +42,7 @@ export function renderResult(result: Result): string {
   if (kind === "listing") return renderListing(result);
   if (kind === "files") return Array.isArray(result.entries) ? renderFileListing(result) : renderGlob(result);
   if (kind === "file") return renderFile(result);
+  if (kind === "matches") return renderMatches(result);
   return renderUnknown(result);
 }
 
@@ -886,6 +889,57 @@ function renderGlob(result: Result): string {
     lines.push(GLOB_PATHS_HEADER);
     for (const path of paths) lines.push(special.has(path) ? `${path}${GLOB_SPECIAL_SUFFIX}` : path);
   }
+  const token = str(result, "continuationToken");
+  if (token !== undefined) lines.push(renderContinuationToken(token));
+  return lines.join("\n");
+}
+
+/**
+ * The line a grep page prints when a file changed since the previous page and was searched again.
+ *
+ * @param path - Absolute path of the file that was searched again from line 1
+ * @returns One line naming the file
+ */
+export function renderGrepRestart(path: string): string {
+  return `Restarted: ${path} changed since the previous page and was searched again from line 1`;
+}
+
+const GREP_STOPPED: Readonly<Record<string, string>> = Object.freeze({
+  matchLimit: "Stopped: the match limit was reached",
+  resultBytes: "Stopped: the result byte limit was reached",
+  budget: "Stopped: the time budget ran out",
+  bytesLimit: "Stopped: this call read its 64 MiB limit",
+});
+
+function renderMatches(result: Result): string {
+  const pattern = str(result, "pattern") ?? "";
+  const mode = `${result.regex === true ? "regex" : "literal"}${result.ignoreCase === true ? ", ignoring case" : ""}`;
+  const files = num(result, "filesScanned") ?? 0;
+  const bytes = num(result, "bytesRead") ?? 0;
+  const skippedFields = isObj(result.skipped) ? result.skipped : {};
+  const skipped = [
+    [num(skippedFields, "binary") ?? 0, "binary"],
+    [num(skippedFields, "tooLarge") ?? 0, "over 1 MiB"],
+    [num(skippedFields, "empty") ?? 0, "empty files, symlinks or special files"],
+  ] as const;
+  const skippedText = skipped
+    .filter(([count]) => count > 0)
+    .map(([count, label]) => `${count} ${label}`)
+    .join(", ");
+  const lines = [
+    `Search: ${JSON.stringify(pattern)} (${mode}) in ${str(result, "directory") ?? ""}`,
+    `Scanned: ${files} ${plural(files, "file", "files")}, ${bytesPhrase(bytes)} read${skippedText === "" ? "" : `; skipped ${skippedText}`}`,
+  ];
+  const excluded = renderExcludedReport(result.excluded);
+  if (excluded !== undefined) lines.push(excluded);
+  const restarted = str(result, "restartedFile");
+  if (restarted !== undefined) lines.push(renderGrepRestart(restarted));
+  const stoppedBy = str(result, "stoppedBy");
+  lines.push(stoppedBy === undefined ? "Search complete" : (GREP_STOPPED[stoppedBy] ?? `Stopped: ${stoppedBy}`));
+  const matches = Array.isArray(result.matches) ? result.matches.filter(isObj) : [];
+  if (matches.length === 0) lines.push(GREP_EMPTY_MATCHES);
+  for (const match of matches)
+    lines.push(`${str(match, "path") ?? ""}:${num(match, "line") ?? 0}:${str(match, "text") ?? ""}`);
   const token = str(result, "continuationToken");
   if (token !== undefined) lines.push(renderContinuationToken(token));
   return lines.join("\n");
