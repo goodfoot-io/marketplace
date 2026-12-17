@@ -16,7 +16,7 @@
     "packages/archil-mcp/tests/execution-manager.test.ts": [],
     "packages/archil-mcp/tests/errors.test.ts": [],
     "packages/archil-mcp/tests/server.test.ts": [],
-    "packages/archil-mcp/tests/cli.test.ts": ["packages/archil-mcp/skills/archil-mcp/SKILL.md"],
+    "packages/archil-mcp/tests/cli.test.ts": ["packages/archil-mcp/skills/**"],
     "packages/archil-mcp/tests/docs.test.ts": [
       "packages/archil-mcp/README.md",
       "packages/archil-mcp/docs/configuration.md",
@@ -38,7 +38,7 @@
     "packages/archil-mcp/tests/adapters-checkout.test.ts": [],
     "packages/archil-mcp/tests/delegation-cleanup.test.ts": [],
     "packages/archil-mcp/tests/skills.test.ts": [
-      "packages/archil-mcp/skills/archil-mcp/SKILL.md",
+      "packages/archil-mcp/skills/**",
       "packages/archil-mcp/README.md"
     ]
   },
