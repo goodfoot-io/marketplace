@@ -454,7 +454,7 @@ When a client connects, the server's `initialize` response carries instructions:
 - **Added, not replaced.** The built-in text always comes first. The model relies on it to use the tools correctly, and Claude Code's tool search matches its opening words.
 - **Config files only.** It has no option or environment variable. A project file's `instructions` replaces the user file's as a whole, so keep guidance for every disk in the user file and override it per project. A project file may set it, like a repository's `CLAUDE.md` adds to the context; Claude Code asks before it starts a server from a project's `.mcp.json`.
 - **Used as written.** Nothing is expanded. Whitespace around the text is dropped, and newlines inside it are kept. Text that is blank or contains NUL is refused. Unlike every other value, it is not checked for text that looks like an API key, so keep keys out of it yourself.
-- **No length limit.** The MCP specification sets none and neither does archil-mcp. A client may still shorten long instructions; the built-in text comes first, so any cut falls on the end of yours.
+- **No length limit, but a budget.** The MCP specification sets no limit and neither does archil-mcp, but Claude Code accepts 4,096 characters and may cut the rest. The built-in text takes at most half of that and comes first, so any cut falls on the end of yours. When the two together pass 4,096, the server prints a notice to stderr at startup and still sends your text whole.
 - **Read once per connection.** Claude Code reads the instructions when the server connects, so an edit takes effect after `/mcp` reconnects the server or in a new session.
 - **Guidance, not enforcement.** Some clients ignore instructions, and the model may not follow them. Use `env`, `path`, `commandUser` and the other settings for anything that must hold.
 
@@ -521,7 +521,7 @@ archil-mcp: the requested disk differs from this state directory's cleanup targe
 When enabled, the server appends JSON Lines records to the file, creating it with mode 0600. Its directory must already exist. The server refuses to start, with exit status 1, if the path is a symbolic link or not a regular file.
 
 Each record has `time`, `event` and event-specific fields. Events include:
-- `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`
+- `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`; `server.ready` carries the `contract` version and the lengths of the built-in and configured instructions (`instructionChars`, `configuredInstructionChars`)
 - `skills.loaded`, with the skill count and folder, when the bundled skill is loaded, and `skills.warning` for a non-fatal condition the skill catalog reports as a warning. The bundled skill loads strictly, so a problem that would make the skill invalid or missing is not a warning: it stops the server and is recorded as `server.start_failed`
 - `server.start_failed`, with the reason, when a startup step fails after the log opened: the state directory, the spool, loading the bundled skill or connecting stdio
 - `server.protocol_error`, with the reason, when the MCP transport reports a malformed or oversized message it has already answered or dropped

@@ -37,3 +37,20 @@ const SEPARATOR = "\n\n";
 export function composeInstructions(configured: string | undefined): string {
   return configured === undefined ? SERVER_INSTRUCTIONS : `${SERVER_INSTRUCTIONS}${SEPARATOR}${configured}`;
 }
+
+/** The most instruction characters Claude Code accepts; it may cut the rest. */
+export const CLIENT_INSTRUCTION_LIMIT = 4096;
+
+/**
+ * The operator notice for instructions too long for Claude Code. The
+ * configured text is still sent whole; only the operator is warned.
+ *
+ * @param configured - The `instructions` setting, already validated; undefined when unset
+ * @returns The notice when the composed instructions exceed the limit, else undefined
+ */
+export function overBudgetNotice(configured: string | undefined): string | undefined {
+  const total = composeInstructions(configured).length;
+  return total > CLIENT_INSTRUCTION_LIMIT
+    ? `archil-mcp: the built-in and configured instructions total ${total} characters; Claude Code accepts ${CLIENT_INSTRUCTION_LIMIT} and may cut the rest. Shorten instructions in archil-mcp.json.`
+    : undefined;
+}

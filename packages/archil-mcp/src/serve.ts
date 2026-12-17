@@ -17,7 +17,9 @@ import type { Readable, Writable } from "node:stream";
 import type { McpServer, Transport } from "@modelcontextprotocol/server";
 import { type StdioServerHandle, StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { ServerConfig } from "./config.js";
+import { contractVersion } from "./contract-version.js";
 import { errorMessage } from "./errors.js";
+import { overBudgetNotice, SERVER_INSTRUCTIONS } from "./instructions.js";
 import type { Logger } from "./logging.js";
 import { createServer, type ServerDependencies, type ServerEra } from "./server.js";
 import { bundledSkillsRoot, loadBundledSkills } from "./skills.js";
@@ -197,7 +199,14 @@ export async function startServer(
       logger,
       fail: () => void shutdown("factory failed", true),
     });
-    logger.event("server.ready", { instanceId });
+    logger.event("server.ready", {
+      instanceId,
+      contract: contractVersion(),
+      instructionChars: SERVER_INSTRUCTIONS.length,
+      configuredInstructionChars: config.instructions?.length ?? 0,
+    });
+    const notice = overBudgetNotice(config.instructions);
+    if (notice !== undefined) logger.notice(notice);
     // Load the Archil modules, check access and reconcile the ledger now, while the client is still
     // initializing. One turn of the event loop first lets an opening request already on stdin be
     // answered before module loading occupies the thread.

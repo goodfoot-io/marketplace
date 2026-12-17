@@ -11,9 +11,10 @@ import { type Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { DEFAULT_LIMITS } from "../src/config.js";
+import { contractVersion } from "../src/contract-version.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
-import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
+import { CLIENT_INSTRUCTION_LIMIT, overBudgetNotice, SERVER_INSTRUCTIONS } from "../src/instructions.js";
 import { serveMcp } from "../src/serve.js";
 import {
   MAX_RESULT_SIZE_CHARS,
@@ -167,6 +168,17 @@ describe("initialize instructions", () => {
   it("send the configured instructions after the built-in text and a blank line", async () => {
     const { client } = await connect({ instructions: "Run tests with yarn test from /mnt/archil/app." });
     expect(client.getInstructions()).toBe(`${SERVER_INSTRUCTIONS}\n\nRun tests with yarn test from /mnt/archil/app.`);
+  });
+
+  it("warn the operator only when the built-in and configured text pass Claude Code's limit", () => {
+    expect(overBudgetNotice(undefined)).toBeUndefined();
+    const fits = "x".repeat(CLIENT_INSTRUCTION_LIMIT - SERVER_INSTRUCTIONS.length - 2);
+    expect(overBudgetNotice(fits)).toBeUndefined();
+    const total = SERVER_INSTRUCTIONS.length + 2 + 3000;
+    expect(total).toBeGreaterThan(CLIENT_INSTRUCTION_LIMIT);
+    const notice = overBudgetNotice("x".repeat(3000)) ?? "";
+    for (const fact of [String(total), "4096", "archil-mcp.json"]) expect(notice, fact).toContain(fact);
+    expect(overBudgetNotice(`${fits}x`)).toContain(String(CLIENT_INSTRUCTION_LIMIT + 1));
   });
 
   it("send configured text of any length whole", async () => {
@@ -541,9 +553,25 @@ describe("stdio lifecycle", () => {
     const order = names(events);
     expect(order.indexOf("server.ready")).toBeGreaterThanOrEqual(0);
     expect(order.indexOf("server.ready")).toBeLessThan(order.indexOf("server.shutdown"));
+    expect(named(events, "server.ready")).toEqual([
+      expect.objectContaining({
+        contract: contractVersion(),
+        instructionChars: SERVER_INSTRUCTIONS.length,
+        configuredInstructionChars: 0,
+      }),
+    ]);
     expect(order.indexOf("server.shutdown")).toBeLessThan(order.indexOf("server.stopped"));
     expect(named(events, "server.shutdown")).toEqual([expect.objectContaining({ reason: "stdin closed" })]);
     expect(named(events, "server.stopped")).toEqual([expect.objectContaining({ unresolved: 0 })]);
+  });
+
+  it("logs the configured instruction length on ready", async () => {
+    const server = await startStdioServer(scratch(), (config) => ({ ...config, instructions: "Use yarn." }));
+    server.stdin.end();
+    expect(await server.running.closed).toBe(0);
+    expect(named(server.events(), "server.ready")).toEqual([
+      expect.objectContaining({ configuredInstructionChars: "Use yarn.".length }),
+    ]);
   });
 
   it("closes on a line over the incoming message bound, logs it and exits 0", async () => {
