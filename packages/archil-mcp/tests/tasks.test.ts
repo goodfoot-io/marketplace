@@ -809,7 +809,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(cancelled.statusMessage).toMatch(/^Stopped on request after /u);
     const read = (await client.callTool({
       name: "read_process",
-      arguments: { executionId: task.taskId },
+      arguments: { executionId: task.taskId, from: "start" },
     })) as ToolResult;
     expect(textOf(read)).toContain("partial");
   });
