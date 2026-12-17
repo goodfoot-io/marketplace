@@ -2677,8 +2677,10 @@ export class ExecutionManager {
     const complete = transcript.closed && page.next >= transcript.latest;
     let cleaned = cleanTerminalText(text, complete);
     let held = cleaned.heldBack === 0 ? 0 : Buffer.byteLength(text.slice(text.length - cleaned.heldBack), "utf8");
-    if (held >= page.bytes) {
-      // Holding the sequence back would leave the page empty and the cursor where it was.
+    // A page that is only an incomplete sequence still reaching the end of open output comes back empty, its
+    // cursor before the sequence, so a later read gets it whole. Once the output has ended, or when the page
+    // budget rather than missing output cut it, holding it back would leave the cursor stuck where it is.
+    if (held >= page.bytes && (transcript.closed || page.next < transcript.latest)) {
       cleaned = cleanTerminalText(text, true);
       held = 0;
     }

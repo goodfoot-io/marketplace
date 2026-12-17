@@ -2403,6 +2403,74 @@ describe("terminal output", () => {
     expect(tiny.outputBytes).toBe(4);
   });
 
+  it("hands back a cursor before an escape sequence still arriving when the wait ends", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n\u001b[3");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ terminal: true, stdin: true }),
+      AbortSignal.abort(),
+    )) as Execution;
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))).length === 7,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const waited = await h.manager.readProcess(read(started.executionId, { waitSeconds: 1 }));
+    expect(outputText(waited)).toBe("");
+    // The page starts at byte 4, before the sequence, and the cursor stays there instead of moving to byte 7.
+    expect(waited).toMatchObject({ status: "running", skippedBytes: 4, outputBytes: 0 });
+    expect(waited.nextCursor).toBe(waited.readFromCursor);
+    process.emit("stdout", "2mgreen\u001b[0m\n");
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))).length > 7,
+    );
+    const next = await h.manager.readProcess(read(started.executionId, { cursor: waited.nextCursor as string }));
+    expect(outputText(next)).toBe("green\n");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("drops an escape sequence the output ended inside once the command has exited", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n\u001b[3");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ terminal: true, stdin: true }),
+      AbortSignal.abort(),
+    )) as Execution;
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))).length === 7,
+    );
+    const open = await h.manager.readProcess(read(started.executionId, { waitSeconds: 0 }));
+    expect(open).toMatchObject({ status: "running", outputBytes: 0 });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+    await settledRead(h, started.executionId);
+    const closed = await h.manager.readProcess(read(started.executionId, { cursor: open.nextCursor as string }));
+    expect(closed).toMatchObject({ status: "exited", outputBytes: 3, hasMoreOutput: false, output: [] });
+    expect(closed.nextCursor).toBe(closed.latestCursor);
+  });
+
+  it("moves past an escape sequence longer than the page while the command still runs", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", "abc\u001b[31mred\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))).length === 12,
+    );
+    const first = await h.manager.readProcess(read(started.executionId, { from: "start", maxOutputBytes: 3 }));
+    expect(outputText(first)).toBe("abc");
+    // More output already follows the cut sequence, so the page budget, not missing output, cut it.
+    const tiny = await h.manager.readProcess(
+      read(started.executionId, { cursor: first.nextCursor as string, maxOutputBytes: 4 }),
+    );
+    expect(tiny).toMatchObject({ status: "running", outputBytes: 4 });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
   it("leaves output without a terminal untouched", async () => {
     const h = harness();
     const text = "\u001b[1mbold\u001b[0m\r\n";
