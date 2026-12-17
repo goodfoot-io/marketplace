@@ -2,9 +2,12 @@
  * Packs the package the way a release would and runs the tarball through
  * `npx`, the launcher users and MCP clients start it with. It checks the
  * tarball's contents (the executable entry point with its shebang, the
- * schema, the docs and the changelog, and nothing from tests, scripts,
- * sources or env files), the packed manifest, and that `--version` and every
- * command's `--help` exit 0 with the text the source defines.
+ * schema, the docs, the changelog and the bundled skill, and nothing from
+ * tests, scripts, sources or env files), the packed manifest, that
+ * `--version` and every command's `--help` exit 0 with the text the source
+ * defines, and that the packed server, started against unreachable Archil
+ * endpoints with a placeholder key, serves exactly the bundled skill through
+ * `skills/list` and that reading it verifies against its size and digest.
  *
  *   yarn workspace @goodfoot/archil-mcp run smoke:pack          check and clean up
  *   yarn workspace @goodfoot/archil-mcp run smoke:pack --keep   keep the temporary directory
@@ -22,7 +25,11 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/client";
+import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { CONFIG_USAGE, COPY_USAGE, INIT_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
+import { BUNDLED_SKILL_URI } from "../src/skills.js";
 
 const packageDir = new URL("../", import.meta.url).pathname;
 const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as { version: string };
@@ -37,6 +44,7 @@ const REQUIRED_ENTRIES = [
   "docs/configuration.md",
   "docs/results.md",
   "docs/tools.json",
+  "skills/archil-mcp/SKILL.md",
   "build/dist/src/main.js",
 ] as const;
 
@@ -121,11 +129,69 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
 }
 
 /**
+ * Starts the packed server through npx against unreachable Archil endpoints
+ * and checks that a Skills-aware client finds exactly the bundled skill and
+ * that reading it verifies against its size and digest. The key is a
+ * placeholder: serving the skill must never need Archil.
+ *
+ * @param tarball - The packed package
+ * @param root - Temporary directory for the server's state directory
+ * @param cwd - Empty working directory, so no `.env` is read
+ * @param env - The isolated environment npx runs in
+ */
+async function checkSkills(tarball: string, root: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const label = "npx -y <tarball> serves the bundled skill";
+  const serverEnv: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) if (value !== undefined) serverEnv[name] = value;
+  serverEnv.ARCHIL_API_KEY = "key-smoke-pack-placeholder-0123456789";
+  let stderr = "";
+  const transport = new StdioClientTransport({
+    command: "npx",
+    args: [
+      "-y",
+      `file:${tarball}`,
+      "--disk-id=dsk-smoke",
+      `--state-dir=${join(root, "state")}`,
+      "--base-url=https://127.0.0.1:9",
+      "--s3-base-url=https://127.0.0.1:9",
+    ],
+    cwd,
+    env: serverEnv,
+    stderr: "pipe",
+  });
+  transport.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8");
+  });
+  const client = new Client({ name: "smoke-pack", version: manifest.version });
+  try {
+    await client.connect(transport);
+    const skills = new SkillsClient(client);
+    const listing = await skills.list();
+    const uris = listing.skills.map((skill) => skill.uri);
+    const [entry] = listing.skills;
+    const file = entry === undefined ? undefined : await skills.read(entry);
+    check(
+      skills.supported &&
+        listing.invalid.length === 0 &&
+        uris.length === 1 &&
+        uris[0] === BUNDLED_SKILL_URI &&
+        file?.verified === true,
+      label,
+      `supported: ${String(skills.supported)}\nlisted: ${uris.join(", ") || "none"}\ninvalid: ${listing.invalid.length}\nverified: ${String(file?.verified)}`,
+    );
+  } catch (error) {
+    check(false, label, `${error instanceof Error ? error.message : String(error)}\nstderr: ${stderr.trim()}`);
+  } finally {
+    await client.close();
+  }
+}
+
+/**
  * Packs the package, inspects the tarball and runs it through npx.
  *
  * @param root - Temporary directory for the tarball, cache and working directory
  */
-function smoke(root: string): void {
+async function smoke(root: string): Promise<void> {
   const tarball = join(root, "archil-mcp.tgz");
   const packed = run("yarn", ["pack", "--out", tarball], { cwd: packageDir });
   check(packed.status === 0, "yarn pack", packed.stdout + packed.stderr);
@@ -159,11 +225,12 @@ function smoke(root: string): void {
     const detail = `exit ${String(result.status)}\nstderr: ${result.stderr.trim()}\nstdout: ${result.stdout.slice(0, 400)}`;
     check(result.status === 0 && result.stdout === launch.stdout, label, detail);
   }
+  await checkSkills(tarball, root, cwd, env);
 }
 
 const root = mkdtempSync(join(tmpdir(), "archil-mcp-smoke-"));
 try {
-  smoke(root);
+  await smoke(root);
 } catch (error) {
   failures.push("smoke run");
   process.stdout.write(`FAIL  ${error instanceof Error ? error.message : String(error)}\n`);

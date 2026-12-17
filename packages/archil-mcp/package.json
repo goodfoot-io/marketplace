@@ -17,6 +17,7 @@
   "files": [
     "build/dist/**",
     "docs/**",
+    "skills/**",
     "archil-mcp.schema.json",
     "CHANGELOG.md"
   ],
