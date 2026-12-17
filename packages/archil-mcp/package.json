@@ -40,14 +40,14 @@
     "release:dry-run": "bash ../../scripts/release-package.sh archil-mcp --dry-run"
   },
   "dependencies": {
-    "@modelcontextprotocol/server": "2.4.0",
+    "@modelcontextprotocol/server": "2.6.0",
     "disk": "1.21.0",
     "zod": "4.6.5"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.13",
     "@goodfoot/vitest-cache": "workspace:*",
-    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/client": "2.6.0",
     "@types/node": "^26.6.5",
     "ajv": "8.17.1",
     "jsdoczoom": "2.0.0",

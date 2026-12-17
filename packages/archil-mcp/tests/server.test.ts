@@ -149,6 +149,16 @@ describe("initialize", () => {
   });
 });
 
+describe("MCP SDK pins", () => {
+  it("pin the server and client packages to the same exact version", () => {
+    // The tasks extension is @experimental and may change in a minor release, so neither pin may float.
+    const server = manifest.dependencies["@modelcontextprotocol/server"];
+    const client = manifest.devDependencies["@modelcontextprotocol/client"];
+    expect(server).toMatch(/^\d+\.\d+\.\d+$/u);
+    expect(client).toBe(server);
+  });
+});
+
 describe("preparation gate", () => {
   it("answers initialize and tools/list without awaiting the backend", async () => {
     const { client, backendCalls } = await connect();
