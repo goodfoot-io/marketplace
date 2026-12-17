@@ -231,3 +231,5 @@ third_party/reference/
 
 .env.*
 .claude/settings.local.json
+
+scratchpad/
