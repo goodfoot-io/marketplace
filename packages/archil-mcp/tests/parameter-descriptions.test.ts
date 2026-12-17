@@ -63,13 +63,22 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   [
     "exec_command",
     "checkoutPaths",
-    ["already exist", "read-only", "edit_file", "write_file", ".git/worktrees", "flushed when the command ends"],
+    [
+      "already exist",
+      "read-only",
+      "edit_file",
+      "write_file",
+      ".git/worktrees",
+      "ends on its own",
+      "committed",
+      "unflushed",
+    ],
   ],
   ["exec_command", "checkoutWaitSeconds", ["DELEGATION_CONFLICT", "timeoutSeconds", "300"]],
   ["exec_command", "operationId", ["list_processes", "changes state", "OPERATION_CONFLICT"]],
   ["exec_command", "label", ["list_processes", "verbose", "not in compact results"]],
   ["exec_command", "env", ["PATH", "replaces", "export PATH"]],
-  ["edit_file", "expectedEtag", ["FILE_CHANGED", "MD5", "keeps", "through the mount"]],
+  ["edit_file", "expectedEtag", ["FILE_CHANGED", "MD5", "keeps", "through the mount", "stale", "no other writer"]],
   ["read_file", "lineCharOffset", ["line", "from 0", "not a file offset"]],
 ];
 

@@ -237,7 +237,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(16)
           .optional()
           .describe(
-            "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. The hold is just as exclusive for a command that only reads, so a read-only command needs one only for speed. While held, other executions' writes beneath it fail with EROFS, your own write_file and edit_file fail with DELEGATION_CONFLICT, and an overlapping checkout waits checkoutWaitSeconds, then fails. A git write in a linked worktree also writes the primary repository's .git/worktrees/<name>/. The holder's writes are flushed when the command ends.",
+            "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. The hold is as exclusive for a command that only reads, so a read-only command needs one only for speed. While held, other executions' writes beneath fail with EROFS, and your write_file and edit_file with DELEGATION_CONFLICT. A git write in a linked worktree also writes the main repository's .git/worktrees/<name>/. A command that ends on its own has its writes committed by the time its result is final; a stopped one may lose unflushed writes.",
           ),
         checkoutWaitSeconds: z
           .number()
@@ -402,7 +402,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
             value.lineCharOffset === undefined),
         {
           message:
-            "offset, limit, lineNumbers and lineCharOffset apply only to encoding utf8; a base64 read advances with continuationToken.",
+            "offset, limit, lineNumbers and lineCharOffset apply only to utf8; a base64 read advances with continuationToken.",
         },
       )
       .refine((value) => value.encoding === "base64" || value.continuationToken === undefined, {
@@ -443,7 +443,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(256)
           .optional()
           .describe(
-            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared with it too; an ETag that is not an MD5 is refused, so omit it for such a file.",
+            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared with it too: FILE_CHANGED can also mean only that an earlier mount write left the ETag stale, with no other writer, so edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
           ),
         mode: z
           .number()

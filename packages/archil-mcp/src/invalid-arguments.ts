@@ -42,66 +42,164 @@ export type ArgumentGuide = (issues: readonly ArgumentIssue[]) => { message: str
 
 /** Longest echo of a caller's key, in characters. */
 const KEY_ECHO_CHARS = 40;
-/** Longest echo of one zod message, in characters. */
-const ISSUE_ECHO_CHARS = 120;
+/** Longest echo of one zod message, in characters; every schema message must fit it. */
+export const ISSUE_ECHO_CHARS = 120;
 /** Issues other than unknown keys shown at most. */
 const OTHER_ISSUES = 3;
 /** Room kept for the `; and N more` suffix when the problem list is cut. */
 const MORE_BYTES = 24;
+/** The most the join between the problem list and the accepted keys costs: `. `. */
+const JOIN_BYTES = 2;
 /** Normalized keys longer than this get no suggestion; no accepted key is close to one. */
 const SUGGESTIBLE_CHARS = 64;
 
 /**
- * The accepted key a mistyped or foreign key most likely meant. Each accepted
- * key is tested against four tiers, narrowest first, and the best tier wins,
- * then the smaller edit distance, then declaration order:
+ * Keys this server renamed, by normalized old name. A rename is only ever a
+ * hint in the error text: the old name is never accepted.
+ */
+const RENAMED_KEYS: Readonly<Record<string, string>> = Object.freeze({
+  charoffset: "lineCharOffset",
+  nextcharoffset: "lineCharOffset",
+});
+
+/**
+ * The accepted key a mistyped, foreign or retired key most likely meant. The
+ * tiers below are tried narrowest first; the first tier that matches any
+ * accepted key decides, and it must match exactly one, because an ambiguous
+ * hint is as misleading as a wrong one:
  *
+ * 0. a key this server renamed (`charOffset` to `lineCharOffset`);
  * 1. equal after lower-casing and dropping everything but letters and digits (`max_outputBytes`);
  * 2. an edit distance of at most a fifth of the accepted key's length (`checkoutPath`);
- * 3. at least three characters that appear in order in the accepted key, starting with its first (`cmd`);
- * 4. the same first word of at least three characters (`old_string`, `waitMs`, `max_output_tokens`).
+ * 3. a one-word key of at least three characters whose characters appear in
+ *    order in the accepted key, starting with its first (`cmd`, `timeout`);
+ * 4. a first word of at least three characters that equals, or is a prefix
+ *    of, the first word of an accepted key of two or more words, or the other
+ *    way round (`old_string`, `waitMs`, `memoryMib`, `vcpus`);
+ * 5. one key ends with the whole other key, of at least four characters
+ *    (`file_path` to `path`, `outputBytes` to `maxOutputBytes`).
  *
- * Plain edit distance alone would need a threshold loose enough to reach
- * `old_string` from `oldText` (5) and `cmd` from `command` (4), which also
- * suggests nonsense for short keys. No suggestion is better than a wrong one.
+ * Tier 4 asks for a multi-word accepted key because the last word of a
+ * compound is its head: `from_line` names a line, not a `from`. So `from_line`,
+ * `lineOffset` (`offset` or `lineCharOffset`?) and `line` get no suggestion.
  *
  * @param key - The key the caller sent
  * @param accepted - The keys accepted at that level, in declaration order
- * @returns The suggested accepted key, or undefined when none is close enough to be trusted
+ * @returns The suggested accepted key, or undefined when none is close enough and unambiguous
  */
 export function nearestKey(key: string, accepted: readonly string[]): string | undefined {
   const sent = normalize(key);
   if (sent.length === 0 || sent.length > SUGGESTIBLE_CHARS) return undefined;
-  const sentFirstWord = words(key)[0] ?? "";
-  let best: { key: string; tier: number; distance: number } | undefined;
-  for (const candidate of accepted) {
-    const target = normalize(candidate);
-    const tier = matchTier(sent, sentFirstWord, target, words(candidate)[0] ?? "");
-    if (tier === undefined) continue;
-    const distance = editDistance(sent, target);
-    if (best === undefined || tier < best.tier || (tier === best.tier && distance < best.distance))
-      best = { key: candidate, tier, distance };
+  const renamed = RENAMED_KEYS[sent];
+  if (renamed !== undefined && accepted.includes(renamed)) return renamed;
+  const sentForms = forms(key);
+  const candidates = accepted.map((name) => ({ name, forms: forms(name) }));
+  for (const tier of TIERS) {
+    const matches = candidates.filter((candidate) => tier(sentForms, candidate.forms));
+    if (matches.length === 1) return matches[0]?.name;
+    if (matches.length > 1) return undefined;
   }
-  return best?.key;
+  return undefined;
+}
+
+/** The forms of a key the tiers compare. */
+interface KeyForms {
+  /** Lower-cased, letters and digits only. */
+  normalized: string;
+  /** Lower-cased words split at `_`, `-` and camelCase. */
+  words: readonly string[];
+}
+
+/** One suggestion tier: whether a sent key matches an accepted key. */
+type Tier = (sent: KeyForms, target: KeyForms) => boolean;
+
+/**
+ * Both forms of a key.
+ *
+ * @param key - A key name
+ * @returns Its normalized form and its words
+ */
+function forms(key: string): KeyForms {
+  return { normalized: normalize(key), words: words(key) };
 }
 
 /**
- * The narrowest tier at which a sent key matches an accepted key.
+ * Tier 1: equal once case and punctuation are ignored.
  *
- * @param sent - The sent key, normalized
- * @param sentFirstWord - The sent key's first word, lower-cased
- * @param target - The accepted key, normalized
- * @param targetFirstWord - The accepted key's first word, lower-cased
- * @returns 1 to 4, or undefined when no tier applies
+ * @param sent - The key the caller sent, in both forms
+ * @param target - One accepted key, in both forms
+ * @returns Whether the normalized forms are equal
  */
-function matchTier(sent: string, sentFirstWord: string, target: string, targetFirstWord: string): number | undefined {
-  if (sent === target) return 1;
-  const allowed = Math.floor(target.length / 5);
-  if (Math.abs(sent.length - target.length) <= allowed && editDistance(sent, target) <= allowed) return 2;
-  if (sent.length >= 3 && sent[0] === target[0] && isSubsequence(sent, target)) return 3;
-  if (sentFirstWord.length >= 3 && sentFirstWord === targetFirstWord) return 4;
-  return undefined;
+function sameKey(sent: KeyForms, target: KeyForms): boolean {
+  return sent.normalized === target.normalized;
 }
+
+/**
+ * Tier 2: an edit distance of at most a fifth of the accepted key's length.
+ *
+ * @param sent - The key the caller sent, in both forms
+ * @param target - One accepted key, in both forms
+ * @returns Whether the normalized forms are that close
+ */
+function closeSpelling(sent: KeyForms, target: KeyForms): boolean {
+  const allowed = Math.floor(target.normalized.length / 5);
+  return (
+    Math.abs(sent.normalized.length - target.normalized.length) <= allowed &&
+    editDistance(sent.normalized, target.normalized) <= allowed
+  );
+}
+
+/**
+ * Tier 3: a one-word key of at least three characters found in order in the
+ * accepted key, starting with its first character.
+ *
+ * @param sent - The key the caller sent, in both forms
+ * @param target - One accepted key, in both forms
+ * @returns Whether the sent key abbreviates the accepted one
+ */
+function abbreviation(sent: KeyForms, target: KeyForms): boolean {
+  return (
+    sent.words.length === 1 &&
+    sent.normalized.length >= 3 &&
+    sent.normalized[0] === target.normalized[0] &&
+    isSubsequence(sent.normalized, target.normalized)
+  );
+}
+
+/**
+ * Tier 4: first words of at least three characters where one starts the
+ * other, for an accepted key of two or more words.
+ *
+ * @param sent - The key the caller sent, in both forms
+ * @param target - One accepted key, in both forms
+ * @returns Whether the keys share their first word
+ */
+function sharedFirstWord(sent: KeyForms, target: KeyForms): boolean {
+  const first = sent.words[0] ?? "";
+  const other = target.words[0] ?? "";
+  return (
+    target.words.length >= 2 &&
+    Math.min(first.length, other.length) >= 3 &&
+    (first.startsWith(other) || other.startsWith(first))
+  );
+}
+
+/**
+ * Tier 5: one key ends with the whole other key, of at least four characters.
+ *
+ * @param sent - The key the caller sent, in both forms
+ * @param target - One accepted key, in both forms
+ * @returns Whether either normalized form is a suffix of the other
+ */
+function sharedEnding(sent: KeyForms, target: KeyForms): boolean {
+  return (
+    Math.min(sent.normalized.length, target.normalized.length) >= 4 &&
+    (sent.normalized.endsWith(target.normalized) || target.normalized.endsWith(sent.normalized))
+  );
+}
+
+/** The suggestion tiers 1 to 5, narrowest first; see {@link nearestKey}. */
+const TIERS: readonly Tier[] = [sameKey, closeSpelling, abbreviation, sharedFirstWord, sharedEnding];
 
 /**
  * Lower-case a key and drop everything but letters and digits.
@@ -195,13 +293,11 @@ export function createArgumentGuide(schemas: InputSchemas): (tool: ToolName) => 
   return (tool) => (issues) => {
     const root = rootOf(tool);
     const tail = acceptedKeysTail(tool, root, issues);
-    const budget = ERROR_DETAIL_BYTES - byteLength(tail) - 1;
+    const budget = ERROR_DETAIL_BYTES - byteLength(tail) - JOIN_BYTES;
     const problems = problemList(root, issues, budget);
     const message = problems === "" ? tail : `${problems}${/[.!?]$/u.test(problems) ? "" : "."} ${tail}`;
-    return {
-      message,
-      recovery: `Send only accepted keys, for example: ${tool} ${JSON.stringify(TOOL_EXAMPLES[tool])}`,
-    };
+    const advice = issues.some(isUnknownKeys) ? "Send only accepted keys" : "Correct the arguments";
+    return { message, recovery: `${advice}, for example: ${tool} ${JSON.stringify(TOOL_EXAMPLES[tool])}` };
   };
 }
 
@@ -232,7 +328,9 @@ function acceptedKeysTail(tool: ToolName, root: SchemaNode, issues: readonly Arg
 
 /**
  * The problem list: one entry per unknown key first, then up to three other
- * issues, cut with `and N more` where it would pass the budget.
+ * issues, cut with `and N more` where it would pass the budget. Entries are
+ * built one at a time and the walk stops at the first that does not fit, so a
+ * call with thousands of unknown keys costs no more than the entries shown.
  *
  * @param root - The tool's input JSON Schema
  * @param issues - The call's validation issues
@@ -240,34 +338,48 @@ function acceptedKeysTail(tool: ToolName, root: SchemaNode, issues: readonly Arg
  * @returns The entries joined by `; `
  */
 function problemList(root: SchemaNode, issues: readonly ArgumentIssue[], budget: number): string {
-  const entries: string[] = [];
+  const others = issues.filter((issue) => !isUnknownKeys(issue));
+  const total = issues.reduce((sum, issue) => sum + (isUnknownKeys(issue) ? issue.keys.length : 0), others.length);
+  const shown: string[] = [];
+  let used = 0;
+  // How many of the shown entries still leave room for the `and N more` suffix.
+  let withRoomForMore = 0;
+  for (const entry of problemEntries(root, issues, others)) {
+    const cost = byteLength(entry) + (shown.length === 0 ? 0 : 2);
+    if (used + cost > budget) break;
+    shown.push(entry);
+    used += cost;
+    if (used <= budget - MORE_BYTES) withRoomForMore = shown.length;
+  }
+  if (shown.length === total) return shown.join("; ");
+  const kept = shown.slice(0, withRoomForMore);
+  kept.push(`and ${total - kept.length} more`);
+  return kept.join("; ");
+}
+
+/**
+ * The problem entries in order, each built only when asked for.
+ *
+ * @param root - The tool's input JSON Schema
+ * @param issues - The call's validation issues
+ * @param others - The issues that are not unknown keys
+ * @yields One entry per unknown key, then one per other issue, at most three of those
+ */
+function* problemEntries(
+  root: SchemaNode,
+  issues: readonly ArgumentIssue[],
+  others: readonly ArgumentIssue[],
+): Generator<string> {
   for (const issue of issues) {
     if (!isUnknownKeys(issue)) continue;
     const accepted = objectKeys(nodeAt(root, issue.path))?.keys;
     for (const key of issue.keys) {
       const suggestion = accepted === undefined ? undefined : nearestKey(key, accepted);
-      const echo = JSON.stringify(sanitize(head(key, KEY_ECHO_CHARS)));
-      entries.push(
-        `${pathPrefix(issue.path)}unknown key ${echo}${suggestion === undefined ? "" : ` (did you mean ${JSON.stringify(suggestion)}?)`}`,
-      );
+      yield `${pathPrefix(issue.path)}unknown key ${quote(key)}${suggestion === undefined ? "" : ` (did you mean ${JSON.stringify(suggestion)}?)`}`;
     }
   }
-  const others = issues.filter((issue) => !isUnknownKeys(issue));
   for (const issue of others.slice(0, OTHER_ISSUES))
-    entries.push(`${pathPrefix(issue.path)}${sanitize(head(issue.message, ISSUE_ECHO_CHARS))}`);
-  const total = entries.length + Math.max(0, others.length - OTHER_ISSUES);
-  const all = entries.join("; ");
-  if (entries.length === total && byteLength(all) <= budget) return all;
-  const shown: string[] = [];
-  let used = 0;
-  for (const entry of entries) {
-    const cost = byteLength(entry) + (shown.length === 0 ? 0 : 2);
-    if (used + cost > budget - MORE_BYTES) break;
-    shown.push(entry);
-    used += cost;
-  }
-  shown.push(`and ${total - shown.length} more`);
-  return shown.join("; ");
+    yield `${pathPrefix(issue.path)}${sanitize(head(issue.message, ISSUE_ECHO_CHARS))}`;
 }
 
 /**
@@ -339,7 +451,7 @@ function positionText(path: ReadonlyArray<PropertyKey>): string {
     .map((segment) => {
       if (typeof segment === "number") return String(segment);
       const text = String(segment);
-      return /^[A-Za-z_$][\w$]{0,63}$/u.test(text) ? text : JSON.stringify(sanitize(head(text, KEY_ECHO_CHARS)));
+      return /^[A-Za-z_$][\w$]{0,63}$/u.test(text) ? text : quote(text);
     })
     .join(".");
 }
@@ -360,6 +472,24 @@ function head(text: string, characters: number): string {
     count++;
   }
   return kept;
+}
+
+/**
+ * Echo a caller's text as a short JSON string. Besides what JSON escapes, line
+ * and paragraph separators, bidirectional overrides and other invisible
+ * format or control characters are escaped, so an echo cannot reshape or
+ * reorder the text around it.
+ *
+ * @param text - A key or path segment the caller sent
+ * @returns The first 40 characters, sanitized and quoted
+ */
+function quote(text: string): string {
+  return JSON.stringify(sanitize(head(text, KEY_ECHO_CHARS))).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (character) =>
+    Array.from(
+      { length: character.length },
+      (_, index) => `\\u${character.charCodeAt(index).toString(16).padStart(4, "0")}`,
+    ).join(""),
+  );
 }
 
 function byteLength(text: string): number {

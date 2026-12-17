@@ -506,11 +506,20 @@ Each code and its default recovery text:
 
 When a call's arguments fail the tool's schema, the `INVALID_ARGUMENT` text teaches the expected shape. The schemas are strict, and no key is ever accepted in place of another, so the next call has to use the accepted keys.
 
-- **Problems.** Each unknown key comes first, at the path of the object that holds it (`edits.0:`; no path at the top level), with the nearest accepted key when one is close enough. Up to three other problems follow, such as a missing required key or a wrong type. When the list would pass the 900-byte cap, it stops with `and N more`. An echoed key is cut to 40 characters and quoted.
+- **Problems.** Each unknown key comes first, at the path of the object that holds it (`edits.0:`; no path at the top level), with the nearest accepted key when one is close enough. Up to three other problems follow, such as a missing required key or a wrong type. When the list would pass the 900-byte cap, it stops with `and N more`. An echoed key is cut to 40 characters and quoted, with control, format, bidirectional and line-separator characters escaped as `\uXXXX`.
 - **Accepted keys.** Then come the keys the tool accepts, required ones first and marked `(required)`. If an unknown key sat in a nested object, the keys that object accepts follow too, such as `Each edits item accepts: …`. The problem list is cut before these sentences, so they always arrive whole.
-- **Recovery.** `Send only accepted keys, for example:` followed by a minimal valid call for the tool.
+- **Recovery.** A minimal valid call for the tool, after `Send only accepted keys, for example:` when there is an unknown key, or `Correct the arguments, for example:` when there is not (a missing key, a wrong type or a rule between keys).
 
-A suggestion is made only when the key is equal to an accepted key once case and punctuation are ignored (`max_outputBytes`), differs from it by a few characters (`checkoutPath`), is an abbreviation of it that keeps its first letter (`cmd`), or shares its first word (`old_string`, `waitMs`, `max_output_tokens`). A key that matches none of these, such as `yield_time_ms` or `tty`, gets no suggestion, because a wrong hint costs more than none. A suggestion is only a hint in the text: the call still fails until it uses the accepted key.
+The nearest key comes from the first of these rules that matches, tried in order:
+
+1. a key this server renamed (`charOffset` and `char_offset` suggest `lineCharOffset`);
+2. equal once case and punctuation are ignored (`max_outputBytes`);
+3. a few characters different (`checkoutPath`);
+4. a one-word abbreviation that keeps the first letter (`cmd`, `timeout`);
+5. the same first word, or one first word starting the other, when the accepted key has more than one word (`old_string`, `waitMs`, `memoryMib`, `vcpus`);
+6. one key ending with the whole other key (`file_path` suggests `path`, `outputBytes` suggests `maxOutputBytes`).
+
+If the deciding rule matches more than one accepted key, there is no suggestion. That is why `lineOffset` could mean `offset` or `lineCharOffset`, and `line` could mean `lineNumbers` or `lineCharOffset`. A key that matches no rule gets no suggestion either, such as `yield_time_ms`, `tty` or `from_line` (a line number, not a `from`), because a wrong hint costs more than none. A suggestion, including a renamed key, is only a hint in the text: the call still fails until it uses the accepted key.
 
 ```text
 Error INVALID_ARGUMENT: unknown key "cmd" (did you mean "command"?); command: Invalid input: expected string, received undefined. exec_command accepts: command (required), label, cwd, env, vcpuCount, memSizeMib, timeoutSeconds, checkoutPaths, checkoutWaitSeconds, waitSeconds, stdin, terminal, operationId, maxOutputBytes, raw, verbose.
