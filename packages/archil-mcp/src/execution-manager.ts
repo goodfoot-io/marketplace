@@ -99,9 +99,84 @@ const CURSOR_INVALID_RECOVERY = {
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
 const SIGNALLED_EXIT_CODE = -1;
-/** What a result says about that exit code, since the provider gives no reason of its own. */
-export const SIGNALLED_EXIT_REASON =
-  "A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.";
+/**
+ * What a result says about that exit code, since the provider gives no reason
+ * of its own.
+ *
+ * @param killedSelf - The command's text runs kill, pkill or killall
+ * @returns The exit reason for a command Archil reports as exit code -1
+ */
+export function signalledExitReason(killedSelf: boolean): string {
+  const reason = "A signal ended the command; Archil reports this as exit code -1 and does not name the signal.";
+  return killedSelf
+    ? `${reason} The command ran kill, pkill or killall, which may have stopped its own shell.`
+    : reason;
+}
+/**
+ * Linux signal names by number. x86-64 and arm64 share this numbering; the
+ * host's `os.constants` follows the host OS, not the guest, so it is not used.
+ */
+const LINUX_SIGNALS: readonly string[] = Object.freeze([
+  "SIGHUP",
+  "SIGINT",
+  "SIGQUIT",
+  "SIGILL",
+  "SIGTRAP",
+  "SIGABRT",
+  "SIGBUS",
+  "SIGFPE",
+  "SIGKILL",
+  "SIGUSR1",
+  "SIGSEGV",
+  "SIGUSR2",
+  "SIGPIPE",
+  "SIGALRM",
+  "SIGTERM",
+  "SIGSTKFLT",
+  "SIGCHLD",
+  "SIGCONT",
+  "SIGSTOP",
+  "SIGTSTP",
+  "SIGTTIN",
+  "SIGTTOU",
+  "SIGURG",
+  "SIGXCPU",
+  "SIGXFSZ",
+  "SIGVTALRM",
+  "SIGPROF",
+  "SIGWINCH",
+  "SIGIO",
+  "SIGPWR",
+  "SIGSYS",
+]);
+/** Status Bash gives a command a signal ended: 128 plus the signal number. */
+const SIGNAL_STATUS_BASE = 128;
+/**
+ * Name the signal behind an exit status of 128+N, as Bash reports a command
+ * that signal N ended.
+ *
+ * @param code - The command's exit code
+ * @returns The exit reason naming the signal, or null when the code names no Linux signal
+ */
+export function signalExitReason(code: number): string | null {
+  const name = LINUX_SIGNALS[code - SIGNAL_STATUS_BASE - 1];
+  if (!Number.isInteger(code) || code <= SIGNAL_STATUS_BASE || name === undefined) return null;
+  const reason = `Killed by ${name} (signal ${String(code - SIGNAL_STATUS_BASE)}), reported as exit code ${String(code)}.`;
+  return name === "SIGPIPE"
+    ? `${reason} A pipeline stage wrote after its reader, such as head, closed; pipefail makes that the pipeline's status.`
+    : reason;
+}
+/**
+ * Whether an exit code is in the range a named signal can produce.
+ *
+ * @param code - The command's exit code, or null when there is none
+ * @returns True for 129 through 159
+ */
+function isSignalStatus(code: number | null): boolean {
+  return code !== null && code > SIGNAL_STATUS_BASE && code <= SIGNAL_STATUS_BASE + LINUX_SIGNALS.length;
+}
+/** A kill, pkill or killall command word, as a whole word and not part of a path or another name. */
+const SENDS_SIGNALS = /(?:^|[^\w.-])(?:kill|pkill|killall)(?=\s|$)/mu;
 const HEAD_BYTES = 512;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
 const ERROR_TAIL_BYTES = 2048;
@@ -192,6 +267,8 @@ interface ExecutionRecord {
   route: "serverless" | "dedicated";
   label: string | null;
   commandSummary: string;
+  /** The command's text runs kill, pkill or killall; the text itself is not kept. */
+  commandSendsSignals: boolean;
   cwd: string;
   vcpuCount: number;
   memSizeMib: number;
@@ -750,6 +827,7 @@ export class ExecutionManager {
       route,
       label: input.label ?? null,
       commandSummary: summarize(input.command),
+      commandSendsSignals: SENDS_SIGNALS.test(input.command),
       cwd,
       vcpuCount: input.vcpuCount,
       memSizeMib: input.memSizeMib,
@@ -1671,7 +1749,14 @@ export class ExecutionManager {
     record.status = "exited";
     record.exitCode = exit.exitCode;
     // Archil reports a command that a signal ended as exit code -1 and names neither the signal nor a reason.
-    record.exitReason = exit.reason ?? (exit.exitCode === SIGNALLED_EXIT_CODE ? SIGNALLED_EXIT_REASON : null);
+    // A completed 128+N is Bash's own report of signal N; a stop on timeout or request keeps its stop phrase.
+    record.exitReason =
+      exit.reason ??
+      (exit.exitCode === SIGNALLED_EXIT_CODE
+        ? signalledExitReason(record.commandSendsSignals)
+        : exit.status === "completed" && exit.exitCode !== null
+          ? signalExitReason(exit.exitCode)
+          : null);
     if (exit.status === "timed_out") record.stopReason = "timeout";
     else if (exit.status === "cancelled") record.stopReason = record.stopRequested ?? "interrupted";
     if (exit.status !== "completed" && record.durability.status === "pending")
@@ -2660,7 +2745,8 @@ export class ExecutionManager {
       ...(record.stopReason === null ? {} : { stopReason: record.stopReason }),
       ...(this.timeoutReached(record) ? { timeoutReached: true } : {}),
       ...(record.startError === null ? {} : { startError: { ...record.startError } }),
-      ...((record.status === "unknown" || record.exitCode === SIGNALLED_EXIT_CODE) && record.exitReason !== null
+      ...((record.status === "unknown" || record.exitCode === SIGNALLED_EXIT_CODE || isSignalStatus(record.exitCode)) &&
+      record.exitReason !== null
         ? { exitReason: record.exitReason }
         : {}),
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),

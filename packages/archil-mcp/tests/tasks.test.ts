@@ -629,6 +629,22 @@ describe("rule 5: task status follows the record", () => {
     expect(done.result.isError).toBeUndefined();
   });
 
+  it("names the signal in the status message and the result of a task a signal ended", async () => {
+    const { tasks, harness } = await declared();
+    const process = running(harness);
+    const task = await startTask(tasks, { maxOutputBytes: 2048 });
+    process.finish({ status: "completed", exitCode: 135, reason: null });
+    const reason = "Exited with code 135 in";
+    const result = await completedResult(tasks, task.taskId);
+    const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+    expect(text).toContain(reason);
+    expect(text).toContain(": Killed by SIGBUS (signal 7), reported as exit code 135.");
+    const status = (await tasks.get(task.taskId)).statusMessage ?? "";
+    expect(status).toMatch(
+      /^Exited with code 135 in \d+(\.\d+)?s: Killed by SIGBUS \(signal 7\), reported as exit code 135\.$/u,
+    );
+  });
+
   it("completes with the read_process result when the command failed to start", async () => {
     const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
     harness.dedicated.onCreate = (sandbox) => {

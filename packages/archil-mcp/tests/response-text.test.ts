@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { signalExitReason, signalledExitReason } from "../src/execution-manager.js";
 import { renderResult, renderStatusLine } from "../src/response-text.js";
 import { resultBytes, textBytes } from "../src/result-budget.js";
 
@@ -321,14 +322,21 @@ describe("compact execution states", () => {
         execution({
           exitCode: -1,
           elapsedSeconds: 2,
-          exitReason:
-            "A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.",
+          exitReason: signalledExitReason(true),
         }),
       ),
     ).toBe(
       [
         `Execution: ${EXECUTION_ID}`,
-        "Ended by signal (exit code -1) after 2s: A signal ended the command, such as Ctrl-C sent to its terminal; Archil reports this as exit code -1 without naming the signal.",
+        "Ended by signal (exit code -1) after 2s: A signal ended the command; Archil reports this as exit code -1 and does not name the signal. The command ran kill, pkill or killall, which may have stopped its own shell.",
+      ].join("\n"),
+    );
+    expect(
+      renderResult(execution({ exitCode: 135, elapsedSeconds: 2, exitReason: signalExitReason(135) ?? "missing" })),
+    ).toBe(
+      [
+        `Execution: ${EXECUTION_ID}`,
+        "Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135.",
       ].join("\n"),
     );
     expect(
@@ -575,6 +583,32 @@ describe("verbose results", () => {
       ].join("\n"),
     );
     expect(text).not.toMatch(/\bnull\b|false|not yet/u);
+  });
+
+  it("puts a signal's exit reason in the status line once, for 128+N and for -1", () => {
+    const record = (exitCode: number, exitReason: string) => ({
+      resultKind: "execution",
+      executionId: EXECUTION_ID,
+      operationId: "op-42",
+      serverInstanceId: "srv-1",
+      status: "exited",
+      commandSummary: "make",
+      elapsedSeconds: 2,
+      stopRequested: null,
+      stopReason: null,
+      exitCode,
+      exitReason,
+      stateVersion: 3,
+      output: [],
+    });
+    const named = renderResult(record(135, signalExitReason(135) ?? "missing"));
+    expect(named).toContain(
+      "Status: Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135.",
+    );
+    expect(named).not.toContain("Exit reason:");
+    const unnamed = renderResult(record(-1, signalledExitReason(false)));
+    expect(unnamed).toContain(`Status: Ended by signal (exit code -1) after 2s: ${signalledExitReason(false)}`);
+    expect(unnamed).not.toContain("Exit reason:");
   });
 
   it("renders verbose write results with delivery fields and summary", () => {

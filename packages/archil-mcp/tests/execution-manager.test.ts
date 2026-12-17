@@ -10,7 +10,8 @@ import {
   EXECUTION_LABEL,
   OWNER_LABEL,
   reconcileLedger,
-  SIGNALLED_EXIT_REASON,
+  signalExitReason,
+  signalledExitReason,
 } from "../src/execution-manager.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
 import { SOURCE_ENV_NAME } from "../src/runtime.js";
@@ -2311,8 +2312,20 @@ describe("compact results", () => {
       return process;
     };
     const compact = await h.manager.execCommand(execInput({ verbose: false }));
-    expect(compact).toMatchObject({ status: "exited", exitCode: -1, exitReason: SIGNALLED_EXIT_REASON });
+    expect(compact).toMatchObject({ status: "exited", exitCode: -1, exitReason: signalledExitReason(false) });
+    expect(signalledExitReason(false)).toBe(
+      "A signal ended the command; Archil reports this as exit code -1 and does not name the signal.",
+    );
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(compact).success).toBe(true);
+    // A command that runs pkill, kill or killall is told that it may have stopped its own shell.
+    for (const command of ["pkill -f server; echo done", "sleep 9 &\nkill $!", "cd /x && killall node"])
+      expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
+        exitReason: `${signalledExitReason(false)} The command ran kill, pkill or killall, which may have stopped its own shell.`,
+      });
+    for (const command of ["echo skill", "./kill.sh", "kill-port 3000", "echo pkill-me"])
+      expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
+        exitReason: signalledExitReason(false),
+      });
     // An ordinary exit carries no reason in the compact form.
     h.serverless.onStart = () => {
       const process = new FakeProcess();
@@ -2320,6 +2333,50 @@ describe("compact results", () => {
       return process;
     };
     expect(await h.manager.execCommand(execInput({ verbose: false }))).not.toHaveProperty("exitReason");
+  });
+
+  it("names the signal behind a completed exit code of 128+N", async () => {
+    const h = harness();
+    const finishWith = (exit: Parameters<FakeProcess["finish"]>[0]) => {
+      h.serverless.onStart = () => {
+        const process = new FakeProcess();
+        process.finish(exit);
+        return process;
+      };
+    };
+    finishWith({ status: "completed", exitCode: 135, reason: null });
+    const bus = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(bus).toMatchObject({
+      status: "exited",
+      exitCode: 135,
+      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135.",
+    });
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(bus).success).toBe(true);
+    finishWith({ status: "completed", exitCode: 141, reason: null });
+    expect(await h.manager.execCommand(execInput({ verbose: false }))).toMatchObject({
+      exitReason:
+        "Killed by SIGPIPE (signal 13), reported as exit code 141. A pipeline stage wrote after its reader, such as head, closed; pipefail makes that the pipeline's status.",
+    });
+    for (const exitCode of [1, 128, 160, 200]) {
+      finishWith({ status: "completed", exitCode, reason: null });
+      expect(await h.manager.execCommand(execInput({ verbose: false }))).not.toHaveProperty("exitReason");
+      expect(await h.manager.execCommand(execInput())).toMatchObject({ exitCode, exitReason: null });
+    }
+    // A stop keeps its own phrase and gets no signal name.
+    finishWith({ status: "timed_out", exitCode: 143, reason: null });
+    expect(await h.manager.execCommand(execInput())).toMatchObject({
+      exitCode: 143,
+      stopReason: "timeout",
+      exitReason: null,
+    });
+  });
+
+  it("names signals from the fixed Linux table only", () => {
+    expect(signalExitReason(129)).toBe("Killed by SIGHUP (signal 1), reported as exit code 129.");
+    expect(signalExitReason(137)).toBe("Killed by SIGKILL (signal 9), reported as exit code 137.");
+    expect(signalExitReason(143)).toBe("Killed by SIGTERM (signal 15), reported as exit code 143.");
+    expect(signalExitReason(159)).toBe("Killed by SIGSYS (signal 31), reported as exit code 159.");
+    for (const code of [-1, 0, 1, 127, 128, 160, 255, 135.5]) expect(signalExitReason(code)).toBeNull();
   });
 
   it("reports a start failure and a reached deadline", async () => {

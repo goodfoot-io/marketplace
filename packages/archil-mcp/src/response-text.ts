@@ -269,7 +269,11 @@ function statusParts(result: Result, includeOutputBytes: boolean): string[] {
           : `Ended by signal (exit code -1) after ${elapsed}: ${exitReason}`,
       );
     } else if (exitCode !== null && exitCode !== undefined) {
-      parts.push(`Exited with code ${exitCode} in ${elapsed}`);
+      parts.push(
+        exitReason === undefined
+          ? `Exited with code ${exitCode} in ${elapsed}`
+          : `Exited with code ${exitCode} in ${elapsed}: ${exitReason}`,
+      );
     } else {
       parts.push(`Exited after ${elapsed}`);
     }
@@ -432,10 +436,12 @@ function verboseLines(result: Result, indent: string): string[] {
   const status = str(result, "status");
   const exitCode = nullableNum(result, "exitCode");
   const stopReason = str(result, "stopReason");
+  // The status line already carries the reason of an unknown outcome and of an exit code reported without a stop.
+  const inStatusLine =
+    status === "unknown" || (stopReason === undefined && exitCode !== null && exitCode !== undefined);
   if (
     exitReason !== undefined &&
-    status !== "unknown" &&
-    exitCode !== -1 &&
+    !inStatusLine &&
     !(stopReason !== undefined && exitReason === "The command and its environment were stopped on request.")
   )
     lines.push(`${indent}Exit reason: ${exitReason}`);
