@@ -67,6 +67,10 @@ const SANDBOX_CLEANUP_MARGIN_SECONDS = 120;
 const OPERATION_TOMBSTONES = 1024;
 const RECONCILE_INTERVAL_MS = 30_000;
 const KILL_SETTLE_MS = 5_000;
+/** How long a finished task's record stays pinned past its last status answer. */
+const TASK_PIN_WINDOW_MS = 600_000;
+/** Most tasks outstanding at once. */
+const TASK_LIMIT = 64;
 const SERVERLESS_OVERDUE_MS = 30_000;
 const WRITE_ACK_WAIT_MS = 5_000;
 /** How long output must stay quiet before a read that has seen new output returns it. */
@@ -366,6 +370,8 @@ export class ExecutionManager {
   private readonly serverlessOverdueMs: number;
   private readonly killSettleMs: number;
   private readonly outputQuietMs: number;
+  private readonly pinWindowMs: number;
+  private readonly taskLimit: number;
   private globalPendingInput = 0;
   private admitting = true;
   private reconcileTimer: NodeJS.Timeout | null = null;
@@ -379,6 +385,8 @@ export class ExecutionManager {
     this.serverlessOverdueMs = deps.serverlessOverdueMs ?? SERVERLESS_OVERDUE_MS;
     this.killSettleMs = deps.killSettleMs ?? KILL_SETTLE_MS;
     this.outputQuietMs = deps.outputQuietMs ?? OUTPUT_QUIET_MS;
+    this.pinWindowMs = deps.taskPinWindowMs ?? TASK_PIN_WINDOW_MS;
+    this.taskLimit = deps.taskLimit ?? TASK_LIMIT;
     deps.spool.setReclaimer(() => this.reclaimTranscript());
     this.reconcileTimer = setInterval(() => void this.reconcileUnresolved(), RECONCILE_INTERVAL_MS);
     this.reconcileTimer.unref();
@@ -392,10 +400,9 @@ export class ExecutionManager {
    * How long a finished task's record stays pinned past each status answer.
    *
    * @returns Milliseconds; the task store keeps its poll interval well below it
-   * @throws {Error} Always, until the task contract is implemented
    */
   get taskPinWindowMs(): number {
-    throw new Error("Not Implemented");
+    return this.pinWindowMs;
   }
 
   // ── tasks ────────────────────────────────────────────────────────────────
@@ -405,13 +412,48 @@ export class ExecutionManager {
    * tasks, answer with a task instead of a page if the command is still
    * running when the initial wait ends and nothing else rules a task out.
    *
-   * @param _input - The exec_command arguments
-   * @param _signal - Request abort signal; an aborted request never gets a task
+   * The decision and the binding happen together, with nothing awaited in
+   * between: a task is bound when the command still runs (the record is not
+   * resting), it has no standard input, the request was not aborted and the
+   * task table has room. A replay of an execution already bound answers
+   * with the same task while the execution still runs.
+   *
+   * @param input - The exec_command arguments
+   * @param signal - Request abort signal; an aborted request never gets a task
    * @returns The inline result, or the execution now bound to a task
-   * @throws {Error} Always, until the task contract is implemented
    */
-  async execCommandOrTask(_input: ExecInput, _signal?: AbortSignal): Promise<ExecOutcome> {
-    throw new Error("Not Implemented");
+  async execCommandOrTask(input: ExecInput, signal?: AbortSignal): Promise<ExecOutcome> {
+    const { record, effectiveWait, replayed } = await this.admit(input, signal);
+    const inline = (): ExecOutcome => ({
+      kind: "result",
+      result: this.view(record, this.firstPage(record, input, effectiveWait), replayed),
+    });
+    if (record.stdinRequested || this.resting(record) || signal?.aborted === true) return inline();
+    const { executionId } = record;
+    if (record.task !== null) return record.task.released ? inline() : { kind: "task", executionId };
+    this.sweepTaskWindows();
+    const outstanding = this.outstandingTasks();
+    if (outstanding >= this.taskLimit) {
+      this.deps.logger.event("task.declined", { reason: "limit", outstanding });
+      return inline();
+    }
+    const now = Date.now();
+    record.task = {
+      createdAt: now,
+      page: { maxOutputBytes: input.maxOutputBytes, raw: input.raw, verbose: input.verbose },
+      cancelRequested: false,
+      terminal: null,
+      terminalAt: null,
+      promisedUntil: now + this.pinWindowMs,
+      deliveredAt: null,
+      released: false,
+    };
+    this.deps.logger.event("task.created", {
+      executionId,
+      outstanding: this.outstandingTasks(),
+      pinned: this.pinnedTasks(),
+    });
+    return { kind: "task", executionId };
   }
 
   /**
@@ -451,6 +493,22 @@ export class ExecutionManager {
   // ── exec_command ─────────────────────────────────────────────────────────
 
   async execCommand(input: ExecInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const { record, effectiveWait, replayed } = await this.admit(input, signal);
+    return this.view(record, this.firstPage(record, input, effectiveWait), replayed);
+  }
+
+  /**
+   * Validate and start a command, or find the execution an operation ID
+   * already started, then make the initial wait.
+   *
+   * @param input - The exec_command arguments
+   * @param signal - Request abort signal; aborting ends only the wait
+   * @returns The execution, the wait limit that applied, and whether it was a replay
+   */
+  private async admit(
+    input: ExecInput,
+    signal: AbortSignal | undefined,
+  ): Promise<{ record: ExecutionRecord; effectiveWait: number; replayed: boolean }> {
     // Earlier runs' environments are retired before this instance starts new ones.
     await this.deps.ready;
     const { config } = this.deps;
@@ -516,7 +574,7 @@ export class ExecutionManager {
             { context: { executionId: existing.executionId, accepted: false } },
           );
         const effectiveWait = await this.initialObservation(existing, input.maxOutputBytes, signal, input.waitSeconds);
-        return this.view(existing, this.firstPage(existing, input, effectiveWait), true);
+        return { record: existing, effectiveWait, replayed: true };
       }
     }
 
@@ -664,7 +722,7 @@ export class ExecutionManager {
     }
 
     const effectiveWait = await this.initialObservation(record, input.maxOutputBytes, signal, input.waitSeconds);
-    return this.view(record, this.firstPage(record, input, effectiveWait), false);
+    return { record, effectiveWait, replayed: false };
   }
 
   /**
@@ -2770,6 +2828,56 @@ export class ExecutionManager {
     return (
       !record.slotHeld && record.completedAt !== null && record.retirement === null && record.inputQueue.length === 0
     );
+  }
+
+  /**
+   * Count the task bindings not yet released, working or pinned.
+   *
+   * @returns Bindings that count against the task limit
+   */
+  private outstandingTasks(): number {
+    let count = 0;
+    for (const record of this.records.values()) if (record.task !== null && !record.task.released) count++;
+    return count;
+  }
+
+  /**
+   * Count the finished tasks whose records are held past the record limit until their promise.
+   *
+   * @returns Unreleased bindings with a frozen verdict
+   */
+  private pinnedTasks(): number {
+    let count = 0;
+    for (const record of this.records.values())
+      if (record.task !== null && !record.task.released && record.task.terminal !== null) count++;
+    return count;
+  }
+
+  /**
+   * Lift a task's pin, so its record is retained like any other again.
+   *
+   * @param record - Execution whose binding is released
+   * @param reason - `delivered` when the finished task was served, `window` when its last promise passed
+   */
+  private releaseTask(record: ExecutionRecord, reason: "delivered" | "window"): void {
+    if (record.task === null || record.task.released) return;
+    record.task.released = true;
+    this.deps.logger.event("task.released", {
+      executionId: record.executionId,
+      reason,
+      outstanding: this.outstandingTasks(),
+      pinned: this.pinnedTasks(),
+    });
+  }
+
+  /** Release every finished task whose last promised retention has passed. */
+  private sweepTaskWindows(): void {
+    const now = Date.now();
+    for (const record of this.records.values()) {
+      const task = record.task;
+      if (task !== null && !task.released && task.terminal !== null && now >= task.promisedUntil)
+        this.releaseTask(record, "window");
+    }
   }
 
   private expireRecords(): void {
