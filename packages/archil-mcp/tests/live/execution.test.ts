@@ -392,7 +392,9 @@ describe.concurrent("shell behavior", () => {
     expect(last).toMatchObject({
       status: "exited",
       exitCode: 135,
-      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135",
+      // The command ran kill itself, so the reason also says it may have stopped its own shell.
+      exitReason:
+        "Killed by SIGBUS (signal 7), reported as exit code 135 (the command ran kill, pkill or killall, which may have stopped its own shell)",
     });
   });
 });
