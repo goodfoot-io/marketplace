@@ -806,6 +806,7 @@ function parseListing(text: string): Result {
   const lines = text.split("\n");
   for (const line of lines) {
     if (line.startsWith("Workspace root: ")) result.workspaceRoot = line.slice("Workspace root: ".length);
+    else if (line.startsWith("Contract: ")) result.contract = line.slice("Contract: ".length);
     else if (line.startsWith("Defaults: ")) result.defaults = parseDefaults(line.slice("Defaults: ".length));
     else if (line.startsWith("Capabilities: "))
       result.capabilities = parseCapabilities(line.slice("Capabilities: ".length));

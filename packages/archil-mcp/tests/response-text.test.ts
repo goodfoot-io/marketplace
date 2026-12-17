@@ -656,6 +656,7 @@ describe("list_processes states", () => {
       resultKind: "listing",
       serverInstanceId: "srv",
       workspaceRoot: "/mnt/archil",
+      contract: "0a1b2c3d",
       defaults: {
         cwd: "/mnt/archil",
         toolsDir: "/opt/tools",
@@ -673,6 +674,7 @@ describe("list_processes states", () => {
     expect(serverInfo).toBe(
       [
         "Workspace root: /mnt/archil",
+        "Contract: 0a1b2c3d",
         "Defaults: cwd /mnt/archil; tools /opt/tools; 2 vCPU; 4096 MiB; 600s timeout; image baseImage node:24; user 0:0",
         "Capabilities: stdin; terminal 80x24",
         "Limits: maxConcurrentExecutions 16, activeExecutions 1, resultBytes 40000",

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classify } from "../src/adapters/archil.js";
 import { ProviderError } from "../src/adapters/types.js";
+import { contractVersion } from "../src/contract-version.js";
 import { type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import {
@@ -1135,6 +1136,7 @@ describe("listing", () => {
     expect(listing).toMatchObject({ resultKind: "listing", serverInstanceId: h.instanceId });
     expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       workspaceRoot: "/mnt/archil",
+      contract: contractVersion(),
       defaults: { cwd: "/mnt/archil", timeoutSeconds: 300 },
       capabilities: { stdin: true },
       limits: { outputDefaultBytes: 24_576, outputMaxBytes: 65_536, activeExecutions: 1 },

@@ -2277,6 +2277,8 @@ export class ExecutionManager {
   }
 
   async listProcesses(input: ListInput): Promise<Record<string, unknown>> {
+    // Loaded on demand: the contract hash needs zod and the contracts, which the shell never uses.
+    const contract = input.includeServerInfo ? (await import("./contract-version.js")).contractVersion() : undefined;
     this.expireRecords();
     let operation: Record<string, unknown> | null = null;
     const executions: Record<string, unknown>[] = [];
@@ -2287,7 +2289,7 @@ export class ExecutionManager {
     const fixed = {
       resultKind: "listing",
       serverInstanceId: this.deps.instanceId,
-      ...(input.includeServerInfo ? this.serverInfo() : {}),
+      ...(contract !== undefined ? this.serverInfo(contract) : {}),
     };
     if (input.operationId !== undefined) {
       const executionId = this.operations.get(input.operationId);
@@ -2358,9 +2360,10 @@ export class ExecutionManager {
   /**
    * What `list_processes` reports about the server with `includeServerInfo`.
    *
-   * @returns The workspace root, defaults for new commands, capabilities and limits
+   * @param contract - The contract version of the published tools
+   * @returns The workspace root, contract version, defaults for new commands, capabilities and limits
    */
-  private serverInfo(): Record<string, unknown> {
+  private serverInfo(contract: string): Record<string, unknown> {
     const { config } = this.deps;
     const limits: Record<(typeof SERVER_LIMIT_NAMES)[number], number> = {
       maxConcurrentExecutions: config.maxConcurrentExecutions,
@@ -2383,6 +2386,7 @@ export class ExecutionManager {
     };
     return {
       workspaceRoot: WORKSPACE_ROOT,
+      contract,
       defaults: {
         cwd: config.workdir,
         toolsDir: config.toolsDir,

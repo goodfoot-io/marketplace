@@ -661,6 +661,7 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
       resultKind: z.literal("listing"),
       serverInstanceId: z.string(),
       workspaceRoot: z.string().optional(),
+      contract: z.string().optional(),
       defaults: z
         .object({
           cwd: z.string(),

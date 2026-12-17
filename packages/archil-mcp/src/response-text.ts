@@ -550,6 +550,8 @@ function renderListing(result: Result): string {
   const lines: string[] = [];
   const workspaceRoot = str(result, "workspaceRoot");
   if (workspaceRoot !== undefined) lines.push(`Workspace root: ${workspaceRoot}`);
+  const contract = str(result, "contract");
+  if (contract !== undefined) lines.push(`Contract: ${contract}`);
   if (isObj(result.defaults)) {
     const defaults = result.defaults;
     const bits: string[] = [];
