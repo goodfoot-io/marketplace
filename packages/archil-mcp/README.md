@@ -2,10 +2,10 @@
 
 `@goodfoot/archil-mcp` is an MCP server that gives an AI assistant a shell and a file system on one of your [Archil](https://docs.archil.com/) disks. The assistant runs commands in Archil's cloud compute with the disk mounted at `/mnt/archil`, and reads and writes files on the same disk directly. Nothing runs on your own machine except this small server, which your MCP client starts for you.
 
-It provides eleven tools:
+It provides twelve tools:
 
 - **Shell:** `exec_command`, `read_process`, `write_stdin`, `terminate_process`, `list_processes`
-- **Files:** `read_file`, `write_file`, `edit_file`, `list_files`, `stat_file`, `glob`
+- **Files:** `read_file`, `write_file`, `edit_file`, `list_files`, `stat_file`, `glob`, `grep`
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
@@ -494,15 +494,17 @@ Do not combine `operationId` and `continuationToken`.
 
 ### `read_file`
 
-Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends rather than exceed the server's plain-text result byte budget, so every page stays below the client's result truncation limit. The result prints the path, the returned line range (with the file's total when the read reached its end), size, ETag, modification time and raw content, and when more lines follow it prints the offset to continue from; when a page ends inside a long line it prints the line that was cut and both the offset and `lineCharOffset` to resume from, so even a single oversized line is read losslessly. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The ETag line is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
+Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends rather than exceed the server's plain-text result byte budget, so every page stays below the client's result truncation limit. The result prints the path, the returned line range (with the file's total when the read reached its end), size, ETag, modification time and raw content, and when more lines follow it prints the offset to continue from; when a page ends inside a long line it prints the line that was cut and both the offset and `lineCharOffset` to resume from, so even a single oversized line is read losslessly. Text pages read forward work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The ETag line is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
 
-A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails with `UNSUPPORTED_FILE_TYPE` naming the link, because the object API does not expose a link's target. Read the link's target path, or use a shell command such as `cat` on the path through the link.
+With `from: "end"` the read returns the last `limit` lines instead, from a ranged read of the file's end, however large the file: the way to check a running command's log without starting compute. A file within the 1 MiB read limit is read whole, so the page says which lines it holds out of the total and prints the forward `offset` and `limit` that read the lines before it. Past that size lines are not counted: the page gives the byte range it holds and the earlier page is `from: "end"` with `beforeByte` set to the page's first byte. Byte positions stay valid while a log grows, because appends never move earlier bytes; a file that shrank below `beforeByte` returns `FILE_CHANGED`. Each tail page reports the size, ETag and modification time its read saw. A line longer than the page is returned in pieces from its end, and `beforeByte` continues inside it. `from: "end"` cannot be combined with `offset`, `lineCharOffset` or base64.
+
+A path that passes through a symbolic link in a parent directory is not followed: the read fails with `SYMLINK_NOT_FOLLOWED` naming the link, because the object API cannot read where a link points. Reading a link itself returns `UNSUPPORTED_FILE_TYPE` ("a symbolic link or special file"). Use the path the link points to; `readlink` in `exec_command` tells you what that is.
 
 For binary data, `encoding: "base64"` returns the file, up to 1 MiB, in lossless chunks within the result byte budget. The result prints the byte range covered and a `Continue with continuationToken …` line while more remains; pass that token back until the result says the whole file was returned. Chunks are aligned so their base64 content concatenates to the complete file, and a file that changes between chunks returns `FILE_CHANGED`.
 
 **Description** sent to the model, with title "Read file" (read-only, non-destructive, idempotent):
 
-> Read a UTF-8 text file a page of lines at a time (the result names the offset that continues), or binary as base64 chunks up to 1 MiB. Symlinks are not followed, and a path through a symlinked directory fails naming the link: use exec_command (readlink, or cat, which follows links).
+> Read a UTF-8 text file a page of lines at a time (the result names the call that continues), from the start or, with from: "end", the end (a log tail that pages back), or binary as base64 chunks up to 1 MiB. Symlinks are not followed: a path through a symlinked directory fails with SYMLINK_NOT_FOLLOWED naming the link; use exec_command (readlink, or cat, which follows links).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -539,7 +541,7 @@ Changes part of a UTF-8 text file without sending the whole file back: each edit
 
 Pass the ETag from `read_file` or `stat_file` as `expectedEtag` to refuse the edit when the file changed since it was read (`FILE_CHANGED`). Archil does not refresh an object's ETag after an in-place write through the mount, so the check requires both the current ETag to match `expectedEtag` and the MD5 of the content being edited to equal it; a stale ETag is refused with `FILE_CHANGED`, and an ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused, so omit `expectedEtag` to edit such a file. Archil's object API cannot make a write conditional on an ETag, so a write landing in the moment between that read and the edit's write is overwritten. The object API also cannot report a file's permissions or owner: the edited file gets the configured file owner (root unless `--file-uid` and `--file-gid` are set) and is written with `mode`. Without `mode`, a file whose text begins with `#!` is written as 0755 and any other as 0644, so pass `mode: 493` to keep an executable that is not a script executable.
 
-A path that passes through a symbolic link in a parent directory is not followed: the edit fails with `UNSUPPORTED_FILE_TYPE` naming the link. Edit the link's target path, or use a shell command.
+A path that passes through a symbolic link in a parent directory is not followed: the edit fails with `SYMLINK_NOT_FOLLOWED` naming the link. Edit the path the link points to, or use a shell command.
 
 **Description** sent to the model, with title "Edit file" (changes state, destructive, not idempotent):
 
@@ -554,13 +556,13 @@ A path that passes through a symbolic link in a parent directory is not followed
 
 ### `list_files`
 
-Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. A symbolic link or special file is listed as an empty file and is not followed; `stat_file` and `read_file` report it as `UNSUPPORTED_FILE_TYPE`, and listing a path beneath a symlinked directory reports `NOT_FOUND`. Inspect links with `exec_command` (for example `readlink`). Results are plain text and paged to fit the result byte budget: when the result ends with `Continue with continuationToken …`, pass that token with otherwise identical arguments to continue until every entry is returned.
+Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. The object API lists a symbolic link or special file (a FIFO or socket) as an empty file, so the listing checks each 0-byte entry with one HEAD request and prints the ones the object API refuses to read as `symlink or special file`; a page checks at most 64 such entries and ends with a continuation token before the first one it has not checked. A directory that is a symbolic link, or that lies beneath one, returns `SYMLINK_NOT_FOLLOWED` naming the link. Results are plain text and paged to fit the result byte budget: when the result ends with `Continue with continuationToken …`, pass that token with otherwise identical arguments to continue until every entry is returned.
 
 A recursive listing leaves out `.git` and `node_modules` directories at any depth unless `exclude` names other directories, or is empty to include everything. Excluded directories are skipped without being read, and the result prints an `Excluded …` line counting and naming the ones it met, so their files are not mistaken for missing.
 
 **Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
 
-> List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks appear as empty files and are not followed, and a path under a symlinked directory reads as NOT_FOUND: inspect them with exec_command (readlink).
+> List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -574,11 +576,11 @@ A recursive listing leaves out `.git` and `node_modules` directories at any dept
 
 Reports whether a path is a file or a directory as one plain-text summary line, with its size and content type for a file, and its ETag and modification time on following lines when available, without starting any compute.
 
-A symbolic link, or a path that passes through one in a parent directory, is not followed: it returns `UNSUPPORTED_FILE_TYPE` naming the link. Inspect it with `exec_command` (for example `readlink`), or stat the link's target path.
+A symbolic link or special file is reported as one (`Symlink or special file …`, with its modification time): the object API cannot read it, cannot say which of the two it is, and cannot say where a link points. A path that passes through a symbolic link in a parent directory is not followed and returns `SYMLINK_NOT_FOLLOWED` naming the link. Learn a link's target with `readlink` in `exec_command`, or stat the path it points to.
 
 **Description** sent to the model, with title "Inspect file" (read-only, non-destructive, idempotent):
 
-> Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).
+> Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -586,13 +588,13 @@ A symbolic link, or a path that passes through one in a parent directory, is not
 
 ### `glob`
 
-Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call and stops before the result exceeds the result byte budget; when it stops early the result says the scan limit was reached and gives a continuation token, even if nothing has matched yet. The `Scanned:` line counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern.
+Finds files on the shared disk that match a glob pattern, without starting any compute. Supported syntax: `*`, `**` (as a whole path segment), `?`, character classes such as `[a-z]` and `[!0-9]`, and brace alternatives such as `{ts,tsx}`. A search scans at most 10,000 entries per call and stops before the result exceeds the result byte budget; when it stops early the result says the scan limit was reached and gives a continuation token, even if nothing has matched yet. The `Scanned:` line counts the entries examined by that call alone. Matching takes time proportional to the pattern and path lengths, whatever the pattern. A matched 0-byte entry is checked with one HEAD request, and one the object API refuses to read is marked `(symlink or special file)`; at most 64 are checked per page, as in `list_files`. A search directory that is a symbolic link returns `SYMLINK_NOT_FOLLOWED`.
 
 `.git` and `node_modules` directories are left out unless `exclude` says otherwise, except where the pattern names them in its literal leading part (`node_modules/react/**` searches that package). The result names the directories that were skipped on an `Excluded …` line.
 
 **Description** sent to the model, with title "Find files" (read-only, non-destructive, idempotent):
 
-> Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.
+> Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only, marking symlinks and special files without following them; a symlinked directory fails with SYMLINK_NOT_FOLLOWED: use exec_command.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -604,7 +606,11 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 
 ### `grep`
 
-Searches the text of files under a directory on the shared disk for a pattern, without starting any compute. Not implemented yet.
+Searches the text of files under a directory on the shared disk for a pattern, without starting any compute: it lists the directory and fetches the files through the object API, up to 16 at a time. Each match prints as `path:line:text`, in path order, with a line longer than 240 characters cut to a window around its first match and marked with `…`. The pattern is literal text unless `regex` is set, in which case it is a JavaScript regular expression with the `u` flag; `ignoreCase` works with both. `include` is a glob over paths relative to `directory`, such as `**/*.ts`, and narrows the listing to its literal leading directories.
+
+By default it leaves out `.git`, `node_modules`, `.wrangler`, `dist`, `build`, `target`, `.next`, `.turbo`, `.cache`, `coverage`, `__pycache__` and `.venv` at any depth; `exclude` replaces that list, and `[]` searches everything. The directories it skipped are named on an `Excluded …` line, so a real source directory called `build` is never silently left out. It never fetches files over 1 MiB or 0-byte entries (empty files, symbolic links and special files, which the listing cannot tell apart), and counts a file with a NUL byte in its first 8 KiB or invalid UTF-8 as binary; the `Scanned:` line counts each kind it skipped, so a link's target directory is never mistaken for searched.
+
+A page holds up to `limit` matches (100 by default, at most 1,000) and stops before the result exceeds the result byte budget, before the 30-second call budget runs out, or once the call has read 64 MiB. A `Stopped:` line says which, and a continuation token is given exactly when something remains, so a capped search never reads as complete; `Search complete` means every file was searched. Pass the token with the same arguments to continue from the next unreported line. A file that changed between pages is searched again from its first line, and the page says `Restarted:`. A regular expression runs in a worker thread that is stopped when the budget runs out, so a pathological pattern ends the page early, or fails with `INVALID_PATTERN` when it cannot finish the first file.
 
 **Description** sent to the model, with title "Search files" (read-only, non-destructive, idempotent):
 
@@ -635,6 +641,7 @@ The server serves one skill, `skill://archil-mcp/SKILL.md`, through the MCP Skil
 - **stdout and stderr can arrive grouped.** Archil buffers each stream, so lines a command writes to both in quick succession may not keep their interleaving. Nothing is lost; use `2>&1` inside the command when the order matters. This applies to the tools and the shell alike.
 - **File writes do not wait for open files.** `write_file` and `edit_file` replace a file even while a running command has it open for writing; that command's later writes through its open file are lost or fail with an I/O error. Stop the command first, or let it write the file itself.
 - **`edit_file` cannot keep permissions or make its check atomic.** Archil's object API reports neither a file's mode nor its owner, so an edited file gets the configured owner (root unless `--file-uid` and `--file-gid` are set; see [file owner](docs/configuration.md#file-owner)) and the `mode` you pass. Without one, a file that begins with `#!` is written as 0755 and any other as 0644. It also cannot make a write conditional on an ETag, and Archil does not refresh an object's ETag after an in-place write through the mount. `expectedEtag` is checked against the content being edited: the current ETag and the content's MD5 must both match, so a stale ETag is refused, and a non-MD5 ETag is refused because it cannot be verified; omit `expectedEtag` to edit a file created through the mount. A write landing in the moment before the edit's own write is still overwritten.
+- **The file tools do not follow symbolic links.** Archil's object API cannot read a link, tell it from a FIFO or socket, or say where it points. `stat_file`, `list_files` and `glob` show such an entry as a `symlink or special file`, and a path through a link returns `SYMLINK_NOT_FOLLOWED` naming it; `grep` counts it as skipped. Use the path the link points to, or a shell command (`readlink`, `cat`) in `exec_command`.
 - **Symlinks on the disk can report the wrong size.** In commands after the one that created it, `lstat` on the mounted disk can return 4096 as a symbolic link's size instead of the length of its target. Git compares that size with the one in its index, so `git status` can list an unchanged symlink, for example one in a freshly cloned repository, as modified (` M`) while `git diff` is empty, and `git update-index --refresh` cannot clear it. `readlink` and following the link are unaffected. This comes from Archil's filesystem, not from this server, and no Git setting avoids it; `git add <link>` records the size the disk now reports, which stays clean until the link is recreated.
 - **Not yet verified live:** the ChatGPT tunnel route.
 

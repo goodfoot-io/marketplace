@@ -1,6 +1,6 @@
 # archil-mcp
 
-This package is a stdio MCP server for one existing Archil disk. It is a software project and a member of the Yarn 4 workspace at `/workspace`. Its eleven tools are backed by two kinds of compute, Archil serverless executions and dedicated sandboxes, plus the disk's object (S3) API. The user-facing overview is [README.md](README.md). This file covers how to work on the package.
+This package is a stdio MCP server for one existing Archil disk. It is a software project and a member of the Yarn 4 workspace at `/workspace`. Its twelve tools are backed by two kinds of compute, Archil serverless executions and dedicated sandboxes, plus the disk's object (S3) API. The user-facing overview is [README.md](README.md). This file covers how to work on the package.
 
 ## Sources of truth
 
@@ -40,7 +40,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `src/runtime.ts` | The guest bootstrap script: the `/bin/sh` launcher, the Bash body, root checkout/checkin phase, tool-prefix environment and the optional switch to the file owner's account |
 | `src/adapters/types.ts`, `src/adapters/archil.ts` | Provider-neutral interfaces and the `disk` SDK implementation, including `ProviderError` classification and host delegation listing/revocation for cleanup fallback |
 | `src/object-client.ts` | Bounded fetch client for the object API, its status-to-error mapping, read retries and verified write settlement |
-| `src/files.ts`, `src/edit.ts`, `src/line-pages.ts`, `src/paths.ts`, `src/glob.ts`, `src/tree-scan.ts` | The six file tools, edit application, text line paging, the `/mnt/archil` path policy, the glob compiler and recursive tree scanning |
+| `src/files.ts`, `src/edit.ts`, `src/line-pages.ts`, `src/tail-pages.ts`, `src/grep.ts`, `src/paths.ts`, `src/glob.ts`, `src/tree-scan.ts` | The seven file tools, edit application, forward and tail (`from: "end"`) text line paging, the grep search loop and its regex worker, the `/mnt/archil` path policy, the glob compiler and recursive tree scanning |
 | `src/tokens.ts` | HMAC token codec and the bounded continuation store |
 | `src/output/transcript.ts`, `src/output/terminal.ts` | Per-execution transcript spool with loss accounting and marker removal; terminal escape and redraw cleaning |
 | `src/ownership-store.ts` | Shared state directory, owner ID, and the atomic orphan ledger for sandboxes and checkout delegations |

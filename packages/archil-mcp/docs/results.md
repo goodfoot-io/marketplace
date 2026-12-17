@@ -290,8 +290,40 @@ The second line is the returned line range and byte size: `Line N of M` for one 
 - `offset` is the first line (from 1), `lineCharOffset` the first character within that line (from 0), and `limit` the most lines (default 2,000). A page also ends at a line or character boundary rather than exceed `resultBytes` (default 40,000 bytes of rendered plain text).
 - When more content follows, a `Continue with offset <n>` line gives the line to pass as `offset`. When a page ends inside a long line, it instead prints `Continue with offset <n> and lineCharOffset <m> (line <k> was cut)`; pass `<n>` as `offset` and `<m>` as `lineCharOffset` to resume inside that line, so every byte can be read without truncation.
 - Lines end at `\n`; a final line without one still counts. `lineNumbers: true` prefixes each returned line or line segment with its number and a tab; the prefixes are not part of the file, so leave them out of `edit_file`'s `oldText`.
-- Text pages work on files of any size: a large file is read only as far as the page needs. The page must start within the file's first 64 MiB, otherwise the result is `FILE_TOO_LARGE`. Only the returned lines must be valid UTF-8; an invalid one returns `INVALID_ENCODING` naming the line.
+- Text pages work on files of any size: a large file is read only as far as the page needs. The page must start within the file's first 64 MiB, otherwise the result is `FILE_TOO_LARGE`, whose recovery points at the tail pages below. Only the returned lines must be valid UTF-8; an invalid one returns `INVALID_ENCODING` naming the line.
 - The byte size is omitted only if the service declared no size and the read stopped early.
+
+### `read_file` tail pages
+
+With `from: "end"`, `read_file` returns the last `limit` lines (default 2,000) of a file of any size from ranged reads of its end, never from byte 0. It is how to check a running command's redirected log without starting compute. A file within the 1 MiB read limit is read whole, so its lines are numbered:
+
+```text
+Path: /mnt/archil/logs/app.log
+End of file: lines 1998-2000 of 2000
+Read at: size 48890 bytes, ETag 1f0c…, modified 2026-12-17T22:45:42.000Z
+Earlier lines: offset 1995 limit 3
+Content:
+…
+```
+
+Past 1 MiB, lines are not counted, and the page says so instead of inventing numbers:
+
+```text
+Path: /mnt/archil/logs/test.log
+End of file: bytes 1046000-1088894 of 1088895 (line numbers are not counted past 1 MiB)
+Read at: size 1088895 bytes, ETag a694…, modified 2026-12-17T22:45:42.000Z
+Earlier lines: from "end" with beforeByte 1046000
+Content:
+…
+```
+
+- The second line names the page's end (`End of file`, or `Before byte <n>` for a page read with `beforeByte`) and the lines it holds (`lines A-B of M`), or its byte range (inclusive, zero-based) when lines are not counted. An empty file prints `End of file: empty`.
+- `Read at:` reports the size, ETag and modification time the read saw. A log that a running command appends to changes all three on every append.
+- `Earlier lines:` is the call that reads the page before this one: an ordinary forward read for a numbered page, or `from: "end"` with `beforeByte` set to the page's first byte. It is omitted when the page starts at the beginning of the file. Byte positions stay valid while a log grows, because appends never move earlier bytes, so paging back through a growing log neither repeats nor skips a line.
+- A line longer than the page is returned in pieces from its end: the page starts inside the line, says `(the first line starts before byte <n>)`, and `beforeByte <n>` continues inside it, so paging back is lossless.
+- A file that shrank under the read, or below the `beforeByte` given, returns `FILE_CHANGED`: paging back assumes earlier bytes do not change, as in a log. Start again from the end.
+- `lineNumbers: true` numbers a counted page; past 1 MiB it adds no prefixes. `from: "end"` cannot be combined with `offset`, `charOffset` or base64, and `beforeByte` needs `from: "end"`.
+- Lines end at `\n`, `\r` stays part of its line, and a final line without `\n` counts, as in forward pages. Only the returned bytes must be valid UTF-8; invalid bytes return `INVALID_ENCODING` naming their byte range.
 
 ### `read_file` base64 chunks
 
@@ -309,7 +341,7 @@ Content:
 
 For a complete file the second line is `Base64: <n> bytes`; for a chunk it is `Base64: bytes <first>-<last> of <total>` (inclusive, zero-based). A `Continue with continuationToken <token>` line appears while more remains. Pass that token back with the same path and encoding to continue. Chunk sizes are multiples of three raw bytes, so concatenating the `Content:` strings gives the file's standard padded base64. If the file's ETag or size changes between chunks, the read returns `FILE_CHANGED`. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content, and base64 reads take no line range.
 
-In both forms, the ETag line is the object API's ETag. Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content's MD5 as well as the current ETag. A path that is a symbolic link, or that passes through one in a parent directory, is not followed: `read_file` returns `UNSUPPORTED_FILE_TYPE` naming the link. Read the link's target path, or use a shell command such as `readlink` or `cat`.
+In both forms, the ETag line is the object API's ETag. Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content's MD5 as well as the current ETag. A path that is a symbolic link or special file returns `UNSUPPORTED_FILE_TYPE`, and one that passes through a link in a parent directory returns `SYMLINK_NOT_FOLLOWED` naming the link (see [Symbolic links and special files](#symbolic-links-and-special-files)).
 
 ### `write_file`
 
@@ -345,7 +377,7 @@ Multiple replacements use `replacements`; changed line ranges are listed as `cha
 - `oldText` is matched exactly, with no whitespace, line-ending or Unicode normalization. It must occur once unless `replaceAll` is set. A miss returns `EDIT_NO_MATCH` with `editIndex` and `nearestLines` context (up to eight numbered lines near the closest match of oldText's first line, compared without whitespace, or `none`), and says when only whitespace or CRLF line endings differ. Several matches return `EDIT_AMBIGUOUS` with `editIndex`, `matchCount` and `matchLines` context. Either way nothing is written.
 - `expectedEtag` must be an MD5 content hash. The server checks both that the current ETag equals it and that the MD5 of the content being edited equals it; a difference returns `FILE_CHANGED` with the current `etag` context, and a stale ETag left by an in-place write through the mount is refused, with `contentMd5` context. An ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused with `PROVIDER_REJECTED`; omit `expectedEtag` to edit such a file. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
 - The object API reports neither a file's permissions nor its owner, and a PUT resets both. The edited file is owned by root, or by the configured file owner, and gets `mode`. Without `mode`, a file whose edited text begins with `#!` is written as 493 (octal 0755) and any other as 420 (octal 0644); pass `mode: 493` to keep an executable that is not a script executable.
-- A path that passes through a symbolic link in a parent directory is not followed: the edit returns `UNSUPPORTED_FILE_TYPE` naming the link. Edit the link's target path, or use a shell command.
+- A path that passes through a symbolic link in a parent directory is not followed: the edit returns `SYMLINK_NOT_FOLLOWED` naming the link. Edit the path the link points to, or use a shell command.
 
 ### `stat_file`
 
@@ -357,7 +389,14 @@ ETag: 6c1f4a2b9d8e7f6a5b4c3d2e1f0a9b8c
 Modified: 2026-12-15T16:00:00.000Z
 ```
 
-The content type is omitted when the service reports none. For a directory it prints `Directory <path>` and appends `: modified <time>` when a modification time is available. A symbolic link, or a path that passes through one in a parent directory, is not followed: `stat_file` returns `UNSUPPORTED_FILE_TYPE` naming the link. Use the link's target path, or inspect it with `exec_command`.
+The content type is omitted when the service reports none. For a directory it prints `Directory <path>` and appends `: modified <time>` when a modification time is available. For a symbolic link or special file it prints:
+
+```text
+Symlink or special file /mnt/archil/.agents/skills: the object API cannot read it or where it points; run readlink in exec_command.
+Modified: 2026-12-15T16:00:00.000Z
+```
+
+A path that passes through a symbolic link in a parent directory returns `SYMLINK_NOT_FOLLOWED` naming the link.
 
 ### `list_files`
 
@@ -369,11 +408,12 @@ Immediate listing of /mnt/archil:
 - /mnt/archil/README.md — file, 1280 bytes, modified 2026-12-15T16:00:00.000Z
 ```
 
-The heading says `Immediate listing of <path>:` or `Recursive listing of <path>:`. Each entry line is `- <path> — <kind>[, <size> bytes][, modified <time>]`; directories omit the size. An empty page prints `(empty)`. Use `stat_file` or `read_file` for an ETag.
+The heading says `Immediate listing of <path>:` or `Recursive listing of <path>:`. Each entry line is `- <path> — <kind>[, <size> bytes][, modified <time>]`, where the kind is `file`, `directory` or `symlink or special file`; directories and symlinks omit the size. An empty page prints `(empty)`. Use `stat_file` or `read_file` for an ETag.
 
 - An immediate listing includes subdirectories; a recursive listing returns only files, whose paths imply the directories.
 - Hidden entries are included.
-- An empty existing directory returns `(empty)`. A missing one returns `NOT_FOUND`, and a file returns `NOT_DIRECTORY`.
+- An empty existing directory returns `(empty)`. A missing one returns `NOT_FOUND`, a file returns `NOT_DIRECTORY`, and a symbolic link, or a path beneath one, returns `SYMLINK_NOT_FOLLOWED`.
+- A 0-byte entry is checked with one HEAD request before it is shown, because the object API lists symbolic links and special files as empty files. One it refuses to read is shown as `symlink or special file`; an empty regular file stays a `file`. A page checks at most 64 entries and ends with a continuation token before the first one it has not checked.
 
 ### `glob`
 
@@ -389,8 +429,31 @@ Paths:
 The `Scanned:` line reports how many entries this call examined and whether the limit was reached (`limit was not reached` or `limit was reached`). With no matches it prints `Paths: none`; otherwise `Paths:` is followed by one absolute path per line. When the scan stops before finishing, `limit was reached` is paired with a continuation line.
 
 - One call examines up to 10,000 entries. When it stops there, the `Scanned:` line says `limit was reached` and the continuation token resumes the scan. A page can therefore have zero matches (`Paths: none`) and still have more to scan.
+- A matched 0-byte entry the object API refuses to read is printed with ` (symlink or special file)` after its path, checked as in `list_files`.
 
-**Exclusions.** A recursive `list_files` and `glob` leave out every directory whose name is in `exclude`, at any depth below the searched directory. The default is `[".git", "node_modules"]`; `[]` includes everything. A name may use `*`, `?`, character classes and braces within one name, such as `*.egg-info`; a name with a slash is `INVALID_ARGUMENT`. `glob` still searches directories that the pattern's literal leading part names, so `node_modules/react/**/*.js` searches that package (but not a `node_modules` nested inside it). An immediate listing ignores `exclude` and lists excluded directories like any other.
+### `grep`
+
+`grep` prints the search, what it scanned and skipped, any exclusions, whether it finished, and one line per match:
+
+```text
+Search: "OperationBudget" (literal) in /mnt/archil/packages
+Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 2 over 1 MiB, 5 empty files, symlinks or special files
+Excluded 4 directories: /mnt/archil/packages/a/node_modules, …
+Stopped: the match limit was reached
+/mnt/archil/packages/archil-mcp/src/files.ts:22:import type { ObjectClient, OperationBudget } from "./object-client.js";
+…
+Continue with continuationToken <token>
+```
+
+- The first line gives the pattern and its mode: `literal` or `regex`, with `, ignoring case` for `ignoreCase`.
+- `Scanned:` counts the files whose text this page searched and the bytes it read, then each kind of file it skipped: binary (a NUL byte in the first 8 KiB, or invalid UTF-8), over 1 MiB, and 0-byte entries, which are never fetched. The listing cannot tell an empty file from a symbolic link or special file, so a link's target directory is never searched through the link and is counted here rather than missed silently.
+- `Excluded …` names the directories the page skipped, as for `glob`. The default list is `.git`, `node_modules`, `.wrangler`, `dist`, `build`, `target`, `.next`, `.turbo`, `.cache`, `coverage`, `__pycache__` and `.venv`; `exclude` replaces it, so `[]` searches everything.
+- The fourth line says why the page ended: `Search complete`, or `Stopped:` with the match limit, the result byte limit, the time budget, or the call's 64 MiB read limit. A continuation token is present exactly when the page stopped with something left, so a capped search never reads as complete.
+- Matches are `path:line:text` in path order and line order. A line longer than 240 characters is cut to a window around its first match, with `…` at each cut end. A `\r` before the newline is not shown. With no matches the page prints `No matches`.
+- A file that changed between pages is searched again from its first line, and the page prints `Restarted: <path> changed since the previous page and was searched again from line 1`.
+- A regular expression runs in a worker thread that is stopped when the call's budget runs out: the page ends with `Stopped: the time budget ran out`, or the call fails with `INVALID_PATTERN` when the pattern cannot finish the first file. A literal search cannot stall.
+
+**Exclusions.** A recursive `list_files`, `glob` and `grep` leave out every directory whose name is in `exclude`, at any depth below the searched directory. The default is `[".git", "node_modules"]`, or the longer list above for `grep`; `[]` includes everything. A name may use `*`, `?`, character classes and braces within one name, such as `*.egg-info`; a name with a slash is `INVALID_ARGUMENT`. `glob` still searches directories that the pattern's literal leading part names, so `node_modules/react/**/*.js` searches that package (but not a `node_modules` nested inside it). An immediate listing ignores `exclude` and lists excluded directories like any other.
 
 The object API lists keys flat and ignores `start-after`. When a scan meets the first key inside an excluded directory, it stops that listing and continues with one-level listings of the directories around it, so an excluded subtree costs a few small requests and its contents are never listed. Excluded keys do not count toward the `Scanned:` total. The result prints an `Excluded <count> directories: <path>, …` line naming the excluded directories the page met (up to 20, or fewer when the budget requires), so an absent file there is not mistaken for a missing one. A continuation token is bound to the `exclude` list as to every other argument.
 
@@ -401,7 +464,14 @@ The object API lists keys flat and ignores `start-after`. When a scan meets the 
 
 **Writes and running commands.** Writes a command makes to `/mnt/archil` are visible to the file tools as soon as the command has ended. A `write_file` or `edit_file` on a file that a running command still has open for writing succeeds and replaces the file; the command's later writes through its open descriptor never reach the new file. In testing they were either silently lost or failed with an I/O error, so stop such a command first, or make the change with a shell command instead. While an execution holds an explicit `checkoutPaths` checkout, the object API rejects `write_file` and `edit_file` beneath that path with `DELEGATION_CONFLICT`, and other executions writing there fail with `EROFS`. Archil also documents a `409 Conflict` for a conflicting write delegation, which the tools report as `DELEGATION_CONFLICT`.
 
-**Unsupported entries.** Symlinks, FIFOs and other special files return `UNSUPPORTED_FILE_TYPE` on read and stat. A path that passes through a symbolic link in a parent directory is not followed either: `read_file`, `edit_file` and `stat_file` name the link in the error, because the object API does not expose a link's target. Read the link's resolved target path instead, or use a shell command such as `readlink` or `cat`. A path beneath a regular file returns `NOT_DIRECTORY`. Writing to a path whose parent is a symbolic link is refused with `NOT_DIRECTORY` and leaves the link and disk unchanged.
+### Symbolic links and special files
+
+The object API cannot read a symbolic link, a FIFO or a socket, cannot tell them apart, and does not expose where a link points: every request answers HTTP 501, and listings show them as empty files. The file tools therefore never follow a link, so nothing outside `/mnt/archil` can be read through one, and they say what they met:
+
+- Reading a link or special file itself returns `UNSUPPORTED_FILE_TYPE` ("a symbolic link or special file").
+- Using one as a directory, as the root of `list_files`, `glob` or `grep` or as a parent directory in any file path, returns `SYMLINK_NOT_FOLLOWED` naming the link: only a link can be used that way.
+- `stat_file` reports one as `Symlink or special file`, and `list_files` and `glob` mark it, as above. No result ever names a target; `readlink` in `exec_command` is how to learn it.
+- A path beneath a regular file returns `NOT_DIRECTORY`. Writing to a path whose parent is a symbolic link is refused with `NOT_DIRECTORY` and leaves the link and disk unchanged.
 
 ## Path rules
 
@@ -474,17 +544,17 @@ Each code and its default recovery text:
 | Code | Meaning | Default recovery advice |
 |---|---|---|
 | `INVALID_ARGUMENT` | The arguments failed validation. | Correct the arguments and call again. |
-| `INVALID_PATTERN` | The glob pattern uses unsupported syntax. | Use *, **, ?, character classes and brace alternatives only. |
+| `INVALID_PATTERN` | The glob pattern uses unsupported syntax, or a grep regular expression does not compile or did not finish on a file within the call's budget. | Use *, **, ?, character classes and brace alternatives only. |
 | `INVALID_ENCODING` | The file is not valid UTF-8, or the supplied content is not canonical base64. | Request or supply the content with encoding base64. |
 | `UNSUPPORTED_PATH` | A file-tool path is outside `/mnt/archil`. Shell commands are not restricted this way. | Use a /mnt/archil path, or a shell command for an execution-local path. |
 | `RESERVED_PATH` | The path is inside Archil's reserved `.archil` directory at the disk root. | Choose another path. |
 | `IS_DIRECTORY` | A file operation was given a directory. | Address a file path, or use list_files for a directory. |
 | `NOT_FOUND` | The path does not exist. | Check the path with list_files or glob. |
 | `NOT_DIRECTORY` | A directory operation was given a file. | Use read_file or stat_file for the file, or list its parent. |
-| `UNSUPPORTED_FILE_TYPE` | A symlink or special file the object API cannot read, or a path through a symlink in a parent directory. | Use the link's target path, or run readlink or cat in exec_command. |
-| `SYMLINK_NOT_FOLLOWED` | The path runs through a symbolic link, which the file tools do not follow. The message names the link; the object API cannot read where it points. | Use the path the link points to; run readlink in exec_command to learn it. |
-| `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, edit or base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
-| `FILE_CHANGED` | `expectedEtag` did not match the file's current ETag or content MD5. Nothing was written. | Read the file again and redo the edit. |
+| `UNSUPPORTED_FILE_TYPE` | The path is a symbolic link or special file, which the object API cannot read. | Use the link's target path, or run readlink or cat in exec_command. |
+| `SYMLINK_NOT_FOLLOWED` | The path is used as a directory but is, or runs through, a symbolic link, which the file tools do not follow. The message names the link; the object API cannot read where it points. | Use the path the link points to; run readlink in exec_command to learn it. |
+| `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, edit or base64 read, or a forward text read asked for lines beyond the first 64 MiB (read the end with `from: "end"` instead). Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
+| `FILE_CHANGED` | `expectedEtag` did not match the file's current ETag or content MD5 (nothing was written), a file changed between base64 chunks, or a file shrank under a `from: "end"` read or below its `beforeByte`. | Read the file again and redo the edit. |
 | `EDIT_NO_MATCH` | An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written. | Copy oldText exactly from the file, including whitespace and line endings. |
 | `EDIT_AMBIGUOUS` | An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written. | Make oldText match once, or set replaceAll. |
 | `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes; do not restart the command automatically. |

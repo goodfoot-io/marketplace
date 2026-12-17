@@ -475,7 +475,7 @@
     {
       "name": "read_file",
       "title": "Read file",
-      "description": "Read a UTF-8 text file a page of lines at a time (the result names the offset that continues), or binary as base64 chunks up to 1 MiB. Symlinks are not followed, and a path through a symlinked directory fails naming the link: use exec_command (readlink, or cat, which follows links).",
+      "description": "Read a UTF-8 text file a page of lines at a time (the result names the call that continues), from the start or, with from: \"end\", the end (a log tail that pages back), or binary as base64 chunks up to 1 MiB. Symlinks are not followed: a path through a symlinked directory fails with SYMLINK_NOT_FOLLOWED naming the link; use exec_command (readlink, or cat, which follows links).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -680,7 +680,7 @@
     {
       "name": "list_files",
       "title": "List files",
-      "description": "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks appear as empty files and are not followed, and a path under a symlinked directory reads as NOT_FOUND: inspect them with exec_command (readlink).",
+      "description": "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -740,7 +740,7 @@
     {
       "name": "stat_file",
       "title": "Inspect file",
-      "description": "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).",
+      "description": "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -767,7 +767,7 @@
     {
       "name": "glob",
       "title": "Find files",
-      "description": "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.",
+      "description": "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only, marking symlinks and special files without following them; a symlinked directory fails with SYMLINK_NOT_FOLLOWED: use exec_command.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,

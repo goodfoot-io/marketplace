@@ -60,7 +60,7 @@ Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A resu
 
 ## When output was dropped
 
-The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and read the log's end with `tail` in a short `exec_command`:
+The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and end the command with the log's last lines (afterwards, `read_file` with `from: "end"` reads the log's end and `grep` searches it, without starting compute):
 
 ```bash
 cd /mnt/archil/repo

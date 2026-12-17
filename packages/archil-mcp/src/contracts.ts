@@ -41,16 +41,16 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   list_processes:
     "List executions with status, exit code, output size and timing; includeServerInfo adds defaults, limits and the contract version.",
   read_file:
-    "Read a UTF-8 text file a page of lines at a time (the result names the offset that continues), or binary as base64 chunks up to 1 MiB. Symlinks are not followed, and a path through a symlinked directory fails naming the link: use exec_command (readlink, or cat, which follows links).",
+    'Read a UTF-8 text file a page of lines at a time (the result names the call that continues), from the start or, with from: "end", the end (a log tail that pages back), or binary as base64 chunks up to 1 MiB. Symlinks are not followed: a path through a symlinked directory fails with SYMLINK_NOT_FOLLOWED naming the link; use exec_command (readlink, or cat, which follows links).',
   write_file:
     "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. Use edit_file for partial changes.",
   edit_file:
     "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (from read_file or stat_file) refuses with FILE_CHANGED if the file changed since. Symlinks are not followed: use exec_command.",
   list_files:
-    "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks appear as empty files and are not followed, and a path under a symlinked directory reads as NOT_FOUND: inspect them with exec_command (readlink).",
+    "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).",
   stat_file:
-    "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).",
-  glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.",
+    "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
+  glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only, marking symlinks and special files without following them; a symlinked directory fails with SYMLINK_NOT_FOLLOWED: use exec_command.",
   grep: "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.",
 });
 

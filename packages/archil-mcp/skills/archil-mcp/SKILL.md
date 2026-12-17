@@ -21,7 +21,7 @@ Read this once per session. Tables and rarer detail are in the files under `refe
 - `PATH` comes from the server's `path` setting and project-wide variables from its `env` setting. A command's own `env` replaces a variable of the same name, except `PATH`, which it cannot set: the call fails with `Error INVALID_ARGUMENT: env: cannot set PATH, which would hide the shared tool directories.` and starts nothing. Do what its recovery says: `Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting.`
 - npm, uv, Cargo installs, corepack and the global cache of Yarn 2 and later live in the tools directory on the disk and stay warm. Yarn Classic's `~/.cache/yarn` does not. Caches under `$HOME` or `/tmp` (pip, Go, Gradle, `~/.cache`) start cold every time; caches inside the repository, under `/mnt/archil`, persist.
 - Each command also starts with a cold file cache, so batch related steps into one command.
-- Read files with `read_file`, `glob`, `list_files` and `stat_file`, not `cat`, `ls` or `find`: they start no compute.
+- Read and search files with `read_file`, `grep`, `glob`, `list_files` and `stat_file`, not `cat`, `tail`, `grep -r`, `ls` or `find`: they start no compute.
 
 ## Follow a long command; never re-run it to see output
 
@@ -34,7 +34,7 @@ Read this once per session. Tables and rarer detail are in the files under `refe
 - `<n> bytes unread` on an exited result is not truncation. Page it with the `Next cursor`, or read the summary with `read_process {"executionId": "exe-…", "from": "end"}`. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`, and has no `Output loss: <n> bytes dropped (<reason>)` line.
 - `Output loss` means the server stopped keeping output (past 256 MiB for one command, or 2 GiB across commands) and dropped the newest, so the end, where failures and summaries are, was never kept. Run the command again with its output sent to a log under `/mnt/archil` (`> log 2>&1`, or `| tee log`) and read the log's end with `tail`.
 - `read_process` sees only the command's own stdout and stderr. Output redirected to a file is invisible to it. Print the summary lines to stdout at the end, or `tee` the log.
-- To check a log's progress from outside, run a short `exec_command` with `tail -n 50 <log>` at 1 vCPU and 256 MiB. Keep such a log outside any checkout.
+- To watch a job whose output goes to a log under `/mnt/archil` (`cmd > /mnt/archil/logs/run.log 2>&1`), check progress with `read_file {"path": "logs/run.log", "from": "end", "limit": 50}` and find failures with `grep {"pattern": "FAIL", "directory": "logs"}`, not `sleep N; tail log` in another `exec_command`: neither starts compute. A tail page names the call that reads the lines before it. `grep` searches a log that is still growing up to its size when the search reached it and says so; read what was appended since with `read_file` `from: "end"`. Keep such a log outside any checkout.
 
 Worked sequences: [references/following-and-recovery.md](references/following-and-recovery.md).
 
@@ -46,7 +46,7 @@ Worked sequences: [references/following-and-recovery.md](references/following-an
 - Wrap a step that may hang in `timeout`, such as `timeout 300 yarn test`.
 - Stop your own background processes by PID (`kill $!`) or with `terminate_process`. The command's text is outside every process's arguments, so `pkill -f` on it cannot hit the shell running it, but its pattern can match other processes the command started, and `pkill bash` or `kill 0` stops the command's own shell. When a command that runs `kill`, `pkill` or `killall` dies by a signal, the reason ends `(the command ran kill, pkill or killall, which may have stopped its own shell)`.
 - An exit code of 128+N names its signal, as in `Exited with code 137 in 12.0s: Killed by SIGKILL (signal 9), reported as exit code 137`. Archil reports some signal deaths as `Ended by signal (exit code -1)` without naming the signal. Either one with little output on a big build is often memory: see Sizing.
-- Cap search output: `git grep -n 'pattern' -- src | head -n 100`. `git grep` skips ignored build output; with `grep -r`, add `--exclude-dir=node_modules` and the build folders. Do not assume `rg` is installed.
+- Search file contents with the `grep` tool first: it skips build output, caps matches and says what it did not search. In a shell, cap search output: `git grep -n 'pattern' -- src | head -n 100`. `git grep` skips ignored build output; with `grep -r`, add `--exclude-dir=node_modules` and the build folders. Do not assume `rg` is installed.
 
 ## Checkouts
 
@@ -87,6 +87,7 @@ Table by workload: [references/sizing.md](references/sizing.md).
 
 - `flock` locks do not exclude other executions. `fcntl` locks are untested: treat them the same way.
 - `git status` shows ` M` on unchanged symlinks while `git diff` is empty.
+- The file tools cannot follow symlinks: a path through one fails with `SYMLINK_NOT_FOLLOWED` naming the link, and listings mark links as `symlink or special file`. Use the path the link points to, or `readlink` in `exec_command`.
 - An ETag can stay unchanged after a write through the mount.
 - The first read after a write moves the file's mtime.
 - SQLite, LMDB and other mmap or lock-based stores break when two executions open them.
