@@ -14,7 +14,7 @@ import {
   type StandardSchemaWithJSON,
 } from "@modelcontextprotocol/server";
 import type { SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
-import { TasksExtension, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
+import { declaresTasksExtension, TasksExtension, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
 import type { z } from "zod";
 import { DEFAULT_LIMITS } from "./config.js";
 import { buildInputSchemas, type StartupDefaults, TOOL_DESCRIPTIONS, type ToolName } from "./contracts.js";
@@ -133,10 +133,11 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
   // Arguments are validated before the backend is awaited, so a bad call fails without waiting on Archil.
   const manager = async (): Promise<ExecutionManager> => (await deps.backend()).manager;
   const files = async (): Promise<FileTools> => (await deps.backend()).files;
-  const extensions: ServerExtension[] =
+  const tasks =
     era === "modern"
-      ? [new TasksExtension(new ExecutionTaskStore({ manager, readSchema: schemas.read_process, limits })), deps.skills]
-      : [deps.skills];
+      ? new TasksExtension(new ExecutionTaskStore({ manager, readSchema: schemas.read_process, limits }))
+      : null;
+  const extensions: ServerExtension[] = tasks === null ? [deps.skills] : [tasks, deps.skills];
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     {
@@ -151,7 +152,12 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
   const handlers: Record<ToolName, Handler> = {
     exec_command: async (input, ctx) => {
       const parsed = schemas.exec_command.parse(input);
-      return (await manager()).execCommand(parsed, ctx.mcpReq.signal);
+      const executions = await manager();
+      // Only a request that declares the Tasks extension may be answered with a task.
+      if (tasks === null || !declaresTasksExtension(ctx)) return executions.execCommand(parsed, ctx.mcpReq.signal);
+      const outcome = await executions.execCommandOrTask(parsed, ctx.mcpReq.signal);
+      if (outcome.kind === "result") return outcome.result;
+      return tasks.create(ctx, { context: { executionId: outcome.executionId } });
     },
     read_process: async (input, ctx) => {
       const parsed = schemas.read_process.parse(input);
@@ -216,7 +222,7 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
       },
       async (input: unknown, ctx) => {
         const started = Date.now();
-        let result: Record<string, unknown>;
+        let answer: Record<string, unknown> | TaskToolResult;
         let isError = false;
         const token = ctx.mcpReq._meta?.progressToken;
         const stopProgress =
@@ -232,16 +238,19 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           const surrogate = unpairedSurrogatePath(input, []);
           if (surrogate !== null)
             throw new DomainError("INVALID_ARGUMENT", `${surrogate} contains an unpaired Unicode surrogate.`);
-          const answer = await handler(input, ctx);
-          if (isTaskResult(answer)) throw new Error("Not Implemented");
-          result = answer;
+          answer = await handler(input, ctx);
         } catch (error) {
           isError = true;
-          result = toErrorResult(error);
+          answer = toErrorResult(error);
         } finally {
+          // A task answer ends progress too: the client follows the task from here.
           stopProgress();
         }
-        const rendered = toCallToolResult(result, isError, limits);
+        if (isTaskResult(answer)) {
+          deps.logger.event("tool.call", { tool: name, outcome: "task", code: null, elapsedMs: Date.now() - started });
+          return answer;
+        }
+        const rendered = toCallToolResult(answer, isError, limits);
         deps.logger.event("tool.call", {
           tool: name,
           outcome: rendered.code === null ? "ok" : "error",

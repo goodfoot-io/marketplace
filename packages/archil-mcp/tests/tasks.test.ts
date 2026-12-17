@@ -83,7 +83,7 @@ describe("capabilities", () => {
     expect((await skills.get(BUNDLED_SKILL_URI)).skill).toEqual(listing.skills[0]);
   });
 
-  it.skip("serve skills and an exec_command task round trip on one modern instance", async () => {
+  it("serve skills and an exec_command task round trip on one modern instance", async () => {
     const { client, tasks, harness } = await connectServer({ era: "modern", declareTasks: true });
     if (tasks === undefined) throw new Error("the client declares no tasks");
     const process = new FakeProcess();
@@ -278,7 +278,7 @@ async function record(harness: Harness, executionId: string): Promise<Record<str
 const events = (harness: Harness, name: string) => harness.logger.events.filter((event) => event.name === name);
 
 describe("rule 3: a task is its execution", () => {
-  it.skip("uses the execution ID as the task ID, which read_process, list_processes and terminate_process accept", async () => {
+  it("uses the execution ID as the task ID, which read_process, list_processes and terminate_process accept", async () => {
     const { client, tasks, harness } = await declared();
     const process = running(harness, "hello\n").killDisconnects();
     const task = await startTask(tasks);
@@ -301,20 +301,20 @@ describe("rule 3: a task is its execution", () => {
 });
 
 describe("rule 4: when exec_command returns a task", () => {
-  it.skip("returns a task for a declared call still running after waitSeconds: 1", async () => {
+  it("returns a task for a declared call still running after waitSeconds: 1", async () => {
     const { tasks, harness } = await declared();
     running(harness);
     const task = await startTask(tasks, { waitSeconds: 1 });
     expect(task).toMatchObject({ status: "working", resultType: "task" });
   });
 
-  it.skip("returns a task for a declared call with waitSeconds: 0", async () => {
+  it("returns a task for a declared call with waitSeconds: 0", async () => {
     const { tasks, harness } = await declared();
     running(harness);
     expect((await startTask(tasks, { waitSeconds: 0 })).status).toBe("working");
   });
 
-  it.skip("answers a modern call that does not declare tasks inline, exactly as a legacy call", async () => {
+  it("answers a modern call that does not declare tasks inline, exactly as a legacy call", async () => {
     const results: string[] = [];
     for (const era of ["modern", "legacy"] as const) {
       const { client, harness } = await connectServer({ era });
@@ -331,7 +331,7 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(results[0]).toBe(results[1]);
   });
 
-  it.skip.each([
+  it.each([
     ["stdin", { stdin: true }],
     ["terminal", { terminal: true }],
   ])("answers a declared call with %s inline", async (_name, args) => {
@@ -342,13 +342,13 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(events(harness, "task.created")).toEqual([]);
   });
 
-  it.skip("answers a declared call that settles within the wait inline", async () => {
+  it("answers a declared call that settles within the wait inline", async () => {
     const { tasks } = await declared();
     const result = await startInline(tasks, { command: "echo ok", waitSeconds: 2 });
     expect(textOf(result)).toMatch(/^Execution: \S+\nExited with code 0 in /u);
   });
 
-  it.skip("answers inline and logs task.declined when the task table is full", async () => {
+  it("answers inline and logs task.declined when the task table is full", async () => {
     const { tasks, harness } = await declared({ harnessOptions: { taskLimit: 1 } });
     running(harness);
     await startTask(tasks);
@@ -360,7 +360,7 @@ describe("rule 4: when exec_command returns a task", () => {
   });
 
   // Cleanup "failed" is never set by the manager today; "unverified" takes the same resting-but-not-settled path.
-  it.skip("answers inline when the command exited but its dedicated cleanup is unverified at the end of the wait", async () => {
+  it("answers inline when the command exited but its dedicated cleanup is unverified at the end of the wait", async () => {
     const { tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
     harness.dedicated.onCreate = (sandbox) => {
       sandbox.deleteIneffective = true;
@@ -370,7 +370,7 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(events(harness, "task.created")).toEqual([]);
   });
 
-  it.skip("answers inline when the outcome is unknown at the end of the wait", async () => {
+  it("answers inline when the outcome is unknown at the end of the wait", async () => {
     const { tasks, harness } = await declared();
     harness.serverless.onStart = () => {
       throw new ProviderError("transport", "connection reset");
@@ -380,7 +380,7 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(events(harness, "task.created")).toEqual([]);
   });
 
-  it.skip.each<[string, (harness: Harness) => void | Promise<void>, Record<string, unknown>, ConnectOptions]>([
+  it.each<[string, (harness: Harness) => void | Promise<void>, Record<string, unknown>, ConnectOptions]>([
     ["INVALID_ARGUMENT", () => undefined, { command: "x", vcpuCount: 0 }, {}],
     [
       "CAPACITY_EXCEEDED",
@@ -438,7 +438,7 @@ describe("rule 4: when exec_command returns a task", () => {
     },
   );
 
-  it.skip("returns the same task for a replay while the execution runs, with its first page options", async () => {
+  it("returns the same task for a replay while the execution runs, with its first page options", async () => {
     const { client, tasks, harness } = await declared();
     const process = running(harness, "x".repeat(2000));
     const first = await startTask(tasks, { operationId: "op-replay", maxOutputBytes: 100 });
@@ -455,7 +455,7 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(textOf(done.result)).toBe(textOf(read));
   });
 
-  it.skip("answers a replay after the execution rests with the inline replayed page", async () => {
+  it("answers a replay after the execution rests with the inline replayed page", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks, { operationId: "op-rested" });
@@ -465,7 +465,7 @@ describe("rule 4: when exec_command returns a task", () => {
     expect(textOf(replayed)).toMatch(new RegExp(`^Execution: ${task.taskId} \\(replayed\\)\\nExited with code 0`, "u"));
   });
 
-  it.skip("binds a first task when a declared replay finds an inline-started execution still running", async () => {
+  it("binds a first task when a declared replay finds an inline-started execution still running", async () => {
     const harness = createHarness();
     try {
       const plain = await connectServer({ era: "modern", harness });
@@ -486,7 +486,7 @@ describe("rule 4: when exec_command returns a task", () => {
     }
   });
 
-  it.skip("answers an undeclared replay of a task-backed execution inline", async () => {
+  it("answers an undeclared replay of a task-backed execution inline", async () => {
     const harness = createHarness();
     try {
       const withTasks = await declared({ harness });
@@ -580,7 +580,7 @@ describe("the manager's task decision", () => {
 });
 
 describe("rule 5: task status follows the record", () => {
-  it.skip("reports Starting and Running status lines, without the command, equal to the record's status line", async () => {
+  it("reports Starting and Running status lines, without the command, equal to the record's status line", async () => {
     const { tasks, harness } = await declared();
     let release: (process: FakeProcess) => void = () => undefined;
     harness.serverless.onStart = () =>
@@ -600,7 +600,7 @@ describe("rule 5: task status follows the record", () => {
     );
   });
 
-  it.skip("reports a slow start with the record's status line", async () => {
+  it("reports a slow start with the record's status line", async () => {
     const { tasks, harness } = await declared();
     harness.serverless.onStart = () => new Promise<FakeProcess>(() => undefined);
     const established = Date.now();
@@ -615,7 +615,7 @@ describe("rule 5: task status follows the record", () => {
     }
   });
 
-  it.skip.each<[string, (process: FakeProcess) => void, Record<string, unknown>]>([
+  it.each<[string, (process: FakeProcess) => void, Record<string, unknown>]>([
     [
       "exit 0",
       (process) => process.emit("stdout", "done\n").finish({ status: "completed", exitCode: 0, reason: null }),
@@ -642,7 +642,7 @@ describe("rule 5: task status follows the record", () => {
     expect(done.result.isError).toBeUndefined();
   });
 
-  it.skip("completes with the read_process result when the command failed to start", async () => {
+  it("completes with the read_process result when the command failed to start", async () => {
     const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
     harness.dedicated.onCreate = (sandbox) => {
       sandbox.pendingRefreshes = -1;
@@ -658,7 +658,7 @@ describe("rule 5: task status follows the record", () => {
     expect(done.result.isError).toBe(read.isError);
   });
 
-  it.skip("completes with the read_process result after its transcript was reclaimed", async () => {
+  it("completes with the read_process result after its transcript was reclaimed", async () => {
     const { client, tasks, harness } = await declared({ harnessOptions: { globalSpoolBytes: 64 } });
     const process = running(harness, "x".repeat(40));
     const task = await startTask(tasks);
@@ -676,7 +676,7 @@ describe("rule 5: task status follows the record", () => {
     expect(done.result.content).toEqual(read.content);
   });
 
-  it.skip("completes with RESOURCE_UNAVAILABLE and isError when the result exceeds resultBytes", async () => {
+  it("completes with RESOURCE_UNAVAILABLE and isError when the result exceeds resultBytes", async () => {
     const { tasks, harness } = await declared({ resultBytes: 4096 });
     const process = running(harness, "x".repeat(5000));
     const task = await startTask(tasks, { maxOutputBytes: 65_536 });
@@ -744,7 +744,7 @@ describe("the task store", () => {
 });
 
 describe("rule 6: cancelling a task stops its command", () => {
-  it.skip("acknowledges, stays working until the stop is confirmed, then reports cancelled", async () => {
+  it("acknowledges, stays working until the stop is confirmed, then reports cancelled", async () => {
     const { client, tasks, harness } = await declared();
     const process = running(harness, "partial\n");
     process.onKill = () => undefined;
@@ -762,7 +762,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(textOf(read)).toContain("partial");
   });
 
-  it.skip("reports completed when the command already exited", async () => {
+  it("reports completed when the command already exited", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks);
@@ -773,7 +773,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(process.killed).toBe(0);
   });
 
-  it.skip("reports completed when the command exits on its own before the kill lands", async () => {
+  it("reports completed when the command exits on its own before the kill lands", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     process.onKill = () => process.finish({ status: "completed", exitCode: 3, reason: null });
@@ -783,7 +783,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(textOf(done)).toContain("Exited with code 3");
   });
 
-  it.skip("reports completed when terminate_process, not a cancel, stopped the command", async () => {
+  it("reports completed when terminate_process, not a cancel, stopped the command", async () => {
     const { client, tasks, harness } = await declared();
     running(harness).killDisconnects();
     const task = await startTask(tasks);
@@ -792,7 +792,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(done.statusMessage).toMatch(/^Stopped on request after /u);
   });
 
-  it.skip("sends one stop for a second cancel", async () => {
+  it("sends one stop for a second cancel", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     process.onKill = () => undefined;
@@ -804,7 +804,7 @@ describe("rule 6: cancelling a task stops its command", () => {
     expect(process.killed).toBe(1);
   });
 
-  it.skip("sends one stop when a cancel races terminate_process", async () => {
+  it("sends one stop when a cancel races terminate_process", async () => {
     const { client, tasks, harness } = await declared();
     const process = running(harness).killDisconnects();
     const task = await startTask(tasks);
@@ -843,7 +843,12 @@ describe("rule 6: cancelling a task stops its command", () => {
     const task = await startTask(tasks);
     await until(async () => (await record(harness, task.taskId)).status === "running");
     if (scenario === "cleanup unverified") process.finish({ status: "completed", exitCode: 0, reason: null });
-    else process.breakStream("Process connection closed before exit");
+    else {
+      // The dedicated environment fails with the stream, so no reattach is tried; its stop is then refused.
+      const sandbox = harness.dedicated.sandboxes[0];
+      if (dedicated && sandbox !== undefined) sandbox.status = "failed";
+      process.breakStream("Process connection closed before exit");
+    }
     await until(async () => {
       const state = await record(harness, task.taskId);
       return scenario === "cleanup unverified"
@@ -868,14 +873,19 @@ describe("rule 6: cancelling a task stops its command", () => {
   }
 
   // A dedicated cleanup that "failed" is never produced by the manager today; requestStop treats it as "unverified".
-  it.skip.each(["serverless unknown", "dedicated unknown", "cleanup unverified"] as const)(
+  // Retrying an unverified cleanup records no stop request, through either path.
+  it.each<[string, "serverless unknown" | "dedicated unknown" | "cleanup unverified", string | null]>([
+    ["serverless unknown", "serverless unknown", "user"],
+    ["dedicated unknown with a live process", "dedicated unknown", "user"],
+    ["dedicated cleanup unverified", "cleanup unverified", null],
+  ])(
     "stops a task in the %s state exactly as terminate_process does, and keeps it completed",
-    async (scenario) => {
+    async (_name, scenario, stopRequested) => {
       const terminated = await twin("terminate", scenario);
       const cancelled = await twin("cancel", scenario);
       expect(cancelled).toEqual(terminated);
       expect(cancelled.status).toBe("completed");
-      expect(cancelled.stopRequested).toBe("user");
+      expect(cancelled.stopRequested).toBe(stopRequested);
     },
     40_000,
   );
@@ -884,7 +894,7 @@ describe("rule 6: cancelling a task stops its command", () => {
 describe("rule 7: unknown tasks fail closed", () => {
   const notFound = { code: -32602 };
 
-  it.skip.each([
+  it.each([
     ["a random ID", async () => "exe-0123456789ab-0011223344556677"],
     ["another instance's ID", async () => "exe-othertag-0011223344556677"],
   ])("answers tasks/get and tasks/cancel for %s with -32602", async (_name, id) => {
@@ -894,7 +904,7 @@ describe("rule 7: unknown tasks fail closed", () => {
     await expect(tasks.cancel(taskId)).rejects.toMatchObject(notFound);
   });
 
-  it.skip("answers -32602 for an inline-started execution, retained or evicted", async () => {
+  it("answers -32602 for an inline-started execution, retained or evicted", async () => {
     const { client, tasks } = await declared({ harnessOptions: { limits: { completedRecords: 1 } } });
     const first = await startInline(tasks, { command: "echo one", waitSeconds: 2 });
     const firstId = /^Execution: (\S+)/u.exec(textOf(first))?.[1] ?? "";
@@ -908,7 +918,7 @@ describe("rule 7: unknown tasks fail closed", () => {
     await expect(tasks.cancel(firstId)).rejects.toMatchObject(notFound);
   });
 
-  it.skip("answers -32602 for a delivered task once its record is evicted", async () => {
+  it("answers -32602 for a delivered task once its record is evicted", async () => {
     const { tasks, harness } = await declared({ harnessOptions: { limits: { completedRecords: 1 } } });
     const process = running(harness);
     const task = await startTask(tasks);
@@ -924,7 +934,7 @@ describe("rule 7: unknown tasks fail closed", () => {
 });
 
 describe("retention and ttl (D10–D12)", () => {
-  it.skip("promises one pin window at creation and extends the promise on each working poll", async () => {
+  it("promises one pin window at creation and extends the promise on each working poll", async () => {
     const { tasks, harness } = await declared();
     running(harness);
     const task = await startTask(tasks);
@@ -937,7 +947,7 @@ describe("retention and ttl (D10–D12)", () => {
     expect(snapshot.ttlMs).toBeLessThanOrEqual(after + harness.manager.taskPinWindowMs - createdAt);
   });
 
-  it.skip("reports the post-delivery ttl in the delivering response itself and logs the release", async () => {
+  it("reports the post-delivery ttl in the delivering response itself and logs the release", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks);
@@ -952,7 +962,7 @@ describe("retention and ttl (D10–D12)", () => {
     ]);
   });
 
-  it.skip("keeps a cancelled task's record until its last promise, then releases it by the window", async () => {
+  it("keeps a cancelled task's record until its last promise, then releases it by the window", async () => {
     const { client, tasks, harness } = await declared({
       harnessOptions: { taskPinWindowMs: SHORT_WINDOW_MS, limits: { completedRecords: 1 } },
     });
@@ -985,7 +995,7 @@ describe("retention and ttl (D10–D12)", () => {
     await expect(tasks.get(task.taskId)).rejects.toMatchObject({ code: -32602 });
   });
 
-  it.skip("releases an abandoned task by the window once it ends, after holding it while it ran", async () => {
+  it("releases an abandoned task by the window once it ends, after holding it while it ran", async () => {
     const { client, tasks, harness } = await declared({
       harnessOptions: { taskPinWindowMs: 300, limits: { completedRecords: 1 } },
     });
@@ -1008,7 +1018,7 @@ describe("retention and ttl (D10–D12)", () => {
     await expect(tasks.get(task.taskId)).rejects.toMatchObject({ code: -32602 });
   });
 
-  it.skip("declines a third concurrent task at a limit of two and counts outstanding tasks exactly", async () => {
+  it("declines a third concurrent task at a limit of two and counts outstanding tasks exactly", async () => {
     const { tasks, harness } = await declared({ harnessOptions: { taskLimit: 2 } });
     const processes: FakeProcess[] = [];
     harness.serverless.onStart = () => {
@@ -1032,7 +1042,7 @@ describe("retention and ttl (D10–D12)", () => {
 });
 
 describe("rule 8: progress stops at a task", () => {
-  it.skip("sends no progress notifications after a task answer", async () => {
+  it("sends no progress notifications after a task answer", async () => {
     const { tasks, harness } = await declared();
     running(harness);
     const updates: unknown[] = [];
@@ -1048,7 +1058,7 @@ describe("rule 8: progress stops at a task", () => {
 });
 
 describe("rule 9: task events", () => {
-  it.skip("logs each task event with exactly its documented fields and never the command", async () => {
+  it("logs each task event with exactly its documented fields and never the command", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks, { command: "sleep 30 # secret-marker" });
@@ -1072,7 +1082,7 @@ describe("rule 9: task events", () => {
     );
   });
 
-  it.skip("logs task.completed once, also for a task nobody polls", async () => {
+  it("logs task.completed once, also for a task nobody polls", async () => {
     const { tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks);
