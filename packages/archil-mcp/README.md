@@ -595,6 +595,10 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 
 <!-- END GENERATED: tools -->
 
+## Skills
+
+The server serves one skill, `skill://archil-mcp/SKILL.md`, through the MCP Skills extension (`io.modelcontextprotocol/skills`). A client that supports the extension lists it with `skills/list` and loads it only when it needs it, so the guidance costs no context until then. The skill ships in the package and is the same for every install: it needs no setting, no Archil credentials and no reachable disk. For now it holds one paragraph on how file access on an Archil disk performs; later releases will grow it into setup and usage guides under the same URI. A client without the extension sees one extra resource and resource template and is otherwise unaffected.
+
 ## Limitations
 
 - **The default image has no uv or Cargo.** It is `node:24-bookworm` with Bash, Node.js, npm, Python 3 and a C toolchain. Select another image with `--base-image` or `--image-id` if you need them.

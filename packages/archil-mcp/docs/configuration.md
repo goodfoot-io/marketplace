@@ -522,6 +522,7 @@ When enabled, the server appends JSON Lines records to the file, creating it wit
 
 Each record has `time`, `event` and event-specific fields. Events include:
 - `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`
+- `skills.loaded`, with the skill count and folder, when the bundled skill is loaded, and `skills.warning` for each problem the skill catalog reports
 - `server.start_failed`, with the reason, when the state directory or spool cannot be set up
 - `execution.accepted`, `execution.deadline`, `execution.evicted`
 - `tool.call`, which records the tool, outcome, error code and elapsed time
@@ -539,7 +540,7 @@ The server does only local work before it answers the client's `initialize`, so 
 1. **Parse options and environment.** A usage error exits 2.
 2. **Open the diagnostics log**, if one was requested.
 3. **Open the state directory**, check that it is bound to the requested target, and start this server's ledger, adopting any left by servers that have exited.
-4. **Create the output spool**, then connect stdio.
+4. **Create the output spool and load the bundled skill**, then connect stdio. A missing or invalid bundled skill is a packaging defect and stops the server here.
 
 As soon as stdio is connected, the server prepares Archil access in the background without waiting for the client:
 
