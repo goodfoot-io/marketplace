@@ -730,8 +730,11 @@ export class ExecutionManager {
     if (scriptBytes > PROVIDER_COMMAND_BYTES)
       throw new DomainError(
         "INVALID_ARGUMENT",
-        `The wrapped command is ${scriptBytes} bytes, above the provider's ${PROVIDER_COMMAND_BYTES}-byte command limit. No execution was created.`,
-        { recovery: "Shorten the command or the working directory, or put long source in a file and run that file." },
+        `The launch script is ${scriptBytes} bytes, above the provider's ${PROVIDER_COMMAND_BYTES}-byte command limit. No execution was created.`,
+        {
+          recovery:
+            "Shorten the working directory, the tools directory, the configured path or the checkout paths; the command's own text is not part of the launch script.",
+        },
       );
     let resolveProcessDone: () => void = () => undefined;
     const processDone = new Promise<void>((resolve) => {

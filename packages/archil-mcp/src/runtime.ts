@@ -2,9 +2,13 @@
  * Guest bootstrap.
  *
  * Archil runs a command string with `/bin/sh`. The launcher built here checks
- * for Bash, then execs it with a body embedded through quoted here-documents
- * whose delimiters carry an unguessable nonce, so the caller's source needs no
- * escaping and is never re-parsed by sh. The body:
+ * for Bash, then execs it with a body embedded through a quoted here-document
+ * whose delimiter carries an unguessable nonce. The caller's source is not in
+ * the launcher at all: it travels in the launch environment as
+ * {@link SOURCE_ENV_NAME}, which the body reads and unsets before anything
+ * else runs, so no process's argument list holds the source and a
+ * `pkill -f` on text from the command cannot match the shells running it. The
+ * body:
  *
  * 1. verifies the tools directory resolves physically under /mnt/archil and
  *    creates the npm/uv/Cargo prefixes;
@@ -13,11 +17,18 @@
  *    progress bars, a UTF-8 locale when none is set, and, without a terminal,
  *    no colour);
  * 3. enters the working directory;
- * 4. runs the caller's Bash source once, in a fresh non-login Bash, with
- *    standard input closed unless input was requested. Only that shell
- *    receives the configured PATH (the `path` setting, with "$PATH" expanded
- *    to the default PATH of step 2) and then the caller's environment
- *    overrides, so a caller's PATH still wins;
+ * 4. runs the caller's Bash source once, in a fresh non-login Bash started
+ *    with `-o pipefail` and without `-e`, with standard input closed unless
+ *    input was requested. That shell reads the source from a here-string on
+ *    file descriptor 3 through the image's `cat` (an inherited descriptor, so
+ *    it still works after the drop to another account) and `eval`s it with
+ *    fd 3 closed, which keeps `$0` (`bash`), `$LINENO` and the
+ *    `bash: line N:` error prefix of `bash -c`. Only that shell receives the
+ *    configured PATH (the `path` setting, with "$PATH" expanded to the
+ *    default PATH of step 2) and then the caller's environment overrides,
+ *    which never include PATH. The bootstrap's own report of a job a signal
+ *    ended (which would quote the wrapper) is discarded; the command's own
+ *    stderr is not;
  * 5. when the caller requested checkout paths on a dedicated execution, runs
  *    `archil checkout` for each path as root before the user's shell, installing
  *    the Archil CLI once when it is missing or lacks `checkout`, with one shared
@@ -39,8 +50,8 @@
  * `env` map returned here is the whole launch environment). Bash and `env`
  * are resolved with the image's own PATH first. The overrides are then
  * applied only to the user's shell, through `env NAME=value ...`. So a caller's
- * PATH, ENV, BASH_ENV or SHELLOPTS cannot run code in, or change, any
- * bootstrap check.
+ * ENV, BASH_ENV or SHELLOPTS cannot run code in, or change, any bootstrap
+ * check. PATH is refused: the `path` setting is the one way to change it.
  *
  * @summary Build the POSIX-sh launcher and Bash body that run a command inside an Archil guest
  */
@@ -54,6 +65,14 @@ import { DomainError } from "./errors.js";
 export const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
 /** Transport namespace for caller overrides; see the module comment. */
 export const OVERRIDE_ENV_PREFIX = `${RESERVED_ENV_PREFIX}ENV_`;
+/**
+ * Launch-environment name that carries the caller's source to the bootstrap
+ * body. It sits outside {@link OVERRIDE_ENV_PREFIX}, so it is never forwarded
+ * to the user's shell, and the body unsets it before running anything.
+ */
+export const SOURCE_ENV_NAME = `${RESERVED_ENV_PREFIX}SOURCE`;
+/** Refusal for a caller override of PATH, which the `path` setting owns. */
+export const PATH_OVERRIDE_REFUSAL = "env: set PATH with the path setting instead.";
 
 export interface BootstrapInput {
   executionId: string;
@@ -92,7 +111,7 @@ export interface Bootstrap {
   sentinel: string;
   /** Prefix of a single-line guest check-in failure report on stderr. */
   cleanupSentinel: string;
-  /** The complete provider environment for the launch: caller overrides under their inert transport names. */
+  /** The complete provider environment for the launch: caller overrides under their inert transport names, and the source under {@link SOURCE_ENV_NAME}. */
   env: Record<string, string>;
 }
 
@@ -185,19 +204,19 @@ export function toolPathDirectories(toolsDir: string): string[] {
 
 /**
  * Build the launcher script and launch environment for one execution. The
- * launcher is plain `sh` until it execs Bash; the caller's command is embedded
- * through nonce-delimited here-documents and never re-parsed by sh.
+ * launcher is plain `sh` until it execs Bash and holds none of the caller's
+ * text: the command travels in the launch environment and is never re-parsed
+ * by sh.
  *
  * @param input - Execution identity, command, working directory, environment overrides and tools directory
- * @param nonce - Unguessable token in the here-document delimiters and sentinel; random by default, fixed in tests
+ * @param nonce - Unguessable token in the here-document delimiter and sentinels; random by default, fixed in tests
  * @returns The script, failure sentinel and the full provider environment
- * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name or uses the reserved prefix
+ * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name, uses the reserved prefix or is PATH
  */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
   const sentinel = `__ARCHIL_MCP_BOOTSTRAP_${nonce}__`;
   const cleanupSentinel = `__ARCHIL_MCP_CLEANUP_${nonce}__`;
   const outer = `__ARCHIL_MCP_OUTER_${nonce}`;
-  const source = `__ARCHIL_MCP_SOURCE_${nonce}`;
   const tools = input.toolsDir;
   const mount = input.mountRoot ?? WORKSPACE_ROOT;
   const checkoutPaths = input.checkoutPaths ?? [];
@@ -212,8 +231,10 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
       );
     if (name.startsWith(RESERVED_ENV_PREFIX))
       throw new DomainError("INVALID_ARGUMENT", `Environment names beginning ${RESERVED_ENV_PREFIX} are reserved.`);
+    if (name === "PATH") throw new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL);
     env[`${OVERRIDE_ENV_PREFIX}${name}`] = value;
   }
+  env[SOURCE_ENV_NAME] = input.command;
 
   // Defaults apply in the trusted bootstrap shell; caller overrides replace them in the user's shell only.
   const exports = TOOL_ENVIRONMENT.map(([name, relative]) => `export ${name}=${shellQuote(`${tools}/${relative}`)}`);
@@ -236,6 +257,10 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
 
   const body = [
     `__amcp_fail() { printf '%s %s\\n' ${shellQuote(sentinel)} "$1" >&2; exit 125; }`,
+    // Take the source out of the environment before any tool, shim or the user's shell could inherit it.
+    `[ -n "\${${SOURCE_ENV_NAME}+set}" ] || __amcp_fail "the command source is missing from the launch environment"`,
+    `__amcp_source=$${SOURCE_ENV_NAME}`,
+    `unset ${SOURCE_ENV_NAME}`,
     // Resolve the utilities that launch the user shell and read the command from the image's own PATH.
     `__amcp_system_path=$PATH`,
     `__amcp_bash=$(command -v bash) && __amcp_envbin=$(command -v env) && __amcp_cat=$(command -v cat) || __amcp_fail "cannot resolve bash, env and cat"`,
@@ -251,12 +276,13 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     ...(checkoutPaths.length === 0 ? [] : checkoutPhase(checkoutPaths, sentinel, cleanupSentinel, checkoutQueueMs)),
     ...exports,
     ...userPath,
-    `__amcp_source=$("$__amcp_cat" <<'${source}'`,
-    input.command,
-    source,
-    `)`,
+    // The user's shell reads the source from an inherited fd 3 through the image's cat: reopening
+    // /dev/fd/3 would fail once setpriv has dropped root, and the source stays out of every argv.
+    `__amcp_reader="eval \\"\\$($(printf %q "$__amcp_cat") <&3)\\" 3<&-"`,
+    // fd 4 keeps the real stderr for the user's shell; the bootstrap's own job reports go to /dev/null.
+    `exec 4>&2`,
     // The user's shell alone receives the caller's overrides; the bootstrap shell never holds them.
-    `(`,
+    `{ (`,
     `  __amcp_args=()`,
     `  for __amcp_name in $(compgen -e); do`,
     `    case "$__amcp_name" in ${OVERRIDE_ENV_PREFIX}?*)`,
@@ -264,12 +290,13 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `      unset "$__amcp_name";;`,
     `    esac`,
     `  done`,
-    `  exec ${runAs?.launch ?? ""}"$__amcp_envbin"${runAs?.environment ?? ""}${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -c "$__amcp_source" bash`,
-    `)${redirect}`,
+    `  exec ${runAs?.launch ?? ""}"$__amcp_envbin"${runAs?.environment ?? ""}${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -o pipefail -c "$__amcp_reader" bash 3<<<"$__amcp_source"`,
+    `)${redirect} 2>&4 4>&-; } 2>/dev/null`,
     ...(checkoutPaths.length === 0
       ? [`exit $?`]
       : [
           `__amcp_status=$?`,
+          `exec 4>&-`,
           // Root check-in runs after the user command, so restore the image PATH before its tools execute.
           `PATH=$__amcp_system_path`,
           `__amcp_checkin_acquired`,

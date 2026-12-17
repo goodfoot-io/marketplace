@@ -27,6 +27,8 @@ import {
   corepackShim,
   DEFAULT_LANG,
   NONINTERACTIVE_ENVIRONMENT,
+  PATH_OVERRIDE_REFUSAL,
+  SOURCE_ENV_NAME,
   shellQuote,
   TOOL_ENVIRONMENT,
 } from "../src/runtime.js";
@@ -176,11 +178,18 @@ describe("buildBootstrap", () => {
     expect(result.stdout).toBe("less|\n");
   });
 
-  it("lets explicit overrides replace defaults, including PATH", () => {
-    const result = run('printf "%s|%s|%s\\n" "$NPM_CONFIG_PREFIX" "$PATH" "$UV_CACHE_DIR"', {
-      envOverrides: { NPM_CONFIG_PREFIX: "/custom", PATH: "/only/here:/usr/bin:/bin" },
+  it("lets explicit overrides replace defaults", () => {
+    const result = run('printf "%s|%s\\n" "$NPM_CONFIG_PREFIX" "$UV_CACHE_DIR"', {
+      envOverrides: { NPM_CONFIG_PREFIX: "/custom" },
     });
-    expect(result.stdout).toBe(`/custom|/only/here:/usr/bin:/bin|${mount}/.tools/cache/uv\n`);
+    expect(result.stdout).toBe(`/custom|${mount}/.tools/cache/uv\n`);
+  });
+
+  it("refuses a PATH override and points to the path setting", () => {
+    expect(() => run("true", { path: ["/configured", "$PATH"], envOverrides: { PATH: "/mine" } })).toThrow(
+      new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL),
+    );
+    expect(PATH_OVERRIDE_REFUSAL).toBe("env: set PATH with the path setting instead.");
   });
 
   it("expands the $PATH entry of a configured path to the default PATH", () => {
@@ -209,11 +218,6 @@ describe("buildBootstrap", () => {
     expect(existsSync(join(mount, ".tools/npm/bin"))).toBe(true);
   });
 
-  it("lets a caller's PATH override replace the configured path", () => {
-    const result = run('printf "%s\\n" "$PATH"', { path: ["/configured", "$PATH"], envOverrides: { PATH: "/mine" } });
-    expect(result.stdout).toBe("/mine\n");
-  });
-
   it("does not let a configured path inject shell syntax", () => {
     const result = run('printf "%s\\n" "$PATH"', { path: ["/a'b$(touch x)", "$PATH"] });
     expect(result.stdout.startsWith("/a'b$(touch x):")).toBe(true);
@@ -223,14 +227,18 @@ describe("buildBootstrap", () => {
   it("transports overrides inertly so they cannot alter bootstrap checks", () => {
     const hook = join(outside, "hook.sh");
     writeFileSync(hook, `touch ${shellQuote(join(outside, "hooked"))}\n`);
-    // A Bash builtin expansion listing variable names by prefix; the user PATH has no utilities.
+    // A Bash builtin expansion listing variable names by prefix.
     const leaked = "$" + "{!ARCHIL_MCP_INTERNAL_*}";
-    const result = run(`printf "%s|%s|[%s]\\n" "$PATH" "$FOO" "${leaked}"`, {
-      envOverrides: { PATH: "/nowhere", BASH_ENV: hook, ENV: hook, SHELLOPTS: "xtrace", FOO: "a b\nc" },
+    const tools = `${mount}/.tools`;
+    const result = run(`printf "%s|%s|[%s]\\n" "$PATH" "$FOO" "${leaked}"; false | true`, {
+      envOverrides: { BASH_ENV: hook, ENV: hook, SHELLOPTS: "xtrace", FOO: "a b\nc" },
     });
-    // The user shell honours its own BASH_ENV and xtrace; the bootstrap did not.
-    expect(result.status).toBe(0);
-    expect(result.stdout).toBe("/nowhere|a b\nc|[]\n");
+    // The user shell honours its own BASH_ENV and xtrace, and pipefail stays on; the bootstrap did neither.
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe(
+      `${tools}/npm/bin:${tools}/corepack/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}|a b\nc|[]\n`,
+    );
+    expect(existsSync(join(outside, "hooked"))).toBe(true);
     expect(result.stderr).not.toContain("__amcp");
     expect(result.stderr).toContain("+ printf");
   });
@@ -240,12 +248,111 @@ describe("buildBootstrap", () => {
       executionId: "e",
       command: "true",
       cwd: "/mnt/archil",
-      envOverrides: { PATH: "/x", BASH_ENV: "/y" },
+      envOverrides: { SHELLOPTS: "/x", BASH_ENV: "/y" },
       stdinOpen: false,
       terminal: false,
       toolsDir: "/mnt/archil/.tools",
     });
-    expect(bootstrap.env).toEqual({ ARCHIL_MCP_INTERNAL_ENV_PATH: "/x", ARCHIL_MCP_INTERNAL_ENV_BASH_ENV: "/y" });
+    expect(bootstrap.env).toEqual({
+      ARCHIL_MCP_INTERNAL_ENV_SHELLOPTS: "/x",
+      ARCHIL_MCP_INTERNAL_ENV_BASH_ENV: "/y",
+      [SOURCE_ENV_NAME]: "true",
+    });
+  });
+
+  it("carries the source in the launch environment and never in the script", () => {
+    const command = "echo amcp-source-marker-0f3c; printf '%s\\n' \"it's\"";
+    const bootstrap = buildBootstrap({
+      executionId: "e",
+      command,
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+    });
+    expect(SOURCE_ENV_NAME).toBe("ARCHIL_MCP_INTERNAL_SOURCE");
+    expect(bootstrap.env[SOURCE_ENV_NAME]).toBe(command);
+    expect(bootstrap.script).not.toContain("amcp-source-marker-0f3c");
+  });
+
+  it("fails bootstrap when the launch environment lacks the source", () => {
+    const bootstrap = buildBootstrap({
+      executionId: "e",
+      command: `touch ${shellQuote(join(mount, "ran"))}`,
+      cwd: mount,
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: `${mount}/.tools`,
+      mountRoot: mount,
+    });
+    const result = spawnSync("/usr/bin/dash", ["-c", bootstrap.script], {
+      env: { PATH: HOST_PATH },
+      encoding: "utf8",
+      timeout: RUN_TIMEOUT_MS,
+    });
+    expect(result.status).toBe(125);
+    expect(result.stderr).toContain(`${bootstrap.sentinel} the command source is missing`);
+    expect(existsSync(join(mount, "ran"))).toBe(false);
+  });
+
+  it("reads the source through the image's cat on an inherited descriptor, never by reopening /dev/fd/3", () => {
+    const { script } = buildBootstrap({
+      executionId: "e",
+      command: "id",
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      runAs: { uid: 1000, gid: 1001 },
+    });
+    expect(script).toContain(`__amcp_reader="eval \\"\\$($(printf %q "$__amcp_cat") <&3)\\" 3<&-"`);
+    expect(script).not.toContain("/dev/fd/3");
+    expect(script).toContain('-o pipefail -c "$__amcp_reader" bash 3<<<"$__amcp_source"');
+  });
+
+  it("runs the command with pipefail on and errexit off", () => {
+    const pipeline =
+      "false | true; echo $?; set +o pipefail; false | true; echo $?; set -o pipefail; yes | head -1 >/dev/null; echo $?; shopt -qo errexit && echo errexit; echo end";
+    expect(run(pipeline).stdout).toBe("1\n0\n141\nend\n");
+    expect(run(pipeline, { stdinOpen: true }).stdout).toBe("1\n0\n141\nend\n");
+    expect(run(pipeline, { stdinOpen: true, terminal: true }).stdout).toBe("1\n0\n141\nend\n");
+    expect(run("false | true").status).toBe(1);
+  });
+
+  it("keeps $0, $LINENO and the bash -c error prefix", () => {
+    const result = run('echo "$0 $LINENO"\nnosuchcmd-amcp\n(exit 3)');
+    expect(result.stdout).toBe("bash 1\n");
+    expect(result.stderr).toBe("bash: line 2: nosuchcmd-amcp: command not found\n");
+    expect(result.status).toBe(3);
+  });
+
+  it("closes descriptors 3 and 4 for the command and its children", () => {
+    const probe = 'for fd in 3 4; do { true >&$fd; } 2>/dev/null && echo "open $fd"; done; echo end';
+    const result = run(`${probe}; bash -c ${shellQuote(probe)}`);
+    expect(result.stdout).toBe("end\nend\n");
+  });
+
+  it("keeps a pkill -f on the command's own text from matching the shells that run it", () => {
+    const marker = `amcp-pkill-marker-${String(process.pid)}-${String(Date.now())}`;
+    const result = run(`pkill -f ${marker}; status=$?; echo after; exit $status`);
+    expect(result.stdout).toBe("after\n");
+    expect(result.status).toBe(1);
+  });
+
+  it("reports a signal death by status alone, without the wrapper's job report", () => {
+    const result = run("echo before; kill -BUS $$; echo after");
+    expect(result.status).toBe(135);
+    expect(result.stdout).toBe("before\n");
+    expect(result.stderr).toBe("");
+  });
+
+  it("keeps the command's own stderr when a signal ends it", () => {
+    const result = run("echo oops >&2; kill -BUS $$");
+    expect(result.status).toBe(135);
+    expect(result.stderr).toBe("oops\n");
   });
 
   it.each(["ARCHIL_MCP_INTERNAL_X", "1BAD", "A-B", "A=B", ""])("rejects the override name %j", (name) => {
@@ -569,6 +676,25 @@ describe("buildBootstrap", () => {
     expect(result.stderr).toContain(`${result.cleanupSentinel} checkin ${project} failed: checkin exploded`);
   });
 
+  it("checks in after a signal ends the command and keeps the wrapper's job report out of stderr", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    const log = join(outside, "archil.log");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(bin, "archil", `printf '%s\\n' "$*" >> ${shellQuote(log)}\nexit 0`);
+    const result = run("echo out; kill -BUS $$", { checkoutPaths: [project] }, undefined, {
+      PATH: `${bin}:${HOST_PATH}`,
+    });
+    expect(result.status).toBe(135);
+    expect(result.stdout).toBe("out\n");
+    expect(result.stderr).toBe("");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+      `--quiet checkout ${project}`,
+      `--quiet checkin ${project}`,
+    ]);
+  });
+
   it("resolves checkout utilities from the image PATH, not the writable shared tool directories", () => {
     const project = join(mount, "project");
     mkdirSync(project);
@@ -605,7 +731,7 @@ describe("buildBootstrap", () => {
       runAs: { uid: 1000, gid: 1001 },
       checkoutPaths: [project],
     });
-    expect(script.indexOf("__amcp_resolve_archil")).toBeLessThan(script.indexOf('__amcp_source=$("$__amcp_cat"'));
+    expect(script.indexOf("__amcp_resolve_archil")).toBeLessThan(script.indexOf("__amcp_reader="));
     expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf("export PATH="));
     expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf('"$__amcp_setpriv" --reuid'));
     expect(script).toContain(`__amcp_checkout_paths=(${shellQuote(project)})`);

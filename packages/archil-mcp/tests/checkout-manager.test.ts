@@ -97,11 +97,11 @@ describe("checkoutPaths validation and identity", () => {
 
   it("accounts for checkout bootstrap bytes against the provider command limit", async () => {
     const h = dedicatedHarness();
-    const checkoutPaths = Array.from({ length: 16 }, (_, index) => `${String(index)}${"x".repeat(4094)}`);
-    const error = await rejection(
-      h.manager.execCommand(execInput({ timeoutSeconds: 600, command: "x".repeat(30_000), checkoutPaths })),
-    );
+    // Each quote quadruples when the path is shell-quoted into the launch script.
+    const checkoutPaths = Array.from({ length: 16 }, (_, index) => `${String(index)}${"'".repeat(4094)}`);
+    const error = await rejection(h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths })));
     expect(error.code).toBe("INVALID_ARGUMENT");
+    expect(error.message).toContain("102400-byte command limit");
     expect(h.dedicated.creates).toHaveLength(0);
   });
 });

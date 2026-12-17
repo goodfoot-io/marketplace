@@ -13,6 +13,7 @@ import {
   SIGNALLED_EXIT_REASON,
 } from "../src/execution-manager.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
+import { SOURCE_ENV_NAME } from "../src/runtime.js";
 import {
   createHarness,
   execInput,
@@ -116,12 +117,15 @@ describe("routing", () => {
     const spec = h.serverless.starts[0];
     expect(spec).toMatchObject({ vcpuCount: 2, memSizeMib: 4096, terminal: false });
     expect(spec?.image).toEqual({ kind: "baseImage", ref: "example:latest", source: "cli" });
-    // Caller overrides travel only as inert namespaced data; the script never embeds their values.
-    expect(spec?.env).toEqual({ ARCHIL_MCP_INTERNAL_ENV_FOO: "caller-value-7f3a" });
+    // Caller overrides and the source travel only as inert namespaced data; the script embeds neither.
+    expect(spec?.env).toEqual({
+      ARCHIL_MCP_INTERNAL_ENV_FOO: "caller-value-7f3a",
+      ARCHIL_MCP_INTERNAL_SOURCE: "echo hi",
+    });
     expect(spec?.script).not.toContain("caller-value-7f3a");
     expect(spec?.timeoutSeconds).toBeGreaterThanOrEqual(119);
     expect(spec?.timeoutSeconds).toBeLessThanOrEqual(120);
-    expect(spec?.script).toContain("echo hi");
+    expect(spec?.script).not.toContain("echo hi");
   });
 
   it("runs commands as the configured account on both routes and reports it", async () => {
@@ -154,6 +158,7 @@ describe("routing", () => {
     expect(h.serverless.starts[0]?.env).toEqual({
       ARCHIL_MCP_INTERNAL_ENV_SHARED: "caller",
       ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
+      ARCHIL_MCP_INTERNAL_SOURCE: "echo hi",
     });
     const d = dedicatedHarness({ config: { commandEnv } });
     await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
@@ -214,11 +219,12 @@ describe("admission", () => {
     expect(result.resources).toEqual(shape);
   });
 
-  it("rejects a wrapped command above the provider's command limit before provisioning", async () => {
+  it("rejects a launch script above the provider's command limit before provisioning", async () => {
     const h = dedicatedHarness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
-    const error = await rejection(h.manager.execCommand(execInput({ command: "x".repeat(65_536) })));
+    const error = await rejection(h.manager.execCommand(execInput()));
     expect(error.code).toBe("INVALID_ARGUMENT");
     expect(error.message).toContain("102400-byte command limit");
+    expect(error.recovery).toContain("the command's own text is not part of the launch script");
     expect(h.dedicated.creates).toHaveLength(0);
   });
 
@@ -1233,7 +1239,7 @@ describe("listing", () => {
     const h = harness();
     const running = new FakeProcess();
     h.serverless.onStart = (spec) =>
-      spec.script.includes("sleep")
+      (spec.env[SOURCE_ENV_NAME] ?? "").includes("sleep")
         ? running
         : new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
     const done = (await h.manager.execCommand(execInput({ command: "true" }))) as Execution;
@@ -1315,7 +1321,7 @@ describe("listing", () => {
     const h = harness();
     const running = new FakeProcess().emit("stdout", "working\n");
     h.serverless.onStart = (spec) =>
-      spec.script.includes("sleep")
+      (spec.env[SOURCE_ENV_NAME] ?? "").includes("sleep")
         ? running
         : new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
     const done = (await h.manager.execCommand(execInput({ command: "true\necho second line" }))) as Execution;
