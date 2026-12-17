@@ -1096,7 +1096,7 @@ describe("observation", () => {
     expect(result.status).toBe("running");
     expect(process.killed).toBe(0);
 
-    // A state change during the call ends the wait even though no output arrives.
+    // A command that ends during the call ends the wait without output (its final state is detected as resting).
     setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 100);
     const ending = Date.now();
     const ended = await h.manager.readProcess(
@@ -1104,6 +1104,74 @@ describe("observation", () => {
     );
     expect(Date.now() - ending).toBeLessThan(2000);
     expect(ended.status).toBe("exited");
+  });
+
+  it("ends a read's wait when the execution starts during the call, before any output", async () => {
+    // A wait cap above the read's 5 seconds, so a missed wake shows as a full wait.
+    const h = harness({ limits: { initialObservationSeconds: 0 }, config: { maxWaitSeconds: 10 } });
+    let resolveStart: ((process: FakeProcess) => void) | undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        resolveStart = resolve;
+      });
+    const process = new FakeProcess();
+    const started = (await h.manager.execCommand(execInput({ verbose: false }))) as CompactPage;
+    expect(started.status).toBe("starting");
+    await until(() => resolveStart !== undefined);
+    setTimeout(() => resolveStart?.(process), 100);
+    const waiting = Date.now();
+    const result = await h.manager.readProcess(
+      read(String(started.executionId), { waitSeconds: 5, maxOutputBytes: 32_768 }),
+    );
+    // Only the starting → running state change can end this wait: there is no output and the command is active.
+    expect(Date.now() - waiting).toBeLessThan(2000);
+    expect(result.status).toBe("running");
+    expect(result.output).toEqual([]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("refuses a foreign cursor on write_stdin and terminate_process before acting, with tool-specific recovery", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.serverless.onStart = (spec) =>
+      spec.script.includes("cat")
+        ? process
+        : new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput({ command: "cat", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const other = (await h.manager.execCommand(execInput({ command: "b" }))) as Execution;
+    const foreign = String(other.nextCursor);
+
+    const written = await rejection(
+      h.manager.writeStdin(write(started.executionId, { data: "hello\n", cursor: foreign })),
+    );
+    expect(written.code).toBe("CURSOR_INVALID");
+    expect(written.context.restartCursor).toBeUndefined();
+    expect(written.recovery).toBe(
+      "The input was not sent. Retry with the Next cursor from the latest result for this execution, or omit cursor.",
+    );
+    expect(process.inputs).toEqual([]);
+
+    const stopped = await rejection(
+      h.manager.terminateProcess({
+        executionId: started.executionId,
+        cursor: foreign,
+        waitSeconds: 0,
+        maxOutputBytes: 32_768,
+        raw: false,
+        verbose: true,
+      }),
+    );
+    expect(stopped.code).toBe("CURSOR_INVALID");
+    expect(stopped.context.restartCursor).toBeUndefined();
+    expect(stopped.recovery).toBe(
+      "The stop was not requested. Retry with the Next cursor from the latest result for this execution, or with from.",
+    );
+    expect(process.killed).toBe(0);
+    const after = await h.manager.readProcess(read(started.executionId, { from: "start" }));
+    expect(after.status).toBe("running");
+    expect(after.stopRequested ?? null).toBeNull();
+    process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
   it("rejects forged and foreign cursors and distinguishes stale handles", async () => {

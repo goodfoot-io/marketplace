@@ -84,8 +84,17 @@ const REATTACH_ATTEMPTS = 3;
 const CONFLICT_LISTING_MS = 3_000;
 /** Most blocking checkouts one conflict message names. */
 const CONFLICT_BLOCKERS_SHOWN = 5;
-/** Where a reader with an unusable cursor continues: its latest cursor, or an explicit start. */
-const CURSOR_INVALID_RECOVERY = "Pass the Next cursor from the latest result for this execution, or read with from.";
+/**
+ * What each tool that takes an output cursor tells a caller whose cursor is unusable. Restarting
+ * from the earliest retained output would replay it all, so each points at the latest cursor.
+ */
+const CURSOR_INVALID_RECOVERY = {
+  read: "Pass the Next cursor from the latest result for this execution, or read with from.",
+  write:
+    "The input was not sent. Retry with the Next cursor from the latest result for this execution, or omit cursor.",
+  terminate:
+    "The stop was not requested. Retry with the Next cursor from the latest result for this execution, or with from.",
+} as const;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
@@ -2030,7 +2039,9 @@ export class ExecutionManager {
     // it waits for output past the current end either way.
     const transcript = record.transcript;
     const position =
-      input.cursor === undefined ? transcript.latestPageStart(record.terminal) : this.position(record, input.cursor);
+      input.cursor === undefined
+        ? transcript.latestPageStart(record.terminal)
+        : this.position(record, input.cursor, "write");
     const start: PageOrigin = {
       position,
       wakeAt: input.cursor === undefined ? transcript.latest : position,
@@ -2242,7 +2253,7 @@ export class ExecutionManager {
     // character or terminal escape sequence the output has only begun.
     const start =
       input.cursor !== undefined
-        ? this.position(record, input.cursor)
+        ? this.position(record, input.cursor, "read")
         : input.from === "start"
           ? record.transcript.earliest
           : tail
@@ -2280,7 +2291,8 @@ export class ExecutionManager {
     const record = this.lookup(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
-    const start = input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor);
+    const start =
+      input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor, "terminate");
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const finished = record.status === "exited" || record.status === "failedToStart";
     const awaitsCleanup = record.cleanup.status !== "confirmed";
@@ -2787,17 +2799,26 @@ export class ExecutionManager {
     return this.deps.codec.sealCursor(record.cursorHandle, position);
   }
 
-  private position(record: ExecutionRecord, cursor: string): number {
+  /**
+   * Resolve an output cursor to a transcript position, before the calling tool acts.
+   *
+   * @param record - Execution the cursor must belong to
+   * @param cursor - Sealed cursor the caller passed
+   * @param tool - Which tool is asking, which decides the recovery for an unusable cursor
+   * @returns The position the cursor names
+   * @throws {DomainError} `CURSOR_INVALID` for a cursor not issued for this execution or beyond the retained output; `CURSOR_EXPIRED` for one before the earliest retained output
+   */
+  private position(record: ExecutionRecord, cursor: string, tool: keyof typeof CURSOR_INVALID_RECOVERY): number {
     const payload = this.deps.codec.openCursor(cursor);
     if (payload === undefined || payload.execution !== record.cursorHandle)
       throw new DomainError("CURSOR_INVALID", "The cursor was not issued for this execution by this server instance.", {
         context: { executionId: record.executionId },
-        recovery: CURSOR_INVALID_RECOVERY,
+        recovery: CURSOR_INVALID_RECOVERY[tool],
       });
     if (payload.position > record.transcript.latest)
       throw new DomainError("CURSOR_INVALID", "The cursor is beyond the retained output.", {
         context: { executionId: record.executionId },
-        recovery: CURSOR_INVALID_RECOVERY,
+        recovery: CURSOR_INVALID_RECOVERY[tool],
       });
     if (payload.position < record.transcript.earliest)
       throw new DomainError("CURSOR_EXPIRED", "Output before the earliest retained position is no longer available.", {

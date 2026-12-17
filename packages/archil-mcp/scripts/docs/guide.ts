@@ -102,7 +102,8 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   STALE_HANDLE: "The handle was issued by a different server instance, for example before a restart.",
   OPERATION_CONFLICT: "The `operationId` was already used with different arguments.",
   WRITE_CONFLICT: "The `writeId` was already used with different input.",
-  CURSOR_INVALID: "The cursor or continuation token was not issued for this execution or query.",
+  CURSOR_INVALID:
+    "The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the Next cursor from the latest result for this execution, or use from (write_stdin: omit cursor).",
   CURSOR_EXPIRED: "The cursor points at output or listing state that is no longer retained.",
   STDIN_UNAVAILABLE: "The execution was started without `stdin` or `terminal`.",
   STDIN_CLOSED: "Standard input was already closed.",

@@ -487,7 +487,7 @@ Each code and its default recovery text:
 | `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | Use list_processes on this instance. |
 | `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId. |
 | `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId. |
-| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query. | Use a cursor from a previous response. |
+| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the Next cursor from the latest result for this execution, or use from (write_stdin: omit cursor). | Use a cursor from a previous response. |
 | `CURSOR_EXPIRED` | The cursor points at output or listing state that is no longer retained. | Continue from the restart cursor. |
 | `STDIN_UNAVAILABLE` | The execution was started without `stdin` or `terminal`. | Start the command with stdin or terminal set to true. |
 | `STDIN_CLOSED` | Standard input was already closed. | Observe the execution with read_process. |
