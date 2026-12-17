@@ -152,13 +152,13 @@
             "description": "Execution ID to inspect."
           },
           "cursor": {
-            "description": "Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call.",
+            "description": "Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: \"exit\" it returns the end of the output instead.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
           },
           "from": {
-            "description": "\"start\" reads from the earliest retained output; \"end\" reads the last part of it. Omit both this and cursor to read only output new to the call.",
+            "description": "\"start\" reads from the earliest retained output; \"end\" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: \"exit\", the end of the output.",
             "type": "string",
             "enum": [
               "start",

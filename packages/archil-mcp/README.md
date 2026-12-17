@@ -410,8 +410,8 @@ Results are compact by default: a grouped status line, output when there is any,
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution ID to inspect. |
-| `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call. |
-| `from` | `"start"` or `"end"` | — | "start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call. |
+| `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead. |
+| `from` | `"start"` or `"end"` | — | "start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: "exit", the end of the output. |
 | `waitSeconds` | integer, 0–50 | `10` | Waiting does not extend the execution deadline. |
 | `until` | `"output"` or `"exit"` | — | Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
