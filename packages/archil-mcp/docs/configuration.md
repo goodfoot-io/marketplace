@@ -419,7 +419,7 @@ Values are used exactly as written: nothing is expanded, so `"$HOME"` stays the 
 3. The config file's `env`.
 4. The call's own `env`.
 
-So a call's `env` wins over everything, including a configured `PATH`. The call's `env` and the configured `env` together must stay within 128 entries and 65,536 UTF-8 bytes; when they do not, the call fails with `INVALID_ARGUMENT` and an error that says the configured variables count towards the limit. Configured and caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
+So a call's `env` wins over everything except `PATH`, which it may not set: a call whose `env` holds `PATH` fails with `INVALID_ARGUMENT` (`env: set PATH with the path setting instead.`), and the interactive shell's `export PATH=…` is refused the same way. The command's own source can still change `PATH` for itself. The call's `env` and the configured `env` together must stay within 128 entries and 65,536 UTF-8 bytes; when they do not, the call fails with `INVALID_ARGUMENT` and an error that says the configured variables count towards the limit. Configured and caller variables reach only the user's command, not the launcher, so they cannot change the launcher's own checks.
 
 ## File owner
 

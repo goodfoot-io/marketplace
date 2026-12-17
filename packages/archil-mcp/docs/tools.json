@@ -3,7 +3,7 @@
     {
       "name": "exec_command",
       "title": "Shell",
-      "description": "Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: \"end\" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them.",
+      "description": "Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: \"end\" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -18,7 +18,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 65536,
-            "description": "Bash source to execute."
+            "description": "Bash source to execute; runs with pipefail on and errexit off."
           },
           "label": {
             "description": "Short label shown in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; not in compact results.",

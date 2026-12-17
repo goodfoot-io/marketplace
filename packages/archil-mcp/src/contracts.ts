@@ -32,7 +32,7 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them.',
+    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&.',
   read_process: "Wait for output or a state change from an execution and return a page; reading consumes nothing.",
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
   terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",
@@ -186,7 +186,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
   return {
     exec_command: z
       .object({
-        command: z.string().min(1).max(65_536).describe("Bash source to execute."),
+        command: z.string().min(1).max(65_536).describe("Bash source to execute; runs with pipefail on and errexit off."),
         label: z
           .string()
           .min(1)
