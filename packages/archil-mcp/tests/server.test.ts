@@ -150,11 +150,10 @@ describe("preparation gate", () => {
 });
 
 describe("initialize instructions", () => {
-  it("fit Claude Code's 4,096-character limit and lead with the words a tool search matches", async () => {
+  it("lead with the words a tool search matches", async () => {
     const { client } = await connect();
     const instructions = client.getInstructions() ?? "";
     expect(instructions).toBe(SERVER_INSTRUCTIONS);
-    expect(instructions.length).toBeLessThan(4096);
     const opening = instructions.slice(0, 160).toLowerCase();
     for (const word of ["shell", "run commands", "remote", "sandbox", "files", "/mnt/archil"])
       expect(opening, word).toContain(word);

@@ -33,7 +33,7 @@
     "packages/archil-mcp/tests/init.test.ts": [],
     "packages/archil-mcp/tests/startup.test.ts": [],
     "packages/archil-mcp/tests/response-text.test.ts": [],
-    "packages/archil-mcp/tests/operating-rules.test.ts": [],
+    "packages/archil-mcp/tests/operating-rules.test.ts": ["packages/archil-mcp/skills/**"],
     "packages/archil-mcp/tests/checkout.test.ts": [],
     "packages/archil-mcp/tests/checkout-manager.test.ts": [],
     "packages/archil-mcp/tests/adapters-checkout.test.ts": [],

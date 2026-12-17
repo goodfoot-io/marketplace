@@ -372,7 +372,7 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 
 **Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
-> Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running; a client with MCP tasks gets a task instead.
+> Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -403,7 +403,7 @@ Results are compact by default: a grouped status line, output when there is any,
 
 **Description** sent to the model, with title "Read output" (read-only, non-destructive, idempotent):
 
-> Wait for output or a state change from an execution and return a page of output; reading does not consume output.
+> Wait for output or a state change from an execution and return a page; reading consumes nothing. Pass the last cursor to continue; without cursor or from, it starts at the earliest retained output (until: "exit" returns the end).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -474,7 +474,7 @@ A page fits the result byte budget; when the result ends with `Continue with con
 
 **Description** sent to the model, with title "List executions" (read-only, non-destructive, idempotent):
 
-> List executions with status, exit code, output size and timing.
+> List executions with status, exit code, output size and timing. operationId finds a retried command; includeServerInfo adds defaults, limits and the contract version.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -497,7 +497,7 @@ For binary data, `encoding: "base64"` returns the file, up to 1 MiB, in lossless
 
 **Description** sent to the model, with title "Read file" (read-only, non-destructive, idempotent):
 
-> Read a UTF-8 text file page by page, or binary content as base64 chunks up to 1 MiB. Symlinks are not followed.
+> Read a UTF-8 text file a page of lines at a time (the result names the offset that continues), or binary as base64 chunks up to 1 MiB. Symlinks are not followed, and a path through a symlinked directory fails naming the link: use exec_command (readlink, or cat, which follows links).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -517,7 +517,7 @@ The object API does not wait for commands that have the file open. A running com
 
 **Description** sent to the model, with title "Write file" (changes state, destructive, idempotent):
 
-> Create or replace a file up to 1 MiB. Missing parent directories are created; symlinks are not followed, and writing over one replaces it.
+> Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. Use edit_file for partial changes.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -536,7 +536,7 @@ A path that passes through a symbolic link in a parent directory is not followed
 
 **Description** sent to the model, with title "Edit file" (changes state, destructive, not idempotent):
 
-> Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none are written, and symlinks are not followed.
+> Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (from read_file or stat_file) refuses with FILE_CHANGED if the file changed since. Symlinks are not followed: use exec_command.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -553,7 +553,7 @@ A recursive listing leaves out `.git` and `node_modules` directories at any dept
 
 **Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
 
-> List a directory's immediate entries, or recursively list only files; symlinks are listed as empty files.
+> List a directory's entries, or recursively list only files, skipping .git and node_modules unless exclude says otherwise; use it instead of ls or find. Symlinks appear as empty files and are not followed: inspect them with exec_command (readlink).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -571,7 +571,7 @@ A symbolic link, or a path that passes through one in a parent directory, is not
 
 **Description** sent to the model, with title "Inspect file" (read-only, non-destructive, idempotent):
 
-> Return file or directory metadata, including ETag; symlinks are not supported.
+> Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -585,7 +585,7 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 
 **Description** sent to the model, with title "Find files" (read-only, non-destructive, idempotent):
 
-> Find files matching a glob pattern; returns files only and treats symlinks as empty files.
+> Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed: use exec_command.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|

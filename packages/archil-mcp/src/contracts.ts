@@ -32,22 +32,24 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    "Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running; a client with MCP tasks gets a task instead.",
+    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them.',
   read_process:
-    "Wait for output or a state change from an execution and return a page of output; reading does not consume output.",
+    'Wait for output or a state change from an execution and return a page; reading consumes nothing. Pass the last cursor to continue; without cursor or from, it starts at the earliest retained output (until: "exit" returns the end).',
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
   terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",
-  list_processes: "List executions with status, exit code, output size and timing.",
+  list_processes:
+    "List executions with status, exit code, output size and timing. operationId finds a retried command; includeServerInfo adds defaults, limits and the contract version.",
   read_file:
-    "Read a UTF-8 text file page by page, or binary content as base64 chunks up to 1 MiB. Symlinks are not followed.",
+    "Read a UTF-8 text file a page of lines at a time (the result names the offset that continues), or binary as base64 chunks up to 1 MiB. Symlinks are not followed, and a path through a symlinked directory fails naming the link: use exec_command (readlink, or cat, which follows links).",
   write_file:
-    "Create or replace a file up to 1 MiB. Missing parent directories are created; symlinks are not followed, and writing over one replaces it.",
+    "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. Use edit_file for partial changes.",
   edit_file:
-    "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none are written, and symlinks are not followed.",
+    "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (from read_file or stat_file) refuses with FILE_CHANGED if the file changed since. Symlinks are not followed: use exec_command.",
   list_files:
-    "List a directory's immediate entries, or recursively list only files; symlinks are listed as empty files.",
-  stat_file: "Return file or directory metadata, including ETag; symlinks are not supported.",
-  glob: "Find files matching a glob pattern; returns files only and treats symlinks as empty files.",
+    "List a directory's entries, or recursively list only files, skipping .git and node_modules unless exclude says otherwise; use it instead of ls or find. Symlinks appear as empty files and are not followed: inspect them with exec_command (readlink).",
+  stat_file:
+    "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).",
+  glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed: use exec_command.",
 });
 
 export interface StartupDefaults {

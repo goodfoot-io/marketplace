@@ -1,12 +1,68 @@
 /**
- * Pins the operating rules the server publishes: the contract version that
- * identifies a session's tool contract.
+ * Pins the operating rules the server publishes. Each rule is checked by the
+ * tokens that carry its meaning, not by its sentence, so rewording passes and
+ * dropping a rule fails. Also holds the built-in instructions to half of
+ * Claude Code's 4,096-character limit, checks that every parameter they name
+ * exists, and covers the derived contract version.
  *
- * @summary Tests for the derived contract version
+ * @summary Pinned-rule, size and identifier tests for instructions and tool descriptions, and contract-version tests
  */
 
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import { contractVersion, hashContract, type ToolContract } from "../src/contract-version.js";
+import { buildInputSchemas, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
+import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
+import { BUNDLED_SKILL_URI } from "../src/skills.js";
+
+type Where = ToolName | "instructions";
+
+/** Where a rule must live, and the tokens that carry its meaning. */
+const RULES: [rule: string, where: Where, tokens: string[]][] = [
+  ["continuation", "exec_command", ["read_process", "cursor", 'from: "end"']],
+  ["cursor", "read_process", ["cursor", "without cursor"]],
+  ["durability", "exec_command", ["unverified"]],
+  ["write race", "write_file", ["open", "old file"]],
+  ["etag", "edit_file", ["expectedEtag", "FILE_CHANGED"]],
+  ["etag source", "stat_file", ["ETag", "expectedEtag"]],
+  ...(["read_file", "stat_file", "list_files", "glob", "edit_file"] as const).map((tool): [string, Where, string[]] => [
+    "symlink route",
+    tool,
+    ["ymlink", "exec_command"],
+  ]),
+  ["read preference", "instructions", ["read_file", "glob", "list_files", "stat_file", "cat", "ls", "find"]],
+  ["read preference", "list_files", ["find"]],
+  ["read preference", "glob", ["find"]],
+  ["operationId", "instructions", ["Set operationId", "list_processes"]],
+  ["skill pointer", "instructions", [BUNDLED_SKILL_URI]],
+  ["contract", "instructions", [`Contract ${contractVersion()}`]],
+];
+
+const text = (where: Where): string => (where === "instructions" ? SERVER_INSTRUCTIONS : TOOL_DESCRIPTIONS[where]);
+
+describe("pinned rules", () => {
+  it.each(RULES)("%s in %s", (_rule, where, tokens) => {
+    for (const token of tokens) expect(text(where), token).toContain(token);
+  });
+});
+
+describe("built-in instructions", () => {
+  it("leave at least half of Claude Code's 4,096 characters to the configured text", () => {
+    expect(SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(2048);
+  });
+
+  it("name only parameters that some tool publishes", () => {
+    const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 });
+    const parameters = new Set(
+      TOOL_NAMES.flatMap((name) =>
+        Object.keys((z.toJSONSchema(schemas[name], { io: "input" }) as { properties: object }).properties),
+      ),
+    );
+    const named = SERVER_INSTRUCTIONS.match(/\b[a-z]+[A-Za-z]*(?:Id|Seconds|Paths)\b/gu) ?? [];
+    expect(named.length).toBeGreaterThan(0);
+    for (const name of named) expect(parameters, name).toContain(name);
+  });
+});
 
 const BASE: ToolContract = {
   names: ["read_file", "glob"],

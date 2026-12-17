@@ -6,20 +6,23 @@
  * @summary Built-in and configured server instructions
  */
 
+import { contractVersion } from "./contract-version.js";
+
 /**
- * Built-in server instructions. Clients that search their tools match against
- * these words, so the ones a search would use come first. Kept under the
- * 4,096 characters Claude Code accepts.
+ * Built-in server instructions: only the rules agents get wrong, the pointer
+ * to the bundled skill, and the contract version. Clients that search their
+ * tools match against these words, so the ones a search would use come first.
+ * Kept within half of the 4,096 characters Claude Code accepts, leaving the
+ * other half to the configured text.
  */
 export const SERVER_INSTRUCTIONS = [
   "Shell and files on a remote Archil disk: run commands (Bash) in a cloud sandbox, and read, write, edit, list and search files at /mnt/archil.",
-  'Run a command with exec_command. Each command starts in a fresh environment with a cold file cache, so only files under /mnt/archil persist between commands; batch related steps into one command. Pass waitSeconds (up to 50) to exec_command for commands expected to finish soon. A client with MCP tasks gets a task for a command still running after the wait and receives its result when the command ends; cancelling the task stops the command. Without tasks, follow a command that is still running with read_process, using until: "exit" to wait for its end and read only the end of its output.',
-  "Optional checkoutPaths takes an exclusive write lock over those paths, waiting checkoutWaitSeconds (default 5) before the command starts; while held, other executions writing beneath them fail with EROFS and write_file or edit_file fails with DELEGATION_CONFLICT. A checkout also serves file opens beneath it locally instead of from the server, so file-heavy commands (tests, linters, builds, find, tar) run much faster with checkoutPaths on the narrowest subtrees they read, such as node_modules and source directories; a parent cannot be checked out while another execution holds a path beneath it.",
-  "flock and fcntl locks only exclude processes in the same command; checkoutPaths is the only lock across sandboxes. Publish shared results by writing a temporary file on the same disk and renaming it into place.",
-  "The file tools (read_file, edit_file, write_file, list_files, glob, stat_file) start no compute. Their relative paths resolve from /mnt/archil, never from a command's cwd.",
-  "read_file returns a page of lines and says which offset or charOffset continues when more remains, or gives a continuationToken for base64 chunks. Change part of a file with edit_file rather than rewriting it with write_file.",
-  "Recursive list_files and glob skip .git and node_modules unless exclude says otherwise, and report skipped directories as excluded.",
-  "Reuse operationId, writeId and cursors exactly when recovering a lost response.",
+  'Each exec_command starts fresh with a cold file cache and only /mnt/archil persists, so batch related steps. Set waitSeconds (up to 50) for commands that finish soon. A client with MCP tasks gets a task for a command still running; cancelling the task stops it. Otherwise follow it with read_process until: "exit".',
+  "Set operationId on any command that changes state or runs long. After a lost reply, look it up with list_processes operationId before re-running; reuse operationId, write_stdin's writeId and cursors exactly.",
+  "checkoutPaths takes an exclusive write lock across sandboxes (other writers get EROFS or DELEGATION_CONFLICT), waiting checkoutWaitSeconds (default 5), and serves file opens locally: give file-heavy commands (tests, builds, find) the narrowest subtrees they read. flock only excludes within one command. Publish shared results by writing a temp file on the disk and renaming it.",
+  "Prefer read_file, glob, list_files and stat_file to cat, ls and find: they start no compute, and their relative paths resolve from /mnt/archil. Change part of a file with edit_file.",
+  // The skill URI is written out because only serve.ts loads skills.ts; tests/operating-rules.test.ts pins it to BUNDLED_SKILL_URI.
+  `Manual: skill://archil-mcp/SKILL.md. Contract ${contractVersion()}.`,
 ].join(" ");
 
 /** Separates the built-in text from the configured text. */
