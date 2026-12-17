@@ -23,7 +23,8 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `src/shell.ts`, `src/shell-cli.ts` | `archil-mcp shell`: line parsing, built-in commands, output streaming and status mapping (`shell.ts`); modes, prompt, Ctrl-C and process wiring (`shell-cli.ts`). It runs every line through `ExecutionManager`, so a behavior change there affects the shell and the MCP tools alike. |
 | `src/copy.ts`, `src/copy-cli.ts` | `archil-mcp cp`: operand parsing, planning, uploads (single PUT or multipart), resumable downloads, retries and interrupt cleanup (`copy.ts`); reporting, progress line and exit status (`copy-cli.ts`). Its arguments are parsed by `parseCopyConfig` in `config.ts`, whose `COPY_USAGE` feeds the generated `copy-help` block. Streaming, conditional and multipart requests live in `ObjectClient`. |
 | `src/init.ts`, `src/prompt.ts` | `archil-mcp init`: the setup wizard (key check, disk choice or creation, in-place updates of `./archil-mcp.json` and `./.env.archil`, `.gitignore` offer, post-write check) with injectable account and check dependencies (`init.ts`); the terminal prompter with hidden input, menus, confirmations and Ctrl-C handling (`prompt.ts`). Its `INIT_USAGE` lives in `config.ts` and feeds the generated `init-help` block. |
-| `src/instructions.ts` | The built-in server instructions, and the configured `instructions` appended after them |
+| `src/instructions.ts` | The built-in server instructions (ending in the contract version), the configured `instructions` appended after them, and the startup notice when both pass Claude Code's 4,096 characters |
+| `src/contract-version.ts` | The contract version: an 8-hex-digit hash over the tool names, descriptions and input schemas, shown in the instructions, `list_processes includeServerInfo` and `server.ready` |
 | `src/skills.ts`, `skills/` | The bundled skill (`skills/archil-mcp/SKILL.md`, served as `skill://archil-mcp/SKILL.md`) and its strict loader, which rejects any catalog but exactly that one skill. The loader reads the whole bundle into memory at startup, so a running server keeps serving what it started with. Only `serve.ts` imports it; `startServer` loads it once, and the `serveStdio` factory passes it in `extensions` of every server instance. A content change needs no source change, but update the body and file-manifest assertions in `tests/skills.test.ts`, and its README-clause test while the placeholder sentence remains |
 | `src/server.ts` | `createServer(deps, era)`: the extensions per era (Skills on both, Tasks only on 2026-07-28), tool registration, annotations (short titles shown by Claude Code), the `exec_command` task decision for requests that declare tasks, and progress notifications for slow calls |
 | `src/tool-result.ts` | Rendering a tool's structured result or error to the plain-text `CallToolResult`, with the result byte budget and the 16 MiB outgoing bound; shared by the tool wrapper and the task store |
@@ -83,4 +84,15 @@ yarn workspace @goodfoot/archil-mcp run smoke:pack
 - **Keep CLI tests away from the package's `.env`.** The package directory holds the live `.env`, and the CLI loads `.env` and `.env.archil` from its working directory. Unit tests that run the CLI or parse config use a scratch working directory (as `tests/cli.test.ts` and `tests/config.test.ts` do) or `--no-env-file`, so they never pick up the real key.
 - **The server validates tool arguments itself.** `src/server.ts` publishes the zod schemas in `tools/list` but parses arguments in each handler, so invalid input returns the documented `INVALID_ARGUMENT` result. Do not switch to the MCP SDK's built-in input validation: it answers with plain-text errors outside the error contract.
 - **Tool descriptions and parameter descriptions are what the model reads.** Edit them in `src/contracts.ts`, then regenerate the docs.
+- **Each kind of guidance has one home.** Write as few tokens as keep the meaning, and put each fact in one place:
+
+  | Home | Holds |
+  |---|---|
+  | Built-in instructions (`src/instructions.ts`) | One line per rule agents get wrong, the skill pointer and the contract version; at most 2,048 characters, so the configured `instructions` keep the other half of Claude Code's 4,096 |
+  | Tool descriptions (`src/contracts.ts`) | Shape, the defaults and caps that change behaviour, which tool to prefer, and the next call for a partial or uncertain result |
+  | Bundled skill (`skills/`) | The manual |
+  | Result and error text (`src/response-text.ts`, `src/errors.ts`) | The next call at the point of need |
+
+  `tests/operating-rules.test.ts` pins the required rules by their key tokens and checks that every parameter the instructions name exists. A rewrite may reword a rule but must keep its tokens.
+- **The contract version is derived, never bumped.** It changes by itself when a tool name, parameter or description changes. A released contract change still needs a CHANGELOG line.
 - Package rules from `packages/CLAUDE.md` apply: no `any`, no disabled TypeScript, ESLint or Biome rules, and no simulated functionality.

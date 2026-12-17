@@ -445,7 +445,7 @@ Running as another account has the usual limits:
 
 ## Instructions for the model
 
-When a client connects, the server's `initialize` response carries instructions: a short built-in text saying what the tools do, such as that each command starts in a fresh environment and that relative file paths resolve from `/mnt/archil`. Claude Code adds them to the session context next to the tool names. The `instructions` key in `archil-mcp.json` adds your own text after the built-in text, separated by a blank line:
+When a client connects, the server's `initialize` response carries instructions: a short built-in text with the rules agents most often get wrong, such as that each command starts in a fresh environment and that the file tools are preferred over `cat`, `ls` and `find` for reads, plus a pointer to the bundled skill and the contract version (`Contract <hash>.`, also reported by `list_processes` with `includeServerInfo`). Claude Code adds them to the session context next to the tool names. The `instructions` key in `archil-mcp.json` adds your own text after the built-in text, separated by a blank line:
 
 ```json
 { "instructions": "The app lives in /mnt/archil/app. Run its tests with `yarn test` there, and put build output in /mnt/archil/out." }

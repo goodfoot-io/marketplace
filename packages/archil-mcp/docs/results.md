@@ -23,7 +23,7 @@ Every tool returns one plain-text block in MCP `content[0].text`. Results do not
 
 - `exec_command`, `read_process` and `terminate_process` start with `Execution: <id>`, followed by a status line, any warnings and output.
 - `write_stdin` starts with `Execution: <id>` and an `Input <writeId> …` line, followed by the same state and output lines.
-- `list_processes` starts with `Executions:`, or `Operation <id>: …` for a lookup, with optional `Workspace root:`, `Defaults:`, `Capabilities:` and `Limits:` lines.
+- `list_processes` starts with `Executions:`, or `Operation <id>: …` for a lookup, with optional `Workspace root:`, `Contract:`, `Defaults:`, `Capabilities:` and `Limits:` lines.
 - `read_file`, `write_file`, `edit_file` and `stat_file` print a line describing the file, followed by metadata lines and, for reads, `Content:` and the raw file content.
 - `list_files` and `glob` print a heading, one item per line, any `Excluded …` notice, and continuation information.
 - Errors print `Error CODE: message`, then `Recovery: …` and any context lines.
@@ -254,6 +254,7 @@ An empty listing prints `Executions: none`. When more summaries remain, the resu
 With `includeServerInfo: true`, the result starts with labeled lines:
 
 - `Workspace root: /mnt/archil`
+- `Contract: <hash>`, 8 hex digits derived from the tool names, descriptions and input schemas; it matches the `Contract` in the instructions when the session's tool list and instructions come from the same build
 - `Defaults: cwd …; tools …; <n> vCPU; <n> MiB; <n>s timeout; image …; user …`
 - `Capabilities: stdin; terminal 80x24` (facts the server provides)
 - `Limits: <name> <value>, …` for concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), result byte budget, input and file limits, and retention. To check for a tool in the image, run `command -v <tool>`.
