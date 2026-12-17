@@ -498,12 +498,24 @@ export class ExecutionManager {
   /**
    * Answer `tasks/cancel`: request the same stop as `terminate_process`.
    *
-   * @param _executionId - The task's ID, which is its execution ID
+   * The stop is requested whatever the verdict, through the same gate
+   * `terminate_process` uses, so a cancel and a terminate make identical
+   * provider calls. Only a cancel that arrives while the verdict is still
+   * open can make the task `cancelled`; the answer is an acknowledgement,
+   * and the task stays working until the stop is confirmed.
+   *
+   * @param executionId - The task's ID, which is its execution ID
    * @returns True when a task is bound under that ID
-   * @throws {Error} Always, until the task contract is implemented
    */
-  cancelTask(_executionId: string): boolean {
-    throw new Error("Not Implemented");
+  cancelTask(executionId: string): boolean {
+    const bound = this.taskRecord(executionId);
+    if (bound === undefined) return false;
+    const { record, task } = bound;
+    const verdictOpen = task.terminal === null;
+    if (verdictOpen) task.cancelRequested = true;
+    this.deps.logger.event("task.cancel_requested", { executionId, verdictOpen });
+    this.requestStop(record);
+    return true;
   }
 
   /**
@@ -2222,9 +2234,10 @@ export class ExecutionManager {
     const start = input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor);
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const finished = record.status === "exited" || record.status === "failedToStart";
+    const awaitsCleanup = record.cleanup.status !== "confirmed";
+    this.requestStop(record);
     if (record.route === "serverless") {
-      if (!finished) {
-        void this.stopServerless(record, "user");
+      if (!finished)
         // An execution whose outcome is unknown has no connection left to stop and will not change.
         await this.waitFor(
           record,
@@ -2232,12 +2245,8 @@ export class ExecutionManager {
           signal,
           () => this.completionConfirmed(record) || record.status === "unknown",
         );
-      }
-    } else if (!finished || record.cleanup.status !== "confirmed") {
-      if (!finished) void this.stopDedicated(record, "user");
-      else if (record.cleanup.status === "unverified" || record.cleanup.status === "failed") void this.retire(record);
+    } else if (!finished || awaitsCleanup)
       await this.waitFor(record, waitSeconds * 1000, signal, () => this.completionConfirmed(record));
-    }
     return this.view(record, {
       position: start,
       // A stop reads the end of the output unless told where to read: the caller has usually seen the rest.
@@ -2247,6 +2256,24 @@ export class ExecutionManager {
       verbose: input.verbose,
       effectiveWait: waitSeconds,
     });
+  }
+
+  /**
+   * Ask for an execution to stop on the user's request, without waiting: a
+   * serverless command not yet finished (an `unknown` one included) is
+   * killed, a dedicated one not yet finished is killed and its environment
+   * stopped, and a finished dedicated one whose cleanup is unverified or
+   * failed is retired again. A finished serverless command, or a dedicated
+   * one with confirmed cleanup, needs nothing.
+   *
+   * @param record - Execution to stop
+   */
+  private requestStop(record: ExecutionRecord): void {
+    const finished = record.status === "exited" || record.status === "failedToStart";
+    if (record.route === "serverless") {
+      if (!finished) void this.stopServerless(record, "user");
+    } else if (!finished) void this.stopDedicated(record, "user");
+    else if (record.cleanup.status === "unverified" || record.cleanup.status === "failed") void this.retire(record);
   }
 
   async listProcesses(input: ListInput): Promise<Record<string, unknown>> {

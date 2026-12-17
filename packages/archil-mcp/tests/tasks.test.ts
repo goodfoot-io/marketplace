@@ -554,20 +554,28 @@ describe("the manager's task decision", () => {
     expect(events(harness, "task.created")).toEqual([]);
   });
 
-  it.skip("keeps a completed verdict when cleanup is confirmed after it", async () => {
+  it("keeps a completed verdict when the cancelled stop's cleanup is confirmed after it", async () => {
     const harness = make({ limits: { serverlessMaxSeconds: 0 } });
+    const process = new FakeProcess();
     harness.dedicated.onCreate = (sandbox) => {
       sandbox.deleteIneffective = true;
+      sandbox.onRun = () => process;
     };
-    const outcome = await harness.manager.execCommandOrTask(execInput({ command: "true", waitSeconds: 0 }));
+    const outcome = await harness.manager.execCommandOrTask(execInput({ command: "sleep 30", waitSeconds: 0 }));
     if (outcome.kind !== "task") throw new Error("expected a task");
-    await until(() => harness.manager.taskView(outcome.executionId)?.status === "completed");
+    const { executionId } = outcome;
+    await until(async () => (await record(harness, executionId)).status === "running");
+    expect(harness.manager.cancelTask(executionId)).toBe(true);
+    // Stopped on request but with cleanup unverified, the record rests without completion confirmed: completed.
+    await until(() => harness.manager.taskView(executionId)?.status === "completed");
+    expect(await record(harness, executionId)).toMatchObject({ stopReason: "user", cleanup: { status: "unverified" } });
     const sandbox = harness.dedicated.sandboxes[0];
     if (sandbox === undefined) throw new Error("no sandbox");
     sandbox.deleteIneffective = false;
-    expect(harness.manager.cancelTask(outcome.executionId)).toBe(true);
-    await until(async () => (await record(harness, outcome.executionId)).completionConfirmed === true);
-    expect(harness.manager.taskView(outcome.executionId)?.status).toBe("completed");
+    expect(harness.manager.cancelTask(executionId)).toBe(true);
+    await until(async () => (await record(harness, executionId)).completionConfirmed === true);
+    expect(harness.manager.taskView(executionId)?.status).toBe("completed");
+    expect(events(harness, "task.completed")).toHaveLength(1);
   });
 });
 
