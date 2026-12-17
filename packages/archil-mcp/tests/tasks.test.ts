@@ -520,7 +520,7 @@ describe("the manager's task decision", () => {
     return harness;
   };
 
-  it.skip("binds a task as it answers kind task, and never for an inline answer", async () => {
+  it("binds a task as it answers kind task, and never for an inline answer", async () => {
     const harness = make();
     const process = running(harness);
     const outcome = await harness.manager.execCommandOrTask(execInput({ command: "sleep 30", waitSeconds: 0 }));
@@ -540,7 +540,7 @@ describe("the manager's task decision", () => {
     }
   });
 
-  it.skip("binds nothing for an aborted call", async () => {
+  it("binds nothing for an aborted call", async () => {
     const harness = make();
     running(harness);
     const controller = new AbortController();

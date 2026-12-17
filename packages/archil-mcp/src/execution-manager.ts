@@ -143,7 +143,10 @@ export interface TaskView {
   createdAt: number;
   /** Epoch milliseconds of the latest change: the record's, the verdict's or the delivery's. */
   lastUpdatedAt: number;
-  /** Retention promised from `createdAt`, in milliseconds; never less than any value sent before. */
+  /**
+   * Retention from `createdAt`, in milliseconds: the last promise sent, or,
+   * once the finished task has been delivered, `deliveredAt − createdAt`.
+   */
   ttlMs: number;
   page: TaskPage;
   /** The record's compact state, for the status line. */
@@ -459,24 +462,37 @@ export class ExecutionManager {
   /**
    * Read a task without changing it, as task creation reports it.
    *
-   * @param _executionId - The task's ID, which is its execution ID
+   * @param executionId - The task's ID, which is its execution ID
    * @returns The task, or undefined when no retained execution is bound to a task under that ID
-   * @throws {Error} Always, until the task contract is implemented
    */
-  taskView(_executionId: string): TaskView | undefined {
-    throw new Error("Not Implemented");
+  taskView(executionId: string): TaskView | undefined {
+    const bound = this.taskRecord(executionId);
+    return bound === undefined ? undefined : this.taskViewOf(bound.record, bound.task);
   }
 
   /**
    * Answer `tasks/get`: freeze the verdict once the record rests, then deliver
    * and release a finished task, or extend a working task's promise.
    *
-   * @param _executionId - The task's ID, which is its execution ID
+   * Delivery is decided before the view is built, so the delivering answer
+   * already carries the post-delivery `ttlMs`. After a cancel, working
+   * answers repeat the last promise instead of extending it.
+   *
+   * @param executionId - The task's ID, which is its execution ID
    * @returns The task as served, or undefined when it is unknown
-   * @throws {Error} Always, until the task contract is implemented
    */
-  serveTask(_executionId: string): TaskView | undefined {
-    throw new Error("Not Implemented");
+  serveTask(executionId: string): TaskView | undefined {
+    const bound = this.taskRecord(executionId);
+    if (bound === undefined) return undefined;
+    const { record, task } = bound;
+    const now = Date.now();
+    if (task.terminal !== null) {
+      if (!task.released) {
+        task.deliveredAt = now;
+        this.releaseTask(record, "delivered");
+      }
+    } else if (!task.cancelRequested) task.promisedUntil = now + this.pinWindowMs;
+    return this.taskViewOf(record, task);
   }
 
   /**
@@ -488,6 +504,73 @@ export class ExecutionManager {
    */
   cancelTask(_executionId: string): boolean {
     throw new Error("Not Implemented");
+  }
+
+  /**
+   * Find the retained execution bound to a task, with its verdict brought up to date.
+   *
+   * @param executionId - The task's ID, which is its execution ID
+   * @returns The record and its binding, or undefined when the ID names no retained execution bound to a task
+   * @throws {Error} Anything but the `DomainError` a lookup of an unknown or foreign ID raises
+   */
+  private taskRecord(executionId: string): { record: ExecutionRecord; task: TaskBinding } | undefined {
+    this.expireRecords();
+    let record: ExecutionRecord;
+    try {
+      record = this.lookup(executionId);
+    } catch (error) {
+      if (error instanceof DomainError) return undefined;
+      throw error;
+    }
+    if (record.task === null) return undefined;
+    this.settleTask(record);
+    return { record, task: record.task };
+  }
+
+  /**
+   * Freeze a task's verdict at the record's first resting state and log it
+   * once. The verdict is `cancelled` only when a cancel arrived while it was
+   * open and the command was confirmed stopped on that request; a command
+   * that ended any other way, or whose stop is not confirmed, is `completed`.
+   * Later changes, such as cleanup confirmed after the verdict, never revise it.
+   *
+   * @param record - Execution whose binding is settled
+   */
+  private settleTask(record: ExecutionRecord): void {
+    const task = record.task;
+    if (task === null || task.terminal !== null || !this.resting(record)) return;
+    const cancelled =
+      task.cancelRequested &&
+      record.status === "exited" &&
+      record.stopReason === "user" &&
+      this.completionConfirmed(record);
+    const now = Date.now();
+    task.terminal = cancelled ? "cancelled" : "completed";
+    task.terminalAt = now;
+    this.deps.logger.event("task.completed", {
+      executionId: record.executionId,
+      status: task.terminal,
+      elapsedMs: now - task.createdAt,
+    });
+  }
+
+  /**
+   * Build a task's view from its binding and the record's compact state.
+   *
+   * @param record - Execution bound to the task
+   * @param task - The record's binding
+   * @returns The task as the store reports it
+   */
+  private taskViewOf(record: ExecutionRecord, task: TaskBinding): TaskView {
+    return {
+      executionId: record.executionId,
+      status: task.terminal ?? "working",
+      createdAt: task.createdAt,
+      lastUpdatedAt: Math.max(task.createdAt, record.changedAt, task.terminalAt ?? 0, task.deliveredAt ?? 0),
+      ttlMs: (task.deliveredAt ?? task.promisedUntil) - task.createdAt,
+      page: task.page,
+      state: this.compactState(record),
+    };
   }
 
   // ── exec_command ─────────────────────────────────────────────────────────
@@ -2710,6 +2793,8 @@ export class ExecutionManager {
 
   private touch(record: ExecutionRecord): void {
     record.stateVersion++;
+    record.changedAt = Date.now();
+    this.settleTask(record);
     this.notify(record);
   }
 
