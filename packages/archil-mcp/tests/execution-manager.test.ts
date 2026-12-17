@@ -1133,11 +1133,15 @@ describe("observation", () => {
   it("refuses a foreign cursor on write_stdin and terminate_process before acting, with tool-specific recovery", async () => {
     const h = harness({ limits: { initialObservationSeconds: 0 } });
     const process = new FakeProcess();
-    h.serverless.onStart = (spec) =>
-      spec.script.includes("cat")
+    // Select by start order: every bootstrap script mentions cat, so the script cannot tell the launches apart.
+    h.serverless.onStart = () =>
+      h.serverless.starts.length === 1
         ? process
         : new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
-    const started = (await h.manager.execCommand(execInput({ command: "cat", stdin: true }))) as Execution;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "cat", stdin: true }),
+      AbortSignal.abort(),
+    )) as Execution;
     await until(() => h.serverless.starts.length === 1);
     const other = (await h.manager.execCommand(execInput({ command: "b" }))) as Execution;
     const foreign = String(other.nextCursor);
@@ -1172,6 +1176,8 @@ describe("observation", () => {
     expect(after.status).toBe("running");
     expect(after.stopRequested ?? null).toBeNull();
     process.finish({ status: "completed", exitCode: 0, reason: null });
+    const ended = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 2 }));
+    expect(ended.status).toBe("exited");
   });
 
   it("rejects forged and foreign cursors and distinguishes stale handles", async () => {
