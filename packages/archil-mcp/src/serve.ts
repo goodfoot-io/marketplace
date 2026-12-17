@@ -1,6 +1,7 @@
 /**
- * The MCP server process: open the shared runtime (startup.ts), attach the
- * MCP server to a stdio transport and wire orderly shutdown. Kept apart from
+ * The MCP server process: open the shared runtime (startup.ts), load the
+ * bundled skill (skills.ts), attach the MCP server to a stdio transport and
+ * wire orderly shutdown. Kept apart from
  * startup.ts so the shell and `cp` never load the MCP server SDK.
  *
  * @summary Start the stdio MCP server on top of the shared runtime and handle its shutdown
@@ -11,6 +12,7 @@ import type { ServerConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import type { Logger } from "./logging.js";
 import { createServer } from "./server.js";
+import { loadBundledSkills } from "./skills.js";
 import { openRuntime, StartupError } from "./startup.js";
 
 export interface RunningServer {
@@ -22,15 +24,15 @@ export interface RunningServer {
 }
 
 /**
- * Open the runtime, attach the MCP server to a stdio transport and wire
- * orderly shutdown.
+ * Open the runtime, load and attach the bundled skill, attach the MCP server
+ * to a stdio transport and wire orderly shutdown.
  *
  * @param config - Resolved server configuration
  * @param io - Transport streams; defaults to the process stdio
  * @param io.stdin - Stream carrying incoming MCP messages
  * @param io.stdout - Stream receiving outgoing MCP messages
  * @returns Handle for waiting on and closing the running server
- * @throws {StartupError} When a prerequisite check fails before the transport connects
+ * @throws {StartupError} When a prerequisite check fails or the bundled skill is missing or invalid, before the transport connects
  */
 export async function startServer(
   config: ServerConfig,
@@ -42,6 +44,8 @@ export async function startServer(
   const runtime = await openRuntime(config, "server");
   const { instanceId, logger } = runtime;
   try {
+    // Loads from the package's own files, never from Archil; a broken bundle fails startup instead of serving no skill.
+    const skills = await loadBundledSkills(logger);
     const server = createServer({
       backend: runtime.backend,
       defaults: { vcpuCount: config.vcpuCount, memSizeMib: config.memSizeMib, timeoutSeconds: config.timeoutSeconds },
@@ -50,6 +54,7 @@ export async function startServer(
       resultBytes: config.limits.resultBytes,
       logger,
     });
+    skills.attach(server);
 
     let resolveClosed: (code: number) => void = () => undefined;
     const closed = new Promise<number>((resolve) => {

@@ -325,6 +325,41 @@ describe("shared state directory", () => {
   });
 });
 
+describe("bundled skill", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("answers skills/list with the bundled skill while Archil is unreachable", async () => {
+    const server = launch(["--disk-id=dsk-abc123", `--state-dir=${scratch()}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    let listed: unknown;
+    try {
+      await server.initialize();
+      listed = await new Promise<unknown>((resolve, reject) => {
+        let pending = "";
+        server.child.stdout.on("data", (chunk: Buffer) => {
+          pending += chunk.toString("utf8");
+          for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+            const message = JSON.parse(pending.slice(0, end)) as { id?: number };
+            pending = pending.slice(end + 1);
+            if (message.id === 2) resolve(message);
+          }
+        });
+        void server.outcome.then((ended) =>
+          reject(new Error(`exited ${ended.code} before skills/list: ${ended.stderr}`)),
+        );
+        server.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        server.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "skills/list", params: {} })}\n`);
+      });
+    } finally {
+      server.child.stdin.end();
+    }
+    expect(listed).toMatchObject({ result: { skills: [{ uri: "skill://archil-mcp/SKILL.md" }] } });
+    expect((listed as { result: { skills: unknown[] } }).result.skills).toHaveLength(1);
+    expect((await server.outcome).code).toBe(0);
+  });
+});
+
 describe("startup failures exit 1", () => {
   const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
 
