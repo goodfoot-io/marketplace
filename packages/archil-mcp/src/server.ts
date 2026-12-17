@@ -7,9 +7,14 @@
  * @summary MCP registration for the eleven-tool Archil surface
  */
 
-import { McpServer, type ServerExtension, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  type ServerContext,
+  type ServerExtension,
+  type StandardSchemaWithJSON,
+} from "@modelcontextprotocol/server";
 import type { SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
-import { TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
+import { TasksExtension, type TaskToolResult } from "@modelcontextprotocol/server/ext/tasks";
 import type { z } from "zod";
 import { DEFAULT_LIMITS } from "./config.js";
 import { buildInputSchemas, type StartupDefaults, TOOL_DESCRIPTIONS, type ToolName } from "./contracts.js";
@@ -105,7 +110,8 @@ export interface ServerDependencies {
 /** The protocol era an instance serves: `legacy` for 2025-era `initialize` sessions, `modern` for 2026-07-28. */
 export type ServerEra = "legacy" | "modern";
 
-type Handler = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
+/** A tool's handler: a structured result to render, or a task handle returned to the client as is. */
+type Handler = (input: unknown, ctx: ServerContext) => Promise<Record<string, unknown> | TaskToolResult>;
 
 /**
  * Builds the MCP server for one protocol era and registers every tool. Each
@@ -143,21 +149,21 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
   );
 
   const handlers: Record<ToolName, Handler> = {
-    exec_command: async (input, signal) => {
+    exec_command: async (input, ctx) => {
       const parsed = schemas.exec_command.parse(input);
-      return (await manager()).execCommand(parsed, signal);
+      return (await manager()).execCommand(parsed, ctx.mcpReq.signal);
     },
-    read_process: async (input, signal) => {
+    read_process: async (input, ctx) => {
       const parsed = schemas.read_process.parse(input);
-      return (await manager()).readProcess(parsed, signal);
+      return (await manager()).readProcess(parsed, ctx.mcpReq.signal);
     },
-    write_stdin: async (input, signal) => {
+    write_stdin: async (input, ctx) => {
       const parsed = schemas.write_stdin.parse(input);
-      return (await manager()).writeStdin(parsed, signal);
+      return (await manager()).writeStdin(parsed, ctx.mcpReq.signal);
     },
-    terminate_process: async (input, signal) => {
+    terminate_process: async (input, ctx) => {
       const parsed = schemas.terminate_process.parse(input);
-      return (await manager()).terminateProcess(parsed, signal);
+      return (await manager()).terminateProcess(parsed, ctx.mcpReq.signal);
     },
     list_processes: async (input) => {
       const parsed = schemas.list_processes.parse(input);
@@ -226,7 +232,9 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           const surrogate = unpairedSurrogatePath(input, []);
           if (surrogate !== null)
             throw new DomainError("INVALID_ARGUMENT", `${surrogate} contains an unpaired Unicode surrogate.`);
-          result = await handler(input, ctx.mcpReq.signal);
+          const answer = await handler(input, ctx);
+          if (isTaskResult(answer)) throw new Error("Not Implemented");
+          result = answer;
         } catch (error) {
           isError = true;
           result = toErrorResult(error);
@@ -245,6 +253,16 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
     );
   }
   return server;
+}
+
+/**
+ * Whether a handler answered with a task handle rather than a result to render.
+ *
+ * @param answer - What the handler resolved with
+ * @returns True for the Tasks extension's `resultType: "task"` handle
+ */
+function isTaskResult(answer: Record<string, unknown> | TaskToolResult): answer is TaskToolResult {
+  return answer.resultType === "task";
 }
 
 /** A call that finishes sooner than this sends no progress at all. */

@@ -17,6 +17,20 @@ import type { InputSchemas } from "./contracts.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { ToolResultLimits } from "./tool-result.js";
 
+/** The polling hint sent with a task while it is young, in milliseconds. */
+export const TASK_POLL_INTERVAL_MS = 2000;
+
+/**
+ * The polling hint for a task that has been running for `elapsedMs`.
+ *
+ * @param _elapsedMs - Milliseconds since the task was created
+ * @returns The suggested interval between `tasks/get` calls, in milliseconds
+ * @throws {Error} Always, until the task contract is implemented
+ */
+export function taskPollIntervalMs(_elapsedMs: number): number {
+  throw new Error("Not Implemented");
+}
+
 /** What the store reads executions through and renders their results with. */
 export interface ExecutionTaskStoreOptions {
   /** Resolves with the execution manager once the Archil checks pass. */

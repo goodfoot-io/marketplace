@@ -21,7 +21,7 @@ import { errorMessage } from "./errors.js";
 import type { Logger } from "./logging.js";
 import { createServer, type ServerDependencies, type ServerEra } from "./server.js";
 import { bundledSkillsRoot, loadBundledSkills } from "./skills.js";
-import { openRuntime, StartupError } from "./startup.js";
+import { openRuntime, type RuntimeTuning, StartupError } from "./startup.js";
 
 export interface RunningServer {
   instanceId: string;
@@ -130,6 +130,7 @@ export function serveMcp({ build, transport, logger, fail }: ServeMcpOptions): S
  * @param io.stdin - Stream carrying incoming MCP messages
  * @param io.stdout - Stream receiving outgoing MCP messages
  * @param skillsRoot - Folder of bundled skills; the package's own, except in tests of a broken bundle
+ * @param tuning - Internal timing overrides for tests and the live gate; never a user setting
  * @returns Handle for waiting on and closing the running server; `closed` resolves 1 when an instance could not be built
  * @throws {StartupError} When a prerequisite check fails or the bundled skill is missing or invalid, before the transport starts
  */
@@ -140,8 +141,9 @@ export async function startServer(
     stdout: process.stdout,
   },
   skillsRoot: string = bundledSkillsRoot(),
+  tuning: RuntimeTuning = {},
 ): Promise<RunningServer> {
-  const runtime = await openRuntime(config, "server");
+  const runtime = await openRuntime(config, "server", tuning);
   const { instanceId, logger } = runtime;
   try {
     // Loads from the package's own files, never from Archil; a broken bundle fails startup instead of serving no skill.

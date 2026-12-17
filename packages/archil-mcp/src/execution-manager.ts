@@ -121,6 +121,50 @@ interface WriteRecord {
   settled: boolean;
 }
 
+/** The page options a task's completed result is read with: those of the call that created the task. */
+export interface TaskPage {
+  maxOutputBytes: number;
+  raw: boolean;
+  verbose: boolean;
+}
+
+/** What `execCommandOrTask` answers: today's inline result, or the execution now followed as a task. */
+export type ExecOutcome = { kind: "result"; result: Record<string, unknown> } | { kind: "task"; executionId: string };
+
+/** A task as the Tasks extension reports it, derived from its execution record on every read. */
+export interface TaskView {
+  executionId: string;
+  status: "working" | "completed" | "cancelled";
+  /** Epoch milliseconds the task was bound. */
+  createdAt: number;
+  /** Epoch milliseconds of the latest change: the record's, the verdict's or the delivery's. */
+  lastUpdatedAt: number;
+  /** Retention promised from `createdAt`, in milliseconds; never less than any value sent before. */
+  ttlMs: number;
+  page: TaskPage;
+  /** The record's compact state, for the status line. */
+  state: Record<string, unknown>;
+}
+
+/**
+ * A task's own facts, kept on its execution record. Status and result are
+ * never stored: they are derived from the record on every read.
+ */
+interface TaskBinding {
+  createdAt: number;
+  page: TaskPage;
+  /** A cancel arrived while the verdict was still open. */
+  cancelRequested: boolean;
+  /** The verdict, frozen at the record's first resting state; null while working. */
+  terminal: "completed" | "cancelled" | null;
+  terminalAt: number | null;
+  /** The record is retained until at least this time, as the last `ttlMs` sent promised. */
+  promisedUntil: number;
+  deliveredAt: number | null;
+  /** The pin is lifted, by delivery or by the window passing; the record is ordinary again. */
+  released: boolean;
+}
+
 interface ExecutionRecord {
   executionId: string;
   /** Server-internal 32-bit handle embedded in cursors instead of the long execution ID. */
@@ -195,6 +239,10 @@ interface ExecutionRecord {
   waiters: Set<() => void>;
   /** When output last arrived from the provider, or 0 before any has. */
   lastOutputAt: number;
+  /** When the record last changed state, in epoch milliseconds. */
+  changedAt: number;
+  /** The task following this execution, or null when none was returned. */
+  task: TaskBinding | null;
 }
 
 /** Which part of the output a result carries and in what form. */
@@ -287,6 +335,13 @@ export interface ManagerDependencies {
    * executions and shutdown cleanup wait for it; it must never reject.
    */
   ready?: Promise<void>;
+  /**
+   * How long a finished task's record is pinned past each status answer, in
+   * milliseconds; each `ttlMs` sent promises this much. Defaults to 10 minutes.
+   */
+  taskPinWindowMs?: number;
+  /** Most tasks outstanding (working or pinned) at once; a call beyond it answers inline. Defaults to 64. */
+  taskLimit?: number;
 }
 
 export const OWNER_LABEL = "goodfoot-archil-mcp-owner";
@@ -331,6 +386,66 @@ export class ExecutionManager {
 
   get instanceId(): string {
     return this.deps.instanceId;
+  }
+
+  /**
+   * How long a finished task's record stays pinned past each status answer.
+   *
+   * @returns Milliseconds; the task store keeps its poll interval well below it
+   * @throws {Error} Always, until the task contract is implemented
+   */
+  get taskPinWindowMs(): number {
+    throw new Error("Not Implemented");
+  }
+
+  // ── tasks ────────────────────────────────────────────────────────────────
+
+  /**
+   * Start a command as `execCommand` does and, when the caller declared
+   * tasks, answer with a task instead of a page if the command is still
+   * running when the initial wait ends and nothing else rules a task out.
+   *
+   * @param _input - The exec_command arguments
+   * @param _signal - Request abort signal; an aborted request never gets a task
+   * @returns The inline result, or the execution now bound to a task
+   * @throws {Error} Always, until the task contract is implemented
+   */
+  async execCommandOrTask(_input: ExecInput, _signal?: AbortSignal): Promise<ExecOutcome> {
+    throw new Error("Not Implemented");
+  }
+
+  /**
+   * Read a task without changing it, as task creation reports it.
+   *
+   * @param _executionId - The task's ID, which is its execution ID
+   * @returns The task, or undefined when no retained execution is bound to a task under that ID
+   * @throws {Error} Always, until the task contract is implemented
+   */
+  taskView(_executionId: string): TaskView | undefined {
+    throw new Error("Not Implemented");
+  }
+
+  /**
+   * Answer `tasks/get`: freeze the verdict once the record rests, then deliver
+   * and release a finished task, or extend a working task's promise.
+   *
+   * @param _executionId - The task's ID, which is its execution ID
+   * @returns The task as served, or undefined when it is unknown
+   * @throws {Error} Always, until the task contract is implemented
+   */
+  serveTask(_executionId: string): TaskView | undefined {
+    throw new Error("Not Implemented");
+  }
+
+  /**
+   * Answer `tasks/cancel`: request the same stop as `terminate_process`.
+   *
+   * @param _executionId - The task's ID, which is its execution ID
+   * @returns True when a task is bound under that ID
+   * @throws {Error} Always, until the task contract is implemented
+   */
+  cancelTask(_executionId: string): boolean {
+    throw new Error("Not Implemented");
   }
 
   // ── exec_command ─────────────────────────────────────────────────────────
@@ -504,6 +619,8 @@ export class ExecutionManager {
       watchdog: null,
       waiters: new Set(),
       lastOutputAt: 0,
+      changedAt: now,
+      task: null,
     };
     this.records.set(executionId, record);
     this.orderOf(record);

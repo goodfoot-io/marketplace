@@ -83,6 +83,12 @@ const DEFINITIVE_RECOVERY =
   "Correct the API key, region or disk ID in the server's configuration, then restart the server. Retrying without a restart returns the same error.";
 const TRANSIENT_RECOVERY = "Retry the call; the Archil checks run again.";
 
+/** Internal timing overrides for tests and the live gate; never read from flags, env or config files. */
+export interface RuntimeTuning {
+  /** Overrides how long a finished task's record is pinned past each status answer, in milliseconds. */
+  taskPinWindowMs?: number;
+}
+
 /**
  * Acquire the local prerequisites (diagnostic log, state directory, spool) and
  * return the runtime with its preparation gate not yet started. Nothing here
@@ -92,10 +98,15 @@ const TRANSIENT_RECOVERY = "Retry the call; the Archil checks run again.";
  *
  * @param config - Resolved server configuration
  * @param role - `server` for the MCP server or `shell` for the interactive shell, which share this startup path
+ * @param tuning - Internal timing overrides passed to the execution manager; none outside tests and the live gate
  * @returns The runtime, including a `close` that must be called to release this server's ledger
  * @throws {StartupError} When the log file, state directory or spool cannot be set up
  */
-export async function openRuntime(config: ServerConfig, role: "server" | "shell" = "server"): Promise<Runtime> {
+export async function openRuntime(
+  config: ServerConfig,
+  role: "server" | "shell" = "server",
+  tuning: RuntimeTuning = {},
+): Promise<Runtime> {
   let logger: DiagnosticLogger;
   try {
     logger = new DiagnosticLogger(config.logFile);
@@ -179,6 +190,7 @@ export async function openRuntime(config: ServerConfig, role: "server" | "shell"
       logger,
       instanceId,
       ready: reconciled,
+      ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
     });
     const files = new FileTools(objects, config.limits, codec);
     return { manager, files, objects };
