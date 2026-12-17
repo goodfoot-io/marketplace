@@ -2,3 +2,8 @@
 # inside each worktree, not shared symlinks into the source checkout.
 packages/vitest-cache/dist/
 packages/vitest-cache/build/
+
+# Yarn's install state records this checkout's workspaces and resolutions. A
+# symlink to the source checkout makes Yarn read and overwrite the wrong state,
+# so each worktree needs its own real copy.
+.yarn/install-state.gz
