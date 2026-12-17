@@ -379,18 +379,18 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `command` | string, 1–65,536 chars | **required** | Bash source to execute. |
-| `label` | string, 1–128 chars | — | Short command label shown in listings and progress. |
+| `label` | string, 1–128 chars | — | Short label shown in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; not in compact results. |
 | `cwd` | string, 1–4,096 chars | — | Defaults to the configured workdir; relative paths resolve from /mnt/archil. |
-| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Merged over server defaults; the MCP host's environment is not forwarded. |
-| `vcpuCount` | integer, 1–32 | server default, initially `2` | Virtual CPUs. |
-| `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Memory in MiB. |
-| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Time budget in seconds including environment startup; over 1800 uses a dedicated sandbox. |
-| `checkoutPaths` | array | — | Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Besides locking writes, a checkout serves file opens beneath it locally, so checking out the narrowest subtrees a file-heavy command reads (node_modules, packages) speeds it up. A parent cannot be checked out while another execution holds a path beneath it. Failure prevents the command from running. |
-| `checkoutWaitSeconds` | integer, 0–600 | — | How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to 5. Counts against timeoutSeconds. |
-| `waitSeconds` | integer, 0–50 | — | How long to wait for the command to finish before returning while it still runs (as a task, for a client with MCP tasks); defaults to 10. Does not extend the deadline. |
+| `env` | object of string values, up to 128 entries, names match `^(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Merged over server defaults; the MCP host's environment is not forwarded. A PATH here replaces the managed PATH and drops its npm, corepack, uv and cargo tool directories: extend it inside the command instead (export PATH="$PATH:/x"). |
+| `vcpuCount` | integer, 1–32 | server default, initially `2` | Virtual CPUs; defaults to 2. Set independently of memSizeMib: more memory does not add CPUs. |
+| `memSizeMib` | integer, 256–65,536 | server default, initially `4096` | Memory in MiB; defaults to 4096. Set independently of vcpuCount: more CPUs do not add memory. |
+| `timeoutSeconds` | integer, 1–86,400 | server default, initially `120` | Time budget in seconds, including environment startup and checkout wait; defaults to 120. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. Over 1800 the command runs in its own dedicated sandbox, which takes a few seconds longer to start and is deleted when the command ends. |
+| `checkoutPaths` | array | — | Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. The hold is just as exclusive for a command that only reads, so a read-only command needs one only for speed. While held, other executions' writes beneath it fail with EROFS, your own write_file and edit_file fail with DELEGATION_CONFLICT, and an overlapping checkout waits checkoutWaitSeconds, then fails. A git write in a linked worktree also writes the primary repository's .git/worktrees/<name>/. The holder's writes are flushed when the command ends. |
+| `checkoutWaitSeconds` | integer, 0–600 | — | How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to 5. Counts against timeoutSeconds, which defaults to 120. |
+| `waitSeconds` | integer, 0–50 | — | How long to wait for the command to finish before returning while it still runs (as a task, for a client with MCP tasks); defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). With stdin or terminal the call waits about a second instead. Waiting does not extend the deadline. |
 | `stdin` | boolean | `false` | Keep standard input open for write_stdin. |
 | `terminal` | boolean | `false` | Allocate a pseudo-terminal; implies stdin. Output is cleaned unless raw. |
-| `operationId` | string, 1–128 chars | — | Reusing the same ID and arguments returns the original execution; conflicting arguments fail. |
+| `operationId` | string, 1–128 chars | — | Set one on any command that changes state or runs long, so a lost reply can be found with list_processes operationId instead of running the command again. Reusing the ID with the same arguments returns the original execution; different arguments fail with OPERATION_CONFLICT. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
 | `verbose` | boolean | `false` | Return the full execution record. |
@@ -412,8 +412,8 @@ Results are compact by default: a grouped status line, output when there is any,
 | `executionId` | string, 1–128 chars | **required** | Execution ID to inspect. |
 | `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead. |
 | `from` | `"start"` or `"end"` | — | "start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: "exit", the end of the output. |
-| `waitSeconds` | integer, 0–50 | `10` | Waiting does not extend the execution deadline. |
-| `until` | `"output"` or `"exit"` | — | Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output. |
+| `waitSeconds` | integer, 0–50 | `10` | Longest wait in seconds; defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). The read returns sooner as until describes. Waiting does not extend the execution deadline. |
+| `until` | `"output"` or `"exit"` | — | Defaults to "output", which returns after a burst of output, on a state change, or when waitSeconds passes. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
 | `verbose` | boolean | `false` | Return the full execution record. |
@@ -438,7 +438,7 @@ Input written before the environment is ready is queued and delivered in order. 
 | `closeStdin` | boolean | `false` | Close stdin after sending data; nonterminal executions only. |
 | `writeId` | string, 1–128 chars | — | Reusing the same ID with identical data and closeStdin recovers the original result. |
 | `cursor` | string, 1–4,096 chars | — | Omit to start when the input was accepted; a cursor can include unread earlier output. |
-| `waitSeconds` | integer, 0–50 | `1` | Wait starts after input is handed off and does not extend the execution deadline. |
+| `waitSeconds` | integer, 0–50 | `1` | Wait for the output that follows, in seconds, starting once the input is handed off; defaults to 1, at most 50 (the server's --max-wait-seconds can lower it). Waiting does not extend the execution deadline. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
 | `verbose` | boolean | `false` | Return the full execution record. |
@@ -459,8 +459,8 @@ The stop is a hard one: the command receives no signal it could handle, so it ca
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution ID to stop; stopping a finished execution is a no-op. |
 | `cursor` | string, 1–4,096 chars | — | Output cursor from a previous result. |
-| `from` | `"start"` or `"end"` | — | Defaults to end. |
-| `waitSeconds` | integer, 0–50 | `10` | Waits for stop and cleanup confirmation; zero returns after requesting the stop. |
+| `from` | `"start"` or `"end"` | — | Where the returned page starts without a cursor: "end" is the latest output, "start" the earliest retained; defaults to "end". |
+| `waitSeconds` | integer, 0–50 | `10` | Wait for stop and cleanup confirmation, in seconds; defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). Zero returns after requesting the stop. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
 | `verbose` | boolean | `false` | Return the full execution record. |
@@ -543,7 +543,7 @@ A path that passes through a symbolic link in a parent directory is not followed
 |---|---|---|---|
 | `path` | string, 1–4,096 chars | **required** | File path relative to /mnt/archil, or absolute within it. |
 | `edits` | array | **required** | Replacements applied in order; each matches the text left by the previous. |
-| `expectedEtag` | string, 1–256 chars | — | ETag from read_file; stale or non-MD5 ETags are refused (omit for non-MD5). |
+| `expectedEtag` | string, 1–256 chars | — | ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared with it too; an ETag that is not an MD5 is refused, so omit it for such a file. |
 | `mode` | integer, 0–511 | — | Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644. |
 
 ### `list_files`

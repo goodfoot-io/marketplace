@@ -90,6 +90,8 @@ const outputBytes = z
   .max(DEFAULT_LIMITS.outputMaxBytes)
   .default(DEFAULT_LIMITS.outputDefaultBytes)
   .describe("Maximum output bytes in this page.");
+/** The cap every observation wait states. */
+const WAIT_CAP = `at most ${MAX_WAIT_SECONDS} (the server's --max-wait-seconds can lower it)`;
 const waitSeconds = (defaultSeconds: number, description: string) =>
   z.number().int().min(0).max(MAX_WAIT_SECONDS).default(defaultSeconds).describe(description);
 const outputCursor = z
@@ -107,7 +109,12 @@ const readFrom = z
     '"start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: "exit", the end of the output.',
   );
 const stopCursor = z.string().min(1).max(4096).optional().describe("Output cursor from a previous result.");
-const stopFrom = z.enum(["start", "end"]).optional().describe("Defaults to end.");
+const stopFrom = z
+  .enum(["start", "end"])
+  .optional()
+  .describe(
+    'Where the returned page starts without a cursor: "end" is the latest output, "start" the earliest retained; defaults to "end".',
+  );
 const raw = z
   .boolean()
   .default(false)
@@ -176,7 +183,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
     exec_command: z
       .object({
         command: z.string().min(1).max(65_536).describe("Bash source to execute."),
-        label: z.string().min(1).max(128).optional().describe("Short command label shown in listings and progress."),
+        label: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            "Short label shown in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; not in compact results.",
+          ),
         cwd: z
           .string()
           .min(1)
@@ -188,22 +202,42 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .refine((value) => Object.keys(value).length <= 128, { message: "env allows at most 128 entries." })
           .meta({ maxProperties: 128 })
           .default({})
-          .describe("Merged over server defaults; the MCP host's environment is not forwarded."),
-        vcpuCount: z.number().int().min(1).max(32).default(defaults.vcpuCount).describe("Virtual CPUs."),
-        memSizeMib: z.number().int().min(256).max(65_536).default(defaults.memSizeMib).describe("Memory in MiB."),
+          .describe(
+            'Merged over server defaults; the MCP host\'s environment is not forwarded. A PATH here replaces the managed PATH and drops its npm, corepack, uv and cargo tool directories: extend it inside the command instead (export PATH="$PATH:/x").',
+          ),
+        vcpuCount: z
+          .number()
+          .int()
+          .min(1)
+          .max(32)
+          .default(defaults.vcpuCount)
+          .describe(
+            `Virtual CPUs; defaults to ${defaults.vcpuCount}. Set independently of memSizeMib: more memory does not add CPUs.`,
+          ),
+        memSizeMib: z
+          .number()
+          .int()
+          .min(256)
+          .max(65_536)
+          .default(defaults.memSizeMib)
+          .describe(
+            `Memory in MiB; defaults to ${defaults.memSizeMib}. Set independently of vcpuCount: more CPUs do not add memory.`,
+          ),
         timeoutSeconds: z
           .number()
           .int()
           .min(1)
           .max(86_400)
           .default(defaults.timeoutSeconds)
-          .describe("Time budget in seconds including environment startup; over 1800 uses a dedicated sandbox."),
+          .describe(
+            `Time budget in seconds, including environment startup and checkout wait; defaults to ${defaults.timeoutSeconds}. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. Over ${DEFAULT_LIMITS.serverlessMaxSeconds} the command runs in its own dedicated sandbox, which takes a few seconds longer to start and is deleted when the command ends.`,
+          ),
         checkoutPaths: z
           .array(z.string().min(1).max(4096))
           .max(16)
           .optional()
           .describe(
-            "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Besides locking writes, a checkout serves file opens beneath it locally, so checking out the narrowest subtrees a file-heavy command reads (node_modules, packages) speeds it up. A parent cannot be checked out while another execution holds a path beneath it. Failure prevents the command from running.",
+            "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. The hold is just as exclusive for a command that only reads, so a read-only command needs one only for speed. While held, other executions' writes beneath it fail with EROFS, your own write_file and edit_file fail with DELEGATION_CONFLICT, and an overlapping checkout waits checkoutWaitSeconds, then fails. A git write in a linked worktree also writes the primary repository's .git/worktrees/<name>/. The holder's writes are flushed when the command ends.",
           ),
         checkoutWaitSeconds: z
           .number()
@@ -212,7 +246,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(MAX_CHECKOUT_WAIT_SECONDS)
           .optional()
           .describe(
-            `How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to ${CHECKOUT_QUEUE_MS / 1000}. Counts against timeoutSeconds.`,
+            `How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to ${CHECKOUT_QUEUE_MS / 1000}. Counts against timeoutSeconds, which defaults to ${defaults.timeoutSeconds}.`,
           ),
         waitSeconds: z
           .number()
@@ -221,7 +255,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(MAX_WAIT_SECONDS)
           .optional()
           .describe(
-            "How long to wait for the command to finish before returning while it still runs (as a task, for a client with MCP tasks); defaults to 10. Does not extend the deadline.",
+            `How long to wait for the command to finish before returning while it still runs (as a task, for a client with MCP tasks); defaults to 10, ${WAIT_CAP}. With stdin or terminal the call waits about a second instead. Waiting does not extend the deadline.`,
           ),
         stdin: z.boolean().default(false).describe("Keep standard input open for write_stdin."),
         terminal: z
@@ -229,7 +263,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .default(false)
           .describe("Allocate a pseudo-terminal; implies stdin. Output is cleaned unless raw."),
         operationId: identity(
-          "Reusing the same ID and arguments returns the original execution; conflicting arguments fail.",
+          "Set one on any command that changes state or runs long, so a lost reply can be found with list_processes operationId instead of running the command again. Reusing the ID with the same arguments returns the original execution; different arguments fail with OPERATION_CONFLICT.",
         ).optional(),
         maxOutputBytes: outputBytes,
         raw,
@@ -241,12 +275,15 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         executionId: executionId("Execution ID to inspect."),
         cursor: outputCursor,
         from: readFrom,
-        waitSeconds: waitSeconds(10, "Waiting does not extend the execution deadline."),
+        waitSeconds: waitSeconds(
+          10,
+          `Longest wait in seconds; defaults to 10, ${WAIT_CAP}. The read returns sooner as until describes. Waiting does not extend the execution deadline.`,
+        ),
         until: z
           .enum(["output", "exit"])
           .optional()
           .describe(
-            'Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output.',
+            'Defaults to "output", which returns after a burst of output, on a state change, or when waitSeconds passes. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output.',
           ),
         maxOutputBytes: outputBytes,
         raw,
@@ -275,7 +312,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .describe("Omit to start when the input was accepted; a cursor can include unread earlier output."),
         waitSeconds: waitSeconds(
           1,
-          "Wait starts after input is handed off and does not extend the execution deadline.",
+          `Wait for the output that follows, in seconds, starting once the input is handed off; defaults to 1, ${WAIT_CAP}. Waiting does not extend the execution deadline.`,
         ),
         maxOutputBytes: outputBytes,
         raw,
@@ -302,7 +339,9 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(0)
           .max(MAX_WAIT_SECONDS)
           .default(10)
-          .describe("Waits for stop and cleanup confirmation; zero returns after requesting the stop."),
+          .describe(
+            `Wait for stop and cleanup confirmation, in seconds; defaults to 10, ${WAIT_CAP}. Zero returns after requesting the stop.`,
+          ),
         maxOutputBytes: outputBytes,
         raw,
         verbose,
@@ -403,7 +442,9 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(1)
           .max(256)
           .optional()
-          .describe("ETag from read_file; stale or non-MD5 ETags are refused (omit for non-MD5)."),
+          .describe(
+            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared with it too; an ETag that is not an MD5 is refused, so omit it for such a file.",
+          ),
         mode: z
           .number()
           .int()
