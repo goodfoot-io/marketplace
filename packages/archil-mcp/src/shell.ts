@@ -67,6 +67,9 @@ const RECORD_FORM = { raw: true, verbose: true } as const;
 export const ZERO_WAIT_POLL_MS = 100;
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
+/** The answer to any `export PATH`: an exported PATH would hide the shared tools, so name the two ways PATH can change. */
+export const EXPORT_PATH_REFUSAL =
+  'export: PATH cannot be exported, which would hide the shared tool directories. Set it within one command line, as in PATH=/dir:$PATH cmd, or have the operator add directories with the path setting (--path or "path" in archil-mcp.json).';
 /** Commands the shell runs itself instead of sending to the disk. */
 export const SHELL_BUILTINS: readonly string[] = Object.freeze([
   "cd",
@@ -86,8 +89,9 @@ export const SHELL_HELP = `Built-in commands
   unset NAME ...           Remove exported variables.
   exit [n], quit           Leave the shell.
   help                     Print this help.
-Built-ins do not expand "$"; add directories to PATH with the path setting
-(--path or "path" in archil-mcp.json).
+Built-ins do not expand "$", and export refuses PATH: set it within one line,
+as in PATH=/dir:$PATH cmd, or have the operator add directories with the path
+setting (--path or "path" in archil-mcp.json).
 Every other line runs as Bash in a fresh serverless environment with the disk
 at /mnt/archil. Only files on the disk persist between commands.
 Tab completes command names and file and directory names on the disk.
@@ -201,14 +205,13 @@ export class Shell {
     const split = splitWords(trimmed);
     const name = split.kind === "words" ? split.words[0] : undefined;
     if (split.kind === "words" && name !== undefined && BUILTINS.has(name)) {
+      // Every PATH export gets the same refusal, whether or not its value would need expanding.
+      if (name === "export" && split.words.slice(1).some((word) => word === "PATH" || word.startsWith("PATH="))) {
+        this.fail(EXPORT_PATH_REFUSAL);
+        return { kind: "continue" };
+      }
       if (split.expands) {
-        const hint =
-          name === "export" && split.words.some((word) => word.startsWith("PATH="))
-            ? ' To add directories to PATH, use the path setting (--path or "path" in archil-mcp.json).'
-            : "";
-        this.fail(
-          `${name}: variables and command substitution are not expanded here; write the value literally.${hint}`,
-        );
+        this.fail(`${name}: variables and command substitution are not expanded here; write the value literally.`);
         return { kind: "continue" };
       }
       return await this.builtin(name, split.words.slice(1), detach);
@@ -267,12 +270,6 @@ export class Shell {
       const name = separator === -1 ? arg : arg.slice(0, separator);
       if (!ENV_NAME.test(name) || name.startsWith(RESERVED_ENV_PREFIX)) {
         this.fail(`export: ${JSON.stringify(name)} is not a valid variable name.`);
-        return;
-      }
-      if (name === "PATH") {
-        this.fail(
-          `export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.`,
-        );
         return;
       }
       if (separator === -1) {

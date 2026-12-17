@@ -12,6 +12,7 @@ import { DomainError } from "../src/errors.js";
 import type { ReadOptions } from "../src/execution-manager.js";
 import {
   DETACHED_STATUS,
+  EXPORT_PATH_REFUSAL,
   FAILED_TO_START_STATUS,
   SHELL_HELP,
   Shell,
@@ -458,14 +459,8 @@ describe("local built-ins", () => {
     ["export 1A=x", 'export: "1A" is not a valid variable name.'],
     ["export ARCHIL_MCP_INTERNAL_X=1", 'export: "ARCHIL_MCP_INTERNAL_X" is not a valid variable name.'],
     ["export NAME", "export: NAME needs a value, written as NAME=value."],
-    [
-      "export PATH=/x",
-      'export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.',
-    ],
-    [
-      "export A=1 PATH=/x",
-      'export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.',
-    ],
+    ["export PATH=/x", EXPORT_PATH_REFUSAL],
+    ["export A=1 PATH=/x", EXPORT_PATH_REFUSAL],
     ["unset a-b", 'unset: "a-b" is not a valid variable name.'],
   ])("rejects %j", async (line, message) => {
     const h = harness();
@@ -475,13 +470,29 @@ describe("local built-ins", () => {
     expect(h.shell.exports.size).toBe(0);
   });
 
-  it("points a PATH export that uses $ to the path setting", async () => {
+  it.each([
+    "export PATH=$PATH:/mnt/archil/bin",
+    "export PATH=/mnt/archil/bin:$PATH",
+    'export PATH="$(pwd)/bin"',
+    "export PATH",
+    "export A=1 PATH=/x",
+  ])("gives %j the same PATH refusal, literal or expanded", async (line) => {
     const h = harness();
-    await h.shell.runLine("export PATH=$PATH:/mnt/archil/bin");
-    expect(h.stderr()).toBe(
-      'archil-mcp: export: variables and command substitution are not expanded here; write the value literally. To add directories to PATH, use the path setting (--path or "path" in archil-mcp.json).\n',
-    );
+    await h.shell.runLine(line);
+    expect(h.stderr()).toBe(`archil-mcp: ${EXPORT_PATH_REFUSAL}\n`);
+    expect(EXPORT_PATH_REFUSAL).toContain("PATH=/dir:$PATH cmd");
+    expect(EXPORT_PATH_REFUSAL).toContain('the path setting (--path or "path" in archil-mcp.json)');
+    expect(h.shell.status).toBe(1);
     expect(h.shell.exports.size).toBe(0);
+    expect(h.executor.execs).toHaveLength(0);
+  });
+
+  it("still refuses other expanded export values without a PATH hint", async () => {
+    const h = harness();
+    await h.shell.runLine("export A=$HOME");
+    expect(h.stderr()).toBe(
+      "archil-mcp: export: variables and command substitution are not expanded here; write the value literally.\n",
+    );
   });
 
   it("exits with the given status or the last one", async () => {

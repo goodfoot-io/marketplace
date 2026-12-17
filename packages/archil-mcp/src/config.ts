@@ -370,9 +370,10 @@ Built-in commands
 
   A line that combines a built-in with other shell syntax, such as
   "cd dir && make", runs remotely as one command and changes nothing locally.
-  Built-ins do not expand "$", so "export PATH=$PATH:/mnt/archil/bin" is
-  refused; add directories to PATH with the path setting (--path or "path"
-  in archil-mcp.json) instead.
+  The export built-in refuses PATH, with or without "$" in the value. Set
+  it within one command line, as in "PATH=/dir:$PATH cmd", or add
+  directories for every command with the path setting (--path or "path" in
+  archil-mcp.json).
 
 Exit status
   A command's own exit code; 124 when it reached its deadline; 125 when it

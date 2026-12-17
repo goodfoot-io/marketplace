@@ -59,9 +59,6 @@ import {
 } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
-/** The provider's limit on one submitted command. */
-export const PROVIDER_COMMAND_BYTES = 100 * 1024;
-
 /** How long retirement waits for a deleting sandbox to disappear. */
 const DELETION_CONFIRMATION_MS = 30_000;
 /** Provider minimum for a sandbox maximum TTL. */
@@ -180,14 +177,20 @@ export function signalExitReason(code: number, killedSelf = false): string | nul
   const name = signalNameOf(code);
   if (name === null) return null;
   const reason = `Killed by ${name} (signal ${String(code - SIGNAL_STATUS_BASE)}), reported as exit code ${String(code)}`;
-  const detail =
-    name === "SIGPIPE"
-      ? `${reason}: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`
-      : reason;
-  return killedSelf ? `${detail}${SELF_KILL_HINT}` : detail;
+  // SIGPIPE comes from a reader closing, not from a kill, so it never gets the self-kill hint.
+  if (name === "SIGPIPE")
+    return `${reason}: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`;
+  return killedSelf ? `${reason}${SELF_KILL_HINT}` : reason;
 }
-/** A kill, pkill or killall command word, as a whole word and not part of a path or another name. */
-const SENDS_SIGNALS = /(?:^|[^\w.-])(?:kill|pkill|killall)(?=\s|$)/mu;
+/**
+ * A kill, pkill or killall that the command runs: the word in command
+ * position, at the start of a line or after `;`, `&`, `|`, `(`, `{`, `` ` ``,
+ * `$(` or a keyword such as `then`, optionally behind variable assignments
+ * and `sudo`, `env`, `command`, `exec`, `nohup` or `time` with their options.
+ * An argument such as `echo kill` or `grep kill` does not count.
+ */
+const SENDS_SIGNALS =
+  /(?:^|[;&|({`]|\$\(|(?:^|[\s;&|(])(?:if|then|else|elif|do|while|until|!)(?=\s))[ \t]*(?:(?:[A-Za-z_]\w*=\S*|sudo|env|command|exec|nohup|time)(?:[ \t]+-\S+)*[ \t]+)*(?:kill|pkill|killall)(?=[\s;&|)`]|$)/mu;
 const HEAD_BYTES = 512;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
 const ERROR_TAIL_BYTES = 2048;
@@ -817,10 +820,10 @@ export class ExecutionManager {
         ? { checkoutPaths: checkoutPaths.map((path) => path.absolute), checkoutQueueMs }
         : {}),
     });
-    // The launcher is a fixed stub; the body it evaluates is one launch-environment string with its own bound.
-    const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
+    // The launcher is a fixed stub of a few hundred bytes, so the only size that varies is the body it
+    // evaluates, one launch-environment string with its own bound.
     const bodyBytes = Buffer.byteLength(bootstrap.env[BOOTSTRAP_ENV_NAME] ?? "", "utf8");
-    if (scriptBytes > PROVIDER_COMMAND_BYTES || bodyBytes > BOOTSTRAP_ENV_BYTES)
+    if (bodyBytes > BOOTSTRAP_ENV_BYTES)
       throw new DomainError(
         "INVALID_ARGUMENT",
         `The launch bootstrap is ${bodyBytes} bytes, above its ${BOOTSTRAP_ENV_BYTES}-byte limit. No execution was created.`,

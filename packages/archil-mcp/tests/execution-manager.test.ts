@@ -2329,11 +2329,30 @@ describe("compact results", () => {
     );
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(compact).success).toBe(true);
     // A command that runs pkill, kill or killall is told that it may have stopped its own shell.
-    for (const command of ["pkill -f server; echo done", "sleep 9 &\nkill $!", "cd /x && killall node"])
+    for (const command of [
+      "pkill -f x",
+      "pkill -f server; echo done",
+      "sleep 9 &\nkill $!",
+      "cd /x && killall node",
+      "x=$(kill -0 1)",
+      "sudo -n kill 1",
+      "env FOO=1 pkill x",
+      "if kill -0 1; then echo up; fi",
+    ])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
         exitReason: `${signalledExitReason(false)} (the command ran kill, pkill or killall, which may have stopped its own shell)`,
       });
-    for (const command of ["echo skill", "./kill.sh", "kill-port 3000", "echo pkill-me"])
+    // Only a kill, pkill or killall in command position counts; the word as an argument does not.
+    for (const command of [
+      "echo kill",
+      "echo skill",
+      "./kill.sh",
+      "kill-port 3000",
+      "echo pkill-me",
+      "ps aux | grep kill | head -1",
+      "man killall",
+      "echo done # kill",
+    ])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
         exitReason: signalledExitReason(false),
       });
@@ -2363,7 +2382,15 @@ describe("compact results", () => {
       exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135",
     });
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(bus).success).toBe(true);
+    // SIGPIPE is a closed reader, never a self-kill, so it gets no hint even when the command runs kill.
     finishWith({ status: "completed", exitCode: 141, reason: null });
+    for (const command of ["ps aux | grep kill | head -1", "kill -0 1; yes | head -1"])
+      expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
+        exitCode: 141,
+        exitReason: signalExitReason(141),
+      });
+    expect(signalExitReason(141, true)).toBe(signalExitReason(141));
+    expect(signalExitReason(141)).not.toContain("may have stopped its own shell");
     const pipe = await h.manager.execCommand(execInput({ verbose: false }));
     expect(pipe).toMatchObject({
       exitReason:
