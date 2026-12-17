@@ -73,15 +73,26 @@ const RENAMED_KEYS: Readonly<Record<string, string>> = Object.freeze({
  * 2. an edit distance of at most a fifth of the accepted key's length (`checkoutPath`);
  * 3. a one-word key of at least three characters whose characters appear in
  *    order in the accepted key, starting with its first (`cmd`, `timeout`);
- * 4. a first word of at least three characters that equals, or is a prefix
- *    of, the first word of an accepted key of two or more words, or the other
- *    way round (`old_string`, `waitMs`, `memoryMib`, `vcpus`);
- * 5. one key ends with the whole other key, of at least four characters
- *    (`file_path` to `path`, `outputBytes` to `maxOutputBytes`).
+ * 4. the same first word as an accepted key of two or more words, where
+ *    every other word of the sent key agrees with one of that key's other
+ *    words (`old_string`, `waitMs`, `max_output_tokens`, `memoryMib`, `vcpus`);
+ * 5. the sent key ends with the whole accepted key (`file_path` to `path`,
+ *    `max_wait_seconds` to `waitSeconds`), its other words naming no other
+ *    accepted key, or is the accepted key without a leading `max`, `min`,
+ *    `num` or `total` (`outputBytes` to `maxOutputBytes`).
  *
- * Tier 4 asks for a multi-word accepted key because the last word of a
- * compound is its head: `from_line` names a line, not a `from`. So `from_line`,
- * `lineOffset` (`offset` or `lineCharOffset`?) and `line` get no suggestion.
+ * Words agree when they are equal, one starts the other (three characters at
+ * least), or they name the same thing (`string` and `text`, `ms` and
+ * `seconds`, `tokens` and `bytes`). Tier 4 asks every other word to agree
+ * because a shared first word alone is often a generic modifier: `max_wait`
+ * is not `maxOutputBytes`, and `wait_until` is not `waitSeconds`. It also
+ * rejects a key whose words hold the whole of a different accepted key:
+ * `lineOffset` could mean `offset`. A compound's head is its last word, so
+ * `from_line` names a line, not a `from`, and tier 5 never trims anything
+ * but a size modifier off the accepted key: `stdin` is not `closeStdin`.
+ * Tier 5 refuses an ending whose leading words point at another key:
+ * `lineOffset` might be `offset` or `lineCharOffset`, and `wait_until` might
+ * be `until` or `waitSeconds`.
  *
  * @param key - The key the caller sent
  * @param accepted - The keys accepted at that level, in declaration order
@@ -95,7 +106,13 @@ export function nearestKey(key: string, accepted: readonly string[]): string | u
   const sentForms = forms(key);
   const candidates = accepted.map((name) => ({ name, forms: forms(name) }));
   for (const tier of TIERS) {
-    const matches = candidates.filter((candidate) => tier(sentForms, candidate.forms));
+    const matches = candidates.filter((candidate) =>
+      tier(
+        sentForms,
+        candidate.forms,
+        candidates.filter((other) => other !== candidate).map((other) => other.forms),
+      ),
+    );
     if (matches.length === 1) return matches[0]?.name;
     if (matches.length > 1) return undefined;
   }
@@ -110,8 +127,32 @@ interface KeyForms {
   words: readonly string[];
 }
 
-/** One suggestion tier: whether a sent key matches an accepted key. */
-type Tier = (sent: KeyForms, target: KeyForms) => boolean;
+/** One suggestion tier: whether a sent key matches an accepted key, given the other accepted keys. */
+type Tier = (sent: KeyForms, target: KeyForms, others: readonly KeyForms[]) => boolean;
+
+/** Words that name the same thing in a key, by class. */
+const SYNONYMS: ReadonlyArray<ReadonlySet<string>> = [
+  new Set(["string", "str", "text"]),
+  new Set(["ms", "msec", "millis", "milliseconds", "s", "sec", "secs", "seconds"]),
+  new Set(["tokens", "token", "bytes", "byte", "chars", "characters"]),
+];
+
+/** Leading words an accepted key may carry that a caller often leaves out. */
+const SIZE_MODIFIERS: ReadonlySet<string> = new Set(["max", "min", "num", "total"]);
+
+/**
+ * Whether two key words mean the same: equal, one starting the other (three
+ * characters at least), or in one synonym class.
+ *
+ * @param a - One lower-case word
+ * @param b - Another lower-case word
+ * @returns True when the words agree
+ */
+function wordsAgree(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) >= 3 && (a.startsWith(b) || b.startsWith(a))) return true;
+  return SYNONYMS.some((group) => group.has(a) && group.has(b));
+}
 
 /**
  * Both forms of a key.
@@ -167,35 +208,55 @@ function abbreviation(sent: KeyForms, target: KeyForms): boolean {
 }
 
 /**
- * Tier 4: first words of at least three characters where one starts the
- * other, for an accepted key of two or more words.
+ * Tier 4: the same first word as an accepted key of two or more words, every
+ * other sent word agreeing with one of its other words, and no other accepted
+ * key spelled out whole by the sent words.
  *
  * @param sent - The key the caller sent, in both forms
  * @param target - One accepted key, in both forms
- * @returns Whether the keys share their first word
+ * @param others - The other accepted keys at the same level
+ * @returns Whether the keys share their first word and nothing contradicts it
  */
-function sharedFirstWord(sent: KeyForms, target: KeyForms): boolean {
-  const first = sent.words[0] ?? "";
-  const other = target.words[0] ?? "";
-  return (
-    target.words.length >= 2 &&
-    Math.min(first.length, other.length) >= 3 &&
-    (first.startsWith(other) || other.startsWith(first))
-  );
+function sharedFirstWord(sent: KeyForms, target: KeyForms, others: readonly KeyForms[]): boolean {
+  const [first = "", ...rest] = sent.words;
+  const [other = "", ...targetRest] = target.words;
+  if (targetRest.length === 0 || Math.min(first.length, other.length) < 3 || !wordsAgree(first, other)) return false;
+  if (!rest.every((word) => targetRest.some((candidate) => wordsAgree(word, candidate)))) return false;
+  return !others.some((key) => key.words.every((word) => sent.words.some((sentWord) => wordsAgree(sentWord, word))));
 }
 
 /**
- * Tier 5: one key ends with the whole other key, of at least four characters.
+ * Tier 5: the sent key ends with the whole accepted key at a word boundary,
+ * its dropped leading words naming no other accepted key (a size modifier
+ * aside), or the sent key is the accepted key without a leading size modifier.
  *
  * @param sent - The key the caller sent, in both forms
  * @param target - One accepted key, in both forms
- * @returns Whether either normalized form is a suffix of the other
+ * @param others - The other accepted keys at the same level
+ * @returns Whether one key is the other with whole leading words dropped
  */
-function sharedEnding(sent: KeyForms, target: KeyForms): boolean {
-  return (
-    Math.min(sent.normalized.length, target.normalized.length) >= 4 &&
-    (sent.normalized.endsWith(target.normalized) || target.normalized.endsWith(sent.normalized))
-  );
+function sharedEnding(sent: KeyForms, target: KeyForms, others: readonly KeyForms[]): boolean {
+  if (Math.min(sent.normalized.length, target.normalized.length) < 4) return false;
+  const dropped = leadingWordsBefore(sent.words, target.normalized);
+  if (dropped !== undefined)
+    return !dropped.some(
+      (word) => !SIZE_MODIFIERS.has(word) && others.some((key) => key.words.some((other) => wordsAgree(word, other))),
+    );
+  const [modifier = "", ...rest] = target.words;
+  return SIZE_MODIFIERS.has(modifier) && rest.join("") === sent.normalized;
+}
+
+/**
+ * The leading words of a key whose remaining words spell another key exactly.
+ *
+ * @param words - The longer key's words
+ * @param ending - The shorter key, normalized
+ * @returns The words before that ending, or undefined when no run of trailing whole words equals it
+ */
+function leadingWordsBefore(words: readonly string[], ending: string): readonly string[] | undefined {
+  for (let start = words.length - 1; start > 0; start--)
+    if (normalize(words.slice(start).join("")) === ending) return words.slice(0, start);
+  return undefined;
 }
 
 /** The suggestion tiers 1 to 5, narrowest first; see {@link nearestKey}. */

@@ -71,6 +71,7 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
       ".git/worktrees",
       "ends on its own",
       "committed",
+      "unless its durability",
       "unflushed",
     ],
   ],
@@ -78,7 +79,20 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   ["exec_command", "operationId", ["list_processes", "changes state", "OPERATION_CONFLICT"]],
   ["exec_command", "label", ["list_processes", "verbose", "not in compact results"]],
   ["exec_command", "env", ["PATH", "replaces", "export PATH"]],
-  ["edit_file", "expectedEtag", ["FILE_CHANGED", "MD5", "keeps", "through the mount", "stale", "no other writer"]],
+  [
+    "edit_file",
+    "expectedEtag",
+    [
+      "FILE_CHANGED",
+      "read it again",
+      "MD5",
+      "keeps",
+      "through the mount",
+      "ETag matches but",
+      "stale",
+      "without expectedEtag",
+    ],
+  ],
   ["read_file", "lineCharOffset", ["line", "from 0", "not a file offset"]],
 ];
 

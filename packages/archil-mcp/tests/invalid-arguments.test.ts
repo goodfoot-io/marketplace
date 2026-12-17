@@ -101,6 +101,15 @@ describe("nearestKey", () => {
     ["charOffset", READ_FILE_KEYS, "lineCharOffset"],
     ["char_offset", READ_FILE_KEYS, "lineCharOffset"],
     ["nextCharOffset", READ_FILE_KEYS, "lineCharOffset"],
+    ["memory", EXEC_KEYS, "memSizeMib"],
+    ["cpu_count", EXEC_KEYS, "vcpuCount"],
+    ["exec_id", READ_KEYS, "executionId"],
+    ["timeout_ms", EXEC_KEYS, "timeoutSeconds"],
+    ["close", STDIN_KEYS, "closeStdin"],
+    ["dir_path", READ_FILE_KEYS, "path"],
+    ["max_wait_seconds", READ_KEYS, "waitSeconds"],
+    ["maxWaitSeconds", EXEC_KEYS, "waitSeconds"],
+    ["max_timeout_seconds", EXEC_KEYS, "timeoutSeconds"],
   ])("suggests %s -> the right key", (key, accepted, expected) => {
     expect(nearestKey(key, accepted)).toBe(expected);
   });
@@ -120,8 +129,41 @@ describe("nearestKey", () => {
     ["from_line", READ_KEYS],
     ["file_path", EXEC_KEYS],
     ["charOffset", EXEC_KEYS],
+    ["max_wait", READ_KEYS],
+    ["max_wait", EXEC_KEYS],
+    ["max_time", EXEC_KEYS],
+    ["max_seconds", EXEC_KEYS],
+    ["max_duration", EXEC_KEYS],
+    ["max_memory", EXEC_KEYS],
+    ["max_cpus", EXEC_KEYS],
+    ["stdin", STDIN_KEYS],
+    ["wait_until", READ_KEYS],
+    ["wait_for_exit", READ_KEYS],
+    ["wait_exit", READ_KEYS],
   ])("suggests nothing for %s rather than a misleading key", (key, accepted) => {
     expect(nearestKey(key, accepted)).toBeUndefined();
+  });
+});
+
+describe("nearestKey never offers a key that means something else", () => {
+  it.each([
+    ["max_wait_seconds", "maxOutputBytes", READ_KEYS],
+    ["maxWaitSeconds", "maxOutputBytes", READ_KEYS],
+    ["max_wait", "maxOutputBytes", READ_KEYS],
+    ["max_wait_seconds", "maxOutputBytes", EXEC_KEYS],
+    ["max_timeout_seconds", "maxOutputBytes", EXEC_KEYS],
+    ["max_time", "maxOutputBytes", EXEC_KEYS],
+    ["max_seconds", "maxOutputBytes", EXEC_KEYS],
+    ["max_duration", "maxOutputBytes", EXEC_KEYS],
+    ["max_memory", "maxOutputBytes", EXEC_KEYS],
+    ["max_cpus", "maxOutputBytes", EXEC_KEYS],
+    ["stdin", "closeStdin", STDIN_KEYS],
+    ["wait_until", "waitSeconds", READ_KEYS],
+    ["wait_for_exit", "waitSeconds", READ_KEYS],
+    ["wait_exit", "waitSeconds", READ_KEYS],
+    ["lineOffset", "lineCharOffset", READ_FILE_KEYS],
+  ])("does not offer %s the key %s, which means something else", (key, wrong, accepted) => {
+    expect(nearestKey(key, accepted)).not.toBe(wrong);
   });
 });
 

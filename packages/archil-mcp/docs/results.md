@@ -516,10 +516,12 @@ The nearest key comes from the first of these rules that matches, tried in order
 2. equal once case and punctuation are ignored (`max_outputBytes`);
 3. a few characters different (`checkoutPath`);
 4. a one-word abbreviation that keeps the first letter (`cmd`, `timeout`);
-5. the same first word, or one first word starting the other, when the accepted key has more than one word (`old_string`, `waitMs`, `memoryMib`, `vcpus`);
-6. one key ending with the whole other key (`file_path` suggests `path`, `outputBytes` suggests `maxOutputBytes`).
+5. the same first word as an accepted key of more than one word, with every other word of the sent key matching one of that key's other words (`old_string`, `waitMs`, `max_output_tokens`, `memoryMib`, `vcpus`);
+6. the sent key ending with the whole accepted key, its leading words naming no other accepted key (`file_path` suggests `path`, `max_wait_seconds` suggests `waitSeconds`), or the sent key being the accepted key without a leading `max`, `min`, `num` or `total` (`outputBytes` suggests `maxOutputBytes`).
 
-If the deciding rule matches more than one accepted key, there is no suggestion. That is why `lineOffset` could mean `offset` or `lineCharOffset`, and `line` could mean `lineNumbers` or `lineCharOffset`. A key that matches no rule gets no suggestion either, such as `yield_time_ms`, `tty` or `from_line` (a line number, not a `from`), because a wrong hint costs more than none. A suggestion, including a renamed key, is only a hint in the text: the call still fails until it uses the accepted key.
+Words match when they are equal, one starts the other, or they name the same thing (`string` and `text`, `ms` and `seconds`, `tokens` and `bytes`). A shared first word alone is not enough, because it is often a modifier: `max_wait`, `max_duration` and `max_memory` get no suggestion rather than `maxOutputBytes`, and `wait_until` and `wait_exit` get none rather than `waitSeconds`. Only a leading size modifier is ever dropped from the accepted key, so `stdin` does not suggest `closeStdin`, which would close the input.
+
+If the deciding rule matches more than one accepted key, or the sent key's words also name a different accepted key, there is no suggestion: `lineOffset` could mean `offset` or `lineCharOffset`, and `line` could mean `lineNumbers` or `lineCharOffset`. A key that matches no rule gets no suggestion either, such as `yield_time_ms`, `tty` or `from_line` (a line number, not a `from`), because a wrong hint costs more than none. A suggestion, including a renamed key, is only a hint in the text: the call still fails until it uses the accepted key.
 
 ```text
 Error INVALID_ARGUMENT: unknown key "cmd" (did you mean "command"?); command: Invalid input: expected string, received undefined. exec_command accepts: command (required), label, cwd, env, vcpuCount, memSizeMib, timeoutSeconds, checkoutPaths, checkoutWaitSeconds, waitSeconds, stdin, terminal, operationId, maxOutputBytes, raw, verbose.
