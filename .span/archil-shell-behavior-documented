@@ -1,11 +1,12 @@
-packages/archil-mcp/README.md#L283-L284 rk64:4fcbb04e187cd1d5
-packages/archil-mcp/docs/results.md#L65-L66 rk64:d2611efd398e3e6b
-packages/archil-mcp/docs/results.md#L74-L74 rk64:0176577b14a97a5a
-packages/archil-mcp/scripts/docs/guide.ts#L18-L18 rk64:f97a806c6e37703d
+packages/archil-mcp/README.md#L283-L284 rk64:ecddb96d1a189f3c
+packages/archil-mcp/docs/results.md#L65-L66 rk64:396b68795489345c
+packages/archil-mcp/docs/results.md#L74-L74 rk64:c630e9ceaaf1b73a
+packages/archil-mcp/scripts/docs/guide.ts#L18-L18 rk64:65ab88536f02005d
 packages/archil-mcp/skills/archil-mcp/SKILL.md#L8-L12 rk64:90e83c112f9f29d3
-packages/archil-mcp/src/contracts.ts#L35-L35 rk64:599aaedc4b0a95c3
-packages/archil-mcp/src/contracts.ts#L162-L162 rk64:356ae6c05994bd68
-packages/archil-mcp/src/execution-manager.ts#L91-L168 rk64:6958f02affd7e802
-packages/archil-mcp/src/runtime.ts#L259-L296 rk64:9cf8d62d249fd542
+packages/archil-mcp/src/contracts.ts#L36-L36 rk64:599aaedc4b0a95c3
+packages/archil-mcp/src/contracts.ts#L161-L161 rk64:356ae6c05994bd68
+packages/archil-mcp/src/contracts.ts#L180-L180 rk64:ea7ade16d47e1f7a
+packages/archil-mcp/src/execution-manager.ts#L96-L179 rk64:fdb279d308d95901
+packages/archil-mcp/src/runtime.ts#L273-L331 rk64:1d29486a12168ffd
 
-buildBootstrap in runtime.ts is authoritative for how a command runs (non-login Bash with -o pipefail and without -e, the source carried in the launch environment and read from fd 3 so no argv holds it, the wrapper's job report discarded), and signalExitReason and signalledExitReason in execution-manager.ts are authoritative for the 128+N and -1 exit texts. The bundled skill's Shell habits, the README's Bash options and Signals bullets, the exec_command guide paragraph, the exec_command and command descriptions and the results.md signal rows restate that behavior by hand, and only SKILL_BODY and the generated-docs check pin their text, never its truth against the runtime.
+buildBootstrap in runtime.ts is authoritative for how a command runs (non-login Bash with -o pipefail and without -e, the Bash body and the source carried in the launch environment behind a fixed launcher stub so no argv holds the command, working directory or tools paths, a caller SHELLOPTS staying exported, the wrapper's job report discarded), and signalNameOf, signalExitReason and signalledExitReason in execution-manager.ts are authoritative for which 128+N statuses name a terminating signal and for the 128+N, -1 and self-kill texts. The bundled skill's Shell habits, the README's Bash options and Signals bullets, the exec_command guide paragraph, the exec_command, command and env descriptions and the results.md signal rows restate that behavior by hand; tests/docs.test.ts pins only the quoted reason strings, never the rest of the prose against the runtime.

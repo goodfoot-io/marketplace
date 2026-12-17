@@ -19,6 +19,8 @@ import { CONFIG_FILE_KEYS } from "../src/config-file.js";
 import { TOOL_NAMES } from "../src/contracts.js";
 import { recognisedEnvNames } from "../src/env-file.js";
 import { DEFAULT_RECOVERY } from "../src/errors.js";
+import { signalExitReason, signalledExitReason } from "../src/execution-manager.js";
+import { PATH_OVERRIDE_REFUSAL } from "../src/runtime.js";
 
 /**
  * Fails when a generated documentation block or whole generated file differs
@@ -113,5 +115,21 @@ describe("generated documentation", () => {
     expect(() =>
       fillBlocks("<!-- BEGIN GENERATED: nope (yarn run docs) -->\n<!-- END GENERATED: nope -->", "x.md"),
     ).toThrow('x.md: unknown generated block "nope".');
+  });
+});
+
+describe("hand-written signal and PATH prose", () => {
+  it("quotes the signal reasons and the PATH refusal exactly as the server words them", () => {
+    const readme = read("README.md");
+    const results = read("docs/results.md");
+    const bus = signalExitReason(135) ?? "missing";
+    expect(readme).toContain(`Exited with code 135 in 2.0s: ${bus}\``);
+    expect(results).toContain(`\`${signalledExitReason(false)}\``);
+    expect(results).toContain(
+      `\`${(signalExitReason(141) ?? "missing").slice("Killed by SIGPIPE (signal 13), reported as exit code 141".length)}\``,
+    );
+    expect(read("docs/configuration.md")).toContain(`\`${PATH_OVERRIDE_REFUSAL}\``);
+    // The wrapper does add start-failure text before the command runs; the docs must not claim otherwise.
+    expect(readme).not.toContain("never writes to the command's stderr");
   });
 });

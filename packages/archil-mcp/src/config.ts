@@ -272,8 +272,9 @@ Guest runtime
   ${DEFAULT_BASE_IMAGE}
   (Node.js and npm; no uv or Cargo).
   Supply absolute POSIX guest paths for --workdir, --tools-dir and --path.
-  The configured PATH applies only to the command itself, which can still
-  set its own PATH. In archil-mcp.json write it as an array, for example
+  The configured PATH applies only to the command itself, whose own source
+  can still change PATH (a call's env cannot set it). In archil-mcp.json
+  write it as an array, for example
   "path": ["$PATH", "/mnt/archil/bin"].
 
 Execution and local storage

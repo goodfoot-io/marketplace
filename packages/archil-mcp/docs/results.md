@@ -62,7 +62,7 @@ The next line is a grouped state line. Its leading phrase depends on the executi
 | starting at 30 seconds or more | `Still starting after <elapsed> (likely provider fault)` |
 | running | `Running for <elapsed>` |
 | exited with a code | `Exited with code <n> in <elapsed>` |
-| exited with 128+N, a signal Bash names | `Exited with code <n> in <elapsed>: Killed by SIG<NAME> (signal <N>), reported as exit code <n>.` |
+| exited with 128+N, a signal Bash names | `Exited with code <n> in <elapsed>: Killed by SIG<NAME> (signal <N>), reported as exit code <n>` |
 | exited by a signal Archil does not name | `Ended by signal (exit code -1) after <elapsed>: <reason>` |
 | stopped by request | `Stopped on request after <elapsed>` |
 | stopped by timeout | `Stopped on timeout after <elapsed>` |
@@ -71,7 +71,7 @@ The next line is a grouped state line. Its leading phrase depends on the executi
 | failed to start | `Failed to start: <CODE> — <message>` |
 | outcome unknown | `Outcome unknown after <elapsed>: <reason>` |
 
-A status of 129 to 159 is Bash's report of signal 1 to 31, named from the Linux numbering; `141` (SIGPIPE) adds that a pipeline stage wrote after its reader, such as `head`, closed, which `pipefail` makes the pipeline's status. A stop on timeout, request or shutdown keeps its stop phrase and names no signal. For exit code -1 the reason is `A signal ended the command; Archil reports this as exit code -1 and does not name the signal.`, followed by `The command ran kill, pkill or killall, which may have stopped its own shell.` when the command's text runs one of them.
+A status of 129 to 159 is Bash's report of signal 1 to 31, named from the Linux numbering when the signal ends a process by default. SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG and SIGWINCH do not, so 145 to 151 and 156 stay ordinary exit codes with no reason. `141` (SIGPIPE) adds `: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`. A stop on timeout, request or shutdown keeps its stop phrase and names no signal. For exit code -1 the reason is `A signal ended the command, and Archil reports this as exit code -1 without naming the signal`. When the command's text runs `kill`, `pkill` or `killall`, either reason ends with ` (the command ran kill, pkill or killall, which may have stopped its own shell)`. A signal reason holds no semicolon and no closing period, so the state facts that follow it after `; ` stay separable.
 
 A still-running or still-starting execution reports no exit code. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), `stdin open` or `stdin closed` (for a running execution started with input), `<n> earlier bytes skipped (from: "start" reads them)` (a read of the end of output, or a read without a position that returns only new output), and `<n> bytes unread` (more output is already retained after this page).
 
