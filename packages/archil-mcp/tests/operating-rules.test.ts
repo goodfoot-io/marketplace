@@ -55,7 +55,8 @@ describe("pinned parameter rules", () => {
       properties: Record<string, { description?: string }>;
     };
     const cursor = schema.properties.cursor?.description ?? "";
-    for (const token of ["omission", "earliest retained output"]) expect(cursor, token).toContain(token);
+    for (const token of ["Without cursor or from", "current end", 'until: "exit"'])
+      expect(cursor, token).toContain(token);
   });
 });
 
