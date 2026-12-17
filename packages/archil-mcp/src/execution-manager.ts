@@ -1772,6 +1772,12 @@ export class ExecutionManager {
     } else if (record.cleanup.status === "inProgress" || record.cleanup.status === "notRequested") {
       record.cleanup = { status: record.sandbox === null ? "notRequired" : "unverified", detail: reason };
     }
+    // The driver will not reach finalization, so a pending durability would never settle.
+    if (record.durability.status === "pending")
+      record.durability = {
+        status: "unverified",
+        detail: "An internal failure interrupted finalization; the execution's writes could not be confirmed.",
+      };
     if (record.route === "serverless" && record.status === "unknown") this.releaseUnknownAtDeadline(record);
     record.resolveProcessDone();
     this.touch(record);

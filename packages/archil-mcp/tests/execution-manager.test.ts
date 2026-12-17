@@ -619,7 +619,7 @@ describe("dedicated execution", () => {
     });
   });
 
-  it.skip("settles a pending durability when an internal failure interrupts retirement", async () => {
+  it("settles a pending durability when an internal failure interrupts retirement", async () => {
     const h = dedicatedHarness();
     const process = new FakeProcess().emit("stdout", "done\n");
     h.dedicated.onCreate = (created) => {
