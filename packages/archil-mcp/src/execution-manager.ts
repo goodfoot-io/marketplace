@@ -22,6 +22,7 @@ import {
   asProviderError,
   type DedicatedBackend,
   type DedicatedSandbox,
+  type Delegation,
   type DelegationBackend,
   type LaunchSpec,
   type ProviderError,
@@ -30,7 +31,7 @@ import {
   type SandboxSnapshot,
   type ServerlessBackend,
 } from "./adapters/types.js";
-import { normalizeCheckoutPaths } from "./checkout.js";
+import { CHECKOUT_QUEUE_MS, delegationWorkspacePath, normalizeCheckoutPaths } from "./checkout.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
 import { type DelegationReleaseResult, releaseOrphanedDelegations } from "./delegation-cleanup.js";
@@ -75,6 +76,10 @@ const SLOW_START_HINT_MS = 30_000;
 /** How long exec_command with input or a terminal waits for the program's first output. */
 const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
+/** Longest wait for the delegation listing that explains a checkout conflict. */
+const CONFLICT_LISTING_MS = 3_000;
+/** Most blocking checkouts one conflict message names. */
+const CONFLICT_BLOCKERS_SHOWN = 5;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
@@ -199,7 +204,7 @@ interface PageRequest {
   /** Read the last `maxOutputBytes` of retained output instead of reading from `position`. */
   tail: boolean;
   maxOutputBytes: number;
-  /** Return terminal output exactly as received instead of cleaned. */
+  /** Return output exactly as received instead of cleaned. */
   raw: boolean;
   /** Return the full record instead of the compact one. */
   verbose: boolean;
@@ -355,6 +360,17 @@ export class ExecutionManager {
     const commandEnv = withConfiguredEnv(config.commandEnv, input.env, limits);
     const cwd = resolveCwd(input.cwd ?? config.workdir);
     const checkoutPaths = normalizeCheckoutPaths(input.checkoutPaths);
+    const checkoutWaitSeconds = input.checkoutWaitSeconds ?? CHECKOUT_QUEUE_MS / 1000;
+    if (
+      checkoutPaths.length > 0 &&
+      input.checkoutWaitSeconds !== undefined &&
+      checkoutWaitSeconds >= input.timeoutSeconds
+    )
+      throw new DomainError(
+        "INVALID_ARGUMENT",
+        `checkoutWaitSeconds (${checkoutWaitSeconds}) must be less than timeoutSeconds (${input.timeoutSeconds}); the wait counts against the budget.`,
+      );
+    const checkoutQueueMs = Math.max(1, checkoutWaitSeconds * 1000);
 
     const terminal = input.terminal;
     const stdinRequested = input.stdin || terminal;
@@ -384,7 +400,7 @@ export class ExecutionManager {
             `operationId ${input.operationId} was used with different execution arguments.`,
             { context: { executionId: existing.executionId, accepted: false } },
           );
-        const effectiveWait = await this.initialObservation(existing, input.maxOutputBytes, signal);
+        const effectiveWait = await this.initialObservation(existing, input.maxOutputBytes, signal, input.waitSeconds);
         return this.view(existing, this.firstPage(existing, input, effectiveWait), true);
       }
     }
@@ -413,7 +429,7 @@ export class ExecutionManager {
       ...(config.path === undefined ? {} : { path: config.path }),
       ...(config.commandUser === undefined ? {} : { runAs: config.commandUser }),
       ...(route === "dedicated" && checkoutPaths.length > 0
-        ? { checkoutPaths: checkoutPaths.map((path) => path.absolute) }
+        ? { checkoutPaths: checkoutPaths.map((path) => path.absolute), checkoutQueueMs }
         : {}),
     });
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
@@ -501,7 +517,12 @@ export class ExecutionManager {
       memSizeMib: input.memSizeMib,
       stdin: stdinRequested,
       terminal,
-      ...(checkoutPaths.length > 0 ? { checkoutPaths: checkoutPaths.length } : {}),
+      ...(record.label === null ? {} : { label: record.label }),
+      cwd,
+      commandBytes: Buffer.byteLength(input.command, "utf8"),
+      ...(checkoutPaths.length > 0
+        ? { checkoutPaths: JSON.stringify(checkoutPaths.map((path) => path.absolute)), checkoutWaitSeconds }
+        : {}),
     });
 
     const launch: LaunchSpec = {
@@ -513,7 +534,7 @@ export class ExecutionManager {
       terminal,
       image: config.image,
       ...(route === "serverless" && checkoutPaths.length > 0
-        ? { checkoutPaths: checkoutPaths.map((path) => path.relative) }
+        ? { checkoutPaths: checkoutPaths.map((path) => path.relative), checkoutQueueMs }
         : {}),
     };
     const driver = route === "serverless" ? this.runServerless(record, launch) : this.runDedicated(record, launch);
@@ -525,7 +546,7 @@ export class ExecutionManager {
       this.armServerlessWatchdog(record, Math.max(0, record.deadlineAt - Date.now()) + this.serverlessOverdueMs);
     }
 
-    const effectiveWait = await this.initialObservation(record, input.maxOutputBytes, signal);
+    const effectiveWait = await this.initialObservation(record, input.maxOutputBytes, signal, input.waitSeconds);
     return this.view(record, this.firstPage(record, input, effectiveWait), false);
   }
 
@@ -571,12 +592,14 @@ export class ExecutionManager {
    * @param record - Execution just started or replayed
    * @param maxOutputBytes - Page size; output filling it ends the brief wait
    * @param signal - Request abort signal; aborting ends only the wait
+   * @param requestedSeconds - The caller's `waitSeconds`, capped by the server maximum; undefined uses the initial window
    * @returns The wait limit in seconds that applied
    */
   private async initialObservation(
     record: ExecutionRecord,
     maxOutputBytes: number,
     signal: AbortSignal | undefined,
+    requestedSeconds?: number,
   ): Promise<number> {
     if (record.stdinRequested) {
       const seconds = Math.min(INTERACTIVE_WAIT_SECONDS, this.deps.config.maxWaitSeconds);
@@ -587,8 +610,9 @@ export class ExecutionManager {
     }
     // The window is not cut at the deadline: a command that overruns a short
     // budget is reported once its stop is confirmed, not at the instant the budget ends.
-    await this.waitFor(record, this.initialWindowSeconds() * 1000, signal, () => this.settled(record));
-    return this.initialWindowSeconds();
+    const window = requestedSeconds === undefined ? this.initialWindowSeconds() : this.cappedWait(requestedSeconds);
+    await this.waitFor(record, window * 1000, signal, () => this.settled(record));
+    return window;
   }
 
   // ── serverless driver ────────────────────────────────────────────────────
@@ -620,7 +644,11 @@ export class ExecutionManager {
         this.releaseUnknownAtDeadline(record);
         return;
       }
-      this.failStart(record, serverlessStartErrorCode(record, failure), serverlessStartErrorMessage(record, failure));
+      const code = serverlessStartErrorCode(record, failure);
+      const conflict = code === "DELEGATION_CONFLICT" ? await this.describeCheckoutConflict(record) : "";
+      const message = serverlessStartErrorMessage(record, failure);
+      const joined = conflict === "" || /[.!?]$/u.test(message) ? `${message}${conflict}` : `${message}.${conflict}`;
+      this.failStart(record, code, joined);
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       if (checkout) await this.cleanupServerlessDelegations(record, "start_failure", { ignoreActive: true });
       this.finalize(record);
@@ -687,6 +715,77 @@ export class ExecutionManager {
       else await this.cleanupServerlessDelegations(record, "abnormal_exit");
     }
     this.finalize(record);
+  }
+
+  /**
+   * Name the checkouts that block a failed acquisition, so the caller can
+   * wait, choose other paths, or see that a path beneath its request is held.
+   * Best effort: a listing that fails or is slow adds nothing.
+   *
+   * @param record - Execution whose checkout failed with a conflict
+   * @returns Text to append to the error message, starting with a space, or empty
+   */
+  private async describeCheckoutConflict(record: ExecutionRecord): Promise<string> {
+    const backend = this.deps.delegations;
+    if (backend === undefined) return "";
+    let listed: Delegation[];
+    try {
+      listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
+    } catch (error) {
+      this.deps.logger.event("checkout.conflict_listing_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+      return "";
+    }
+    const blockers = new Map<string, { orphaned: boolean; pending: boolean }>();
+    for (const delegation of listed) {
+      const path = delegationWorkspacePath(delegation.path);
+      if (path === undefined) continue;
+      if (!record.checkoutPaths.some((requested) => overlaps(requested, path))) continue;
+      const seen = blockers.get(path);
+      blockers.set(path, {
+        orphaned: (seen?.orphaned ?? true) && delegation.isOrphaned,
+        pending: (seen?.pending ?? false) || delegation.isPending,
+      });
+    }
+    const ours: { path: string; holder: ExecutionRecord }[] = [];
+    for (const other of this.records.values()) {
+      if (other === record || this.ended(other)) continue;
+      for (const path of other.checkoutPaths) ours.push({ path, holder: other });
+    }
+    const described = [...blockers.entries()]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .slice(0, CONFLICT_BLOCKERS_SHOWN)
+      .map(([path, state]) => {
+        const notes = [
+          ...(state.orphaned ? ["orphaned"] : []),
+          ...(state.pending ? ["pending"] : []),
+          ...ours.filter((held) => overlaps(held.path, path)).map(({ holder }) => `held by ${this.holderText(holder)}`),
+        ];
+        return notes.length === 0 ? path : `${path} (${notes.join(", ")})`;
+      });
+    this.deps.logger.event("checkout.conflict", {
+      executionId: record.executionId,
+      requested: JSON.stringify(record.checkoutPaths),
+      blockers: JSON.stringify([...blockers.keys()].slice(0, CONFLICT_BLOCKERS_SHOWN)),
+    });
+    if (described.length === 0) return "";
+    const more = blockers.size > described.length ? ` and ${blockers.size - described.length} more` : "";
+    return ` Checked-out paths overlapping the request: ${described.join("; ")}${more}. Check out paths that avoid them, or pass a longer checkoutWaitSeconds to queue behind the holder.`;
+  }
+
+  /**
+   * Name an execution of this server that holds a checkout, so a caller can
+   * wait for it, read it or stop it.
+   *
+   * @param holder - Active execution holding an overlapping checkout
+   * @returns Its ID, label when set, and how long it has run
+   */
+  private holderText(holder: ExecutionRecord): string {
+    const label = holder.label === null ? "" : ` "${holder.label}"`;
+    const since = holder.startedAt ?? holder.createdAt;
+    return `${holder.executionId}${label}, ${holder.status} for ${Math.round((Date.now() - since) / 1000)} s`;
   }
 
   private recordServerlessIntent(record: ExecutionRecord): void {
@@ -1821,7 +1920,9 @@ export class ExecutionManager {
     const record = this.lookup(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
-    const tail = input.from === "end";
+    const untilExit = input.until === "exit";
+    // Waiting for the end is for the result, so an unpositioned read returns the end of the output.
+    const tail = input.from === "end" || (untilExit && input.cursor === undefined && input.from === undefined);
     const latestAtCall = record.transcript.latest;
     // A tail read waits for output beyond what exists now, then reads the end as it stands on return.
     const start =
@@ -1834,16 +1935,18 @@ export class ExecutionManager {
     const wakeAt = input.cursor === undefined && !tail ? latestAtCall : start;
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const initialVersion = record.stateVersion;
-    await this.collect(
-      record,
-      start,
-      waitSeconds * 1000,
-      input.maxOutputBytes,
-      signal,
-      () => this.stateWake(record, input.knownStateVersion, initialVersion),
-      options.returnOnFirstOutput === true,
-      wakeAt,
-    );
+    if (untilExit) await this.waitFor(record, waitSeconds * 1000, signal, () => this.resting(record));
+    else
+      await this.collect(
+        record,
+        start,
+        waitSeconds * 1000,
+        input.maxOutputBytes,
+        signal,
+        () => this.stateWake(record, input.knownStateVersion, initialVersion),
+        options.returnOnFirstOutput === true,
+        wakeAt,
+      );
     return this.view(record, {
       position: start,
       tail,
@@ -2214,9 +2317,10 @@ export class ExecutionManager {
   }
 
   /**
-   * Read one page of output. Terminal output is cleaned unless `raw` is set;
-   * an escape sequence cut off by the end of the page is left for the next
-   * page, so the cursor stops before it.
+   * Read one page of output. Unless `raw` is set, terminal output is
+   * cleaned, and an escape sequence cut off by the end of the page is left for
+   * the next page, so the cursor stops before it; other output keeps only the
+   * final state of each line a progress display redraws with carriage returns.
    *
    * @param record - Execution whose transcript is read
    * @param position - Transcript position to start at
@@ -2228,7 +2332,8 @@ export class ExecutionManager {
     const transcript = record.transcript;
     const page = transcript.read(position, maxBytes, this.deps.config.limits.outputEventsPerPage);
     const first = page.events[0];
-    if (!record.terminal || raw || first === undefined) return page;
+    if (raw || first === undefined) return page;
+    if (!record.terminal) return { ...page, events: collapseRedraws(page.events) };
     const text = page.events.map((event) => event.data).join("");
     // Nothing can complete a sequence at the end of closed, fully read output.
     const complete = transcript.closed && page.next >= transcript.latest;
@@ -2828,6 +2933,76 @@ function serverlessStartErrorMessage(record: ExecutionRecord, failure: ProviderE
   if (failure.kind === "invalid" && record.checkoutPaths.length > 0)
     return `Archil could not initialize the workspace mount with the requested checkoutPaths; a requested path may not exist on the disk. ${failure.message}`;
   return failure.message;
+}
+
+/**
+ * Collapse carriage-return redraws in output without a terminal. Programs
+ * such as git, curl and package managers redraw a progress line with `\r`
+ * even into a pipe, so a single line can carry thousands of intermediate
+ * states. Adjacent events of one stream are joined, and each line keeps only
+ * the text after its last carriage return inside the line; carriage returns
+ * that end a line, as in `\r\n`, are kept. Events without a carriage return
+ * pass through unchanged.
+ *
+ * @param events - One page of output events, in order
+ * @returns The events with redraws collapsed; byte counts and cursors still refer to the raw output
+ */
+export function collapseRedraws(events: readonly OutputEvent[]): OutputEvent[] {
+  if (!events.some((event) => event.data.includes("\r"))) return [...events];
+  const merged: OutputEvent[] = [];
+  for (const event of events) {
+    const last = merged.at(-1);
+    if (last !== undefined && last.stream === event.stream)
+      merged[merged.length - 1] = { ...last, data: last.data + event.data };
+    else merged.push({ ...event });
+  }
+  return merged
+    .map((event) => {
+      if (!event.data.includes("\r")) return event;
+      const data = event.data
+        .split("\n")
+        .map((line) => {
+          const body = line.replace(/\r+$/u, "");
+          if (!body.includes("\r")) return line;
+          return body.slice(body.lastIndexOf("\r") + 1) + line.slice(body.length);
+        })
+        .join("\n");
+      return { ...event, data };
+    })
+    .filter((event) => event.data !== "");
+}
+
+/**
+ * Whether one of two workspace paths contains the other or they are equal.
+ *
+ * @param a - Absolute path under /mnt/archil
+ * @param b - Absolute path under /mnt/archil
+ * @returns True when either path is the other or beneath it
+ */
+function overlaps(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Settle with `promise`, or reject once `ms` passes.
+ *
+ * @param promise - Work to bound
+ * @param ms - Longest wait in milliseconds
+ * @returns The promise's value
+ */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms`)), ms);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function resolveCwd(cwd: string): string {

@@ -11,6 +11,7 @@
  */
 
 import { z } from "zod";
+import { CHECKOUT_QUEUE_MS, MAX_CHECKOUT_WAIT_SECONDS } from "./checkout.js";
 import { DEFAULT_LIMITS } from "./config.js";
 
 export const TOOL_NAMES = [
@@ -86,7 +87,7 @@ const stopFrom = z.enum(["start", "end"]).optional().describe("Defaults to end."
 const raw = z
   .boolean()
   .default(false)
-  .describe("Return terminal output exactly as received, including escapes and redraws.");
+  .describe("Return output exactly as received, including escapes and carriage-return redraws.");
 const verbose = z.boolean().default(false).describe("Return the full execution record, including stateVersion.");
 
 /**
@@ -178,7 +179,25 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(16)
           .optional()
           .describe(
-            "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Acquisition may wait up to 5 s; failure prevents the command from running.",
+            "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Besides locking writes, a checkout serves file opens beneath it locally, so checking out the narrowest subtrees a file-heavy command reads (node_modules, packages) speeds it up. A parent cannot be checked out while another execution holds a path beneath it. Failure prevents the command from running.",
+          ),
+        checkoutWaitSeconds: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_CHECKOUT_WAIT_SECONDS)
+          .optional()
+          .describe(
+            `How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to ${CHECKOUT_QUEUE_MS / 1000}. Counts against timeoutSeconds.`,
+          ),
+        waitSeconds: z
+          .number()
+          .int()
+          .min(0)
+          .max(MAX_WAIT_SECONDS)
+          .optional()
+          .describe(
+            "How long to wait for the command to finish before returning while it still runs; defaults to 10. Does not extend the deadline.",
           ),
         stdin: z.boolean().default(false).describe("Keep standard input open for write_stdin."),
         terminal: z
@@ -199,6 +218,12 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         cursor: outputCursor,
         from: readFrom,
         waitSeconds: waitSeconds(10, "Waiting does not extend the execution deadline."),
+        until: z
+          .enum(["output", "exit"])
+          .optional()
+          .describe(
+            'Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output.',
+          ),
         maxOutputBytes: outputBytes,
         knownStateVersion: z
           .number()

@@ -47,6 +47,8 @@ export interface LaunchSpec {
    * Dedicated launches acquire their checkouts through the guest bootstrap.
    */
   checkoutPaths?: readonly string[];
+  /** Milliseconds serverless checkout acquisition may queue; defaults to 5000 (`CHECKOUT_QUEUE_MS`). */
+  checkoutQueueMs?: number;
 }
 
 export interface ServerlessBackend {

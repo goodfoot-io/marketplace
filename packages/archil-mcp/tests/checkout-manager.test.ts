@@ -236,6 +236,82 @@ describe("serverless checkout ownership", () => {
   });
 });
 
+describe("checkout waiting and conflicts", () => {
+  it("passes the requested checkout wait to the provider and defaults to five seconds", async () => {
+    const h = harness();
+    await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }));
+    await h.manager.execCommand(execInput({ checkoutPaths: ["other"], checkoutWaitSeconds: 120 }));
+    expect(h.serverless.starts.map((spec) => spec.checkoutQueueMs)).toEqual([5000, 120_000]);
+  });
+
+  it("refuses a checkout wait that leaves no time for the command", async () => {
+    const h = harness();
+    const error = await rejection(
+      h.manager.execCommand(execInput({ timeoutSeconds: 60, checkoutPaths: ["project"], checkoutWaitSeconds: 60 })),
+    );
+    expect(error.code).toBe("INVALID_ARGUMENT");
+    expect(h.serverless.starts).toHaveLength(0);
+  });
+
+  it("names the checked-out paths that block a conflicting request", async () => {
+    const h = harness();
+    h.delegations.delegations.push(
+      { clientId: "other", inodeId: 7, path: "repo/.worktrees/feature", isPending: false, isOrphaned: false },
+      { clientId: "gone", inodeId: 8, path: "/mnt/archil/repo/node_modules", isPending: false, isOrphaned: true },
+      { clientId: "other", inodeId: 9, path: "elsewhere", isPending: false, isOrphaned: false },
+    );
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"] }));
+    expect(result).toMatchObject({ status: "failedToStart", startError: { code: "DELEGATION_CONFLICT" } });
+    const message = (result.startError as { message: string }).message;
+    expect(message).toMatch(/^delegation held by another client\. Checked-out paths overlapping the request: /u);
+    expect(message).toContain("/mnt/archil/repo/.worktrees/feature");
+    expect(message).toContain("/mnt/archil/repo/node_modules (orphaned)");
+    expect(message).not.toContain("elsewhere");
+    expect(message).toContain("checkoutWaitSeconds");
+  });
+
+  it("names the execution of this server that holds a blocking checkout", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const holding = new FakeProcess();
+    h.serverless.onStart = () => holding;
+    const holder = (await h.manager.execCommand(
+      execInput({ command: "sleep 60", label: "long tests", checkoutPaths: ["repo/held"] }),
+    )) as { executionId: string };
+    h.delegations.delegations.push({
+      clientId: "mine",
+      inodeId: 3,
+      path: "repo/held",
+      isPending: false,
+      isOrphaned: false,
+    });
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"], waitSeconds: 5 }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).toMatch(
+      new RegExp(`/mnt/archil/repo/held \\(held by ${holder.executionId} "long tests", running for \\d+ s\\)`, "u"),
+    );
+    holding.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("keeps the provider message when the delegation listing fails", async () => {
+    const h = harness();
+    h.delegations.listFailure = new Error("listing unavailable");
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"] }));
+    expect(result).toMatchObject({
+      status: "failedToStart",
+      startError: { code: "DELEGATION_CONFLICT", message: "delegation held by another client" },
+    });
+  });
+});
+
 describe("dedicated checkout ownership", () => {
   it("embeds canonical paths in the root bootstrap and uses no host delegation API on a clean run", async () => {
     const h = dedicatedHarness({ config: { commandUser: { uid: 1000, gid: 1001 } } });

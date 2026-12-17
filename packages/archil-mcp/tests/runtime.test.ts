@@ -23,6 +23,8 @@ import { DomainError } from "../src/errors.js";
 import {
   type BootstrapInput,
   buildBootstrap,
+  COREPACK_SHIMS,
+  corepackShim,
   DEFAULT_LANG,
   NONINTERACTIVE_ENVIRONMENT,
   shellQuote,
@@ -101,11 +103,11 @@ function writeExecutable(directory: string, name: string, body: string): void {
 
 describe("buildBootstrap", () => {
   it("exports shared-tool defaults and prefixes the image PATH", () => {
-    const result = run('env | sort | grep -E "^(NPM_|UV_|CARGO_|PATH=)"');
+    const result = run('env | sort | grep -E "^(NPM_|UV_|CARGO_|COREPACK_|YARN_GLOBAL_FOLDER|PATH=)"');
     const tools = `${mount}/.tools`;
     for (const [name, relative] of TOOL_ENVIRONMENT) expect(result.stdout).toContain(`${name}=${tools}/${relative}\n`);
     expect(result.stdout).toContain(
-      `PATH=${tools}/npm/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}\n`,
+      `PATH=${tools}/npm/bin:${tools}/corepack/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}\n`,
     );
     for (const directory of [
       "npm/bin",
@@ -116,14 +118,46 @@ describe("buildBootstrap", () => {
       "uv/python-bin",
       "cache/uv",
       "cargo/bin",
+      "corepack",
+      "corepack/bin",
     ])
       expect(existsSync(join(tools, directory))).toBe(true);
     expect(result.status).toBe(0);
   });
 
+  it("installs corepack shims that run the package manager through corepack", () => {
+    const fake = join(outside, "bin");
+    mkdirSync(fake);
+    writeExecutable(fake, "corepack", 'printf "corepack %s|%s\\n" "$*" "$COREPACK_HOME"');
+    const result = run("yarn --version; pnpm install", {}, undefined, { PATH: `${fake}:/usr/bin:/bin` });
+    expect(result.status).toBe(0);
+    const tools = `${mount}/.tools`;
+    expect(result.stdout).toBe(`corepack yarn --version|${tools}/corepack\ncorepack pnpm install|${tools}/corepack\n`);
+    for (const name of COREPACK_SHIMS)
+      expect(readFileSync(join(tools, "corepack/bin", name), "utf8")).toBe(corepackShim(name));
+  });
+
+  it("falls through to the image's package manager when the image has no corepack", () => {
+    const fake = join(outside, "bin");
+    mkdirSync(fake);
+    writeExecutable(fake, "yarn", 'echo "image yarn $*"');
+    const result = run("yarn --version; pnpm --version", {}, undefined, { PATH: `${fake}:/usr/bin:/bin` });
+    expect(result.stdout).toBe("image yarn --version\n");
+    expect(result.stderr).toContain("pnpm: command not found");
+  });
+
+  it("keeps an existing shim", () => {
+    const shim = join(mount, ".tools/corepack/bin/yarn");
+    mkdirSync(join(mount, ".tools/corepack/bin"), { recursive: true });
+    writeFileSync(shim, "#!/bin/sh\necho custom\n", { mode: 0o755 });
+    const result = run("yarn");
+    expect(result.stdout).toBe("custom\n");
+  });
+
   it("exports the non-interactive defaults and a UTF-8 locale", () => {
     const result = run("env");
-    for (const [name, value] of NONINTERACTIVE_ENVIRONMENT) expect(result.stdout).toContain(`\n${name}=${value}\n`);
+    for (const [name, value] of NONINTERACTIVE_ENVIRONMENT)
+      expect(`\n${result.stdout}`).toContain(`\n${name}=${value}\n`);
     expect(result.stdout).toContain(`\nLANG=${DEFAULT_LANG}\n`);
     expect(result.status).toBe(0);
   });
@@ -154,7 +188,7 @@ describe("buildBootstrap", () => {
     const result = run('printf "%s\\n" "$PATH"', { path: ["/first dir", "$PATH", "/last"] });
     expect(result.status).toBe(0);
     expect(result.stdout).toBe(
-      `/first dir:${tools}/npm/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}:/last\n`,
+      `/first dir:${tools}/npm/bin:${tools}/corepack/bin:${tools}/uv/bin:${tools}/uv/python-bin:${tools}/cargo/bin:${HOST_PATH}:/last\n`,
     );
   });
 

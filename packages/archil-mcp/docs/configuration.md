@@ -328,7 +328,7 @@ The object endpoint is the control endpoint with `control.` replaced by `s3.`.
 
 ## Guest image
 
-Every command runs in a fresh Linux guest with the disk mounted at `/mnt/archil`: no working directory, environment variable, temporary file or background process carries over from one command to the next. Before the command, the server sets `PAGER`, `GIT_PAGER`, `GH_PAGER` and `MANPAGER` to `cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1`, `NO_COLOR=1` (except on a terminal) and, when the image sets no `LANG`, `LANG=C.UTF-8`; a command's `env` replaces any of them. With no image selected, both execution routes use this pinned image:
+Every command runs in a fresh Linux guest with the disk mounted at `/mnt/archil`: no working directory, environment variable, temporary file or background process carries over from one command to the next. Before the command, the server sets `PAGER`, `GIT_PAGER`, `GH_PAGER` and `MANPAGER` to `cat`, `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_PROGRESS_BAR=off`, `TQDM_DISABLE=1`, `COREPACK_ENABLE_DOWNLOAD_PROMPT=0`, `COREPACK_ENABLE_AUTO_PIN=0`, `NO_COLOR=1` (except on a terminal) and, when the image sets no `LANG`, `LANG=C.UTF-8`; a command's `env` replaces any of them. With no image selected, both execution routes use this pinned image:
 
 ```text
 node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc
@@ -389,8 +389,12 @@ Both must be absolute guest paths without `..`.
 | `UV_PYTHON_BIN_DIR` | `uv/python-bin` |
 | `UV_CACHE_DIR` | `cache/uv` |
 | `CARGO_INSTALL_ROOT` | `cargo` |
+| `COREPACK_HOME` | `corepack` |
+| `YARN_GLOBAL_FOLDER` | `cache/yarn` |
 
-`PATH` is prefixed with `npm/bin`, `uv/bin`, `uv/python-bin` and `cargo/bin` under the tools directory. So `npm install --global <pkg>` in one execution puts `<pkg>` on `PATH` for the next.
+`PATH` is prefixed with `npm/bin`, `corepack/bin`, `uv/bin`, `uv/python-bin` and `cargo/bin` under the tools directory. So `npm install --global <pkg>` in one execution puts `<pkg>` on `PATH` for the next.
+
+`corepack/bin` holds shims for `yarn`, `yarnpkg` and `pnpm`, written once when missing. Each runs the command through the image's `corepack`, so a project's `packageManager` field selects the release, which corepack downloads once into the shared `COREPACK_HOME` rather than in every fresh environment; `COREPACK_ENABLE_DOWNLOAD_PROMPT=0` and `COREPACK_ENABLE_AUTO_PIN=0` keep it from prompting or editing `package.json`. In an image without `corepack` a shim runs the next program of the same name on `PATH`. Yarn 2+ keeps its package cache under `YARN_GLOBAL_FOLDER`, so a fresh environment installs from the shared disk instead of the registry; a project that sets its own `cacheFolder` or disables the global cache is unaffected. Delete a shim, or put another directory first in the `path` setting, to opt out.
 
 **Your own directories on `PATH`.** The `path` setting (`--path`, `ARCHIL_MCP_PATH` or `"path"` in `archil-mcp.json`) gives the command's `PATH` as a list of absolute guest directories in search order. The entry `"$PATH"` stands for the default `PATH` above: the tool directories, then the image's own `PATH`. It may appear once, and no other `$` is expanded. Without it the list replaces `PATH` entirely, tool directories included.
 
@@ -431,7 +435,7 @@ Commands in the default image run as root, so the default needs no setting. Set 
 
 **Commands as the file owner.** With `commandUser` set to `file-owner`, commands run as `fileUid:fileGid` instead of root, so the files and directories they create get the same owner as those the file tools write. It needs `fileUid` and `fileGid`; without them it is a configuration error. Both routes work the same way: the launcher starts as root, prepares the command, then switches to the account with `setpriv` for the command alone, and flushes the disk as root afterwards. So the image must start commands as root and provide `setpriv` (Debian and Ubuntu images do, in util-linux); otherwise the command fails before it runs, never running as root instead. `list_processes` with `includeServerInfo` reports the account as `defaults.user`, `root` or `uid:gid`.
 
-The account is looked up in the image's `/etc/passwd`, the way Archil's own account option does. With an entry, such as uid 1000 (`node`) in the default image, `HOME`, `USER` and `LOGNAME` come from it and its supplementary groups apply. Without one, `HOME` is `/` and `USER` and `LOGNAME` are unset; set `HOME` with [`env`](#working-directory-and-shared-tools) if a tool needs a writable home. Before each command the launcher gives the shared tool directories (`npm`, `cache/npm`, `uv`, `cargo` and the rest under the tools directory) to the account, so it can install shared tools and use their caches; what is already inside them keeps its owner, so tools installed earlier as root stay root's.
+The account is looked up in the image's `/etc/passwd`, the way Archil's own account option does. With an entry, such as uid 1000 (`node`) in the default image, `HOME`, `USER` and `LOGNAME` come from it and its supplementary groups apply. Without one, `HOME` is `/` and `USER` and `LOGNAME` are unset; set `HOME` with [`env`](#working-directory-and-shared-tools) if a tool needs a writable home. Before each command the launcher gives the shared tool directories (`npm`, `cache/npm`, `uv`, `cargo`, `corepack` and the rest under the tools directory) to the account, so it can install shared tools and use their caches; what is already inside them keeps its owner, so tools installed earlier as root stay root's.
 
 Running as another account has the usual limits:
 

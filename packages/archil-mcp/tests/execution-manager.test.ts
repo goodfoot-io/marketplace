@@ -5,6 +5,7 @@ import { type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from 
 import { DomainError } from "../src/errors.js";
 import {
   COMMIT_FAILURE_NOTICE,
+  collapseRedraws,
   EXECUTION_LABEL,
   OWNER_LABEL,
   reconcileLedger,
@@ -1882,6 +1883,81 @@ describe("tail reads", () => {
     const fromCursor = await h.manager.terminateProcess({ ...page, cursor: fromStart.nextCursor as string });
     expect(fromCursor).not.toHaveProperty("skippedBytes");
     expect(outputText(fromCursor)).toBe("c\n");
+  });
+});
+
+describe("waiting for the end", () => {
+  /**
+   * A process that prints a line, pauses, prints another and exits.
+   *
+   * @returns The scripted process
+   */
+  function slowTwoLines(): FakeProcess {
+    const process = new FakeProcess().emit("stdout", "first\n");
+    setTimeout(() => process.emit("stdout", "second\n"), 300);
+    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 600);
+    return process;
+  }
+
+  it("lets exec_command wait longer than the initial window for a quick command", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 }, outputQuietMs: 50 });
+    h.serverless.onStart = slowTwoLines;
+    const quick = (await h.manager.execCommand(execInput())) as Execution;
+    expect(quick.status).not.toBe("exited");
+    const waited = (await h.manager.execCommand(execInput({ waitSeconds: 5 }))) as Execution;
+    expect(waited).toMatchObject({ status: "exited", exitCode: 0 });
+    expect(outputText(waited)).toBe("first\nsecond\n");
+  });
+
+  it("reads past output bursts until the command ends and returns the end of the output", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 }, outputQuietMs: 50 });
+    h.serverless.onStart = slowTwoLines;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    const burst = await h.manager.readProcess(read(started.executionId, { waitSeconds: 5 }));
+    expect(burst.status).toBe("running");
+    const ended = await h.manager.readProcess(
+      read(started.executionId, { waitSeconds: 5, until: "exit", maxOutputBytes: 7, verbose: false }),
+    );
+    expect(ended).toMatchObject({ status: "exited", exitCode: 0, skippedBytes: 6 });
+    expect(outputText(ended)).toBe("second\n");
+  });
+
+  it("returns at the wait limit when the command is still running", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 }, outputQuietMs: 50 });
+    const process = new FakeProcess().emit("stdout", "working\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    const begun = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 1, until: "exit" }));
+    expect(Date.now() - begun).toBeGreaterThanOrEqual(900);
+    expect(page.status).toBe("running");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
+describe("progress redraws without a terminal", () => {
+  it("keeps the final state of each redrawn line unless raw is requested", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", "Updating files:  10% (1/10)\rUpdating files:  50%")
+        .emit("stderr", " (5/10)\rUpdating files: 100% (10/10), done.\n")
+        .emit("stdout", "windows line\r\nplain\n")
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput({ verbose: false }))) as Execution;
+    expect(outputText(started)).toContain("Updating files: 100% (10/10), done.\n");
+    expect(outputText(started)).not.toContain("50%");
+    expect(outputText(started)).toContain("windows line\r\nplain\n");
+    const raw = await h.manager.readProcess(read(started.executionId, { raw: true, verbose: false }));
+    expect(outputText(raw)).toContain("Updating files:  10% (1/10)\rUpdating files:  50%");
+  });
+
+  it("leaves output without carriage returns as separate events", () => {
+    const events = [
+      { sequence: 1, offset: 0, stream: "stdout" as const, data: "a\n" },
+      { sequence: 2, offset: 2, stream: "stdout" as const, data: "b\n" },
+    ];
+    expect(collapseRedraws(events)).toEqual(events);
   });
 });
 

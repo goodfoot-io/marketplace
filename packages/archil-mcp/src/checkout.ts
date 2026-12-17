@@ -13,8 +13,10 @@
 import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
 
-/** Longest time serverless and dedicated checkout acquisition waits for a delegation. */
+/** Default time serverless and dedicated checkout acquisition waits for a delegation. */
 export const CHECKOUT_QUEUE_MS = 5000;
+/** Longest checkout wait a caller may request with `checkoutWaitSeconds`. */
+export const MAX_CHECKOUT_WAIT_SECONDS = 600;
 /** Most paths one checkout request may name. */
 export const MAX_CHECKOUT_PATHS = 16;
 /** Longest checkout path, in UTF-16 characters, matching the published schema bound. */

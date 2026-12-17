@@ -106,9 +106,44 @@ export const TOOL_ENVIRONMENT: ReadonlyArray<readonly [string, string]> = Object
   ["UV_PYTHON_BIN_DIR", "uv/python-bin"],
   ["UV_CACHE_DIR", "cache/uv"],
   ["CARGO_INSTALL_ROOT", "cargo"],
+  ["COREPACK_HOME", "corepack"],
+  ["YARN_GLOBAL_FOLDER", "cache/yarn"],
 ] as const);
 
-const PATH_ENTRIES = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"] as const;
+const PATH_ENTRIES = ["npm/bin", "corepack/bin", "uv/bin", "uv/python-bin", "cargo/bin"] as const;
+
+/**
+ * Package managers reached through corepack shims in `corepack/bin`, so a
+ * project's `packageManager` pin applies to a plain `yarn` or `pnpm` and the
+ * pinned release is downloaded once into the shared COREPACK_HOME instead of
+ * once per fresh environment.
+ */
+export const COREPACK_SHIMS = Object.freeze(["yarn", "yarnpkg", "pnpm"] as const);
+
+/**
+ * The shim for one package manager: run it through corepack when the image
+ * has corepack, otherwise fall through to the next same-named program on
+ * PATH, so an image without corepack behaves as if the shim were absent.
+ *
+ * @param name - Package manager command the shim stands in for
+ * @returns POSIX sh source of the shim
+ */
+export function corepackShim(name: (typeof COREPACK_SHIMS)[number]): string {
+  return [
+    "#!/bin/sh",
+    `# archil-mcp corepack shim v1: runs ${name} through corepack so packageManager pins apply.`,
+    `if command -v corepack >/dev/null 2>&1; then exec corepack ${name} "$@"; fi`,
+    `__amcp_self=$(dirname -- "$0")`,
+    "IFS=:",
+    `for __amcp_dir in $PATH; do`,
+    `  [ "$__amcp_dir" = "$__amcp_self" ] && continue`,
+    `  [ -x "$__amcp_dir/${name}" ] && exec "$__amcp_dir/${name}" "$@"`,
+    "done",
+    `echo "${name}: command not found" >&2`,
+    "exit 127",
+    "",
+  ].join("\n");
+}
 
 /**
  * Defaults that keep commands from waiting on a person or filling output
@@ -131,6 +166,8 @@ export const NONINTERACTIVE_ENVIRONMENT: ReadonlyArray<readonly [string, string]
   ["PIP_PROGRESS_BAR", "off"],
   ["TQDM_DISABLE", "1"],
   ["NO_COLOR", "1"],
+  ["COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"],
+  ["COREPACK_ENABLE_AUTO_PIN", "0"],
 ] as const);
 
 /** Locale exported only when the image sets no LANG, so text tools handle UTF-8. */
@@ -207,6 +244,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `__amcp_real=$(cd -P -- "$__amcp_tools" 2>/dev/null && pwd -P) || __amcp_fail "cannot resolve the tools directory $__amcp_tools"`,
     `case "$__amcp_real/" in ${caseLiteral(mount)}/?*) ;; *) __amcp_fail ${shellQuote(`the tools directory ${tools} resolves outside ${mount}`)};; esac`,
     `mkdir -p -- ${directories} 2>/dev/null || __amcp_fail "cannot create the shared tool directories under $__amcp_tools"`,
+    ...shimInstall(tools),
     ...(runAs?.prepare ?? []),
     `cd -- ${shellQuote(input.cwd)} 2>/dev/null || __amcp_fail ${shellQuote(`the working directory ${input.cwd} does not exist or is not accessible`)}`,
     // Root checkout runs with the image's PATH, before the shared tool directories enter PATH for the user shell.
@@ -249,6 +287,22 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
   ].join("\n");
 
   return { script, sentinel, cleanupSentinel, env };
+}
+
+/**
+ * Lines that write any missing corepack shim. Each shim is written to a
+ * private temporary name and renamed into place, so concurrent environments
+ * never expose a partial file; a failure leaves the shim absent and is not
+ * fatal, because the image's own programs then remain on PATH.
+ *
+ * @param tools - Guest path of the tools directory
+ * @returns Bash lines for the bootstrap body
+ */
+function shimInstall(tools: string): string[] {
+  return COREPACK_SHIMS.map((name) => {
+    const target = shellQuote(`${tools}/corepack/bin/${name}`);
+    return `[ -x ${target} ] || { printf %s ${shellQuote(corepackShim(name))} > ${target}.$$ && chmod 755 ${target}.$$ && mv -f ${target}.$$ ${target}; } 2>/dev/null || rm -f ${target}.$$ 2>/dev/null`;
+  });
 }
 
 /**

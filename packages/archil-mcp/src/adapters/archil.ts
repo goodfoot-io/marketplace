@@ -42,7 +42,7 @@ export class ArchilServerless implements ServerlessBackend {
     try {
       const checkout =
         spec.checkoutPaths !== undefined && spec.checkoutPaths.length > 0
-          ? { checkoutPaths: [...spec.checkoutPaths], queueMs: CHECKOUT_QUEUE_MS }
+          ? { checkoutPaths: [...spec.checkoutPaths], queueMs: spec.checkoutQueueMs ?? CHECKOUT_QUEUE_MS }
           : {};
       const process = await this.client.exec({
         stream: true,

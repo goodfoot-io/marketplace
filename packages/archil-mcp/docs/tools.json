@@ -67,7 +67,7 @@
             "maximum": 86400
           },
           "checkoutPaths": {
-            "description": "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Acquisition may wait up to 5 s; failure prevents the command from running.",
+            "description": "Existing paths to check out exclusively before the command runs, under /mnt/archil or relative to it. Besides locking writes, a checkout serves file opens beneath it locally, so checking out the narrowest subtrees a file-heavy command reads (node_modules, packages) speeds it up. A parent cannot be checked out while another execution holds a path beneath it. Failure prevents the command from running.",
             "maxItems": 16,
             "type": "array",
             "items": {
@@ -75,6 +75,18 @@
               "minLength": 1,
               "maxLength": 4096
             }
+          },
+          "checkoutWaitSeconds": {
+            "description": "How long checkout acquisition queues behind other holders before failing with DELEGATION_CONFLICT; defaults to 5. Counts against timeoutSeconds.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600
+          },
+          "waitSeconds": {
+            "description": "How long to wait for the command to finish before returning while it still runs; defaults to 10. Does not extend the deadline.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 50
           },
           "stdin": {
             "default": false,
@@ -101,7 +113,7 @@
           },
           "raw": {
             "default": false,
-            "description": "Return terminal output exactly as received, including escapes and redraws.",
+            "description": "Return output exactly as received, including escapes and carriage-return redraws.",
             "type": "boolean"
           },
           "verbose": {
@@ -160,6 +172,14 @@
             "minimum": 0,
             "maximum": 50
           },
+          "until": {
+            "description": "Defaults to \"output\", which returns after a burst of output. \"exit\" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output.",
+            "type": "string",
+            "enum": [
+              "output",
+              "exit"
+            ]
+          },
           "maxOutputBytes": {
             "default": 24576,
             "description": "Maximum output bytes in this page.",
@@ -175,7 +195,7 @@
           },
           "raw": {
             "default": false,
-            "description": "Return terminal output exactly as received, including escapes and redraws.",
+            "description": "Return output exactly as received, including escapes and carriage-return redraws.",
             "type": "boolean"
           },
           "verbose": {
@@ -272,7 +292,7 @@
           },
           "raw": {
             "default": false,
-            "description": "Return terminal output exactly as received, including escapes and redraws.",
+            "description": "Return output exactly as received, including escapes and carriage-return redraws.",
             "type": "boolean"
           },
           "verbose": {
@@ -366,7 +386,7 @@
           },
           "raw": {
             "default": false,
-            "description": "Return terminal output exactly as received, including escapes and redraws.",
+            "description": "Return output exactly as received, including escapes and carriage-return redraws.",
             "type": "boolean"
           },
           "verbose": {

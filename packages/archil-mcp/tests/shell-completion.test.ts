@@ -248,7 +248,9 @@ describe("ShellCompleter", () => {
 
 describe("completionCommandDirs", () => {
   const toolsDir = "/mnt/archil/.tools";
-  const tools = ["npm/bin", "uv/bin", "uv/python-bin", "cargo/bin"].map((entry) => `${toolsDir}/${entry}`);
+  const tools = ["npm/bin", "corepack/bin", "uv/bin", "uv/python-bin", "cargo/bin"].map(
+    (entry) => `${toolsDir}/${entry}`,
+  );
 
   it("lists the shared tool directories when path is unset", () => {
     expect(completionCommandDirs({ toolsDir })).toEqual(tools);
