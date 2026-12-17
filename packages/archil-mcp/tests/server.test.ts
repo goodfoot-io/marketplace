@@ -4,6 +4,7 @@
  * @summary Server tests over an in-memory MCP transport
  */
 
+import { readFileSync } from "node:fs";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
@@ -24,6 +25,16 @@ import {
 import { TokenCodec } from "../src/tokens.js";
 import { SERVER_VERSION } from "../src/version.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
+import {
+  capturedInstructions,
+  capturedServerInfo,
+  LEGACY_TRANSCRIPT_PATH,
+  normalizeNoise,
+  runLegacySession,
+  startHeadSession,
+  withLiveInstructions,
+  withLiveVersion,
+} from "./support/legacy-session.js";
 
 interface Connected {
   client: Client;
@@ -475,6 +486,40 @@ describe("tools/call", () => {
       { onprogress: (update) => updates.push(update) },
     );
     expect(updates).toEqual([]);
+  });
+});
+
+describe("legacy session", () => {
+  const fixture = (): string[] => readFileSync(LEGACY_TRANSCRIPT_PATH, "utf8").trimEnd().split("\n");
+
+  /**
+   * Play the golden session against the server as it is composed today.
+   *
+   * @returns The live transcript, with only the run-to-run noise normalized
+   */
+  async function liveTranscript(): Promise<string[]> {
+    const session = await startHeadSession();
+    try {
+      return normalizeNoise(await runLegacySession(session.io));
+    } finally {
+      await session.close();
+    }
+  }
+
+  it("matches the 2.4.0 transcript", async () => {
+    expect(await liveTranscript()).toEqual(withLiveVersion(withLiveInstructions(fixture())));
+  });
+
+  it("instructions and version are the only initialize difference", async () => {
+    const captured = fixture();
+    const live = await liveTranscript();
+    // Each substitution throws unless its value occurs exactly once.
+    const placeholders = (lines: string[]): string | undefined =>
+      withLiveVersion(withLiveInstructions(lines, "<instructions>"), "<version>")[0];
+    expect(placeholders(live)).toBe(placeholders(captured));
+    expect(capturedInstructions(live)).toBe(SERVER_INSTRUCTIONS);
+    expect(capturedServerInfo(live).version).toBe(SERVER_VERSION);
+    expect(withLiveVersion(withLiveInstructions(captured))[0]).toBe(live[0]);
   });
 });
 
