@@ -134,7 +134,7 @@
     {
       "name": "read_process",
       "title": "Read output",
-      "description": "Wait for output or a state change from an execution and return a page; reading consumes nothing. Pass the last cursor to continue; without cursor or from, it starts at the earliest retained output (until: \"exit\" returns the end).",
+      "description": "Wait for output or a state change from an execution and return a page; reading consumes nothing.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -418,7 +418,7 @@
     {
       "name": "list_processes",
       "title": "List executions",
-      "description": "List executions with status, exit code, output size and timing. operationId finds a retried command; includeServerInfo adds defaults, limits and the contract version.",
+      "description": "List executions with status, exit code, output size and timing; includeServerInfo adds defaults, limits and the contract version.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -672,7 +672,7 @@
     {
       "name": "list_files",
       "title": "List files",
-      "description": "List a directory's entries, or recursively list only files, skipping .git and node_modules unless exclude says otherwise; use it instead of ls or find. Symlinks appear as empty files and are not followed: inspect them with exec_command (readlink).",
+      "description": "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks appear as empty files and are not followed, and a path under a symlinked directory reads as NOT_FOUND: inspect them with exec_command (readlink).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -759,7 +759,7 @@
     {
       "name": "glob",
       "title": "Find files",
-      "description": "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed: use exec_command.",
+      "description": "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,

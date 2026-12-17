@@ -405,7 +405,7 @@ Results are compact by default: a grouped status line, output when there is any,
 
 **Description** sent to the model, with title "Read output" (read-only, non-destructive, idempotent):
 
-> Wait for output or a state change from an execution and return a page; reading consumes nothing. Pass the last cursor to continue; without cursor or from, it starts at the earliest retained output (until: "exit" returns the end).
+> Wait for output or a state change from an execution and return a page; reading consumes nothing.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -476,7 +476,7 @@ A page fits the result byte budget; when the result ends with `Continue with con
 
 **Description** sent to the model, with title "List executions" (read-only, non-destructive, idempotent):
 
-> List executions with status, exit code, output size and timing. operationId finds a retried command; includeServerInfo adds defaults, limits and the contract version.
+> List executions with status, exit code, output size and timing; includeServerInfo adds defaults, limits and the contract version.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -555,7 +555,7 @@ A recursive listing leaves out `.git` and `node_modules` directories at any dept
 
 **Description** sent to the model, with title "List files" (read-only, non-destructive, idempotent):
 
-> List a directory's entries, or recursively list only files, skipping .git and node_modules unless exclude says otherwise; use it instead of ls or find. Symlinks appear as empty files and are not followed: inspect them with exec_command (readlink).
+> List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks appear as empty files and are not followed, and a path under a symlinked directory reads as NOT_FOUND: inspect them with exec_command (readlink).
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
@@ -587,7 +587,7 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 
 **Description** sent to the model, with title "Find files" (read-only, non-destructive, idempotent):
 
-> Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed: use exec_command.
+> Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|

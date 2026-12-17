@@ -17,10 +17,11 @@ import { BUNDLED_SKILL_URI } from "../src/skills.js";
 
 type Where = ToolName | "instructions";
 
+const DEFAULTS = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
+
 /** Where a rule must live, and the tokens that carry its meaning. */
 const RULES: [rule: string, where: Where, tokens: string[]][] = [
   ["continuation", "exec_command", ["read_process", "cursor", 'from: "end"']],
-  ["cursor", "read_process", ["cursor", "without cursor"]],
   ["durability", "exec_command", ["unverified"]],
   ["write race", "write_file", ["open", "old file"]],
   ["etag", "edit_file", ["expectedEtag", "FILE_CHANGED"]],
@@ -30,6 +31,8 @@ const RULES: [rule: string, where: Where, tokens: string[]][] = [
     tool,
     ["ymlink", "exec_command"],
   ]),
+  ["symlinked directory", "list_files", ["NOT_FOUND"]],
+  ["symlinked directory", "glob", ["NOT_FOUND"]],
   ["read preference", "instructions", ["read_file", "glob", "list_files", "stat_file", "cat", "ls", "find"]],
   ["read preference", "list_files", ["find"]],
   ["read preference", "glob", ["find"]],
@@ -46,13 +49,23 @@ describe("pinned rules", () => {
   });
 });
 
+describe("pinned parameter rules", () => {
+  it("read_process cursor says what omitting it does", () => {
+    const schema = z.toJSONSchema(buildInputSchemas(DEFAULTS).read_process, { io: "input" }) as {
+      properties: Record<string, { description?: string }>;
+    };
+    const cursor = schema.properties.cursor?.description ?? "";
+    for (const token of ["omission", "earliest retained output"]) expect(cursor, token).toContain(token);
+  });
+});
+
 describe("built-in instructions", () => {
   it("leave at least half of Claude Code's 4,096 characters to the configured text", () => {
     expect(SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(2048);
   });
 
   it("name only parameters that some tool publishes", () => {
-    const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 });
+    const schemas = buildInputSchemas(DEFAULTS);
     const parameters = new Set(
       TOOL_NAMES.flatMap((name) =>
         Object.keys((z.toJSONSchema(schemas[name], { io: "input" }) as { properties: object }).properties),

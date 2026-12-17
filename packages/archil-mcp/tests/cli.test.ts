@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { COPY_USAGE, INIT_USAGE, SHELL_USAGE, USAGE } from "../src/config.js";
+import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
 
 /**
  * Spawns the real entry point from source with a controlled environment and an empty working directory, so exit
@@ -302,6 +303,34 @@ describe("configured instructions", () => {
         ),
       },
     });
+  });
+});
+
+describe("instruction budget notice", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+  const NOTICE =
+    /archil-mcp: the built-in and configured instructions total (\d+) characters; Claude Code accepts 4096/u;
+
+  const start = async (instructions: string) => {
+    const file = join(scratch(), "archil-mcp.json");
+    writeFileSync(file, JSON.stringify({ diskId: "dsk-abc123", instructions }));
+    return session(
+      [`--config=${file}`, `--state-dir=${scratch()}`, ...unreachable],
+      { ARCHIL_API_KEY: SECRET },
+      { name: "list_processes", arguments: {} },
+    );
+  };
+
+  it("warns the operator on stderr when the built-in and configured text pass Claude Code's limit", async () => {
+    const outcome = await start("x".repeat(3000));
+    expect(NOTICE.exec(outcome.stderr)?.[1]).toBe(String(SERVER_INSTRUCTIONS.length + 2 + 3000));
+    expect(outcome.code).toBe(0);
+  });
+
+  it("stays silent under the limit", async () => {
+    const outcome = await start("Build with make from /mnt/archil/app.");
+    expect(outcome.stderr).not.toMatch(NOTICE);
+    expect(outcome.code).toBe(0);
   });
 });
 
