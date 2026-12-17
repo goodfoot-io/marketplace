@@ -234,7 +234,7 @@ describe("paths through symbolic links", () => {
     return caught as DomainError;
   }
 
-  it.skip("names a symlinked ancestor with SYMLINK_NOT_FOLLOWED for every file tool", async () => {
+  it("names a symlinked ancestor with SYMLINK_NOT_FOLLOWED for every file tool", async () => {
     s3.special.add("repo/.agents/skills");
     const path = "repo/.agents/skills/name/SKILL.md";
     for (const error of [
@@ -271,7 +271,7 @@ describe("paths through symbolic links", () => {
     }
   });
 
-  it.skip("keeps UNSUPPORTED_FILE_TYPE for reading the link itself, worded for links and special files", async () => {
+  it("keeps UNSUPPORTED_FILE_TYPE for reading the link itself, worded for links and special files", async () => {
     s3.special.add("link");
     for (const error of [
       await errorOf(files.readFile({ path: "link", encoding: "utf8" })),
@@ -282,7 +282,7 @@ describe("paths through symbolic links", () => {
     }
   });
 
-  it.skip("reports a link or special file as kind special from stat_file", async () => {
+  it("reports a link or special file as kind special from stat_file", async () => {
     s3.special.add("dir/fifo");
     s3.put("dir/other", "x");
     expect(await files.statFile({ path: "dir/fifo" })).toEqual({
@@ -296,7 +296,7 @@ describe("paths through symbolic links", () => {
     expect((await errorOf(files.statFile({ path: "dir/fifo/" }))).code).toBe("SYMLINK_NOT_FOLLOWED");
   });
 
-  it.skip("marks links and special files in listings and glob, and keeps an empty regular file a file", async () => {
+  it("marks links and special files in listings and glob, and keeps an empty regular file a file", async () => {
     s3.put("tree/empty.txt", "");
     s3.put("tree/full.txt", "abc");
     s3.special.add("tree/link");
@@ -329,7 +329,7 @@ describe("paths through symbolic links", () => {
     expect(plain).not.toHaveProperty("special");
   });
 
-  it.skip("ends a page before the first 0-byte entry it has no probe left for", async () => {
+  it("ends a page before the first 0-byte entry it has no probe left for", async () => {
     for (let index = 0; index < 70; index++) s3.special.add(`many/l${String(index).padStart(2, "0")}`);
     s3.put("many/zz.txt", "x");
     for (const recursive of [false, true]) {

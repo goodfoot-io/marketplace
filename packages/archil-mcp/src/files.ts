@@ -24,7 +24,13 @@ import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
 import type { ObjectClient, OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
-import { GLOB_EMPTY_PATHS, GLOB_PATHS_HEADER, LIST_EMPTY_ENTRY, renderFileEntryLine } from "./response-text.js";
+import {
+  GLOB_EMPTY_PATHS,
+  GLOB_PATHS_HEADER,
+  GLOB_SPECIAL_SUFFIX,
+  LIST_EMPTY_ENTRY,
+  renderFileEntryLine,
+} from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import { type TailWindow, tailPage } from "./tail-pages.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
@@ -81,6 +87,13 @@ const TOKEN_PLACEHOLDER = "x".repeat(256);
 export const TEXT_SCAN_BYTES = 64 * 1024 * 1024;
 /** Excluded directories named in one page's `excluded` report. */
 const EXCLUDED_REPORTED = 20;
+/**
+ * HEAD probes one listing or glob page may make to tell a 0-byte entry that
+ * is a symbolic link or special file from an empty file. A page ends before
+ * the first 0-byte entry it has no probe left for, so it never shows an
+ * unverified entry.
+ */
+export const SPECIAL_PROBES_PER_PAGE = 64;
 
 /**
  * Stop paginating once less than this much of the operation budget remains and
@@ -295,10 +308,26 @@ export class FileTools {
     const path = resolveWorkspacePath(input.path);
     if (path.key === "") return directoryStat(path.absolute, null);
     const budget = this.objects.budget();
-    const [metadata, directory] = await Promise.all([
+    const [head, listing] = await Promise.allSettled([
       this.objects.head(path.key, budget),
       this.directoryListing(path, budget),
     ]);
+    if (head.status === "rejected") {
+      if (!isUnsupported(head.reason)) throw head.reason;
+      // The object API refuses to read symbolic links and special files, and cannot say which this is.
+      if (input.path.endsWith("/")) throw symlinkRoot(path);
+      return {
+        resultKind: "file",
+        path: path.absolute,
+        kind: "special",
+        sizeBytes: null,
+        etag: null,
+        lastModified: await this.listedModified(path, budget),
+      };
+    }
+    if (listing.status === "rejected") throw listing.reason;
+    const metadata = head.value;
+    const directory = listing.value;
     if (metadata !== null && input.path.endsWith("/")) throw notDirectory(path, true);
     if (metadata !== null)
       return {
@@ -374,6 +403,8 @@ export class FileTools {
     let rootProven = resumed !== undefined || directory.key === "";
 
     const paths: string[] = [];
+    const special: string[] = [];
+    let probes = 0;
     let scanned = 0;
     let scanLimitReached = false;
     let usedBytes = 0;
@@ -404,13 +435,21 @@ export class FileTools {
       }
       if (!object.key.endsWith("/") && compiled.matches(object.key.slice(base.length))) {
         const matched = absoluteFromKey(object.key);
-        const cost = pageItemBytes(matched);
+        let isSpecial = false;
+        if (object.sizeBytes === 0) {
+          if (probes >= SPECIAL_PROBES_PER_PAGE) break;
+          if (scanned > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+          probes++;
+          isSpecial = await this.isSpecial(matched, budget);
+        }
+        const cost = pageItemBytes(isSpecial ? `${matched}${GLOB_SPECIAL_SUFFIX}` : matched);
         // Keep the first omitted match unscanned for the next page.
         if (usedBytes + cost > entryBudget) {
           if (paths.length === 0) throw this.entryTooLarge();
           break;
         }
         paths.push(matched);
+        if (isSpecial) special.push(matched);
         usedBytes += cost;
       }
       scan.take();
@@ -422,6 +461,7 @@ export class FileTools {
       directory: directory.absolute,
       pattern: input.pattern,
       paths,
+      ...(special.length > 0 ? { special } : {}),
       scannedEntries: scanned,
       scanLimitReached,
       ...excludedReport(scan.excluded),
@@ -676,9 +716,19 @@ export class FileTools {
       recursive: false,
       entries: [],
     });
+    let probes = 0;
+    const confirmed = new Set<FileEntry>();
     while (entries.length < input.limit) {
       const next = buffered[0];
       if (next !== undefined) {
+        if (next.kind === "file" && next.sizeBytes === 0 && !confirmed.has(next)) {
+          if (probes >= SPECIAL_PROBES_PER_PAGE) break;
+          if (entries.length > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+          probes++;
+          if (await this.isSpecial(next.path, budget)) buffered[0] = specialEntry(next);
+          else confirmed.add(next);
+          continue;
+        }
         const cost = pageItemBytes(next);
         // Keep the first omitted entry for the next page.
         if (usedBytes + cost > entryBudget) {
@@ -750,6 +800,7 @@ export class FileTools {
     let sawAny = resumed !== undefined;
     const entries: FileEntry[] = [];
     let usedBytes = 0;
+    let probes = 0;
     const entryBudget = this.entryBudget({
       resultKind: "files",
       path: path.absolute,
@@ -769,7 +820,13 @@ export class FileTools {
         scan.take();
         continue;
       }
-      const entry = fileEntry(next);
+      let entry = fileEntry(next);
+      if (next.sizeBytes === 0) {
+        if (probes >= SPECIAL_PROBES_PER_PAGE) break;
+        if (entries.length > 0 && budget.remainingMs() < PAGE_RESERVE_MS) break;
+        probes++;
+        if (await this.isSpecial(entry.path, budget)) entry = specialEntry(entry);
+      }
       const cost = pageItemBytes(entry);
       // Keep the first omitted entry for the next page.
       if (usedBytes + cost > entryBudget) {
@@ -881,13 +938,52 @@ export class FileTools {
    * After a listing found nothing at all beneath `path`: succeed for the root, otherwise report what is there instead.
    *
    * @param path - Directory that was listed
-   * @param budget - Operation budget for the check
-   * @throws {DomainError} NOT_DIRECTORY when the path is a file, NOT_FOUND when nothing is there
+   * @param budget - Operation budget for the checks
+   * @throws {DomainError} NOT_DIRECTORY when the path is a file, SYMLINK_NOT_FOLLOWED when it or a directory above it is a symbolic link, NOT_FOUND when nothing is there
    */
   private async requireListable(path: WorkspacePath, budget: OperationBudget): Promise<void> {
     if (path.key === "") return;
-    if ((await this.objects.head(path.key, budget)) !== null) throw notDirectory(path);
-    throw notFound(path);
+    let metadata: Awaited<ReturnType<ObjectClient["head"]>>;
+    try {
+      metadata = await this.objects.head(path.key, budget);
+    } catch (error) {
+      if (isUnsupported(error)) throw symlinkRoot(path);
+      throw error;
+    }
+    if (metadata !== null) throw notDirectory(path);
+    throw await this.missingPath(path, budget);
+  }
+
+  /**
+   * Whether a 0-byte listed entry is a symbolic link or special file, which the object API refuses to read.
+   *
+   * @param absolute - The entry's absolute path
+   * @param budget - Operation budget for the HEAD probe
+   * @returns True when the HEAD is refused as an unsupported file type; false for a regular or vanished file
+   */
+  private async isSpecial(absolute: string, budget: OperationBudget): Promise<boolean> {
+    try {
+      await this.objects.head(resolveWorkspacePath(absolute).key, budget);
+      return false;
+    } catch (error) {
+      if (isUnsupported(error)) return true;
+      throw error;
+    }
+  }
+
+  /**
+   * The modification time a listing reports for exactly `path`'s key, for an
+   * entry HEAD cannot read. The exact key sorts before any longer key that
+   * shares it as a prefix, so one key is enough.
+   *
+   * @param path - Entry whose listed time is wanted
+   * @param budget - Operation budget for the listing request
+   * @returns The listed modification time, or null when the listing does not show the key
+   */
+  private async listedModified(path: WorkspacePath, budget: OperationBudget): Promise<string | null> {
+    const page = await this.objects.list({ prefix: path.key, delimiter: false, maxKeys: 1, budget });
+    const first = page.objects[0];
+    return first !== undefined && first.key === path.key ? first.lastModified : null;
   }
 
   /**
@@ -911,7 +1007,8 @@ export class FileTools {
    *
    * @param path - Path whose key was confirmed absent
    * @param budget - Operation budget shared by the ancestor probes
-   * @returns The error to throw: UNSUPPORTED_FILE_TYPE, NOT_DIRECTORY, or NOT_FOUND
+   * @returns NOT_FOUND when every ancestor is absent or a directory
+   * @throws {DomainError} SYMLINK_NOT_FOLLOWED for an ancestor the object API refuses to read, which can only be a link since the caller used it as a directory; NOT_DIRECTORY for a regular file ancestor
    */
   private async missingPath(path: WorkspacePath, budget: OperationBudget): Promise<DomainError> {
     for (let length = path.segments.length - 1; length >= 1; length--) {
@@ -922,7 +1019,7 @@ export class FileTools {
       try {
         metadata = await this.objects.head(key, budget);
       } catch (error) {
-        if (error instanceof DomainError && error.code === "UNSUPPORTED_FILE_TYPE") throw symlinkInPath(path, ancestor);
+        if (isUnsupported(error)) throw symlinkInPath(path, ancestor);
         throw error;
       }
       if (metadata !== null) throw fileBlocksPath(path, ancestor);
@@ -950,16 +1047,18 @@ export class FileTools {
    * @param path - Validated workspace path expected to be a directory
    * @param budget - Operation budget shared by the object requests made here
    * @param trailingSlash - True when the caller wrote the path with a trailing slash, which the recovery text then names
-   * @throws {DomainError} NOT_DIRECTORY when the path is a file, NOT_FOUND when nothing exists there
+   * @throws {DomainError} NOT_DIRECTORY when the path is a file, SYMLINK_NOT_FOLLOWED when it or a directory above it is a symbolic link, NOT_FOUND when nothing exists there
    */
   private async requireDirectory(path: WorkspacePath, budget: OperationBudget, trailingSlash = false): Promise<void> {
-    const [directory, file] = await Promise.all([
+    const [listing, head] = await Promise.allSettled([
       this.directoryListing(path, budget),
       this.objects.head(path.key, budget),
     ]);
-    if (directory !== null) return;
-    if (file !== null) throw notDirectory(path, trailingSlash);
-    throw notFound(path);
+    if (listing.status === "rejected") throw listing.reason;
+    if (listing.value !== null) return;
+    if (head.status === "rejected") throw isUnsupported(head.reason) ? symlinkRoot(path) : head.reason;
+    if (head.value !== null) throw notDirectory(path, trailingSlash);
+    throw await this.missingPath(path, budget);
   }
 
   /**
@@ -1247,6 +1346,10 @@ function fileEntry(object: Pick<ScanEntry, "key" | "sizeBytes" | "lastModified">
   };
 }
 
+function specialEntry(entry: FileEntry): FileEntry {
+  return { path: entry.path, kind: "special", sizeBytes: null, lastModified: entry.lastModified };
+}
+
 function directoryEntry(path: string, lastModified: string | null): FileEntry {
   return { path, kind: "directory", sizeBytes: null, lastModified };
 }
@@ -1280,10 +1383,27 @@ function notFound(path: WorkspacePath): DomainError {
 
 function symlinkInPath(path: WorkspacePath, ancestor: WorkspacePath): DomainError {
   return new DomainError(
-    "UNSUPPORTED_FILE_TYPE",
-    `${ancestor.absolute} is a symbolic link in the path to ${path.absolute}; the file tools do not follow symbolic links.`,
-    { recovery: "Read the link's target path, or use exec_command (readlink or cat)." },
+    "SYMLINK_NOT_FOLLOWED",
+    `${ancestor.absolute} is a symbolic link in the path to ${path.absolute}; the object API cannot read where it points, and the file tools do not follow links.`,
   );
+}
+
+/**
+ * The error for a path used as a directory that the object API refuses to
+ * read: only a symbolic link can be used that way.
+ *
+ * @param path - Directory path the caller gave
+ * @returns SYMLINK_NOT_FOLLOWED naming the path
+ */
+function symlinkRoot(path: WorkspacePath): DomainError {
+  return new DomainError(
+    "SYMLINK_NOT_FOLLOWED",
+    `${path.absolute} is a symbolic link; the object API cannot read where it points, and the file tools do not follow links.`,
+  );
+}
+
+function isUnsupported(error: unknown): boolean {
+  return error instanceof DomainError && error.code === "UNSUPPORTED_FILE_TYPE";
 }
 
 function fileBlocksPath(path: WorkspacePath, ancestor: WorkspacePath): DomainError {

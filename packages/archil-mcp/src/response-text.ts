@@ -16,6 +16,8 @@ type Result = Record<string, unknown>;
 export const LIST_EMPTY_ENTRY = "(empty)";
 /** Line used when a glob page has no paths. */
 export const GLOB_EMPTY_PATHS = "Paths: none";
+/** Appended to a glob path confirmed as a symbolic link or special file. */
+export const GLOB_SPECIAL_SUFFIX = " (symlink or special file)";
 /** Header used when a glob page has paths. */
 export const GLOB_PATHS_HEADER = "Paths:";
 /** Line used when list_processes has no executions. */
@@ -63,7 +65,7 @@ export function renderFileEntryLine(entry: unknown): string {
   const item = isObj(entry) ? entry : {};
   const path = str(item, "path") ?? "";
   const kind = str(item, "kind") ?? "file";
-  const details: string[] = [kind];
+  const details: string[] = [kind === "special" ? "symlink or special file" : kind];
   if (kind === "file") {
     const size = num(item, "sizeBytes");
     if (size !== undefined && size !== null) details.push(bytesPhrase(size));
@@ -828,6 +830,14 @@ function renderStatFile(result: Result): string {
     lines.push(`Directory ${path}${modified !== null && modified !== undefined ? `: modified ${modified}` : ""}`);
     return lines.join("\n");
   }
+  if (kind === "special") {
+    lines.push(
+      `Symlink or special file ${path}: the object API cannot read it or where it points; run readlink in exec_command.`,
+    );
+    const modified = str(result, "lastModified");
+    if (modified !== undefined) lines.push(`Modified: ${modified}`);
+    return lines.join("\n");
+  }
   const size = num(result, "sizeBytes") ?? 0;
   const contentType = str(result, "contentType");
   lines.push(
@@ -868,10 +878,13 @@ function renderGlob(result: Result): string {
   const paths = Array.isArray(result.paths)
     ? result.paths.filter((entry): entry is string => typeof entry === "string")
     : [];
+  const special = new Set(
+    Array.isArray(result.special) ? result.special.filter((entry): entry is string => typeof entry === "string") : [],
+  );
   if (paths.length === 0) lines.push(GLOB_EMPTY_PATHS);
   else {
     lines.push(GLOB_PATHS_HEADER);
-    for (const path of paths) lines.push(path);
+    for (const path of paths) lines.push(special.has(path) ? `${path}${GLOB_SPECIAL_SUFFIX}` : path);
   }
   const token = str(result, "continuationToken");
   if (token !== undefined) lines.push(renderContinuationToken(token));

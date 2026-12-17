@@ -1215,7 +1215,7 @@ describe("native read results", () => {
       expect(renderResult({ ...page, stoppedBy })).toContain(`\n${line}\n`);
   });
 
-  it.skip("renders symbolic links and special files in stat, listings and glob", () => {
+  it("renders symbolic links and special files in stat, listings and glob", () => {
     expect(
       renderResult({
         resultKind: "file",
