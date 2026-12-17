@@ -27,7 +27,12 @@ import type { ExecutionManager, TaskView } from "../src/execution-manager.js";
 import { renderStatusLine } from "../src/response-text.js";
 import { PROGRESS_DELAY_MS, PROGRESS_INTERVAL_MS } from "../src/server.js";
 import { BUNDLED_SKILL_URI } from "../src/skills.js";
-import { ExecutionTaskStore } from "../src/task-store.js";
+import {
+  ExecutionTaskStore,
+  TASK_POLL_INTERVAL_MAX_MS,
+  TASK_POLL_INTERVAL_MS,
+  taskPollIntervalMs,
+} from "../src/task-store.js";
 import { createHarness, execInput, FakeProcess, type Harness, until } from "./support/fakes.js";
 import { type Connection, type ConnectOptions, closeConnections, connectServer } from "./support/mcp.js";
 import { normalizeNoise } from "./support/normalize.js";
@@ -685,6 +690,47 @@ describe("the task store", () => {
       readSchema: buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 }).read_process,
       limits: { resultBytes: DEFAULT_LIMITS.resultBytes, outgoingMessageBytes: 16 * 1024 * 1024 },
     });
+
+  it.each([
+    [0, TASK_POLL_INTERVAL_MS],
+    [39_999, TASK_POLL_INTERVAL_MS],
+    [60_000, 3000],
+    [89_999, 4000],
+    [300_000, 15_000],
+    [600_000, TASK_POLL_INTERVAL_MAX_MS],
+    [86_400_000, TASK_POLL_INTERVAL_MAX_MS],
+  ])("suggests polling a task %d ms old every %d ms", (elapsedMs, interval) => {
+    expect(taskPollIntervalMs(elapsedMs)).toBe(interval);
+  });
+
+  it("never suggests a shorter interval as a working task ages", async () => {
+    const working: TaskView = { ...view, status: "working", createdAt: 0, state: { status: "running" } };
+    const tasks = store({ taskPinWindowMs: 600_000, serveTask: () => working });
+    const clock = vi.spyOn(Date, "now");
+    const hints: number[] = [];
+    try {
+      for (let elapsed = 0; elapsed <= 900_000; elapsed += 7_000) {
+        clock.mockReturnValue(elapsed);
+        hints.push((await tasks.get(working.executionId))?.pollIntervalMs ?? Number.NaN);
+      }
+    } finally {
+      clock.mockRestore();
+    }
+    expect(hints[0]).toBe(TASK_POLL_INTERVAL_MS);
+    expect(hints.at(-1)).toBe(TASK_POLL_INTERVAL_MAX_MS);
+    for (const [index, hint] of hints.entries()) expect(hint).toBeGreaterThanOrEqual(hints[index - 1] ?? 0);
+  });
+
+  it("keeps the polling hint at a quarter of the pin window, so every promise spans four polls", async () => {
+    const working: TaskView = { ...view, status: "working", createdAt: 0, state: { status: "running" } };
+    const tasks = store({ taskPinWindowMs: 30_000, serveTask: () => working });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(600_000);
+    try {
+      expect((await tasks.get(working.executionId))?.pollIntervalMs).toBe(7_500);
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it("completes with an error result, never failed, when reading the result throws", async () => {
     const task = await store({

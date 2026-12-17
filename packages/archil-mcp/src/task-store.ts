@@ -29,15 +29,21 @@ import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-r
 
 /** The polling hint sent with a task while it is young, in milliseconds. */
 export const TASK_POLL_INTERVAL_MS = 2000;
+/** The longest polling hint, reached by a task about ten minutes old. */
+export const TASK_POLL_INTERVAL_MAX_MS = 30_000;
 
 /**
- * The polling hint for a task that has been running for `elapsedMs`.
+ * The polling hint for a task that has been running for `elapsedMs`: a
+ * twentieth of its age in whole seconds, between 2 and 30 seconds. A short
+ * command is noticed within seconds of ending, and a long one is polled about
+ * twenty times over its life at most every 30 seconds, instead of hundreds.
  *
- * @param _elapsedMs - Milliseconds since the task was created; the hint does not grow with it yet
+ * @param elapsedMs - Milliseconds since the task was created
  * @returns The suggested interval between `tasks/get` calls, in milliseconds
  */
-export function taskPollIntervalMs(_elapsedMs: number): number {
-  return TASK_POLL_INTERVAL_MS;
+export function taskPollIntervalMs(elapsedMs: number): number {
+  const grown = Math.round(elapsedMs / 20 / 1000) * 1000;
+  return Math.min(TASK_POLL_INTERVAL_MAX_MS, Math.max(TASK_POLL_INTERVAL_MS, grown));
 }
 
 /** What the store reads executions through and renders their results with. */
