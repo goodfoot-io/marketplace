@@ -522,8 +522,8 @@ When enabled, the server appends JSON Lines records to the file, creating it wit
 
 Each record has `time`, `event` and event-specific fields. Events include:
 - `server.starting`, `server.reconciled`, `server.ready`, `server.shutdown`, `server.stopped`
-- `skills.loaded`, with the skill count and folder, when the bundled skill is loaded, and `skills.warning` for each problem the skill catalog reports
-- `server.start_failed`, with the reason, when the state directory or spool cannot be set up
+- `skills.loaded`, with the skill count and folder, when the bundled skill is loaded, and `skills.warning` for a non-fatal condition the skill catalog reports as a warning. The bundled skill loads strictly, so a problem that would make the skill invalid or missing is not a warning: it stops the server and is recorded as `server.start_failed`
+- `server.start_failed`, with the reason, when a startup step fails after the log opened: the state directory, the spool, loading the bundled skill or connecting stdio
 - `execution.accepted`, `execution.deadline`, `execution.evicted`
 - `tool.call`, which records the tool, outcome, error code and elapsed time
 - `execution.checkin_failed` and `delegation.cleanup_failed` when guest check-in or host delegation cleanup fails, and `delegation.cleanup_succeeded` when the fallback revokes orphaned delegations

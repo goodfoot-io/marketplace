@@ -1,25 +1,31 @@
 /**
  * Builds the server the way `startServer` does, with the bundled skill loaded
  * strictly and attached before connect, over fakes whose backend always fails.
- * Checks the catalog, what a Skills-aware client and a plain client see, that
- * serving the skill never reaches the backend, that a broken bundle fails
- * closed, and that the skill body stays in step with the README.
+ * Checks the catalog and how its folder is located, what a Skills-aware client
+ * and a plain client see, that serving the skill never reaches the backend or
+ * the files on disk after startup, that a broken bundle fails closed and is
+ * recorded in the diagnostics log, and that the skill body stays in step with
+ * the README.
  *
  * @summary Tests of the bundled skill served through the MCP Skills extension
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { SkillCatalogError } from "@modelcontextprotocol/server/ext/skills";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseConfig } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
+import { startServer } from "../src/serve.js";
 import { createServer } from "../src/server.js";
-import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills } from "../src/skills.js";
+import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills, skillsRootFor } from "../src/skills.js";
+import { StartupError } from "../src/startup.js";
 import { createHarness, type Harness, SilentLogger } from "./support/fakes.js";
 
 const SKILL_BODY =
@@ -48,9 +54,10 @@ afterEach(async () => {
  * Build the server over fakes with a backend that fails like a bad key,
  * attach the bundled skills as `startServer` does and connect a plain client.
  *
+ * @param root - Folder of skill folders; the package's own by default
  * @returns The connected client, the fakes and the backend call count
  */
-async function connect(): Promise<Connected> {
+async function connect(root?: string): Promise<Connected> {
   const harness = createHarness();
   let backendCalls = 0;
   const server = createServer({
@@ -62,7 +69,7 @@ async function connect(): Promise<Connected> {
     outgoingMessageBytes: 16 * 1024 * 1024,
     logger: harness.logger,
   });
-  (await loadBundledSkills(harness.logger)).attach(server);
+  (await loadBundledSkills(harness.logger, root)).attach(server);
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -84,10 +91,11 @@ function scratch(): string {
  * @param root - Folder of skill folders
  * @param folder - The skill's folder name
  * @param name - The `name` in its frontmatter
+ * @param body - The text after the frontmatter
  */
-function writeSkill(root: string, folder: string, name: string): void {
+function writeSkill(root: string, folder: string, name: string, body = "Body."): void {
   mkdirSync(join(root, folder), { recursive: true });
-  writeFileSync(join(root, folder, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill.\n---\n\nBody.\n`);
+  writeFileSync(join(root, folder, "SKILL.md"), `---\nname: ${name}\ndescription: A test skill.\n---\n\n${body}\n`);
 }
 
 describe("bundled catalog", () => {
@@ -103,6 +111,36 @@ describe("bundled catalog", () => {
   it("resolves the package's skills folder from source", () => {
     expect(bundledSkillsRoot()).toBe(fileURLToPath(new URL("../skills/", import.meta.url)));
   });
+
+  it.each([
+    ["a source module", "file:///repo/packages/archil-mcp/src/skills.ts", false, "/repo/packages/archil-mcp/skills/"],
+    [
+      "an installed module",
+      "file:///home/u/.npm/_npx/abc/node_modules/@goodfoot/archil-mcp/build/dist/src/skills.js",
+      false,
+      "/home/u/.npm/_npx/abc/node_modules/@goodfoot/archil-mcp/skills/",
+    ],
+    [
+      "a path with an escaped space",
+      "file:///home/u/my%20work/archil-mcp/build/dist/src/skills.js",
+      false,
+      "/home/u/my work/archil-mcp/skills/",
+    ],
+    [
+      "a source tree under a build folder",
+      "file:///build/archil-mcp/src/skills.ts",
+      false,
+      "/build/archil-mcp/skills/",
+    ],
+    [
+      "an installed module on Windows",
+      "file:///C:/Users/u/AppData/Local/npm-cache/_npx/abc/node_modules/@goodfoot/archil-mcp/build/dist/src/skills.js",
+      true,
+      "C:\\Users\\u\\AppData\\Local\\npm-cache\\_npx\\abc\\node_modules\\@goodfoot\\archil-mcp\\skills\\",
+    ],
+  ])("locates the skills folder for %s", (_layout, moduleUrl, windows, expected) => {
+    expect(skillsRootFor(moduleUrl, { windows })).toBe(expected);
+  });
 });
 
 describe("a client that supports the Skills extension", () => {
@@ -111,6 +149,7 @@ describe("a client that supports the Skills extension", () => {
     expect(client.getServerCapabilities()?.extensions).toHaveProperty(["io.modelcontextprotocol/skills"]);
     const skills = new SkillsClient(client);
     expect(skills.supported).toBe(true);
+    expect(skills.directoryRead).toBe(true);
 
     const listing = await skills.list();
     expect(listing.invalid).toEqual([]);
@@ -165,6 +204,23 @@ describe("independence from Archil", () => {
   });
 });
 
+describe("the startup snapshot", () => {
+  it("keeps serving the bytes loaded at startup after the file on disk changes", async () => {
+    const root = scratch();
+    writeSkill(root, "archil-mcp", "archil-mcp", "Loaded at startup.");
+    const { client } = await connect(root);
+    writeSkill(root, "archil-mcp", "archil-mcp", "Replaced on disk afterwards.");
+    const skills = new SkillsClient(client);
+    const [entry] = (await skills.list()).skills;
+    if (entry === undefined) throw new Error("no skill listed");
+    const file = await skills.read(entry);
+    expect(file.verified).toBe(true);
+    expect(file.body?.trim()).toBe("Loaded at startup.");
+    const raw = await client.readResource({ uri: BUNDLED_SKILL_URI });
+    expect(raw.contents[0]).toMatchObject({ text: expect.stringContaining("Loaded at startup.") });
+  });
+});
+
 describe("a broken bundle fails closed", () => {
   it("rejects a missing root", async () => {
     await expect(loadBundledSkills(new SilentLogger(), join(scratch(), "missing"))).rejects.toThrow(SkillCatalogError);
@@ -191,6 +247,13 @@ describe("a broken bundle fails closed", () => {
     await expect(loadBundledSkills(new SilentLogger(), root)).rejects.toThrow(SkillCatalogError);
   });
 
+  it("rejects a skill that contains a symbolic link", async () => {
+    const root = scratch();
+    writeSkill(root, "archil-mcp", "archil-mcp");
+    symlinkSync(join(root, "archil-mcp", "SKILL.md"), join(root, "archil-mcp", "linked.md"));
+    await expect(loadBundledSkills(new SilentLogger(), root)).rejects.toThrow(SkillCatalogError);
+  });
+
   it("rejects a second skill next to the bundled one", async () => {
     const root = scratch();
     writeSkill(root, "archil-mcp", "archil-mcp");
@@ -198,6 +261,39 @@ describe("a broken bundle fails closed", () => {
     await expect(loadBundledSkills(new SilentLogger(), root)).rejects.toThrow(
       `found ${BUNDLED_SKILL_URI}, skill://extra/SKILL.md.`,
     );
+  });
+});
+
+describe("a failed skill load at startup", () => {
+  it("records the catalog's reason as server.start_failed in the diagnostics log", async () => {
+    const directory = scratch();
+    const logFile = join(directory, "diag.jsonl");
+    const config = parseConfig(
+      [
+        "--disk-id=dsk-test",
+        `--state-dir=${join(directory, "state")}`,
+        `--spool-dir=${directory}`,
+        `--log=${logFile}`,
+        "--base-url=https://127.0.0.1:9",
+        "--s3-base-url=https://127.0.0.1:9",
+        "--no-env-file",
+      ],
+      { ARCHIL_API_KEY: "key-test", HOME: directory },
+      directory,
+    );
+    const missing = join(directory, "missing-skills");
+    const started = startServer(config, { stdin: new PassThrough(), stdout: new PassThrough() }, missing);
+    await expect(started).rejects.toThrow(StartupError);
+    await expect(started).rejects.toThrow(/cannot be listed/u);
+    const events = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(events.map((event) => event.event)).not.toContain("server.ready");
+    const failed = events.filter((event) => event.event === "server.start_failed");
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.reason).toMatch(/cannot be listed/u);
+    expect(failed[0]?.reason).toContain(missing);
   });
 });
 

@@ -12,7 +12,7 @@ import type { ServerConfig } from "./config.js";
 import { errorMessage } from "./errors.js";
 import type { Logger } from "./logging.js";
 import { createServer } from "./server.js";
-import { loadBundledSkills } from "./skills.js";
+import { bundledSkillsRoot, loadBundledSkills } from "./skills.js";
 import { openRuntime, StartupError } from "./startup.js";
 
 export interface RunningServer {
@@ -31,6 +31,7 @@ export interface RunningServer {
  * @param io - Transport streams; defaults to the process stdio
  * @param io.stdin - Stream carrying incoming MCP messages
  * @param io.stdout - Stream receiving outgoing MCP messages
+ * @param skillsRoot - Folder of bundled skills; the package's own, except in tests of a broken bundle
  * @returns Handle for waiting on and closing the running server
  * @throws {StartupError} When a prerequisite check fails or the bundled skill is missing or invalid, before the transport connects
  */
@@ -40,12 +41,13 @@ export async function startServer(
     stdin: process.stdin,
     stdout: process.stdout,
   },
+  skillsRoot: string = bundledSkillsRoot(),
 ): Promise<RunningServer> {
   const runtime = await openRuntime(config, "server");
   const { instanceId, logger } = runtime;
   try {
     // Loads from the package's own files, never from Archil; a broken bundle fails startup instead of serving no skill.
-    const skills = await loadBundledSkills(logger);
+    const skills = await loadBundledSkills(logger, skillsRoot);
     const server = createServer({
       backend: runtime.backend,
       defaults: { vcpuCount: config.vcpuCount, memSizeMib: config.memSizeMib, timeoutSeconds: config.timeoutSeconds },
@@ -93,9 +95,11 @@ export async function startServer(
     setImmediate(() => runtime.prepare());
     return { instanceId, logger, closed, shutdown };
   } catch (error) {
+    // Recorded like openRuntime's own failures, for clients that do not show the server's stderr.
+    const failure = error instanceof StartupError ? error : new StartupError(errorMessage(error));
+    logger.event("server.start_failed", { reason: failure.message });
     await runtime.close(0);
     logger.close();
-    if (error instanceof StartupError) throw error;
-    throw new StartupError(errorMessage(error));
+    throw failure;
   }
 }
