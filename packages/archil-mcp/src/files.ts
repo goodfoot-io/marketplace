@@ -1,7 +1,9 @@
 /**
- * The six native file tools: read_file, write_file, edit_file, list_files,
- * stat_file and glob. None of them launches compute; every request addresses
- * the configured disk's object API through one path policy.
+ * The seven native file tools: read_file, write_file, edit_file, list_files,
+ * stat_file, glob and grep. None of them launches compute; every request
+ * addresses the configured disk's object API through one path policy. The
+ * grep search loop lives in `grep.ts`, which this class lends its root check,
+ * exclusion matching and result fit.
  *
  * Each call runs inside one operation budget shared by all of its native
  * requests. Text reads return a page of lines within the plain-text result
@@ -10,7 +12,7 @@
  * continuation state. Recursive listings and globs leave excluded directory
  * subtrees out without reading them (see `tree-scan.ts`).
  *
- * @summary The six native file tools over the disk's object API with budgeted, paged results
+ * @summary The seven native file tools over the disk's object API with budgeted, paged results
  */
 
 import { createHash } from "node:crypto";
@@ -18,6 +20,7 @@ import type { Limits } from "./config.js";
 import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError } from "./errors.js";
 import { compileGlob } from "./glob.js";
+import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
 import type { ObjectClient, OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
@@ -28,7 +31,8 @@ import { type ScanEntry, type ScanState, startScan, TreeScan } from "./tree-scan
 
 export interface FileEntry {
   path: string;
-  kind: "directory" | "file";
+  /** `special` is a 0-byte entry the object API refused to read: a symbolic link or special file. */
+  kind: "directory" | "file" | "special";
   sizeBytes: number | null;
   lastModified: string | null;
 }
@@ -59,7 +63,7 @@ interface Base64State {
   totalBytes: number | null;
 }
 
-type ContinuationState = ImmediateState | RecursiveState | GlobState | Base64State;
+type ContinuationState = ImmediateState | RecursiveState | GlobState | Base64State | GrepState;
 
 /** Continuation state bounds for list_files and glob together. */
 export const CONTINUATION_LIMITS = Object.freeze({
@@ -113,6 +117,8 @@ export class FileTools {
   async readFile(input: {
     path: string;
     encoding: "utf8" | "base64";
+    from?: "start" | "end" | undefined;
+    beforeByte?: number | undefined;
     offset?: number | undefined;
     limit?: number | undefined;
     lineNumbers?: boolean | undefined;
@@ -128,6 +134,13 @@ export class FileTools {
       throw isDirectory(path);
     }
     if (input.encoding === "base64") return this.readBase64(path, input.continuationToken, budget);
+    if (input.from === "end")
+      return this.readTail(path, {
+        limit: input.limit ?? DEFAULT_LINE_LIMIT,
+        lineNumbers: input.lineNumbers ?? false,
+        beforeByte: input.beforeByte,
+        budget,
+      });
     const options = {
       offset: input.offset ?? 1,
       lineCharOffset: input.lineCharOffset ?? 0,
@@ -415,6 +428,55 @@ export class FileTools {
         ? { continuationToken: this.continuations.issue("glob", query, { kind: "glob", scan: scan.state }) }
         : {}),
     });
+  }
+
+  /**
+   * Search file contents under a directory.
+   *
+   * @param input - Validated grep arguments
+   * @param input.pattern - Literal text, or a regular expression with `regex`
+   * @param input.regex - Treat the pattern as a regular expression
+   * @param input.ignoreCase - Match regardless of case
+   * @param input.directory - Directory to search
+   * @param input.include - Glob a file's path relative to the directory must match
+   * @param input.exclude - Directory names to skip
+   * @param input.limit - Most matches to return
+   * @param input.continuationToken - Token from the previous page
+   * @returns A `matches` page
+   */
+  async grep(input: {
+    pattern: string;
+    regex: boolean;
+    ignoreCase: boolean;
+    directory: string;
+    include?: string | undefined;
+    exclude: readonly string[];
+    limit: number;
+    continuationToken?: string | undefined;
+  }): Promise<Record<string, unknown>> {
+    void Grep;
+    void input;
+    throw new Error("Not Implemented");
+  }
+
+  /**
+   * Read the last lines of a text file, or the lines before `beforeByte`.
+   *
+   * @param path - File to read
+   * @param options - Page settings
+   * @param options.limit - Most lines to return
+   * @param options.lineNumbers - Prefix lines with their numbers when they are counted
+   * @param options.beforeByte - End the page before this byte; the file's end when undefined
+   * @param options.budget - The call's operation budget
+   * @returns A tail page
+   */
+  private async readTail(
+    path: WorkspacePath,
+    options: { limit: number; lineNumbers: boolean; beforeByte: number | undefined; budget: OperationBudget },
+  ): Promise<Record<string, unknown>> {
+    void path;
+    void options;
+    throw new Error("Not Implemented");
   }
 
   private async readBase64(

@@ -482,6 +482,7 @@ Each code and its default recovery text:
 | `NOT_FOUND` | The path does not exist. | Check the path with list_files or glob. |
 | `NOT_DIRECTORY` | A directory operation was given a file. | Use read_file or stat_file for the file, or list its parent. |
 | `UNSUPPORTED_FILE_TYPE` | A symlink or special file the object API cannot read, or a path through a symlink in a parent directory. | Use the link's target path, or run readlink or cat in exec_command. |
+| `SYMLINK_NOT_FOLLOWED` | The path runs through a symbolic link, which the file tools do not follow. The message names the link; the object API cannot read where it points. | Use the path the link points to; run readlink in exec_command to learn it. |
 | `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, edit or base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
 | `FILE_CHANGED` | `expectedEtag` did not match the file's current ETag or content MD5. Nothing was written. | Read the file again and redo the edit. |
 | `EDIT_NO_MATCH` | An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written. | Copy oldText exactly from the file, including whitespace and line endings. |

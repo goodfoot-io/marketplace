@@ -501,6 +501,14 @@
               "base64"
             ]
           },
+          "from": {
+            "description": "Defaults to start. \"end\" returns the last limit lines (a log tail) and names the call that reads the page before it.",
+            "type": "string",
+            "enum": [
+              "start",
+              "end"
+            ]
+          },
           "offset": {
             "description": "First line to return, starting at 1.",
             "type": "integer",
@@ -522,6 +530,12 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 1000000000
+          },
+          "beforeByte": {
+            "description": "With from \"end\": end the page before this byte, from a previous tail page, to page backwards.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000000000
           },
           "continuationToken": {
             "type": "string",
@@ -797,6 +811,96 @@
               "minLength": 1,
               "maxLength": 255
             }
+          },
+          "continuationToken": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Previous page token; repeat all other arguments unchanged."
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "additionalProperties": false
+      },
+      "_meta": {
+        "anthropic/maxResultSizeChars": 500000
+      }
+    },
+    {
+      "name": "grep",
+      "title": "Search files",
+      "description": "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": "Text to find within one line; a literal unless regex is true."
+          },
+          "regex": {
+            "default": false,
+            "description": "Treat pattern as a JavaScript regular expression (u flag) instead of literal text.",
+            "type": "boolean"
+          },
+          "ignoreCase": {
+            "default": false,
+            "description": "Match letters regardless of case.",
+            "type": "boolean"
+          },
+          "directory": {
+            "default": ".",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Directory to search relative to /mnt/archil, or absolute within it."
+          },
+          "include": {
+            "description": "Glob over paths relative to directory that a file must match, such as **/*.ts.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "exclude": {
+            "default": [
+              ".git",
+              "node_modules",
+              ".wrangler",
+              "dist",
+              "build",
+              "target",
+              ".next",
+              ".turbo",
+              ".cache",
+              "coverage",
+              "__pycache__",
+              ".venv"
+            ],
+            "description": "Directory names or wildcard patterns to skip; replaces the default list, so [] searches everything.",
+            "maxItems": 64,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255
+            }
+          },
+          "limit": {
+            "default": 100,
+            "description": "Maximum matching lines to return.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
           },
           "continuationToken": {
             "type": "string",

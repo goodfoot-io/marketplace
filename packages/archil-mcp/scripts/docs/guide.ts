@@ -81,6 +81,9 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
     "",
     "`.git` and `node_modules` directories are left out unless `exclude` says otherwise, except where the pattern names them in its literal leading part (`node_modules/react/**` searches that package). The result names the directories that were skipped on an `Excluded …` line.",
   ].join("\n"),
+  grep: [
+    "Searches the text of files under a directory on the shared disk for a pattern, without starting any compute. Not implemented yet.",
+  ].join("\n"),
 });
 
 /** When each error code is returned, for readers deciding how to react. */
@@ -95,6 +98,8 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   NOT_DIRECTORY: "A directory operation was given a file.",
   UNSUPPORTED_FILE_TYPE:
     "A symlink or special file the object API cannot read, or a path through a symlink in a parent directory.",
+  SYMLINK_NOT_FOLLOWED:
+    "The path runs through a symbolic link, which the file tools do not follow. The message names the link; the object API cannot read where it points.",
   FILE_TOO_LARGE:
     "The file or content exceeds 1 MiB for a write, edit or base64 read, or a text read asked for lines beyond the first 64 MiB. Nothing partial is returned or written.",
   FILE_CHANGED: "`expectedEtag` did not match the file's current ETag or content MD5. Nothing was written.",

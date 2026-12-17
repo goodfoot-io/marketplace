@@ -15,6 +15,7 @@ export type ErrorCode =
   | "NOT_FOUND"
   | "NOT_DIRECTORY"
   | "UNSUPPORTED_FILE_TYPE"
+  | "SYMLINK_NOT_FOLLOWED"
   | "FILE_TOO_LARGE"
   | "FILE_CHANGED"
   | "EDIT_NO_MATCH"
@@ -47,6 +48,7 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   NOT_FOUND: "Check the path with list_files or glob.",
   NOT_DIRECTORY: "Use read_file or stat_file for the file, or list its parent.",
   UNSUPPORTED_FILE_TYPE: "Use the link's target path, or run readlink or cat in exec_command.",
+  SYMLINK_NOT_FOLLOWED: "Use the path the link points to; run readlink in exec_command to learn it.",
   FILE_TOO_LARGE: "Use a shell command to read or produce a selected excerpt.",
   FILE_CHANGED: "Read the file again and redo the edit.",
   EDIT_NO_MATCH: "Copy oldText exactly from the file, including whitespace and line endings.",

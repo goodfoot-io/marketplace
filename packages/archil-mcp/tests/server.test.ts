@@ -206,6 +206,7 @@ describe("tools/list", () => {
       "read_file",
       "list_files",
       "glob",
+      "grep",
       "edit_file",
     ]) {
       expect(published[name], name).toBe(MAX_RESULT_SIZE_CHARS[name as keyof typeof MAX_RESULT_SIZE_CHARS]);
@@ -218,7 +219,7 @@ describe("tools/list", () => {
     expect(published.stat_file).toBeUndefined();
   });
 
-  it("lists the eleven tools with documented descriptions, annotations and startup defaults", async () => {
+  it("lists the twelve tools with documented descriptions, annotations and startup defaults", async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
@@ -245,6 +246,7 @@ describe("tools/list", () => {
       list_files: [true, false, true],
       stat_file: [true, false, true],
       glob: [true, false, true],
+      grep: [true, false, true],
     });
     // Claude Code shows `<server> - <annotations.title> (MCP)`, so the titles are short.
     expect(Object.fromEntries(tools.map((tool) => [tool.name, tool.annotations?.title]))).toEqual({
@@ -259,6 +261,7 @@ describe("tools/list", () => {
       list_files: "List files",
       stat_file: "Inspect file",
       glob: "Find files",
+      grep: "Search files",
     });
     for (const tool of tools) expect(tool.title).toBe(tool.annotations?.title);
     const exec = tools.find((tool) => tool.name === "exec_command");

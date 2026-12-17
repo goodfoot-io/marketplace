@@ -1,10 +1,10 @@
 /**
- * Registers the eleven tools on an MCP server with their annotations and
+ * Registers the twelve tools on an MCP server with their annotations and
  * progress notifications. Each result is rendered to bounded plain text by
  * tool-result.ts. Domain failures are returned as error results rather than
  * thrown to the protocol layer.
  *
- * @summary MCP registration for the eleven-tool Archil surface
+ * @summary MCP registration for the twelve-tool Archil surface
  */
 
 import {
@@ -53,6 +53,7 @@ export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze
   list_files: { title: "List files", readOnly: true, destructive: false, idempotent: true },
   stat_file: { title: "Inspect file", readOnly: true, destructive: false, idempotent: true },
   glob: { title: "Find files", readOnly: true, destructive: false, idempotent: true },
+  grep: { title: "Search files", readOnly: true, destructive: false, idempotent: true },
 });
 
 /** Largest client-side result threshold Claude Code accepts in `anthropic/maxResultSizeChars`. */
@@ -83,6 +84,8 @@ export const MAX_RESULT_SIZE_CHARS: Readonly<Partial<Record<ToolName, number>>> 
   // Up to 1,000 entries whose paths may each be 4 KiB long.
   list_files: RESULT_SIZE_CEILING,
   glob: RESULT_SIZE_CEILING,
+  // Up to 1,000 match lines of 240 characters with their paths.
+  grep: RESULT_SIZE_CEILING,
 });
 
 /** The services tool calls need; obtained per call, so the server can answer before Archil is checked. */
@@ -198,6 +201,10 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
       const parsed = schemas.glob.parse(input);
       return (await files()).glob(parsed);
     },
+    grep: async (input) => {
+      const parsed = schemas.grep.parse(input);
+      return (await files()).grep(parsed);
+    },
   };
 
   for (const name of Object.keys(handlers) as ToolName[]) {
@@ -256,12 +263,28 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           outcome: rendered.code === null ? "ok" : "error",
           code: rendered.code,
           elapsedMs: Date.now() - started,
+          ...(rendered.code === null ? callMetrics(name, answer) : {}),
         });
         return rendered.result;
       },
     );
   }
   return server;
+}
+
+/**
+ * Per-tool fields a `tool.call` log record adds for a successful result:
+ * what a grep page scanned and why it stopped, and the byte range a tail
+ * read returned. Every field is already in the result the caller sees.
+ *
+ * @param name - Tool that was called
+ * @param answer - The structured result the call produced
+ * @returns Fields to add to the record; empty for other tools and other reads
+ * @throws {Error} Not Implemented for grep and tail reads until their metrics land
+ */
+export function callMetrics(name: ToolName, answer: Record<string, unknown>): Record<string, unknown> {
+  if (name === "grep" || answer.from === "end") throw new Error("Not Implemented");
+  return {};
 }
 
 /**
@@ -363,6 +386,8 @@ export function progressMessage(name: ToolName, input: unknown): string {
       return `Inspecting ${text("path") ?? "a path"}`;
     case "glob":
       return `Matching ${text("pattern") ?? "a pattern"}`;
+    case "grep":
+      return `Searching ${text("pattern") ?? "files"}`;
   }
 }
 

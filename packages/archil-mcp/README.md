@@ -508,10 +508,12 @@ For binary data, `encoding: "base64"` returns the file, up to 1 MiB, in lossless
 |---|---|---|---|
 | `path` | string, 1–4,096 chars | **required** | File path relative to /mnt/archil, or absolute within it. |
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Text reads require valid UTF-8. |
+| `from` | `"start"` or `"end"` | — | Defaults to start. "end" returns the last limit lines (a log tail) and names the call that reads the page before it. |
 | `offset` | integer, 1–100,000,000 | — | First line to return, starting at 1. |
 | `limit` | integer, 1–100,000 | — | Maximum lines to return. |
 | `lineNumbers` | boolean | — | Prefix each line with its number and tab; prefixes are not part of the file. |
 | `lineCharOffset` | integer, 0–1,000,000,000 | — | Characters to skip at the start of line offset, counted from 0 within that line; not a file offset. Pass the value a cut page reports. |
+| `beforeByte` | integer, 0–1,000,000,000,000,000 | — | With from "end": end the page before this byte, from a previous tail page, to page backwards. |
 | `continuationToken` | string, 1–4,096 chars | — | Continue a base64 read from the previous chunk; repeat other arguments unchanged. |
 
 ### `write_file`
@@ -598,6 +600,25 @@ Finds files on the shared disk that match a glob pattern, without starting any c
 | `directory` | string, 1–4,096 chars | `"."` | Directory for relative patterns, resolved from /mnt/archil; omit for absolute patterns. |
 | `limit` | integer, 1–1,000 | `200` | Maximum matching paths to return. |
 | `exclude` | array | `[".git","node_modules"]` | Directory names or wildcard patterns to skip. |
+| `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
+
+### `grep`
+
+Searches the text of files under a directory on the shared disk for a pattern, without starting any compute. Not implemented yet.
+
+**Description** sent to the model, with title "Search files" (read-only, non-destructive, idempotent):
+
+> Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.
+
+| Parameter | Type | Required / default | Description |
+|---|---|---|---|
+| `pattern` | string, 1–1,000 chars | **required** | Text to find within one line; a literal unless regex is true. |
+| `regex` | boolean | `false` | Treat pattern as a JavaScript regular expression (u flag) instead of literal text. |
+| `ignoreCase` | boolean | `false` | Match letters regardless of case. |
+| `directory` | string, 1–4,096 chars | `"."` | Directory to search relative to /mnt/archil, or absolute within it. |
+| `include` | string, 1–4,096 chars | — | Glob over paths relative to directory that a file must match, such as **/*.ts. |
+| `exclude` | array | `[".git","node_modules",".wrangler","dist","build","target",".next",".turbo",".cache","coverage","__pycache__",".venv"]` | Directory names or wildcard patterns to skip; replaces the default list, so [] searches everything. |
+| `limit` | integer, 1–1,000 | `100` | Maximum matching lines to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
 
 <!-- END GENERATED: tools -->

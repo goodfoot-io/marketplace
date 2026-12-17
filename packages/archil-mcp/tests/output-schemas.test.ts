@@ -108,6 +108,7 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
     { label: "no exclusions", args: { pattern: "**/*.txt", exclude: [] }, expect: "files" },
     { label: "an unsupported pattern", args: { pattern: "!x" }, expect: "error:INVALID_PATTERN" },
   ],
+  grep: [{ label: "an empty pattern", args: { pattern: "" }, expect: "error:INVALID_ARGUMENT" }],
   exec_command: [
     { label: "a finished command", args: { command: "echo ok" }, expect: "execution" },
     { label: "a verbose record", args: { command: "echo ok", verbose: true }, expect: "execution" },
@@ -232,6 +233,8 @@ async function invoke(name: ToolName, args: Record<string, unknown>): Promise<Re
         return await files.statFile(schemas.stat_file.parse(args));
       case "glob":
         return await files.glob(schemas.glob.parse(args));
+      case "grep":
+        return await files.grep(schemas.grep.parse(args));
     }
   } catch (error) {
     if (error instanceof DomainError) return error.result();

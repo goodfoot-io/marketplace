@@ -5,7 +5,9 @@
  * the reserved `.archil` namespace, 409 when a PUT targets a directory or a
  * file blocks its path, `If-None-Match: *` and `If-Match` preconditions (and
  * 501 for `If-Match` on PUT), the same size-derived ETag from PUT, GET and HEAD,
- * ranged reads, multipart uploads, and ListObjectsV2 with prefix, delimiter,
+ * open-ended, suffix (`bytes=-N`) and bounded (`bytes=a-b`) ranged reads,
+ * optionally the live service's 200-with-whole-body answer to a range that
+ * starts past the end, multipart uploads, and ListObjectsV2 with prefix, delimiter,
  * max-keys and continuation tokens.
  *
  * @summary In-process fake of Archil's S3-compatible object API for tests
@@ -39,6 +41,11 @@ export class FakeS3 {
   readonly uploads = new Map<string, { key: string; mode: string | null; parts: Map<number, Buffer> }>();
   private nextUpload = 1;
   intercept: Intercept | undefined;
+  /**
+   * Answer a suffix or bounded range that starts at or past the end with 200
+   * and the whole body, as the live service does, instead of 416.
+   */
+  pastEndWholeBody = false;
   private server: Server | undefined;
   private port = 0;
 
@@ -195,6 +202,30 @@ export class FakeS3 {
           "At least one of the preconditions you specified did not hold.",
           method,
         );
+      const size = object.body.byteLength;
+      const suffix = /^bytes=-(\d+)$/u.exec(request.headers.range ?? "");
+      const bounded = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? "");
+      if (suffix !== null || bounded !== null) {
+        const start = suffix !== null ? Math.max(0, size - Number(suffix[1])) : Number(bounded?.[1]);
+        const last = suffix !== null ? size - 1 : Math.min(Number(bounded?.[2]), size - 1);
+        const satisfiable = suffix !== null ? Number(suffix[1]) > 0 && size > 0 : start < size;
+        if (!satisfiable && !(this.pastEndWholeBody && suffix === null)) {
+          response.writeHead(416, { "content-range": `bytes */${size}`, "content-length": "0" });
+          response.end();
+          return;
+        }
+        const whole = !satisfiable;
+        const slice = whole ? object.body : object.body.subarray(start, last + 1);
+        response.writeHead(whole ? 200 : 206, {
+          "content-length": String(slice.byteLength),
+          ...(whole ? {} : { "content-range": `bytes ${start}-${last}/${size}` }),
+          "content-type": "application/octet-stream",
+          etag: `"${this.etagOf(object)}"`,
+          "last-modified": "Wed, 09 Dec 2026 01:21:33 GMT",
+        });
+        response.end(method === "HEAD" ? undefined : slice);
+        return;
+      }
       const range = /^bytes=(\d+)-$/u.exec(request.headers.range ?? "");
       if (range !== null) {
         const start = Number(range[1]);

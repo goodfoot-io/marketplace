@@ -126,6 +126,19 @@ export type BoundedRead =
   | { kind: "tooLarge"; sizeBytes: number | null }
   | { kind: "notFound" };
 
+/** Bytes of one ranged read: a suffix (`readTail`) or a bounded slice (`readSlice`). */
+export type RangeRead =
+  | {
+      kind: "ok";
+      bytes: Uint8Array;
+      /** Offset of the first returned byte within the object. */
+      start: number;
+      /** The whole object's size at the time of this response. */
+      totalBytes: number;
+      metadata: ObjectMetadata;
+    }
+  | { kind: "notFound" };
+
 /** Receives one read attempt's body in order. */
 export interface StreamSink<T> {
   /** Accept the next bytes; return false to stop reading. */
@@ -336,6 +349,48 @@ export class ObjectClient {
         metadata,
       } as const;
     });
+  }
+
+  /**
+   * Read the last `bytes` bytes of `key` with a suffix range (`bytes=-N`). The
+   * size comes from `Content-Range`, so no HEAD is needed. A 416 reads as an
+   * empty object. A 200 is accepted only when its whole body fits the
+   * requested span; a longer one means the range was ignored and is refused
+   * with PROVIDER_REJECTED, its body cancelled. Transient failures retry.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param bytes - Most bytes to return from the end, at least 1
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @returns The bytes, where they start, the object's size and metadata, or `notFound`
+   */
+  async readTail(key: string, bytes: number, budget: OperationBudget): Promise<RangeRead> {
+    void key;
+    void bytes;
+    void budget;
+    throw new Error("Not Implemented");
+  }
+
+  /**
+   * Read bytes `[start, endExclusive)` of `key` with a bounded range
+   * (`bytes=a-b`). Callers keep `endExclusive` at or below a size they
+   * already observed. A 416 reads as an empty object. A 200 is accepted only
+   * as the whole object when `start` is 0 and it fits the span, or, with its
+   * body discarded, as proof that the object is no longer than `start` (the
+   * service answers a range past the end with the whole body); any other 200
+   * is refused with PROVIDER_REJECTED. Transient failures retry.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param start - First byte to read
+   * @param endExclusive - Byte after the last one to read; greater than `start`
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @returns The bytes, where they start, the object's size and metadata, or `notFound`
+   */
+  async readSlice(key: string, start: number, endExclusive: number, budget: OperationBudget): Promise<RangeRead> {
+    void key;
+    void start;
+    void endExclusive;
+    void budget;
+    throw new Error("Not Implemented");
   }
 
   /**

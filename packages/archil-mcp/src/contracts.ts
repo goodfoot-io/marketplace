@@ -27,6 +27,7 @@ export const TOOL_NAMES = [
   "list_files",
   "stat_file",
   "glob",
+  "grep",
 ] as const;
 
 export type ToolName = (typeof TOOL_NAMES)[number];
@@ -50,6 +51,7 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   stat_file:
     "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. Symlinks are not followed: use exec_command (readlink).",
   glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.",
+  grep: "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.",
 });
 
 /**
@@ -68,6 +70,7 @@ export const TOOL_EXAMPLES: Readonly<Record<ToolName, Readonly<Record<string, un
   list_files: { path: "." },
   stat_file: { path: "notes.txt" },
   glob: { pattern: "**/*.ts" },
+  grep: { pattern: "TODO" },
 });
 
 export interface StartupDefaults {
@@ -166,11 +169,28 @@ const fileMode = (effect: string) =>
 const ENV_NAME_BODY = "(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*";
 /** Directory names a recursive listing or glob leaves out by default. */
 export const DEFAULT_EXCLUDE: readonly string[] = Object.freeze([".git", "node_modules"]);
-const exclude = (description: string) =>
+/**
+ * Directory names grep leaves out by default: {@link DEFAULT_EXCLUDE} plus
+ * common generated and cached output. Passing `exclude` replaces the list.
+ */
+export const GREP_DEFAULT_EXCLUDE: readonly string[] = Object.freeze([
+  ...DEFAULT_EXCLUDE,
+  ".wrangler",
+  "dist",
+  "build",
+  "target",
+  ".next",
+  ".turbo",
+  ".cache",
+  "coverage",
+  "__pycache__",
+  ".venv",
+]);
+const exclude = (description: string, defaults: readonly string[] = DEFAULT_EXCLUDE) =>
   z
     .array(z.string().min(1).max(255))
     .max(64)
-    .default([...DEFAULT_EXCLUDE])
+    .default([...defaults])
     .describe(description);
 
 /**
@@ -387,6 +407,12 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .object({
         path: workspacePath("File path"),
         encoding: encoding("Text reads require valid UTF-8."),
+        from: z
+          .enum(["start", "end"])
+          .optional()
+          .describe(
+            'Defaults to start. "end" returns the last limit lines (a log tail) and names the call that reads the page before it.',
+          ),
         offset: z.number().int().min(1).max(100_000_000).optional().describe("First line to return, starting at 1."),
         limit: z.number().int().min(1).max(100_000).optional().describe("Maximum lines to return."),
         lineNumbers: z
@@ -402,6 +428,13 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .describe(
             "Characters to skip at the start of line offset, counted from 0 within that line; not a file offset. Pass the value a cut page reports.",
           ),
+        beforeByte: z
+          .number()
+          .int()
+          .min(0)
+          .max(1_000_000_000_000_000)
+          .optional()
+          .describe('With from "end": end the page before this byte, from a previous tail page, to page backwards.'),
         continuationToken: base64ContinuationToken.optional(),
       })
       .strict()
@@ -411,15 +444,24 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           (value.offset === undefined &&
             value.limit === undefined &&
             value.lineNumbers === undefined &&
-            value.lineCharOffset === undefined),
+            value.lineCharOffset === undefined &&
+            value.from === undefined &&
+            value.beforeByte === undefined),
         {
           message:
-            "offset, limit, lineNumbers and lineCharOffset apply only to utf8; a base64 read advances with continuationToken.",
+            "offset, limit, lineNumbers, lineCharOffset, from and beforeByte apply only to encoding utf8; a base64 read advances with continuationToken.",
         },
       )
       .refine((value) => value.encoding === "base64" || value.continuationToken === undefined, {
         message:
           "continuationToken applies only to encoding base64; a text read advances with offset and lineCharOffset.",
+      })
+      .refine((value) => value.from !== "end" || (value.offset === undefined && value.lineCharOffset === undefined), {
+        message:
+          'offset and lineCharOffset read forward from the start; with from "end", page backwards with beforeByte from the previous result instead.',
+      })
+      .refine((value) => value.beforeByte === undefined || value.from === "end", {
+        message: 'beforeByte pages backwards through a tail and needs from "end".',
       }),
     write_file: z
       .object({
@@ -502,6 +544,32 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         continuationToken: previousPageToken.optional(),
       })
       .strict(),
+    grep: z
+      .object({
+        pattern: z.string().min(1).max(1000).describe("Text to find within one line; a literal unless regex is true."),
+        regex: z
+          .boolean()
+          .default(false)
+          .describe("Treat pattern as a JavaScript regular expression (u flag) instead of literal text."),
+        ignoreCase: z.boolean().default(false).describe("Match letters regardless of case."),
+        directory: workspacePath("Directory to search").default("."),
+        include: z
+          .string()
+          .min(1)
+          .max(4096)
+          .optional()
+          .describe("Glob over paths relative to directory that a file must match, such as **/*.ts."),
+        exclude: exclude(
+          "Directory names or wildcard patterns to skip; replaces the default list, so [] searches everything.",
+          GREP_DEFAULT_EXCLUDE,
+        ),
+        limit: z.number().int().min(1).max(1000).default(100).describe("Maximum matching lines to return."),
+        continuationToken: previousPageToken.optional(),
+      })
+      .strict()
+      .refine((value) => !/[\r\n]/u.test(value.pattern), {
+        message: "pattern matches within one line, so it cannot contain a line break; search for one line at a time.",
+      }),
   };
 }
 
@@ -511,6 +579,8 @@ export type ReadInput = z.output<InputSchemas["read_process"]>;
 export type WriteInput = z.output<InputSchemas["write_stdin"]>;
 export type TerminateInput = z.output<InputSchemas["terminate_process"]>;
 export type ListInput = z.output<InputSchemas["list_processes"]>;
+export type ReadFileInput = z.output<InputSchemas["read_file"]>;
+export type GrepInput = z.output<InputSchemas["grep"]>;
 
 const errorResult = z
   .object({
@@ -796,6 +866,34 @@ const textPage = z
     cutLine: z.number().int().min(1).optional(),
   })
   .strict();
+/** A `read_file` page read from the end with `from: "end"`. */
+const tailPage = z
+  .object({
+    resultKind: z.literal("file"),
+    path: z.string(),
+    encoding: z.literal("utf8"),
+    from: z.literal("end"),
+    content: z.string(),
+    /** The size, ETag and modification time the first request of the read saw. */
+    sizeBytes: count,
+    ...fileStamp,
+    startByte: count,
+    /** Exclusive. */
+    endByte: count,
+    /** Null for a file over the whole-file read limit, whose lines are not counted. */
+    startLine: z.number().int().min(1).nullable(),
+    endLine: count.nullable(),
+    totalLines: count.nullable(),
+    /** The page starts inside a line whose earlier part precedes startByte. */
+    cutLine: z.literal(true).optional(),
+    previous: z
+      .union([
+        z.object({ offset: z.number().int().min(1), limit: z.number().int().min(1) }).strict(),
+        z.object({ beforeByte: z.number().int().min(1) }).strict(),
+      ])
+      .optional(),
+  })
+  .strict();
 const wholeFile = z
   .object({
     resultKind: z.literal("file"),
@@ -837,6 +935,16 @@ const statResult = z.union([
       lastModified: z.string().nullable(),
     })
     .strict(),
+  z
+    .object({
+      resultKind: z.literal("file"),
+      path: z.string(),
+      kind: z.literal("special"),
+      sizeBytes: z.null(),
+      etag: z.null(),
+      lastModified: z.string().nullable(),
+    })
+    .strict(),
 ]);
 /** Present only when exclusions left something out of this page. */
 const excludedReport = z
@@ -852,7 +960,7 @@ const fileListing = z
       z
         .object({
           path: z.string(),
-          kind: z.enum(["file", "directory"]),
+          kind: z.enum(["file", "directory", "special"]),
           sizeBytes: count.nullable(),
           lastModified: z.string().nullable(),
         })
@@ -868,9 +976,52 @@ const globMatches = z
     directory: z.string(),
     pattern: z.string(),
     paths: z.array(z.string()),
+    /** The returned paths confirmed as symbolic links or special files; present only when there are any. */
+    special: z.array(z.string()).optional(),
     scannedEntries: count,
     scanLimitReached: z.boolean(),
     excluded: excludedReport,
+    continuationToken: z.string().optional(),
+  })
+  .strict();
+
+/** What ended a grep page early; null when the search is complete. */
+export const GREP_STOPS = ["matchLimit", "resultBytes", "budget", "bytesLimit"] as const;
+const grepMatches = z
+  .object({
+    resultKind: z.literal("matches"),
+    pattern: z.string(),
+    regex: z.boolean(),
+    ignoreCase: z.boolean(),
+    directory: z.string(),
+    matches: z.array(
+      z
+        .object({
+          path: z.string(),
+          line: z.number().int().min(1),
+          text: z.string(),
+          /** The line was cut to a window around its first match. */
+          cut: z.literal(true).optional(),
+        })
+        .strict(),
+    ),
+    /** Files whose text this page searched. */
+    filesScanned: count,
+    /** Bytes this call fetched. */
+    bytesRead: count,
+    skipped: z
+      .object({
+        binary: count,
+        tooLarge: count,
+        /** 0-byte entries: empty files, symbolic links and special files, which the listing cannot tell apart. */
+        empty: count,
+      })
+      .strict(),
+    excluded: excludedReport,
+    /** A file that changed since the previous page and was searched again from line 1. */
+    restartedFile: z.string().optional(),
+    stoppedBy: z.enum(GREP_STOPS).nullable(),
+    /** Present exactly when stoppedBy is not null. */
     continuationToken: z.string().optional(),
   })
   .strict();
@@ -886,7 +1037,7 @@ export const OUTPUT_SCHEMAS: Readonly<Record<ToolName, z.ZodType>> = Object.free
   terminate_process: z.union([compactExecution, verboseExecution, errorResult]),
   write_stdin: z.union([compactInput, verboseInput, errorResult]),
   list_processes: z.union([listingOf(compactSummary), listingOf(z.object(executionSummary).strict()), errorResult]),
-  read_file: z.union([textPage, wholeFile, errorResult]),
+  read_file: z.union([textPage, tailPage, wholeFile, errorResult]),
   write_file: z.union([z.object(writtenFile).strict(), errorResult]),
   edit_file: z.union([
     z
@@ -901,4 +1052,5 @@ export const OUTPUT_SCHEMAS: Readonly<Record<ToolName, z.ZodType>> = Object.free
   stat_file: z.union([statResult, errorResult]),
   list_files: z.union([fileListing, errorResult]),
   glob: z.union([globMatches, errorResult]),
+  grep: z.union([grepMatches, errorResult]),
 });

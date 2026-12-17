@@ -27,8 +27,8 @@ function published(name: ToolName, defaults = DEFAULTS): JsonObject {
 }
 
 describe("tool inventory", () => {
-  it("publishes eleven tools, each with a description", () => {
-    expect(TOOL_NAMES).toHaveLength(11);
+  it("publishes twelve tools, each with a description", () => {
+    expect(TOOL_NAMES).toHaveLength(12);
     for (const name of TOOL_NAMES) expect(TOOL_DESCRIPTIONS[name].length).toBeGreaterThan(20);
   });
 });
