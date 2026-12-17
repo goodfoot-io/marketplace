@@ -619,6 +619,29 @@ describe("dedicated execution", () => {
     });
   });
 
+  it.skip("settles a pending durability when an internal failure interrupts retirement", async () => {
+    const h = dedicatedHarness();
+    const process = new FakeProcess().emit("stdout", "done\n");
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    h.ledger.recordRetiring = () => {
+      throw new Error("ledger unavailable");
+    };
+    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 100);
+    const expected = {
+      status: "exited",
+      cleanup: { status: "unverified" },
+      durability: { status: "unverified" },
+    };
+    const final = await h.manager.readProcess(read(started.executionId, { until: "exit", waitSeconds: 5 }));
+    expect(final).toMatchObject(expected);
+    const again = await h.manager.readProcess(read(started.executionId, { until: "exit", waitSeconds: 5 }));
+    expect(again).toMatchObject(expected);
+  });
+
   it("terminates a running command, reporting no invented exit code", async () => {
     const h = dedicatedHarness();
     const process = new FakeProcess();
@@ -1816,6 +1839,83 @@ describe("collecting output", () => {
   });
 });
 
+describe("reading without a position", () => {
+  /**
+   * Start an execution whose earlier output is retained and quiet.
+   *
+   * @param h - Harness running the execution
+   * @param earlier - Output the process emits before the read under test
+   * @returns The started execution and its process
+   */
+  async function quietAfter(h: Harness, earlier: string): Promise<{ started: Execution; process: FakeProcess }> {
+    const process = new FakeProcess().emit("stdout", earlier);
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === earlier,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return { started, process };
+  }
+
+  it.skip("returns only output new to the call and reports the earlier bytes it skipped", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const { started, process } = await quietAfter(h, "old\n");
+    emitLater(process, 100, "new\n");
+    const compact = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2, verbose: false }));
+    expect(outputText(compact)).toBe("new\n");
+    expect(compact).toMatchObject({ skippedBytes: 4, hasMoreOutput: false });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
+    emitLater(process, 100, "more\n");
+    const verbose = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    expect(outputText(verbose)).toBe("more\n");
+    expect(verbose).toMatchObject({ skippedBytes: 8, hasMoreOutput: false });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it.skip("waits the full waitSeconds when no new output arrives, then returns an empty page", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const { started, process } = await quietAfter(h, "old\n");
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 1, verbose: false }));
+    expect(Date.now() - before).toBeGreaterThanOrEqual(800);
+    expect(page).toMatchObject({ status: "running", output: [], skippedBytes: 4, hasMoreOutput: false });
+    expect(page).not.toHaveProperty("unreadBytes");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it.skip("returns at once with an empty page on an ended execution, counting the retained output", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "a\nb\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await settledRead(h, started.executionId);
+    const before = Date.now();
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 5, verbose: false }));
+    expect(Date.now() - before).toBeLessThan(1000);
+    expect(page).toMatchObject({ status: "exited", output: [], skippedBytes: 4, hasMoreOutput: false });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(page).success).toBe(true);
+  });
+
+  it.skip("pages new output larger than maxOutputBytes from the call position", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const { started, process } = await quietAfter(h, "old\n");
+    emitLater(process, 100, "0123456789");
+    const first = await h.manager.readProcess(
+      read(started.executionId, { waitSeconds: 2, maxOutputBytes: 4, verbose: false }),
+    );
+    expect(outputText(first)).toBe("0123");
+    expect(first).toMatchObject({ skippedBytes: 4, unreadBytes: 6, hasMoreOutput: true });
+    const rest = await h.manager.readProcess(
+      read(started.executionId, { cursor: String(first.nextCursor), maxOutputBytes: 100, verbose: false }),
+    );
+    expect(outputText(rest)).toBe("456789");
+    expect(rest).not.toHaveProperty("skippedBytes");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
 describe("tail reads", () => {
   it("returns the end of the output from a line boundary and reports what it skipped", async () => {
     const h = harness();
@@ -1922,6 +2022,20 @@ describe("waiting for the end", () => {
     );
     expect(ended).toMatchObject({ status: "exited", exitCode: 0, skippedBytes: 6 });
     expect(outputText(ended)).toBe("second\n");
+  });
+
+  it('returns the same end of the output as from: "end" once the command has ended', async () => {
+    const h = harness();
+    const lines = Array.from({ length: 20 }, (_, index) => `line ${index}\n`).join("");
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", lines).finishLater({ status: "completed", exitCode: 0, reason: null });
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await settledRead(h, started.executionId);
+    const page = { maxOutputBytes: 20, verbose: false };
+    const ended = await h.manager.readProcess(read(started.executionId, { ...page, until: "exit", waitSeconds: 5 }));
+    const end = await h.manager.readProcess(read(started.executionId, { ...page, from: "end" }));
+    expect(ended).toMatchObject({ status: "exited", skippedBytes: lines.length - outputText(ended).length });
+    expect(ended).toEqual(end);
   });
 
   it("returns at the wait limit when the command is still running", async () => {
