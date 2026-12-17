@@ -1,12 +1,10 @@
 {
   "name": "@goodfoot/marketplace",
   "version": "1.0.1",
-  "workspaces": {
-    "packages": [
-      "packages/*",
-      "packages/mcp/*"
-    ]
-  },
+  "workspaces": [
+    "packages/*",
+    "packages/mcp/*"
+  ],
   "scripts": {
     "build:agent-skills": "tsx scripts/build-agent-skills.mts",
     "lint:agent-skills": "tsx scripts/lint-agent-skills.mts",

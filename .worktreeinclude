@@ -1,0 +1,4 @@
+# Build outputs vitest-cache resolves as repository inputs must be real files
+# inside each worktree, not shared symlinks into the source checkout.
+packages/vitest-cache/dist/
+packages/vitest-cache/build/
