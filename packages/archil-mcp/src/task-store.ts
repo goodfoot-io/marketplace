@@ -5,17 +5,27 @@
  * message and result are read from the execution record on every request,
  * so the store keeps no second copy of state.
  *
- * Not implemented yet: every method rejects. No tool returns a task until the
- * manager's task binding exists, so only a client calling `tasks/*` directly
- * reaches it.
+ * A finished task never reports `failed`: whatever the command did, its
+ * result is the `read_process {until:"exit"}` page with the task's first page
+ * options, rendered exactly as the tool would render it, and an error reading
+ * it is an error result inside a `completed` task.
  *
  * @summary Execution-backed TaskStore for exec_command tasks
  */
 
-import type { DetailedTask, Task, TaskStore } from "@modelcontextprotocol/server/ext/tasks";
+import type {
+  CreateTaskParams,
+  DetailedTask,
+  InputResponses,
+  Task,
+  TaskAccess,
+  TaskStore,
+} from "@modelcontextprotocol/server/ext/tasks";
 import type { InputSchemas } from "./contracts.js";
-import type { ExecutionManager } from "./execution-manager.js";
-import type { ToolResultLimits } from "./tool-result.js";
+import { DomainError } from "./errors.js";
+import type { ExecutionManager, TaskView } from "./execution-manager.js";
+import { renderStatusLine } from "./response-text.js";
+import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-result.js";
 
 /** The polling hint sent with a task while it is young, in milliseconds. */
 export const TASK_POLL_INTERVAL_MS = 2000;
@@ -23,12 +33,11 @@ export const TASK_POLL_INTERVAL_MS = 2000;
 /**
  * The polling hint for a task that has been running for `elapsedMs`.
  *
- * @param _elapsedMs - Milliseconds since the task was created
+ * @param _elapsedMs - Milliseconds since the task was created; the hint does not grow with it yet
  * @returns The suggested interval between `tasks/get` calls, in milliseconds
- * @throws {Error} Always, until the task contract is implemented
  */
 export function taskPollIntervalMs(_elapsedMs: number): number {
-  throw new Error("Not Implemented");
+  return TASK_POLL_INTERVAL_MS;
 }
 
 /** What the store reads executions through and renders their results with. */
@@ -50,19 +59,123 @@ export class ExecutionTaskStore implements TaskStore {
    */
   constructor(readonly options: ExecutionTaskStoreOptions) {}
 
-  async create(): Promise<Task> {
-    throw new Error("Not Implemented");
+  /**
+   * Report the task `execCommandOrTask` has already bound; the store creates nothing.
+   *
+   * @param params - The extension's creation request; `context.executionId` names the bound execution
+   * @returns The task as it stands
+   * @throws {Error} When a principal is given, since a stdio server has none to check later
+   * @throws {DomainError} `EXECUTION_NOT_FOUND` when no task is bound to the execution
+   */
+  async create(params: CreateTaskParams): Promise<Task> {
+    if (params.principal !== undefined)
+      throw new Error("Tasks bound to a principal are not supported: a stdio server has no principal to check.");
+    const executionId = params.context?.executionId;
+    if (typeof executionId !== "string") throw new Error("A task needs the execution ID it was bound to.");
+    const manager = await this.options.manager();
+    const view = manager.taskView(executionId);
+    if (view === undefined)
+      throw new DomainError("EXECUTION_NOT_FOUND", `${executionId} is not bound to a task.`, {
+        context: { executionId },
+      });
+    return this.toTask(view, manager.taskPinWindowMs);
   }
 
-  async get(): Promise<DetailedTask | undefined> {
-    throw new Error("Not Implemented");
+  /**
+   * Answer `tasks/get`: the task as served, with the result inlined once it has completed.
+   *
+   * @param taskId - The task's ID, which is its execution ID
+   * @param access - The requester's principal; a stdio request has none
+   * @returns The task, or undefined when it is unknown
+   */
+  async get(taskId: string, access?: TaskAccess): Promise<DetailedTask | undefined> {
+    const manager = await this.managerFor(access);
+    const view = manager?.serveTask(taskId);
+    if (manager === undefined || view === undefined) return undefined;
+    const task = this.toTask(view, manager.taskPinWindowMs);
+    if (view.status !== "completed") return { ...task, status: view.status };
+    return { ...task, status: "completed", result: await this.result(manager, view) };
   }
 
-  async update(): Promise<boolean> {
-    throw new Error("Not Implemented");
+  /**
+   * Answer `tasks/update`. An exec_command task never asks for input, so there is nothing to apply.
+   *
+   * @param taskId - The task's ID, which is its execution ID
+   * @param _inputResponses - Responses to input requests this store never makes
+   * @param access - The requester's principal; a stdio request has none
+   * @returns Whether the task is known
+   */
+  async update(taskId: string, _inputResponses: InputResponses, access?: TaskAccess): Promise<boolean> {
+    return (await this.managerFor(access))?.taskView(taskId) !== undefined;
   }
 
-  async cancel(): Promise<boolean> {
-    throw new Error("Not Implemented");
+  /**
+   * Answer `tasks/cancel` by requesting the command's stop.
+   *
+   * @param taskId - The task's ID, which is its execution ID
+   * @param access - The requester's principal; a stdio request has none
+   * @returns Whether the task is known
+   */
+  async cancel(taskId: string, access?: TaskAccess): Promise<boolean> {
+    return (await this.managerFor(access))?.cancelTask(taskId) ?? false;
+  }
+
+  /**
+   * The manager a task request reads, or undefined when no task can exist for it.
+   *
+   * @param access - The requester's principal
+   * @returns The manager; undefined for a principal (no task is ever bound to one) or while the Archil checks fail
+   */
+  private async managerFor(access: TaskAccess | undefined): Promise<ExecutionManager | undefined> {
+    if (access?.principal !== undefined) return undefined;
+    try {
+      return await this.options.manager();
+    } catch {
+      // A failed Archil check means no execution, and so no task, exists; the tool calls report the failure.
+      return undefined;
+    }
+  }
+
+  /**
+   * Render a completed task's result: the `read_process {until:"exit"}` page
+   * with the task's first page options, exactly as the tool would answer.
+   *
+   * @param manager - Manager holding the record the page is read from
+   * @param view - The completed task
+   * @returns The tool result; an error reading it is an error result, never a failed task
+   */
+  private async result(manager: ExecutionManager, view: TaskView): Promise<Record<string, unknown>> {
+    const { limits, readSchema } = this.options;
+    try {
+      // Read at once, before anything else can evict the record just delivered.
+      const page = await manager.readProcess(
+        readSchema.parse({ executionId: view.executionId, until: "exit", ...view.page }),
+      );
+      return toCallToolResult(page, false, limits).result;
+    } catch (error) {
+      return toCallToolResult(toErrorResult(error), true, limits).result;
+    }
+  }
+
+  /**
+   * The wire form of a task, without a result.
+   *
+   * @param view - The task as the manager reports it
+   * @param pinWindowMs - The manager's pin window, which the polling hint stays well below
+   * @returns The task's common fields
+   */
+  private toTask(view: TaskView, pinWindowMs: number): Task {
+    return {
+      taskId: view.executionId,
+      status: view.status,
+      statusMessage: renderStatusLine(view.state),
+      createdAt: new Date(view.createdAt).toISOString(),
+      lastUpdatedAt: new Date(view.lastUpdatedAt).toISOString(),
+      ttlMs: view.ttlMs,
+      pollIntervalMs: Math.max(
+        1,
+        Math.min(taskPollIntervalMs(Date.now() - view.createdAt), Math.floor(pinWindowMs / 4)),
+      ),
+    };
   }
 }

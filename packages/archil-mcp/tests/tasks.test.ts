@@ -704,7 +704,7 @@ describe("the task store", () => {
       limits: { resultBytes: DEFAULT_LIMITS.resultBytes, outgoingMessageBytes: 16 * 1024 * 1024 },
     });
 
-  it.skip("completes with an error result, never failed, when reading the result throws", async () => {
+  it("completes with an error result, never failed, when reading the result throws", async () => {
     const task = await store({
       taskPinWindowMs: 600_000,
       serveTask: () => view,
@@ -716,7 +716,7 @@ describe("the task store", () => {
     expect(JSON.stringify(task)).toContain("Error OUTCOME_UNKNOWN: ");
   });
 
-  it.skip("refuses a task bound to a principal and answers a principal's request as not found", async () => {
+  it("refuses a task bound to a principal and answers a principal's request as not found", async () => {
     const tasks = store({
       taskPinWindowMs: 600_000,
       taskView: () => view,
@@ -730,7 +730,7 @@ describe("the task store", () => {
     expect(await tasks.cancel(view.executionId, { principal: "client:user" })).toBe(false);
   });
 
-  it.skip("answers not found while the Archil checks fail", async () => {
+  it("answers not found while the Archil checks fail", async () => {
     const failing: TaskStore = new ExecutionTaskStore({
       manager: async () => {
         throw new DomainError("PROVIDER_REJECTED", "The API key was rejected.");
