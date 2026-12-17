@@ -515,7 +515,8 @@ function parseCompactInputLine(line: string, result: Result): void {
 function parseFileResult(name: string, text: string): Result {
   if (text.startsWith("Wrote ")) return parseWrittenFile(text);
   if (text.startsWith("Edited ")) return parseEditedFile(text);
-  if (text.startsWith("File ") || text.startsWith("Directory ")) return parseStat(text);
+  if (text.startsWith("File ") || text.startsWith("Directory ") || text.startsWith("Symlink or special file "))
+    return parseStat(text);
   if (text.startsWith("Path: ")) return text.includes("\nBase64:") ? parseBase64File(text) : parseTextFile(text);
   if (name === "list_files" || /(?:Immediate|Recursive) listing of /.test(text)) return parseFileListing(text);
   return parseGlobResult(text);
@@ -694,6 +695,12 @@ function parseStat(text: string): Result {
     result.etag = null;
     result.lastModified = directory[2] ?? null;
     return result;
+  }
+  const special = /^Symlink or special file (.+?): the object API cannot read it/u.exec(first);
+  if (special) {
+    result.kind = "special";
+    result.path = special[1];
+    result.sizeBytes = null;
   }
   const file = /^File (.+): (\d+) bytes?(?:, (.*))?$/u.exec(first);
   if (file) {
