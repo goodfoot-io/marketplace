@@ -1,6 +1,6 @@
 /**
  * Line pages for read_file: picks lines `[offset, offset + limit)` out of a
- * byte stream, starts within the first line at `charOffset`, stops at a
+ * byte stream, starts within the first line at `lineCharOffset`, stops at a
  * plain-text byte budget, and counts the file's lines.
  *
  * Lines end at `\n`; a `\r` before it stays part of the line, so the page is
@@ -10,7 +10,7 @@
  * plain-text content, so the model-visible result stays within its byte limit
  * whatever the text holds. A line longer than the budget is returned in
  * lossless segments:
- * the page ends with `cutLine` and `nextCharOffset`, and the next call resumes
+ * the page ends with `cutLine` and `nextLineCharOffset`, and the next call resumes
  * at that character.
  *
  * @summary Byte-stream line pager with lossless character offsets and a plain-text size budget
@@ -23,7 +23,7 @@ export interface LinePageOptions {
   /** First line to return, from 1. */
   offset: number;
   /** First character of `offset`'s line to return, from 0. */
-  charOffset: number;
+  lineCharOffset: number;
   /** Most lines to return. */
   limit: number;
   /** Prefix each returned line or line segment with its number and a tab. */
@@ -45,7 +45,7 @@ export interface LinePage {
   truncated: boolean;
   nextOffset: number | null;
   /** Character offset within `nextOffset`'s line to resume from, when a line was cut. */
-  nextCharOffset: number | null;
+  nextLineCharOffset: number | null;
   /** The line that did not fit and was cut, or null. */
   cutLine: number | null;
 }
@@ -69,7 +69,7 @@ export class LinePager {
   private lineStartUsedBytes = 0;
   private lineStartContentLength = 0;
   private cutLine: number | null = null;
-  private nextCharOffset: number | null = null;
+  private nextLineCharOffset: number | null = null;
   private content = "";
   private beyond = false;
   private cut = false;
@@ -129,8 +129,8 @@ export class LinePager {
       if (this.phase === "collecting" && this.skipRemaining > 0)
         throw new DomainError(
           "INVALID_ARGUMENT",
-          `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
-          { recovery: "Pass a charOffset within the line, or omit it." },
+          `lineCharOffset ${String(this.options.lineCharOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+          { recovery: "Pass a lineCharOffset within the line, or omit it." },
         );
     }
     const startLine = this.options.offset;
@@ -151,7 +151,7 @@ export class LinePager {
       totalLines,
       truncated,
       nextOffset,
-      nextCharOffset: this.cutLine === null ? null : this.nextCharOffset,
+      nextLineCharOffset: this.cutLine === null ? null : this.nextLineCharOffset,
       cutLine: this.cutLine,
     };
   }
@@ -159,7 +159,7 @@ export class LinePager {
   private beginLine(): void {
     this.decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     this.lineCharPos = 0;
-    this.skipRemaining = this.line === this.options.offset ? this.options.charOffset : 0;
+    this.skipRemaining = this.line === this.options.offset ? this.options.lineCharOffset : 0;
     this.prefixEmitted = false;
     this.lineStartReturnedLines = this.returnedLines;
     this.lineStartUsedBytes = this.usedBytes;
@@ -220,8 +220,8 @@ export class LinePager {
         if (character === "\n")
           throw new DomainError(
             "INVALID_ARGUMENT",
-            `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
-            { recovery: "Pass a charOffset within the line, or omit it." },
+            `lineCharOffset ${String(this.options.lineCharOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+            { recovery: "Pass a lineCharOffset within the line, or omit it." },
           );
         this.skipRemaining--;
         this.lineCharPos++;
@@ -259,13 +259,13 @@ export class LinePager {
     if (lineEnds && this.phase === "collecting" && this.skipRemaining > 0)
       throw new DomainError(
         "INVALID_ARGUMENT",
-        `charOffset ${String(this.options.charOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
-        { recovery: "Pass a charOffset within the line, or omit it." },
+        `lineCharOffset ${String(this.options.lineCharOffset)} is beyond line ${String(this.line)} of ${this.options.subject}.`,
+        { recovery: "Pass a lineCharOffset within the line, or omit it." },
       );
   }
 
   private cutAtCharacter(): void {
-    const startChar = this.line === this.options.offset ? this.options.charOffset : 0;
+    const startChar = this.line === this.options.offset ? this.options.lineCharOffset : 0;
     if (this.returnedLines === 0 && this.lineCharPos === startChar)
       throw new DomainError(
         "RESOURCE_UNAVAILABLE",
@@ -274,7 +274,7 @@ export class LinePager {
       );
     this.cut = true;
     this.cutLine = this.line;
-    this.nextCharOffset = this.lineCharPos;
+    this.nextLineCharOffset = this.lineCharPos;
     this.phase = "cut";
   }
 

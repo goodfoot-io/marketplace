@@ -541,11 +541,11 @@ function parseTextFile(text: string): Result {
       continue;
     }
     if (line.startsWith("Continue with offset ")) {
-      const match = /^Continue with offset (\d+)(?: and charOffset (\d+) \(line (\d+) was cut\))?/u.exec(line);
+      const match = /^Continue with offset (\d+)(?: and lineCharOffset (\d+) \(line (\d+) was cut\))?/u.exec(line);
       if (match) {
         result.truncated = true;
         result.nextOffset = Number(match[1]);
-        if (match[2] !== undefined) result.nextCharOffset = Number(match[2]);
+        if (match[2] !== undefined) result.nextLineCharOffset = Number(match[2]);
         if (match[3] !== undefined) result.cutLine = Number(match[3]);
       }
       continue;

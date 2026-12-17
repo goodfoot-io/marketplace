@@ -324,13 +324,15 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .boolean()
           .optional()
           .describe("Prefix each line with its number and tab; prefixes are not part of the file."),
-        charOffset: z
+        lineCharOffset: z
           .number()
           .int()
           .min(0)
           .max(1_000_000_000)
           .optional()
-          .describe("Character offset within the line selected by offset."),
+          .describe(
+            "Characters to skip at the start of line offset, counted from 0 within that line; not a file offset. Pass the value a cut page reports.",
+          ),
         continuationToken: base64ContinuationToken.optional(),
       })
       .strict()
@@ -340,14 +342,15 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           (value.offset === undefined &&
             value.limit === undefined &&
             value.lineNumbers === undefined &&
-            value.charOffset === undefined),
+            value.lineCharOffset === undefined),
         {
           message:
-            "offset, limit, lineNumbers and charOffset apply only to encoding utf8; a base64 read advances with continuationToken.",
+            "offset, limit, lineNumbers and lineCharOffset apply only to encoding utf8; a base64 read advances with continuationToken.",
         },
       )
       .refine((value) => value.encoding === "base64" || value.continuationToken === undefined, {
-        message: "continuationToken applies only to encoding base64; a text read advances with offset and charOffset.",
+        message:
+          "continuationToken applies only to encoding base64; a text read advances with offset and lineCharOffset.",
       }),
     write_file: z
       .object({
@@ -718,7 +721,7 @@ const textPage = z
     totalLines: count.nullable(),
     truncated: z.boolean(),
     nextOffset: z.number().int().min(1).optional(),
-    nextCharOffset: z.number().int().min(0).optional(),
+    nextLineCharOffset: z.number().int().min(0).optional(),
     cutLine: z.number().int().min(1).optional(),
   })
   .strict();

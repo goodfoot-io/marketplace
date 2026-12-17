@@ -826,8 +826,8 @@ describe("file tool states", () => {
         "",
       ].join("\n"),
     );
-    expect(renderResult({ ...base, nextOffset: 2, cutLine: 2, nextCharOffset: 5 })).toContain(
-      "Continue with offset 2 and charOffset 5 (line 2 was cut)",
+    expect(renderResult({ ...base, nextOffset: 2, cutLine: 2, nextLineCharOffset: 5 })).toContain(
+      "Continue with offset 2 and lineCharOffset 5 (line 2 was cut)",
     );
     expect(
       renderResult({
@@ -838,7 +838,7 @@ describe("file tool states", () => {
         truncated: false,
         nextOffset: undefined,
         cutLine: undefined,
-        nextCharOffset: undefined,
+        nextLineCharOffset: undefined,
         totalLines: 10,
         etag: null,
         lastModified: null,
@@ -852,7 +852,7 @@ describe("file tool states", () => {
         truncated: true,
         nextOffset: 3,
         cutLine: undefined,
-        nextCharOffset: undefined,
+        nextLineCharOffset: undefined,
       }),
     ).toContain("Lines 1-2, 100 bytes");
   });

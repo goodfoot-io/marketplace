@@ -693,10 +693,10 @@ function formatLineRange(startLine: number, endLine: number, totalLines: number 
 
 function fileContinuationLines(result: Result): string[] {
   const nextOffset = num(result, "nextOffset");
-  const nextCharOffset = num(result, "nextCharOffset");
+  const nextLineCharOffset = num(result, "nextLineCharOffset");
   const cutLine = num(result, "cutLine");
-  if (nextOffset !== undefined && nextCharOffset !== undefined && cutLine !== undefined)
-    return [`Continue with offset ${nextOffset} and charOffset ${nextCharOffset} (line ${cutLine} was cut)`];
+  if (nextOffset !== undefined && nextLineCharOffset !== undefined && cutLine !== undefined)
+    return [`Continue with offset ${nextOffset} and lineCharOffset ${nextLineCharOffset} (line ${cutLine} was cut)`];
   if (nextOffset !== undefined) return [`Continue with offset ${nextOffset}`];
   return ["More content follows."];
 }

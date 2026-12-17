@@ -490,7 +490,7 @@ Do not combine `operationId` and `continuationToken`.
 
 ### `read_file`
 
-Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends rather than exceed the server's plain-text result byte budget, so every page stays below the client's result truncation limit. The result prints the path, the returned line range (with the file's total when the read reached its end), size, ETag, modification time and raw content, and when more lines follow it prints the offset to continue from; when a page ends inside a long line it prints the line that was cut and both the offset and `charOffset` to resume from, so even a single oversized line is read losslessly. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The ETag line is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
+Reads a text file from the shared disk through Archil's object API, without starting any compute, one page of lines at a time. A page holds up to `limit` lines (2,000 by default) and ends rather than exceed the server's plain-text result byte budget, so every page stays below the client's result truncation limit. The result prints the path, the returned line range (with the file's total when the read reached its end), size, ETag, modification time and raw content, and when more lines follow it prints the offset to continue from; when a page ends inside a long line it prints the line that was cut and both the offset and `lineCharOffset` to resume from, so even a single oversized line is read losslessly. Text pages work on files of any size, as long as the requested lines start within the file's first 64 MiB. Only the returned lines must be valid UTF-8. The ETag line is the object API's ETag: Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content it reads as well as the ETag.
 
 A symbolic link, or a path that passes through one in a parent directory, is not followed: the read fails with `UNSUPPORTED_FILE_TYPE` naming the link, because the object API does not expose a link's target. Read the link's target path, or use a shell command such as `cat` on the path through the link.
 
@@ -507,7 +507,7 @@ For binary data, `encoding: "base64"` returns the file, up to 1 MiB, in lossless
 | `offset` | integer, 1–100,000,000 | — | First line to return, starting at 1. |
 | `limit` | integer, 1–100,000 | — | Maximum lines to return. |
 | `lineNumbers` | boolean | — | Prefix each line with its number and tab; prefixes are not part of the file. |
-| `charOffset` | integer, 0–1,000,000,000 | — | Character offset within the line selected by offset. |
+| `lineCharOffset` | integer, 0–1,000,000,000 | — | Characters to skip at the start of line offset, counted from 0 within that line; not a file offset. Pass the value a cut page reports. |
 | `continuationToken` | string, 1–4,096 chars | — | Continue a base64 read from the previous chunk; repeat other arguments unchanged. |
 
 ### `write_file`

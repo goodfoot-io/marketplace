@@ -517,8 +517,8 @@
             "description": "Prefix each line with its number and tab; prefixes are not part of the file.",
             "type": "boolean"
           },
-          "charOffset": {
-            "description": "Character offset within the line selected by offset.",
+          "lineCharOffset": {
+            "description": "Characters to skip at the start of line offset, counted from 0 within that line; not a file offset. Pass the value a cut page reports.",
             "type": "integer",
             "minimum": 0,
             "maximum": 1000000000

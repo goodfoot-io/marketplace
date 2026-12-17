@@ -687,7 +687,7 @@ describe("read_file line pages", () => {
     const text = numbered(1500, 60);
     s3.put("long.txt", text);
     let offset = 1;
-    let charOffset = 0;
+    let lineCharOffset = 0;
     let collected = "";
     let pages = 0;
     for (;;) {
@@ -695,14 +695,14 @@ describe("read_file line pages", () => {
         path: "long.txt",
         encoding: "utf8",
         offset,
-        ...(charOffset === 0 ? {} : { charOffset }),
+        ...(lineCharOffset === 0 ? {} : { lineCharOffset }),
       });
       expect(renderedBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
       collected += page.content as string;
       pages++;
       if (page.truncated !== true) break;
       offset = page.nextOffset as number;
-      charOffset = (page.nextCharOffset as number | undefined) ?? 0;
+      lineCharOffset = (page.nextLineCharOffset as number | undefined) ?? 0;
     }
     expect(pages).toBeGreaterThan(2);
     expect(collected).toBe(text);
@@ -719,7 +719,7 @@ describe("read_file line pages", () => {
     const longLine = `${"m".repeat(100_000)}\n`;
     s3.put("minified.js", `${longLine}next\n`);
     let offset = 1;
-    let charOffset = 0;
+    let lineCharOffset = 0;
     let collected = "";
     let pages = 0;
     for (;;) {
@@ -727,7 +727,7 @@ describe("read_file line pages", () => {
         path: "minified.js",
         encoding: "utf8",
         offset,
-        ...(charOffset === 0 ? {} : { charOffset }),
+        ...(lineCharOffset === 0 ? {} : { lineCharOffset }),
       });
       expect(renderedBytes(page)).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
       collected += page.content as string;
@@ -735,12 +735,12 @@ describe("read_file line pages", () => {
       if (page.truncated !== true) break;
       if (page.cutLine === page.startLine) {
         expect(page.nextOffset).toBe(page.startLine);
-        expect(typeof page.nextCharOffset).toBe("number");
+        expect(typeof page.nextLineCharOffset).toBe("number");
         offset = page.nextOffset as number;
-        charOffset = page.nextCharOffset as number;
+        lineCharOffset = page.nextLineCharOffset as number;
       } else {
         offset = page.nextOffset as number;
-        charOffset = 0;
+        lineCharOffset = 0;
       }
     }
     expect(pages).toBeGreaterThan(1);

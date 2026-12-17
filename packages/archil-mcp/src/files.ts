@@ -116,7 +116,7 @@ export class FileTools {
     offset?: number | undefined;
     limit?: number | undefined;
     lineNumbers?: boolean | undefined;
-    charOffset?: number | undefined;
+    lineCharOffset?: number | undefined;
     continuationToken?: string | undefined;
   }): Promise<Record<string, unknown>> {
     const path = resolveWorkspacePath(input.path);
@@ -130,7 +130,7 @@ export class FileTools {
     if (input.encoding === "base64") return this.readBase64(path, input.continuationToken, budget);
     const options = {
       offset: input.offset ?? 1,
-      charOffset: input.charOffset ?? 0,
+      lineCharOffset: input.lineCharOffset ?? 0,
       limit: input.limit ?? DEFAULT_LINE_LIMIT,
       lineNumbers: input.lineNumbers ?? false,
       budgetBytes: textContentBudget(this.limits.resultBytes, path.absolute),
@@ -170,7 +170,7 @@ export class FileTools {
       totalLines: page.totalLines,
       truncated: page.truncated,
       ...(page.nextOffset === null ? {} : { nextOffset: page.nextOffset }),
-      ...(page.nextCharOffset === null ? {} : { nextCharOffset: page.nextCharOffset }),
+      ...(page.nextLineCharOffset === null ? {} : { nextLineCharOffset: page.nextLineCharOffset }),
       ...(page.cutLine === null ? {} : { cutLine: page.cutLine }),
     };
     return this.assertFits(result);
@@ -902,7 +902,7 @@ function textContentBudget(resultBytes: number, path: string): number {
     totalLines: placeholder,
     truncated: true,
     nextOffset: placeholder,
-    nextCharOffset: placeholder,
+    nextLineCharOffset: placeholder,
     cutLine: placeholder,
   };
   const budget = resultBytes - renderedBytes(probe);
