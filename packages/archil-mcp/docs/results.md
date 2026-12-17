@@ -502,6 +502,28 @@ Each code and its default recovery text:
 
 <!-- END GENERATED: errors -->
 
+### Invalid arguments
+
+When a call's arguments fail the tool's schema, the `INVALID_ARGUMENT` text teaches the expected shape. The schemas are strict, and no key is ever accepted in place of another, so the next call has to use the accepted keys.
+
+- **Problems.** Each unknown key comes first, at the path of the object that holds it (`edits.0:`; no path at the top level), with the nearest accepted key when one is close enough. Up to three other problems follow, such as a missing required key or a wrong type. When the list would pass the 900-byte cap, it stops with `and N more`. An echoed key is cut to 40 characters and quoted.
+- **Accepted keys.** Then come the keys the tool accepts, required ones first and marked `(required)`. If an unknown key sat in a nested object, the keys that object accepts follow too, such as `Each edits item accepts: …`. The problem list is cut before these sentences, so they always arrive whole.
+- **Recovery.** `Send only accepted keys, for example:` followed by a minimal valid call for the tool.
+
+A suggestion is made only when the key is equal to an accepted key once case and punctuation are ignored (`max_outputBytes`), differs from it by a few characters (`checkoutPath`), is an abbreviation of it that keeps its first letter (`cmd`), or shares its first word (`old_string`, `waitMs`, `max_output_tokens`). A key that matches none of these, such as `yield_time_ms` or `tty`, gets no suggestion, because a wrong hint costs more than none. A suggestion is only a hint in the text: the call still fails until it uses the accepted key.
+
+```text
+Error INVALID_ARGUMENT: unknown key "cmd" (did you mean "command"?); command: Invalid input: expected string, received undefined. exec_command accepts: command (required), label, cwd, env, vcpuCount, memSizeMib, timeoutSeconds, checkoutPaths, checkoutWaitSeconds, waitSeconds, stdin, terminal, operationId, maxOutputBytes, raw, verbose.
+Recovery: Send only accepted keys, for example: exec_command {"command":"ls"}
+```
+
+```text
+Error INVALID_ARGUMENT: edits.0: unknown key "old_string" (did you mean "oldText"?); edits.0: unknown key "new_string" (did you mean "newText"?); edits.0.oldText: Invalid input: expected string, received undefined; edits.0.newText: Invalid input: expected string, received undefined. edit_file accepts: path (required), edits (required), expectedEtag, mode. Each edits item accepts: oldText (required), newText (required), replaceAll.
+Recovery: Send only accepted keys, for example: edit_file {"path":"notes.txt","edits":[{"oldText":"old","newText":"new"}]}
+```
+
+Other `INVALID_ARGUMENT` errors, such as a rule the server checks after the schema passes, keep the default recovery shown in the table.
+
 ## Example call sequences
 
 These are illustrative: identifiers, cursors and timestamps are shortened, and most fields are omitted. Codex adds its `Wall time: …` and `Output:` wrapper around the text shown here.
