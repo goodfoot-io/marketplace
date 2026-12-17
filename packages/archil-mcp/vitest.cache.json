@@ -25,6 +25,7 @@
       "packages/archil-mcp/archil-mcp.schema.json"
     ],
     "packages/archil-mcp/tests/shell.test.ts": [],
+    "packages/archil-mcp/tests/live-plain-text.test.ts": [],
     "packages/archil-mcp/tests/copy.test.ts": [],
     "packages/archil-mcp/tests/copy-cli.test.ts": [],
     "packages/archil-mcp/tests/config-file.test.ts": [],

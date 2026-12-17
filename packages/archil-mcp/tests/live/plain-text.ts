@@ -41,6 +41,20 @@ export function parseToolResponse(name: string, response: ToolResponse): Result 
 }
 
 /**
+ * Whether an execution result is the verbose form, judged only from the labeled
+ * lines before its output section, so command output that prints `Status:` or
+ * `Record:` lines cannot make a compact result look verbose.
+ *
+ * @param text - Plain-text execution result
+ * @returns True when the header carries both a `Status:` and a `Record:` line
+ */
+function isVerboseExecution(text: string): boolean {
+  const outputAt = text.indexOf("\nOutput:");
+  const header = (outputAt === -1 ? text : text.slice(0, outputAt)).split("\n");
+  return header.some((line) => line.startsWith("Status: ")) && header.some((line) => line.startsWith("Record: "));
+}
+
+/**
  * Parse the plain-text result of a tool back into live-test fields.
  *
  * @param name - Tool whose text result is being parsed
@@ -51,9 +65,7 @@ export function parseToolResponse(name: string, response: ToolResponse): Result 
 export function parseToolText(name: string, text: string, isError: boolean): Result {
   if (isError || text.startsWith("Error ")) return parseErrorText(text);
   if (name === "exec_command" || name === "read_process" || name === "write_stdin" || name === "terminate_process")
-    return text.includes("\nStatus: ") && text.includes("\nRecord: ")
-      ? parseVerboseExecution(name, text)
-      : parseCompactExecution(name, text);
+    return isVerboseExecution(text) ? parseVerboseExecution(name, text) : parseCompactExecution(name, text);
   if (name === "list_files") return parseFileListing(text);
   if (name === "glob") return parseGlobResult(text);
   if (name === "list_processes") return parseListing(text);

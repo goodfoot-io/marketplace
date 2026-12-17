@@ -20,7 +20,7 @@ import {
   TIMEOUT_STATUS,
   ZERO_WAIT_POLL_MS,
 } from "../src/shell.js";
-import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
+import { createHarness, FakeProcess, type Harness, until } from "./support/fakes.js";
 
 type Event = { stream: "stdout" | "stderr"; data: string };
 type Final = Record<string, unknown>;
@@ -490,15 +490,16 @@ describe("state changes against the real execution manager", () => {
    * Build a shell over a real execution manager whose reads may wait the full 20 seconds.
    *
    * @param process - The remote process every started command runs as
-   * @returns The shell and its collected stdout
+   * @param wrap - Interposes on the shell's calls to the manager; by default the manager itself
+   * @returns The shell, its manager harness and its collected stdout
    */
-  function realShell(process: () => FakeProcess) {
+  function realShell(process: () => FakeProcess, wrap: (executor: ShellExecutor) => ShellExecutor = (e) => e) {
     const manager = createHarness({ config: { maxWaitSeconds: 20 } });
     managers.push(manager);
     manager.serverless.onStart = process;
     const out: string[] = [];
     const shell = new Shell({
-      executor: manager.manager,
+      executor: wrap(manager.manager),
       stdout: { write: (text) => void out.push(text) },
       stderr: { write: () => undefined },
       workdir: "/mnt/archil",
@@ -507,7 +508,7 @@ describe("state changes against the real execution manager", () => {
       timeoutSeconds: 300,
       maxWaitSeconds: 20,
     });
-    return { shell, stdout: () => out.join("") };
+    return { shell, manager, stdout: () => out.join("") };
   }
 
   it("reports a silent command that ends during a read without waiting out the read", async () => {
@@ -519,12 +520,50 @@ describe("state changes against the real execution manager", () => {
   });
 
   it("reports a command that ended between two reads at once", async () => {
-    const h = realShell(() =>
-      new FakeProcess().emit("stdout", "done\n").finishLater({ status: "completed", exitCode: 0, reason: null }, 1),
+    // The output arrives after the start returns, so the shell's first read is the one that carries it.
+    const process = new FakeProcess();
+    const readTimes: number[] = [];
+    let harnessRef: Harness | undefined;
+    const h = realShell(
+      () => {
+        setTimeout(() => process.emit("stdout", "done\n"), 100);
+        return process;
+      },
+      (executor) => ({
+        execCommand: (input, signal) => executor.execCommand(input, signal),
+        terminateProcess: (input, signal) => executor.terminateProcess(input, signal),
+        async readProcess(input, signal, options) {
+          const began = Date.now();
+          const record = await executor.readProcess(input, signal, options);
+          readTimes.push(Date.now() - began);
+          if (readTimes.length === 1) {
+            // End the command after the first read returns and before the shell's next read begins.
+            process.finish({ status: "completed", exitCode: 0, reason: null });
+            const manager = harnessRef?.manager;
+            if (manager === undefined) throw new Error("harness not ready");
+            await until(
+              async () =>
+                (
+                  await manager.readProcess({
+                    executionId: input.executionId,
+                    from: "end",
+                    waitSeconds: 0,
+                    maxOutputBytes: 1024,
+                    raw: true,
+                    verbose: true,
+                  })
+                ).status === "exited",
+            );
+          }
+          return record;
+        },
+      }),
     );
-    const started = Date.now();
+    harnessRef = h.manager;
     await h.shell.runLine("echo done");
-    expect(Date.now() - started).toBeLessThan(3000);
+    expect(readTimes.length).toBeGreaterThanOrEqual(2);
+    expect(readTimes[0]).toBeLessThan(2000);
+    expect(readTimes[1]).toBeLessThan(1000);
     expect(h.shell.status).toBe(0);
     expect(h.stdout()).toBe("done\n");
   });
