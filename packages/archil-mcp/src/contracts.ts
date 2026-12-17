@@ -32,7 +32,7 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    "Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running.",
+    "Run a Bash command in a fresh environment; only files under /mnt/archil persist between calls. Returns output, or an execution ID while still running; a client with MCP tasks gets a task instead.",
   read_process:
     "Wait for output or a state change from an execution and return a page of output; reading does not consume output.",
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
@@ -197,7 +197,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(MAX_WAIT_SECONDS)
           .optional()
           .describe(
-            "How long to wait for the command to finish before returning while it still runs; defaults to 10. Does not extend the deadline.",
+            "How long to wait for the command to finish before returning while it still runs (as a task, for a client with MCP tasks); defaults to 10. Does not extend the deadline.",
           ),
         stdin: z.boolean().default(false).describe("Keep standard input open for write_stdin."),
         terminal: z

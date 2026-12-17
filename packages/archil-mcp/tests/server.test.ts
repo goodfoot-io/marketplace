@@ -160,6 +160,11 @@ describe("initialize instructions", () => {
       expect(opening, word).toContain(word);
   });
 
+  it("name MCP tasks and keep the read_process guidance for clients without them", () => {
+    for (const phrase of ["MCP tasks", "cancelling the task", "read_process", 'until: "exit"'])
+      expect(SERVER_INSTRUCTIONS, phrase).toContain(phrase);
+  });
+
   it("send the configured instructions after the built-in text and a blank line", async () => {
     const { client } = await connect({ instructions: "Run tests with yarn test from /mnt/archil/app." });
     expect(client.getInstructions()).toBe(`${SERVER_INSTRUCTIONS}\n\nRun tests with yarn test from /mnt/archil/app.`);

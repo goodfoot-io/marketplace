@@ -36,6 +36,18 @@ Execution results are compact unless you pass `verbose: true`; see [Execution re
 
 **Result size hints.** Each tool that returns output, file content or listings (`exec_command`, `read_process`, `write_stdin`, `terminate_process`, `read_file`, `edit_file`, `list_files` and `glob`) carries `_meta["anthropic/maxResultSizeChars"]` in `tools/list`: the size of the largest page it can be asked for, capped at 500,000 characters. Claude Code keeps a result up to that size in the conversation instead of saving it to a file; Codex ignores this hint.
 
+### Tasks
+
+A client that declares the MCP Tasks extension (protocol 2026-07-28, for example through `TasksClientExtension` in `@modelcontextprotocol/client`) can get a task back from `exec_command` instead of a result. Everything else is unchanged: other tools, and every call from a client without tasks or from a 2025-era session, answer inline as described above.
+
+- **When.** `exec_command` returns a task when the command is still running at the end of its wait (`waitSeconds`, 10 by default) and has neither `stdin` nor `terminal` set. A command that ends within the wait, or whose outcome is already unknown, answers inline. While 64 tasks are outstanding, a further command answers inline too.
+- **Identity.** The task ID is the execution ID. `read_process`, `list_processes` and `terminate_process` accept it, and replaying the `operationId` while the command runs returns the same task.
+- **Status.** While the command runs, `tasks/get` reports `working` with the compact status line as its `statusMessage` (`Starting for 1.2s`, `Running for 42.0s`, `Still starting after … (likely provider fault)`). It never contains the command. `pollIntervalMs` suggests polling every 2 seconds.
+- **Result.** Once the command has ended and its cleanup and durability are final, the task is `completed`. Its result is exactly the text `read_process` with `until: "exit"` returns at that moment, using the call's `maxOutputBytes`, `raw` and `verbose`. A non-zero exit, a failed start and an unknown outcome are `completed` too, with `isError` set exactly when the tool would set it. `failed` is never used: it is reserved for a request that failed as a request.
+- **Cancel.** `tasks/cancel` stops the command as `terminate_process` does and answers at once. The task stays `working` until the stop is confirmed, then ends `cancelled` with `Stopped on request after …`. If the command had already ended, or ended on its own before the stop took effect, the task ends `completed`. Either way the output stays readable with `read_process`.
+- **Not found.** An ID that this server never bound to a task, an execution from another server instance, and a task whose record has been discarded all answer `tasks/get` and `tasks/cancel` with `-32602` ("Task not found"), never a guessed status. See [Retries and retention](#retries-and-retention) for how long a task is kept.
+- **Progress.** A call that returns a task sends no more progress notifications; follow the task instead.
+
 ## Execution results
 
 `exec_command`, `read_process` and `terminate_process` return the same compact plain-text report. `write_stdin` adds an input line before the same state lines.
@@ -427,7 +439,8 @@ Hidden files match like any others. Patterns are limited to 4,096 UTF-8 bytes. A
 
 **Retention:**
 - Active and uncleaned executions are always kept.
-- Up to 64 completed executions are kept as well, each for up to 24 hours. After that a record and its output are discarded, and its `executionId` returns `EXECUTION_NOT_FOUND`.
+- Up to 64 completed executions are kept as well, for up to 24 hours each, plus up to 64 completed task executions whose result has not been fetched, each for at most 10 minutes after its last status answer. After that a record and its output are discarded, and its `executionId` returns `EXECUTION_NOT_FOUND`.
+- A task's `ttlMs` reports how long its record is promised: 10 minutes past the latest status answer while it runs. The answer that delivers a finished task's result reports the time up to that answer, after which the record is kept like any other completed execution.
 - Under output pressure, the oldest completed executions' output can be discarded first, which appears as `Output loss: … bytes dropped (reclaimed)` or as `outputLoss` context on a `CURSOR_EXPIRED` error.
 - `list_processes` with an `operationId` reports `Operation …: expired` for the last 1,024 discarded operations.
 - A missing record never proves that a command did not run; `list_processes` says so when a lookup is `not found` or `expired`.
