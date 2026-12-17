@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { classify } from "../src/adapters/archil.js";
 import { ProviderError } from "../src/adapters/types.js";
@@ -12,7 +15,9 @@ import {
   reconcileLedger,
   signalExitReason,
   signalledExitReason,
+  signalNameOf,
 } from "../src/execution-manager.js";
+import { DiagnosticLogger } from "../src/logging.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
 import { SOURCE_ENV_NAME } from "../src/runtime.js";
 import {
@@ -2317,13 +2322,13 @@ describe("compact results", () => {
     const compact = await h.manager.execCommand(execInput({ verbose: false }));
     expect(compact).toMatchObject({ status: "exited", exitCode: -1, exitReason: signalledExitReason(false) });
     expect(signalledExitReason(false)).toBe(
-      "A signal ended the command; Archil reports this as exit code -1 and does not name the signal.",
+      "A signal ended the command, and Archil reports this as exit code -1 without naming the signal",
     );
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(compact).success).toBe(true);
     // A command that runs pkill, kill or killall is told that it may have stopped its own shell.
     for (const command of ["pkill -f server; echo done", "sleep 9 &\nkill $!", "cd /x && killall node"])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
-        exitReason: `${signalledExitReason(false)} The command ran kill, pkill or killall, which may have stopped its own shell.`,
+        exitReason: `${signalledExitReason(false)} (the command ran kill, pkill or killall, which may have stopped its own shell)`,
       });
     for (const command of ["echo skill", "./kill.sh", "kill-port 3000", "echo pkill-me"])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
@@ -2338,7 +2343,7 @@ describe("compact results", () => {
     expect(await h.manager.execCommand(execInput({ verbose: false }))).not.toHaveProperty("exitReason");
   });
 
-  it("names the signal behind a completed exit code of 128+N", async () => {
+  it("names the terminating signal behind a completed exit code of 128+N", async () => {
     const h = harness();
     const finishWith = (exit: Parameters<FakeProcess["finish"]>[0]) => {
       h.serverless.onStart = () => {
@@ -2352,19 +2357,32 @@ describe("compact results", () => {
     expect(bus).toMatchObject({
       status: "exited",
       exitCode: 135,
-      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135.",
+      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135",
     });
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(bus).success).toBe(true);
     finishWith({ status: "completed", exitCode: 141, reason: null });
-    expect(await h.manager.execCommand(execInput({ verbose: false }))).toMatchObject({
+    const pipe = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(pipe).toMatchObject({
       exitReason:
-        "Killed by SIGPIPE (signal 13), reported as exit code 141. A pipeline stage wrote after its reader, such as head, closed; pipefail makes that the pipeline's status.",
+        "Killed by SIGPIPE (signal 13), reported as exit code 141: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status",
     });
-    for (const exitCode of [1, 128, 160, 200]) {
+    // The result joins its state facts with "; ", so a reason holds neither a semicolon nor a closing period.
+    expect(String(pipe.exitReason)).not.toMatch(/;|\.$/u);
+    // 145 (SIGCHLD) and 148 (SIGTSTP) come from signals that do not end a process by default.
+    for (const exitCode of [1, 128, 145, 146, 147, 148, 151, 156, 160, 200]) {
       finishWith({ status: "completed", exitCode, reason: null });
       expect(await h.manager.execCommand(execInput({ verbose: false }))).not.toHaveProperty("exitReason");
       expect(await h.manager.execCommand(execInput())).toMatchObject({ exitCode, exitReason: null });
     }
+    // A command that sent signals itself is told it may have stopped its own shell.
+    finishWith({ status: "completed", exitCode: 143, reason: null });
+    expect(await h.manager.execCommand(execInput({ command: "echo hi; kill -TERM $$", verbose: false }))).toMatchObject(
+      {
+        exitCode: 143,
+        exitReason:
+          "Killed by SIGTERM (signal 15), reported as exit code 143 (the command ran kill, pkill or killall, which may have stopped its own shell)",
+      },
+    );
     // A stop keeps its own phrase and gets no signal name.
     finishWith({ status: "timed_out", exitCode: 143, reason: null });
     expect(await h.manager.execCommand(execInput())).toMatchObject({
@@ -2374,12 +2392,56 @@ describe("compact results", () => {
     });
   });
 
-  it("names signals from the fixed Linux table only", () => {
-    expect(signalExitReason(129)).toBe("Killed by SIGHUP (signal 1), reported as exit code 129.");
-    expect(signalExitReason(137)).toBe("Killed by SIGKILL (signal 9), reported as exit code 137.");
-    expect(signalExitReason(143)).toBe("Killed by SIGTERM (signal 15), reported as exit code 143.");
-    expect(signalExitReason(159)).toBe("Killed by SIGSYS (signal 31), reported as exit code 159.");
-    for (const code of [-1, 0, 1, 127, 128, 160, 255, 135.5]) expect(signalExitReason(code)).toBeNull();
+  it("names only terminating signals from the fixed Linux table", () => {
+    expect(signalExitReason(129)).toBe("Killed by SIGHUP (signal 1), reported as exit code 129");
+    expect(signalExitReason(137)).toBe("Killed by SIGKILL (signal 9), reported as exit code 137");
+    expect(signalExitReason(143)).toBe("Killed by SIGTERM (signal 15), reported as exit code 143");
+    expect(signalExitReason(159)).toBe("Killed by SIGSYS (signal 31), reported as exit code 159");
+    for (const code of [-1, 0, 1, 127, 128, 145, 146, 147, 148, 149, 150, 151, 156, 160, 255, 135.5])
+      expect(signalExitReason(code)).toBeNull();
+    expect(signalNameOf(152)).toBe("SIGXCPU");
+    expect(signalNameOf(null)).toBeNull();
+  });
+
+  it("logs the exit code, the named signal and the reason in execution.exited through the diagnostic log", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-log-"));
+    const file = join(directory, "diag.jsonl");
+    const logger = new DiagnosticLogger(file);
+    try {
+      const h = harness({ logger });
+      h.serverless.onStart = () => {
+        const process = new FakeProcess();
+        process.finish({ status: "completed", exitCode: 143, reason: null });
+        return process;
+      };
+      const signalled = (await h.manager.execCommand(execInput({ command: "kill -TERM $$" }))) as Execution;
+      h.serverless.onStart = () => {
+        const process = new FakeProcess();
+        process.finish({ status: "completed", exitCode: 2, reason: null });
+        return process;
+      };
+      const plain = (await h.manager.execCommand(execInput())) as Execution;
+      logger.close();
+      const exits = readFileSync(file, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .filter((record) => record.event === "execution.exited");
+      expect(exits.find((record) => record.executionId === signalled.executionId)).toMatchObject({
+        status: "completed",
+        exitCode: 143,
+        signal: "SIGTERM",
+        exitReason: expect.stringContaining("Killed by SIGTERM (signal 15)"),
+      });
+      expect(exits.find((record) => record.executionId === plain.executionId)).toMatchObject({
+        exitCode: 2,
+        signal: null,
+        exitReason: null,
+      });
+    } finally {
+      logger.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("reports a start failure and a reached deadline", async () => {

@@ -337,16 +337,13 @@ function parseStatusText(line: string, result: Result): void {
       return text.slice(match[0].length);
     },
     (text, target) => {
-      // A reason (such as a named signal) may itself hold commas and semicolons, so it runs to the end of the line.
-      const match = /^exited with code (-?\d+) in ([\d.]+)s(?:: (.*))?/iu.exec(text);
+      // A reason (such as a named signal) may hold commas but never "; ", which separates the state facts after it.
+      const match = /^exited with code (-?\d+) in ([\d.]+)s(?:: (.*?))?(?=; |$)/iu.exec(text);
       if (match === null) return undefined;
       target.status = "exited";
       target.exitCode = Number(match[1]);
       target.elapsedSeconds = Number(match[2]);
-      if (match[3] !== undefined) {
-        target.exitReason = match[3];
-        return "";
-      }
+      if (match[3] !== undefined) target.exitReason = match[3];
       return text.slice(match[0].length);
     },
     (text, target) => {
@@ -358,13 +355,13 @@ function parseStatusText(line: string, result: Result): void {
       return text.slice(match[0].length);
     },
     (text, target) => {
-      const match = /^ended by signal \(exit code -1\) after ([\d.]+)s(?:: (.*))?/iu.exec(text);
+      const match = /^ended by signal \(exit code -1\) after ([\d.]+)s(?:: (.*?))?(?=; |$)/iu.exec(text);
       if (match === null) return undefined;
       target.status = "exited";
       target.exitCode = -1;
       target.elapsedSeconds = Number(match[1]);
       if (match[2] !== undefined) target.exitReason = match[2];
-      return "";
+      return text.slice(match[0].length);
     },
     (text, target) => {
       const match = /^stopped (on request|on timeout|by server shutdown|unexpectedly) after ([\d.]+)s/iu.exec(text);

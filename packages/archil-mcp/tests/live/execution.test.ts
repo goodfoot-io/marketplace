@@ -392,7 +392,7 @@ describe.concurrent("shell behavior", () => {
     expect(last).toMatchObject({
       status: "exited",
       exitCode: 135,
-      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135.",
+      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135",
     });
   });
 });

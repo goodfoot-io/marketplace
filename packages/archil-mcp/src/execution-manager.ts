@@ -99,6 +99,13 @@ const CURSOR_INVALID_RECOVERY = {
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
 const SIGNALLED_EXIT_CODE = -1;
+/** Added to a signal reason when the command's text runs kill, pkill or killall. */
+const SELF_KILL_HINT = " (the command ran kill, pkill or killall, which may have stopped its own shell)";
+/*
+ * Signal reasons are single clauses with no semicolon and no closing period:
+ * a status line joins its state facts with "; ", so either would blur where
+ * the reason ends.
+ */
 /**
  * What a result says about that exit code, since the provider gives no reason
  * of its own.
@@ -107,73 +114,71 @@ const SIGNALLED_EXIT_CODE = -1;
  * @returns The exit reason for a command Archil reports as exit code -1
  */
 export function signalledExitReason(killedSelf: boolean): string {
-  const reason = "A signal ended the command; Archil reports this as exit code -1 and does not name the signal.";
-  return killedSelf
-    ? `${reason} The command ran kill, pkill or killall, which may have stopped its own shell.`
-    : reason;
+  const reason = "A signal ended the command, and Archil reports this as exit code -1 without naming the signal";
+  return killedSelf ? `${reason}${SELF_KILL_HINT}` : reason;
 }
 /**
- * Linux signal names by number. x86-64 and arm64 share this numbering; the
- * host's `os.constants` follows the host OS, not the guest, so it is not used.
+ * Linux signals whose default action ends the process, by number. x86-64 and
+ * arm64 share this numbering; the host's `os.constants` follows the host OS,
+ * not the guest, so it is not used. SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP,
+ * SIGTTIN, SIGTTOU, SIGURG and SIGWINCH are left out: by default they are
+ * ignored or stop the process, so a status of 128 plus their number is an
+ * ordinary exit code, not a kill.
  */
-const LINUX_SIGNALS: readonly string[] = Object.freeze([
-  "SIGHUP",
-  "SIGINT",
-  "SIGQUIT",
-  "SIGILL",
-  "SIGTRAP",
-  "SIGABRT",
-  "SIGBUS",
-  "SIGFPE",
-  "SIGKILL",
-  "SIGUSR1",
-  "SIGSEGV",
-  "SIGUSR2",
-  "SIGPIPE",
-  "SIGALRM",
-  "SIGTERM",
-  "SIGSTKFLT",
-  "SIGCHLD",
-  "SIGCONT",
-  "SIGSTOP",
-  "SIGTSTP",
-  "SIGTTIN",
-  "SIGTTOU",
-  "SIGURG",
-  "SIGXCPU",
-  "SIGXFSZ",
-  "SIGVTALRM",
-  "SIGPROF",
-  "SIGWINCH",
-  "SIGIO",
-  "SIGPWR",
-  "SIGSYS",
+const TERMINATING_SIGNALS: ReadonlyMap<number, string> = new Map([
+  [1, "SIGHUP"],
+  [2, "SIGINT"],
+  [3, "SIGQUIT"],
+  [4, "SIGILL"],
+  [5, "SIGTRAP"],
+  [6, "SIGABRT"],
+  [7, "SIGBUS"],
+  [8, "SIGFPE"],
+  [9, "SIGKILL"],
+  [10, "SIGUSR1"],
+  [11, "SIGSEGV"],
+  [12, "SIGUSR2"],
+  [13, "SIGPIPE"],
+  [14, "SIGALRM"],
+  [15, "SIGTERM"],
+  [16, "SIGSTKFLT"],
+  [24, "SIGXCPU"],
+  [25, "SIGXFSZ"],
+  [26, "SIGVTALRM"],
+  [27, "SIGPROF"],
+  [29, "SIGIO"],
+  [30, "SIGPWR"],
+  [31, "SIGSYS"],
 ]);
 /** Status Bash gives a command a signal ended: 128 plus the signal number. */
 const SIGNAL_STATUS_BASE = 128;
 /**
- * Name the signal behind an exit status of 128+N, as Bash reports a command
- * that signal N ended.
- *
- * @param code - The command's exit code
- * @returns The exit reason naming the signal, or null when the code names no Linux signal
- */
-export function signalExitReason(code: number): string | null {
-  const name = LINUX_SIGNALS[code - SIGNAL_STATUS_BASE - 1];
-  if (!Number.isInteger(code) || code <= SIGNAL_STATUS_BASE || name === undefined) return null;
-  const reason = `Killed by ${name} (signal ${String(code - SIGNAL_STATUS_BASE)}), reported as exit code ${String(code)}.`;
-  return name === "SIGPIPE"
-    ? `${reason} A pipeline stage wrote after its reader, such as head, closed; pipefail makes that the pipeline's status.`
-    : reason;
-}
-/**
- * Whether an exit code is in the range a named signal can produce.
+ * The terminating signal behind an exit status of 128+N, as Bash reports a
+ * command that signal N ended.
  *
  * @param code - The command's exit code, or null when there is none
- * @returns True for 129 through 159
+ * @returns The signal's name, or null when the code names no terminating Linux signal
  */
-function isSignalStatus(code: number | null): boolean {
-  return code !== null && code > SIGNAL_STATUS_BASE && code <= SIGNAL_STATUS_BASE + LINUX_SIGNALS.length;
+export function signalNameOf(code: number | null): string | null {
+  if (code === null || !Number.isInteger(code)) return null;
+  return TERMINATING_SIGNALS.get(code - SIGNAL_STATUS_BASE) ?? null;
+}
+/**
+ * Name the signal behind an exit status of 128+N.
+ *
+ * @param code - The command's exit code
+ * @param killedSelf - The command's text runs kill, pkill or killall
+ * @returns The exit reason naming the signal, or null when the code names no terminating Linux signal
+ */
+export function signalExitReason(code: number, killedSelf = false): string | null {
+  const name = signalNameOf(code);
+  if (name === null) return null;
+  const reason = `Killed by ${name} (signal ${String(code - SIGNAL_STATUS_BASE)}), reported as exit code ${String(code)}`;
+  const detail =
+    name === "SIGPIPE"
+      ? `${reason}: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`
+      : reason;
+  return killedSelf ? `${detail}${SELF_KILL_HINT}` : detail;
 }
 /** A kill, pkill or killall command word, as a whole word and not part of a path or another name. */
 const SENDS_SIGNALS = /(?:^|[^\w.-])(?:kill|pkill|killall)(?=\s|$)/mu;
@@ -1723,11 +1728,6 @@ export class ExecutionManager {
     record.exitedAt = Date.now();
     record.providerExitStatus = exit.status;
     this.consumeCheckinMarker(record);
-    this.deps.logger.event("execution.exited", {
-      executionId: record.executionId,
-      status: exit.status,
-      elapsedMs: record.exitedAt - record.createdAt,
-    });
     record.stdinClosed = true;
     const head = Buffer.from(record.head).toString("utf8");
     if (head.startsWith(record.sentinel)) {
@@ -1745,6 +1745,13 @@ export class ExecutionManager {
       record.startError = { code, message: message || "The guest bootstrap failed." };
       record.exitCode = null;
       record.durability = { status: "notApplicable", detail: "The command never ran." };
+      this.deps.logger.event("execution.exited", {
+        executionId: record.executionId,
+        status: exit.status,
+        elapsedMs: record.exitedAt - record.createdAt,
+        exitCode: null,
+        startError: code,
+      });
       this.touch(record);
       return;
     }
@@ -1757,8 +1764,17 @@ export class ExecutionManager {
       (exit.exitCode === SIGNALLED_EXIT_CODE
         ? signalledExitReason(record.commandSendsSignals)
         : exit.status === "completed" && exit.exitCode !== null
-          ? signalExitReason(exit.exitCode)
+          ? signalExitReason(exit.exitCode, record.commandSendsSignals)
           : null);
+    // Operators count signal deaths by type from this event, so it carries the code, the signal and the reason.
+    this.deps.logger.event("execution.exited", {
+      executionId: record.executionId,
+      status: exit.status,
+      elapsedMs: record.exitedAt - record.createdAt,
+      exitCode: record.exitCode,
+      signal: exit.status === "completed" ? signalNameOf(record.exitCode) : null,
+      exitReason: record.exitReason,
+    });
     if (exit.status === "timed_out") record.stopReason = "timeout";
     else if (exit.status === "cancelled") record.stopReason = record.stopRequested ?? "interrupted";
     if (exit.status !== "completed" && record.durability.status === "pending")
@@ -2077,6 +2093,9 @@ export class ExecutionManager {
       executionId: record.executionId,
       status: "stopped",
       elapsedMs: record.exitedAt - record.createdAt,
+      exitCode: record.exitCode,
+      signal: null,
+      exitReason: record.exitReason,
     });
     this.touch(record);
   }
@@ -2747,7 +2766,9 @@ export class ExecutionManager {
       ...(record.stopReason === null ? {} : { stopReason: record.stopReason }),
       ...(this.timeoutReached(record) ? { timeoutReached: true } : {}),
       ...(record.startError === null ? {} : { startError: { ...record.startError } }),
-      ...((record.status === "unknown" || record.exitCode === SIGNALLED_EXIT_CODE || isSignalStatus(record.exitCode)) &&
+      ...((record.status === "unknown" ||
+        record.exitCode === SIGNALLED_EXIT_CODE ||
+        signalNameOf(record.exitCode) !== null) &&
       record.exitReason !== null
         ? { exitReason: record.exitReason }
         : {}),

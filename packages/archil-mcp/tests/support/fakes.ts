@@ -428,6 +428,7 @@ export interface Harness {
  * @param options.ready - Ledger-reconciliation promise new work waits for
  * @param options.taskPinWindowMs - How long a finished task's record is pinned past each status answer (default 10 minutes)
  * @param options.taskLimit - Most tasks outstanding at once (default 64)
+ * @param options.logger - The manager's logger, such as a real `DiagnosticLogger`; `Harness.logger` then records nothing
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -442,6 +443,7 @@ export function createHarness(
     ready?: Promise<void>;
     taskPinWindowMs?: number;
     taskLimit?: number;
+    logger?: Logger;
   } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
@@ -474,7 +476,7 @@ export function createHarness(
     ownership: ledger,
     spool,
     codec: new TokenCodec(),
-    logger,
+    logger: options.logger ?? logger,
     instanceId,
     pollIntervalMs: options.pollIntervalMs ?? 5,
     ...(options.killSettleMs === undefined ? {} : { killSettleMs: options.killSettleMs }),

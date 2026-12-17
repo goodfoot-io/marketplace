@@ -638,10 +638,10 @@ describe("rule 5: task status follows the record", () => {
     const result = await completedResult(tasks, task.taskId);
     const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
     expect(text).toContain(reason);
-    expect(text).toContain(": Killed by SIGBUS (signal 7), reported as exit code 135.");
+    expect(text).toContain(": Killed by SIGBUS (signal 7), reported as exit code 135");
     const status = (await tasks.get(task.taskId)).statusMessage ?? "";
     expect(status).toMatch(
-      /^Exited with code 135 in \d+(\.\d+)?s: Killed by SIGBUS \(signal 7\), reported as exit code 135\.$/u,
+      /^Exited with code 135 in \d+(\.\d+)?s: Killed by SIGBUS \(signal 7\), reported as exit code 135$/u,
     );
   });
 

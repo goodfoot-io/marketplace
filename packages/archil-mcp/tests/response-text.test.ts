@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import { signalExitReason, signalledExitReason } from "../src/execution-manager.js";
 import { renderResult, renderStatusLine } from "../src/response-text.js";
 import { resultBytes, textBytes } from "../src/result-budget.js";
+import { parseToolText } from "./live/plain-text.js";
 
 const EXECUTION_ID = "exe-7f3a1c9e2b4d-9a8b7c6d5e4f3a2b";
 const CURSOR = "AQAAAA4B7hQw9xYp2LmN";
@@ -328,7 +329,7 @@ describe("compact execution states", () => {
     ).toBe(
       [
         `Execution: ${EXECUTION_ID}`,
-        "Ended by signal (exit code -1) after 2s: A signal ended the command; Archil reports this as exit code -1 and does not name the signal. The command ran kill, pkill or killall, which may have stopped its own shell.",
+        "Ended by signal (exit code -1) after 2s: A signal ended the command, and Archil reports this as exit code -1 without naming the signal (the command ran kill, pkill or killall, which may have stopped its own shell)",
       ].join("\n"),
     );
     expect(
@@ -336,9 +337,32 @@ describe("compact execution states", () => {
     ).toBe(
       [
         `Execution: ${EXECUTION_ID}`,
-        "Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135.",
+        "Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135",
       ].join("\n"),
     );
+    // A state fact after the reason stays separable: the reason holds no "; " and no closing period.
+    expect(
+      renderResult(
+        execution({
+          exitCode: 141,
+          elapsedSeconds: 2,
+          exitReason: signalExitReason(141) ?? "missing",
+          unreadBytes: 12,
+        }),
+      ),
+    ).toContain(
+      "Exited with code 141 in 2s: Killed by SIGPIPE (signal 13), reported as exit code 141: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status; 12 bytes unread",
+    );
+  });
+
+  it("parses back a signal reason and the state facts after it with the live result parser", () => {
+    for (const [exitCode, exitReason] of [
+      [141, signalExitReason(141, true) ?? "missing"],
+      [-1, signalledExitReason(true)],
+    ] as const) {
+      const text = renderResult(execution({ exitCode, elapsedSeconds: 2, exitReason, unreadBytes: 12 }));
+      expect(parseToolText("exec_command", text, false)).toMatchObject({ exitCode, exitReason, unreadBytes: 12 });
+    }
     expect(
       renderResult(
         execution({
@@ -603,7 +627,7 @@ describe("verbose results", () => {
     });
     const named = renderResult(record(135, signalExitReason(135) ?? "missing"));
     expect(named).toContain(
-      "Status: Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135.",
+      "Status: Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135",
     );
     expect(named).not.toContain("Exit reason:");
     const unnamed = renderResult(record(-1, signalledExitReason(false)));
