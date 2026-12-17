@@ -48,6 +48,7 @@ This package is a stdio MCP server for one existing Archil disk. It is a softwar
 | `tests/live/` | Live suites that create and delete real Archil resources (`checkout.test.ts` covers checkout paths, `shell.test.ts` the shell, `copy.test.ts` the copy command). Run them only through `test:live`. |
 | `scripts/docs/` | The documentation generator (`render.ts`, `generate.ts`) and its hand-written prose (`guide.ts`) |
 | `scripts/smoke-pack.ts` | The `smoke:pack` check: packs the package and runs the tarball through `npx` in an isolated environment |
+| `scripts/live-task-gate.ts` | The MCP server with a 30-second task pin window, for the interactive Claude Code task gate; run it with `tsx` from a checkout. It is the only caller of `RuntimeTuning`, which is never a user setting (asserted in `tests/config.test.ts`) |
 | `docs/` | Usage documentation: configuration, results and errors, and the generated `tools.json` |
 
 ## Validate

@@ -10,16 +10,22 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  CONFIG_USAGE,
+  COPY_USAGE,
   ConfigError,
   DEFAULT_BASE_IMAGE,
   type Environment,
   HelpRequested,
+  INIT_USAGE,
   parseConfig as parseConfigIn,
   parseCopyConfig as parseCopyConfigIn,
   parseShellConfig as parseShellConfigIn,
+  SHELL_USAGE,
   USAGE,
   VersionRequested,
 } from "../src/config.js";
+import { CONFIG_FILE_KEYS } from "../src/config-file.js";
+import { recognisedEnvNames } from "../src/env-file.js";
 
 /**
  * An empty working directory, so no test reads a real archil-mcp.json,
@@ -488,5 +494,26 @@ describe("parseCopyConfig", () => {
     expect(() => parseCopyConfig(["-h", "-qv"], {})).toThrow(HelpRequested);
     expect(() => parseCopyConfig(["--version"], {})).toThrow(VersionRequested);
     expect(() => parseCopyConfig(["--", "--help", "archil:b"], copyEnv)).not.toThrow();
+  });
+});
+
+describe("the task pin window", () => {
+  // The window is an internal tuning seam for tests and the live gate, never a user setting.
+  const mentionsWindow = /pin.?window|task.?pin|TASK_PIN/iu;
+
+  it("has no config file key, option or environment variable", () => {
+    for (const spec of CONFIG_FILE_KEYS)
+      expect(`${spec.key} ${spec.flag ?? ""} ${spec.env ?? ""} ${spec.description}`, spec.key).not.toMatch(
+        mentionsWindow,
+      );
+    for (const usage of [USAGE, SHELL_USAGE, COPY_USAGE, CONFIG_USAGE, INIT_USAGE])
+      expect(usage).not.toMatch(mentionsWindow);
+    for (const name of recognisedEnvNames()) expect(name).not.toMatch(mentionsWindow);
+  });
+
+  it("is refused as a command-line option", () => {
+    expect(() => parseConfig(["--disk-id=dsk-1", "--task-pin-window-ms=30000"], { ARCHIL_API_KEY: "key" })).toThrow(
+      ConfigError,
+    );
   });
 });
