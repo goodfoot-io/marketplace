@@ -433,7 +433,7 @@ describe.concurrent("model-facing results", () => {
     });
     const { output } = await server.complete(started);
     expect(output).toBe("red\nstep 2\n");
-    const raw = await server.call("read_process", { executionId: started.executionId, raw: true });
+    const raw = await server.call("read_process", { executionId: started.executionId, from: "start", raw: true });
     expect(textOf(raw)).toContain("\u001b[31mred");
   });
 });

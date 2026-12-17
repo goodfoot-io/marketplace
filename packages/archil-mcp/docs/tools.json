@@ -152,13 +152,13 @@
             "description": "Execution ID to inspect."
           },
           "cursor": {
-            "description": "Cursor to continue from; omission starts at the earliest retained output and waits for new output or a state change.",
+            "description": "Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096
           },
           "from": {
-            "description": "Defaults to start.",
+            "description": "\"start\" reads from the earliest retained output; \"end\" reads the last part of it. Omit both this and cursor to read only output new to the call.",
             "type": "string",
             "enum": [
               "start",

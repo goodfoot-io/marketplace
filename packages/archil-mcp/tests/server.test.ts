@@ -335,7 +335,7 @@ describe("tools/call", () => {
     expect(compact).not.toContain("serverInstanceId");
     expect(compact).not.toContain("Next cursor:");
     const executionId = executionIdOf(compact);
-    const verbose = textOf(await call(client, "read_process", { executionId, verbose: true }));
+    const verbose = textOf(await call(client, "read_process", { executionId, from: "start", verbose: true }));
     expect(verbose).toContain(`server ${harness.instanceId}`);
     expect(verbose).toContain("completion confirmed");
     expect(verbose).toContain("State version: ");

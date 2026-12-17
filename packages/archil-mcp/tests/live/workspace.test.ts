@@ -308,7 +308,7 @@ describe("gate 8: output pressure", () => {
         maxOutputBytes: 65_536,
         waitSeconds: 0,
         verbose: false,
-        ...(typeof cursor === "string" ? { cursor } : {}),
+        ...(typeof cursor === "string" ? { cursor } : { from: "start" }),
       });
       expect(page.isError).toBe(false);
       const text = textOf(page);

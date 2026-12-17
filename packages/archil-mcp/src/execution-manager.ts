@@ -258,6 +258,11 @@ interface PageRequest {
   position: number;
   /** Read the last `maxOutputBytes` of retained output instead of reading from `position`. */
   tail: boolean;
+  /**
+   * Report the retained bytes before the page as `skippedBytes`, as a tail
+   * read does; set for a `read_process` call that named no position.
+   */
+  reportSkipped: boolean;
   maxOutputBytes: number;
   /** Return output exactly as received instead of cleaned. */
   raw: boolean;
@@ -832,6 +837,7 @@ export class ExecutionManager {
     return {
       position: record.transcript.earliest,
       tail: false,
+      reportSkipped: false,
       maxOutputBytes: input.maxOutputBytes,
       raw: input.raw,
       verbose: input.verbose,
@@ -2096,6 +2102,7 @@ export class ExecutionManager {
     const page: PageRequest = {
       position: start,
       tail: false,
+      reportSkipped: false,
       maxOutputBytes: input.maxOutputBytes,
       raw: input.raw,
       verbose: input.verbose,
@@ -2200,15 +2207,18 @@ export class ExecutionManager {
     // Waiting for the end is for the result, so an unpositioned read returns the end of the output.
     const tail = input.from === "end" || (untilExit && input.cursor === undefined && input.from === undefined);
     const latestAtCall = record.transcript.latest;
-    // A tail read waits for output beyond what exists now, then reads the end as it stands on return.
+    // A read that names no position returns only output new to the call and reports what came before it.
+    const fromNow = input.cursor === undefined && input.from === undefined && !tail;
+    // A tail read waits for output beyond what exists now, then reads the end as it stands on return;
+    // a read from the start replays from the earliest retained byte.
     const start =
       input.cursor !== undefined
         ? this.position(record, input.cursor)
-        : tail
-          ? latestAtCall
-          : record.transcript.earliest;
-    // A cursor read wakes for unread output already past it; a start read waits for output new to this call.
-    const wakeAt = input.cursor === undefined && !tail ? latestAtCall : start;
+        : input.from === "start"
+          ? record.transcript.earliest
+          : latestAtCall;
+    // A cursor read wakes for unread output already past it; every other read waits for output new to this call.
+    const wakeAt = input.cursor === undefined ? latestAtCall : start;
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const initialVersion = record.stateVersion;
     if (untilExit) await this.waitFor(record, waitSeconds * 1000, signal, () => this.resting(record));
@@ -2226,6 +2236,7 @@ export class ExecutionManager {
     return this.view(record, {
       position: start,
       tail,
+      reportSkipped: fromNow,
       maxOutputBytes: input.maxOutputBytes,
       raw: input.raw,
       verbose: input.verbose,
@@ -2257,6 +2268,7 @@ export class ExecutionManager {
       position: start,
       // A stop reads the end of the output unless told where to read: the caller has usually seen the rest.
       tail: input.cursor === undefined && input.from !== "start",
+      reportSkipped: false,
       maxOutputBytes: input.maxOutputBytes,
       raw: input.raw,
       verbose: input.verbose,
@@ -2526,7 +2538,8 @@ export class ExecutionManager {
       ? transcript.tailStart(request.maxOutputBytes)
       : Math.max(request.position, transcript.earliest);
     const page = this.readPage(record, position, request.maxOutputBytes, request.raw);
-    const skipped = request.tail ? { skippedBytes: position - transcript.earliest } : {};
+    // The position is clamped to the earliest retained byte, so output evicted during a wait counts as zero here.
+    const skipped = request.tail || request.reportSkipped ? { skippedBytes: position - transcript.earliest } : {};
     // A page that ends before the retained end leaves output the caller has not seen; say how much.
     const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};
     if (request.verbose)

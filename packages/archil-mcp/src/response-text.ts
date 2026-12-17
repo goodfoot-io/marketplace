@@ -281,7 +281,7 @@ function statusParts(result: Result, includeOutputBytes: boolean): string[] {
   if (stdinOpen === true) parts.push("stdin open");
   else if (stdinOpen === false && (status === "starting" || status === "running")) parts.push("stdin closed");
   const skipped = num(result, "skippedBytes");
-  if (skipped !== undefined && skipped > 0) parts.push(`${skipped} earlier bytes skipped`);
+  if (skipped !== undefined && skipped > 0) parts.push(`${skipped} earlier bytes skipped (from: "start" reads them)`);
   const unread = num(result, "unreadBytes");
   if (unread !== undefined && unread > 0) parts.push(`${unread} bytes unread`);
   if (includeOutputBytes) {

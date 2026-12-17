@@ -80,9 +80,14 @@ const outputCursor = z
   .max(4096)
   .optional()
   .describe(
-    "Cursor to continue from; omission starts at the earliest retained output and waits for new output or a state change.",
+    "Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call.",
   );
-const readFrom = z.enum(["start", "end"]).optional().describe("Defaults to start.");
+const readFrom = z
+  .enum(["start", "end"])
+  .optional()
+  .describe(
+    '"start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call.',
+  );
 const stopCursor = z.string().min(1).max(4096).optional().describe("Output cursor from a previous result.");
 const stopFrom = z.enum(["start", "end"]).optional().describe("Defaults to end.");
 const raw = z
@@ -528,12 +533,13 @@ const compactState = {
 };
 const unreadBytes = count
   .optional()
-  .describe(
-    "Retained bytes after this page that it did not return; pass nextCursor to read them. A read with no cursor always starts at the earliest retained output, so a large unreadBytes on a full first page means later output is already waiting.",
-  );
+  .describe("Retained bytes after this page that it did not return; pass nextCursor to read them.");
+const skippedBytes = count
+  .optional()
+  .describe('Retained bytes before this page that it did not return; from: "start" reads them.');
 const compactPage = {
   ...compactState,
-  skippedBytes: count.optional(),
+  skippedBytes,
   unreadBytes,
   hasMoreOutput: z.boolean(),
   nextCursor: z.string(),
@@ -605,7 +611,7 @@ const verbosePage = {
   earliestCursor: z.string(),
   latestCursor: z.string(),
   outputBytes: count,
-  skippedBytes: count.optional(),
+  skippedBytes,
   unreadBytes,
   hasMoreOutput: z.boolean(),
   effectiveWaitSeconds: count,

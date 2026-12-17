@@ -89,7 +89,7 @@ type Execution = Record<string, unknown> & { executionId: string };
 async function settledRead(h: Harness, executionId: string): Promise<Record<string, unknown>> {
   let result: Record<string, unknown> = {};
   await until(async () => {
-    result = await h.manager.readProcess(read(executionId));
+    result = await h.manager.readProcess(read(executionId, { from: "start" }));
     return result.completionConfirmed === true && (result.durability as { status: string }).status !== "pending";
   });
   return result;
@@ -629,7 +629,9 @@ describe("dedicated execution", () => {
       throw new Error("ledger unavailable");
     };
     const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
     setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 100);
     const expected = {
       status: "exited",
@@ -650,7 +652,9 @@ describe("dedicated execution", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 900 }))) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
     const result = await h.manager.terminateProcess({
       executionId: started.executionId,
       waitSeconds: 2,
@@ -660,7 +664,7 @@ describe("dedicated execution", () => {
     });
     let final = result;
     await until(async () => {
-      final = await h.manager.readProcess(read(started.executionId));
+      final = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return final.completionConfirmed === true;
     }, 15_000);
     expect(process.killed).toBe(1);
@@ -680,7 +684,9 @@ describe("dedicated execution", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
     const result = await h.manager.terminateProcess({
       executionId: started.executionId,
       waitSeconds: 2,
@@ -767,7 +773,7 @@ describe("dedicated execution", () => {
     const started = (await h.manager.execCommand(execInput())) as Execution;
     let result: Record<string, unknown> = {};
     await until(async () => {
-      result = await h.manager.readProcess(read(started.executionId));
+      result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return (result.cleanup as { status: string }).status === "unverified";
     });
     expect(result.completionConfirmed).toBe(false);
@@ -823,7 +829,7 @@ describe("dedicated execution", () => {
     const started = (await h.manager.execCommand(execInput())) as Execution;
     let result: Record<string, unknown> = {};
     await until(async () => {
-      result = await h.manager.readProcess(read(started.executionId));
+      result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return result.status === "failedToStart";
     });
     expect(result).toMatchObject({ cleanup: { status: "unverified" }, completionConfirmed: false });
@@ -913,9 +919,11 @@ describe("input", () => {
     expect(started.stdinOpen).toBe(true);
     const error = await rejection(h.manager.writeStdin(write(started.executionId, { data: "x", closeStdin: true })));
     expect(error.code).toBe("TERMINAL_EOF_UNSUPPORTED");
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "prompt> ");
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "prompt> ",
+    );
     expect(process.inputs).toEqual([]);
-    const result = await h.manager.readProcess(read(started.executionId));
+    const result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
     expect((result.output as { stream: string }[])[0]?.stream).toBe("terminal");
     expect(h.dedicated.sandboxes[0]?.runs[0]?.terminal).toBe(true);
   });
@@ -928,7 +936,9 @@ describe("input", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
     const ack = await h.manager.writeStdin(write(started.executionId, { data: "x", writeId: "w" }));
     expect(ack.deliveryStatus).toBe("indeterminate");
     process.inputFailure = null;
@@ -1115,12 +1125,12 @@ describe("observation", () => {
     expect(
       (await rejection(h.manager.readProcess(read(a.executionId, { cursor: String(foreign.nextCursor) })))).code,
     ).toBe("CURSOR_INVALID");
-    expect((await rejection(h.manager.readProcess(read("exe-ffffffffffff-0011223344556677")))).code).toBe(
-      "STALE_HANDLE",
-    );
-    expect((await rejection(h.manager.readProcess(read("exe-0123456789ab-0011223344556677")))).code).toBe(
-      "EXECUTION_NOT_FOUND",
-    );
+    expect(
+      (await rejection(h.manager.readProcess(read("exe-ffffffffffff-0011223344556677", { from: "start" })))).code,
+    ).toBe("STALE_HANDLE");
+    expect(
+      (await rejection(h.manager.readProcess(read("exe-0123456789ab-0011223344556677", { from: "start" })))).code,
+    ).toBe("EXECUTION_NOT_FOUND");
   });
 
   it("reports an expired cursor with a restart cursor after a transcript is reclaimed", async () => {
@@ -1441,8 +1451,10 @@ describe("observation and reporting", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
-    const running = await h.manager.readProcess(read(started.executionId));
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
+    const running = await h.manager.readProcess(read(started.executionId, { from: "start" }));
     process.emit("stdout", "done\n").finish({ status: "completed", exitCode: 0, reason: null });
     const afterOutput = await h.manager.readProcess(
       read(started.executionId, { waitSeconds: 5, cursor: running.nextCursor as string }),
@@ -1470,7 +1482,7 @@ describe("observation and reporting", () => {
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
     const before = Date.now();
-    const result = await h.manager.readProcess(read(started.executionId, { waitSeconds: 5 }));
+    const result = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 5 }));
     expect(result.status).toBe("unknown");
     expect(Date.now() - before).toBeLessThan(1000);
   });
@@ -1482,7 +1494,7 @@ describe("observation and reporting", () => {
     };
     const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 1 }))) as Execution;
     await new Promise((resolve) => setTimeout(resolve, 1100));
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+    expect(await h.manager.readProcess(read(started.executionId, { from: "start" }))).toMatchObject({
       status: "failedToStart",
       timeoutReached: false,
     });
@@ -1503,7 +1515,10 @@ describe("observation and reporting", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "starting\n");
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "starting\n",
+    );
     const stopped = await h.manager.terminateProcess({ executionId: started.executionId, ...TERMINATE });
     expect(outputText(stopped)).toBe("starting\n");
     expect(stopped).toMatchObject({ status: "exited", stopReason: "user", hasMoreOutput: false });
@@ -1548,7 +1563,7 @@ describe("observation and reporting", () => {
     const started = (await h.manager.execCommand(execInput({ command: "sleep 1", timeoutSeconds: 1 }))) as Execution;
     let final: Record<string, unknown> = {};
     await until(async () => {
-      final = await h.manager.readProcess(read(started.executionId));
+      final = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return final.status === "unknown";
     }, 5000);
     expect(final).toMatchObject({
@@ -1569,7 +1584,7 @@ describe("observation and reporting", () => {
     const started = (await h.manager.execCommand(execInput({ command: "sleep 1", timeoutSeconds: 1 }))) as Execution;
     let final: Record<string, unknown> = {};
     await until(async () => {
-      final = await h.manager.readProcess(read(started.executionId));
+      final = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return final.status === "unknown";
     }, 5000);
     expect(final).toMatchObject({ status: "unknown", stopReason: "timeout", exitCode: null });
@@ -1614,8 +1629,12 @@ describe("observation and reporting", () => {
       created.onRun = () => process;
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ stopRequested: null });
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
+    expect(await h.manager.readProcess(read(started.executionId, { from: "start" }))).toMatchObject({
+      stopRequested: null,
+    });
     const stopping = await h.manager.terminateProcess({
       executionId: started.executionId,
       waitSeconds: 0,
@@ -1636,7 +1655,7 @@ describe("observation and reporting", () => {
     expect(await h.manager.shutdown(5000)).toEqual({ unresolved: 0 });
     expect(Date.now() - before).toBeLessThan(1000);
     expect(process.killed).toBe(1);
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+    expect(await h.manager.readProcess(read(started.executionId, { from: "start" }))).toMatchObject({
       status: "exited",
       stopReason: "shutdown",
       exitCode: null,
@@ -1654,7 +1673,7 @@ describe("observation and reporting", () => {
     const before = Date.now();
     expect(await h.manager.shutdown(200)).toEqual({ unresolved: 0 });
     expect(Date.now() - before).toBeLessThan(1500);
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+    expect(await h.manager.readProcess(read(started.executionId, { from: "start" }))).toMatchObject({
       status: "running",
       stopRequested: "shutdown",
     });
@@ -1688,7 +1707,7 @@ describe("collecting output", () => {
     emitLater(process, 250, "three\n");
     // Arrives after a quiet period longer than 200 ms, so it belongs to the next read.
     emitLater(process, 800, "later\n");
-    const first = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    const first = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 2 }));
     expect(outputText(first)).toBe("one\ntwo\nthree\n");
     const second = await h.manager.readProcess(
       read(started.executionId, { waitSeconds: 2, cursor: first.nextCursor as string }),
@@ -1705,7 +1724,9 @@ describe("collecting output", () => {
     await until(() => h.serverless.starts.length === 1);
     emitLater(process, 20, "12345678");
     const before = Date.now();
-    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2, maxOutputBytes: 8 }));
+    const page = await h.manager.readProcess(
+      read(started.executionId, { from: "start", waitSeconds: 2, maxOutputBytes: 8 }),
+    );
     expect(Date.now() - before).toBeLessThan(1000);
     expect(outputText(page)).toBe("12345678");
     process.finish({ status: "completed", exitCode: 0, reason: null });
@@ -1719,7 +1740,7 @@ describe("collecting output", () => {
     await until(() => h.serverless.starts.length === 1);
     emitLater(process, 20, "first\n");
     const before = Date.now();
-    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }), undefined, {
+    const page = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 2 }), undefined, {
       returnOnFirstOutput: true,
     });
     expect(Date.now() - before).toBeLessThan(1000);
@@ -1727,30 +1748,34 @@ describe("collecting output", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it("waits for output new to a start read, then returns the page from the start", async () => {
+  it('waits for output new to a from: "start" read, then returns the page from the start', async () => {
     const h = harness({ outputQuietMs: 200 });
     const process = new FakeProcess().emit("stdout", "old\n");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "old\n",
+    );
     await new Promise((resolve) => setTimeout(resolve, 250));
     emitLater(process, 100, "new\n");
     const before = Date.now();
-    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    const page = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 2 }));
     expect(Date.now() - before).toBeGreaterThanOrEqual(50);
     expect(outputText(page)).toBe("old\nnew\n");
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it("honors waitSeconds for a start read even when earlier output is quiet", async () => {
+  it('honors waitSeconds for a from: "start" read even when earlier output is quiet', async () => {
     const h = harness({ outputQuietMs: 200 });
     const process = new FakeProcess().emit("stdout", "old\n");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "old\n",
+    );
     await new Promise((resolve) => setTimeout(resolve, 250));
     const before = Date.now();
-    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 1 }));
+    const page = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 1 }));
     expect(Date.now() - before).toBeGreaterThanOrEqual(800);
     expect(outputText(page)).toBe("old\n");
     process.finish({ status: "completed", exitCode: 0, reason: null });
@@ -1761,9 +1786,13 @@ describe("collecting output", () => {
     const process = new FakeProcess().emit("stdout", "0123456789");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "0123456789");
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "0123456789",
+    );
     const first = await h.manager.readProcess({
       executionId: started.executionId,
+      from: "start",
       waitSeconds: 0,
       maxOutputBytes: 4,
       raw: false,
@@ -1772,7 +1801,7 @@ describe("collecting output", () => {
     expect(outputText(first)).toBe("0123");
     expect(first).toMatchObject({ hasMoreOutput: true, unreadBytes: 6 });
     expect(OUTPUT_SCHEMAS.read_process.safeParse(first).success).toBe(true);
-    const verbose = await h.manager.readProcess(read(started.executionId, { maxOutputBytes: 4 }));
+    const verbose = await h.manager.readProcess(read(started.executionId, { from: "start", maxOutputBytes: 4 }));
     expect(verbose).toMatchObject({ hasMoreOutput: true, unreadBytes: 6 });
     expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
     const rest = await h.manager.readProcess({
@@ -1794,10 +1823,15 @@ describe("collecting output", () => {
     const process = new FakeProcess().emit("stdout", "one\n");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "one\n");
-    const first = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0 }));
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "one\n",
+    );
+    const first = await h.manager.readProcess(read(String(started.executionId), { from: "start", waitSeconds: 0 }));
     process.emit("stdout", "two\n");
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "one\ntwo\n");
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "one\ntwo\n",
+    );
     const before = Date.now();
     const page = await h.manager.readProcess(
       read(started.executionId, { cursor: String(first.nextCursor), waitSeconds: 5 }),
@@ -1812,7 +1846,9 @@ describe("collecting output", () => {
     const process = new FakeProcess().emit("stdout", "old\n");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
-    await until(async () => outputText(await h.manager.readProcess(read(started.executionId))) === "old\n");
+    await until(
+      async () => outputText(await h.manager.readProcess(read(started.executionId, { from: "start" }))) === "old\n",
+    );
     await new Promise((resolve) => setTimeout(resolve, 250));
     emitLater(process, 100, "new\n");
     const before = Date.now();
@@ -1858,7 +1894,7 @@ describe("reading without a position", () => {
     return { started, process };
   }
 
-  it.skip("returns only output new to the call and reports the earlier bytes it skipped", async () => {
+  it("returns only output new to the call and reports the earlier bytes it skipped", async () => {
     const h = harness({ outputQuietMs: 200 });
     const { started, process } = await quietAfter(h, "old\n");
     emitLater(process, 100, "new\n");
@@ -1874,7 +1910,7 @@ describe("reading without a position", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it.skip("waits the full waitSeconds when no new output arrives, then returns an empty page", async () => {
+  it("waits the full waitSeconds when no new output arrives, then returns an empty page", async () => {
     const h = harness({ outputQuietMs: 200 });
     const { started, process } = await quietAfter(h, "old\n");
     const before = Date.now();
@@ -1885,7 +1921,7 @@ describe("reading without a position", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it.skip("returns at once with an empty page on an ended execution, counting the retained output", async () => {
+  it("returns at once with an empty page on an ended execution, counting the retained output", async () => {
     const h = harness();
     h.serverless.onStart = () =>
       new FakeProcess().emit("stdout", "a\nb\n").finishLater({ status: "completed", exitCode: 0, reason: null });
@@ -1898,7 +1934,7 @@ describe("reading without a position", () => {
     expect(OUTPUT_SCHEMAS.read_process.safeParse(page).success).toBe(true);
   });
 
-  it.skip("pages new output larger than maxOutputBytes from the call position", async () => {
+  it("pages new output larger than maxOutputBytes from the call position", async () => {
     const h = harness({ outputQuietMs: 200 });
     const { started, process } = await quietAfter(h, "old\n");
     emitLater(process, 100, "0123456789");
@@ -2015,7 +2051,7 @@ describe("waiting for the end", () => {
     const h = harness({ limits: { initialObservationSeconds: 0 }, outputQuietMs: 50 });
     h.serverless.onStart = slowTwoLines;
     const started = (await h.manager.execCommand(execInput())) as Execution;
-    const burst = await h.manager.readProcess(read(started.executionId, { waitSeconds: 5 }));
+    const burst = await h.manager.readProcess(read(started.executionId, { from: "start", waitSeconds: 5 }));
     expect(burst.status).toBe("running");
     const ended = await h.manager.readProcess(
       read(started.executionId, { waitSeconds: 5, until: "exit", maxOutputBytes: 7, verbose: false }),
@@ -2064,7 +2100,7 @@ describe("progress redraws without a terminal", () => {
     expect(outputText(started)).toContain("Updating files: 100% (10/10), done.\n");
     expect(outputText(started)).not.toContain("50%");
     expect(outputText(started)).toContain("windows line\r\nplain\n");
-    const raw = await h.manager.readProcess(read(started.executionId, { raw: true, verbose: false }));
+    const raw = await h.manager.readProcess(read(started.executionId, { from: "start", raw: true, verbose: false }));
     expect(outputText(raw)).toContain("Updating files:  10% (1/10)\rUpdating files:  50%");
   });
 
@@ -2108,7 +2144,7 @@ describe("compact results", () => {
       ],
     });
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(result).success).toBe(true);
-    const verbose = await h.manager.readProcess(read(String(result.executionId)));
+    const verbose = await h.manager.readProcess(read(String(result.executionId), { from: "start" }));
     expect(verbose).toMatchObject({ operationId: expect.any(String), retention: { expired: false } });
     expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
     expect(OUTPUT_SCHEMAS.read_process.safeParse({ ...result, unexpected: 1 }).success).toBe(false);
@@ -2184,17 +2220,19 @@ describe("compact results", () => {
     expect(started).not.toHaveProperty("startingForSeconds");
     const clock = vi.spyOn(Date, "now").mockReturnValue(established + 29_000);
     try {
-      const early = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0, verbose: false }));
+      const early = await h.manager.readProcess(
+        read(String(started.executionId), { from: "start", waitSeconds: 0, verbose: false }),
+      );
       expect(early.status).toBe("starting");
       expect(early).not.toHaveProperty("startingForSeconds");
       clock.mockReturnValue(established + 31_000);
       const compact = await h.manager.readProcess(
-        read(String(started.executionId), { waitSeconds: 0, verbose: false }),
+        read(String(started.executionId), { from: "start", waitSeconds: 0, verbose: false }),
       );
       expect(compact.status).toBe("starting");
       expect(compact.startingForSeconds).toBeGreaterThanOrEqual(30);
       expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
-      const verbose = await h.manager.readProcess(read(String(started.executionId), { waitSeconds: 0 }));
+      const verbose = await h.manager.readProcess(read(String(started.executionId), { from: "start", waitSeconds: 0 }));
       expect(verbose.startingForSeconds).toBeGreaterThanOrEqual(30);
       expect(verbose.startingForSeconds).toBe(verbose.elapsedSeconds);
       expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
@@ -2283,10 +2321,10 @@ describe("terminal output", () => {
       new FakeProcess().emit("stdout", raw).finishLater({ status: "completed", exitCode: 0, reason: null });
     const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
     await settledRead(h, started.executionId);
-    const cleaned = await h.manager.readProcess(read(started.executionId, { verbose: false }));
+    const cleaned = await h.manager.readProcess(read(started.executionId, { from: "start", verbose: false }));
     expect(cleaned.output).toEqual([{ stream: "terminal", data: "red\nprogress 100%\ndone\n" }]);
     expect(cleaned).toMatchObject({ totalOutputBytes: Buffer.byteLength(raw), hasMoreOutput: false });
-    expect(outputText(await h.manager.readProcess(read(started.executionId, { raw: true })))).toBe(raw);
+    expect(outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true })))).toBe(raw);
   });
 
   it("leaves an escape sequence cut by the page end for the next page", async () => {
@@ -2294,11 +2332,14 @@ describe("terminal output", () => {
     const process = new FakeProcess().emit("stdout", "abc\u001b[3");
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
     await until(
-      async () => outputText(await h.manager.readProcess(read(started.executionId, { raw: true }))).length === 6,
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
     );
-    const first = await h.manager.readProcess(read(started.executionId));
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))).length === 6,
+    );
+    const first = await h.manager.readProcess(read(started.executionId, { from: "start" }));
     expect(outputText(first)).toBe("abc");
     expect(first).toMatchObject({ outputBytes: 3, hasMoreOutput: true });
     process.emit("stdout", "1mdef\r\n").finish({ status: "completed", exitCode: 0, reason: null });

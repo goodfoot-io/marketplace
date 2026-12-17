@@ -70,7 +70,7 @@ The next line is a grouped state line. Its leading phrase depends on the executi
 | failed to start | `Failed to start: <CODE> — <message>` |
 | outcome unknown | `Outcome unknown after <elapsed>: <reason>` |
 
-A still-running or still-starting execution reports no exit code. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), `stdin open` or `stdin closed` (for a running execution started with input), `<n> earlier bytes skipped` (a read of the end of output), and `<n> bytes unread` (more output is already retained after this page).
+A still-running or still-starting execution reports no exit code. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), `stdin open` or `stdin closed` (for a running execution started with input), `<n> earlier bytes skipped (from: "start" reads them)` (a read of the end of output, or a read without a position that returns only new output), and `<n> bytes unread` (more output is already retained after this page).
 
 Warnings and stop details appear on their own lines after the state line:
 
@@ -186,9 +186,10 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 
 **Reading:**
 
-- Reading does not consume output. Any cursor can be read again, and calling without a cursor starts from the earliest retained byte and waits for output that arrives after the call begins.
+- Reading does not consume output. Any cursor can be read again.
+- A `read_process` call without `cursor`, `from` or `until: "exit"` starts at the current end: it waits for output that arrives after the call begins and returns only that. The state line says `<n> earlier bytes skipped (from: "start" reads them)` when earlier output is retained, so an ended command read this way shows an empty page and that count. `from: "start"` reads from the earliest retained byte instead.
 - Copy the value from `Next cursor:` and pass it as `cursor` to continue. While the result has no `Next cursor:`, the page is complete and no further observation is needed.
-- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when the result reports unread bytes. On `read_process` it waits for output past the current end. The result then says `<n> earlier bytes skipped`; it cannot be combined with `cursor`.
+- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when the result reports unread bytes. On `read_process` it waits for output past the current end. The result then says `<n> earlier bytes skipped (from: "start" reads them)`; it cannot be combined with `cursor`.
 - `terminate_process` reads the end of the output by default, since a caller stopping a command has usually seen the rest; `from: "start"` or a `cursor` reads from there instead.
 - A page holds up to `maxOutputBytes` bytes: 24 KiB by default, at most 64 KiB, and at most 256 events, further reduced as needed so the rendered plain-text result fits `resultBytes` (default 40,000 bytes). The page ends at a byte boundary before the budget and the next cursor continues exactly from the returned bytes; a request for more than the budget allows still returns the largest lossless page that fits.
 - Pages never split a multi-byte UTF-8 character.
@@ -206,7 +207,7 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 
 With `until: "exit"` only the last applies: the read waits through output and state changes until the command has ended and its result is final, or `waitSeconds` passes. Without `cursor` or `from` it then returns the end of the output, as `from: "end"` does, so following a long command costs a few reads that each return its latest lines.
 
-Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. A read with no cursor returns its page from the earliest retained byte but still waits for output that arrives after the call begins, so earlier output that is already quiet does not end the wait. A cursor read returns at once when unread output already follows the cursor, and otherwise waits for output past it. A `from: "end"` read waits for output past the current end. When output is already retained after the page, the state line says how many bytes are unread: a read with no cursor that returns a full first page with many unread bytes has shown only the beginning of the transcript, so continue with its cursor or read `from: "end"`.
+Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. A read with no cursor or `from` waits for output that arrives after the call begins and returns only that, so earlier output never ends the wait or reappears in the page. A `from: "start"` read returns its page from the earliest retained byte but likewise waits for output new to the call. A cursor read returns at once when unread output already follows the cursor, and otherwise waits for output past it. A `from: "end"` read waits for output past the current end. When output is already retained after the page, the state line says how many bytes are unread; continue with its cursor to read them.
 
 Once a command has ended, its cleanup and durability pass through several steps. A read does not return for each of them: it returns when both are final, so one read after the last output normally reports the complete result.
 
@@ -527,7 +528,7 @@ These are illustrative: identifiers, cursors and timestamps are shortened, and m
   …
 → read_process {"executionId": "exe-…", "from": "end"}
 ← Execution: exe-…
-  Exited with code 2 in 8.1s; 286013 earlier bytes skipped
+  Exited with code 2 in 8.1s; 286013 earlier bytes skipped (from: "start" reads them)
   Output:
   …error: undefined reference to `main'
 ```

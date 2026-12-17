@@ -401,7 +401,9 @@ describe("compact execution states", () => {
       }),
     );
     expect(text).toContain(`Execution: ${EXECUTION_ID} (replayed)`);
-    expect(text).toContain("Running for 2s; stdin open; 40 earlier bytes skipped; 12 bytes unread");
+    expect(text).toContain(
+      'Running for 2s; stdin open; 40 earlier bytes skipped (from: "start" reads them); 12 bytes unread',
+    );
     expect(text).toContain("Cleanup unverified: Cleanup was not attempted: provider unreachable.");
     expect(text).toContain("Output loss: 2048 bytes dropped (transcript limit)");
     expect(text).toContain(`Next cursor: ${CURSOR}`);

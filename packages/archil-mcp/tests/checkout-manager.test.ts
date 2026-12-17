@@ -186,7 +186,7 @@ describe("serverless checkout ownership", () => {
     };
     const result = (await h.manager.execCommand(execInput({ checkoutPaths: ["missing"] }))) as Record<string, unknown>;
     const executionId = result.executionId as string;
-    const page = await h.manager.readProcess(read(executionId));
+    const page = await h.manager.readProcess(read(executionId, { from: "start" }));
     expect(page.startError).toMatchObject({ code: "INVALID_ARGUMENT" });
     expect(page.cleanup).toMatchObject({ status: "unverified" });
     expect((page.cleanup as { detail: string }).detail).toContain("disk unavailable");
@@ -203,7 +203,7 @@ describe("serverless checkout ownership", () => {
       execInput({ timeoutSeconds: 1, checkoutPaths: ["project"] }),
     )) as Record<string, unknown>;
     const executionId = result.executionId as string;
-    const page = await h.manager.readProcess(read(executionId));
+    const page = await h.manager.readProcess(read(executionId, { from: "start" }));
     expect(page.status).toBe("unknown");
     expect((page.cleanup as { status: string }).status).toBe("unverified");
     expect((page.cleanup as { detail: string }).detail).toContain("cleanup is pending");
@@ -226,7 +226,7 @@ describe("serverless checkout ownership", () => {
     const executionId = started.executionId as string;
     let page: Record<string, unknown> = {};
     await until(async () => {
-      page = await h.manager.readProcess(read(executionId));
+      page = await h.manager.readProcess(read(executionId, { from: "start" }));
       return page.status === "unknown";
     }, 5000);
     expect(page.cleanup).toMatchObject({ status: "unverified" });
@@ -386,7 +386,7 @@ describe("dedicated checkout ownership", () => {
     const started = (await h.manager.execCommand(
       execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
     )) as Record<string, unknown>;
-    const page = await h.manager.readProcess(read(started.executionId as string));
+    const page = await h.manager.readProcess(read(started.executionId as string, { from: "start" }));
     expect(page.status).toBe("exited");
     expect(page.exitCode).toBe(0);
     expect(page.cleanup).toMatchObject({ status: "unverified" });
@@ -461,7 +461,7 @@ describe("dedicated checkout ownership", () => {
     )) as Record<string, unknown>;
     await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
     await until(async () => {
-      const page = await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }));
+      const page = await h.manager.readProcess(read(started.executionId as string, { from: "start", waitSeconds: 0 }));
       return page.status === "running";
     });
     h.delegations.delegations = [
