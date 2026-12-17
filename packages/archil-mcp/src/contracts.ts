@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { CHECKOUT_QUEUE_MS, MAX_CHECKOUT_WAIT_SECONDS } from "./checkout.js";
 import { DEFAULT_LIMITS } from "./config.js";
+import { PATH_OVERRIDE_RECOVERY, PATH_REFUSAL_REASON } from "./runtime.js";
 
 export const TOOL_NAMES = [
   "exec_command",
@@ -163,8 +164,6 @@ const fileMode = (effect: string) =>
     .describe(`Unix permission bits in decimal (420 = 0644, 493 = 0755); ${effect}`);
 /** A per-call environment name: a shell variable name outside the server's reserved prefix. */
 const ENV_NAME_BODY = "(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*";
-/** Why a per-call `env` may not hold PATH; the `path` setting owns it. */
-export const ENV_PATH_REFUSAL = "set PATH with the path setting instead.";
 /** Directory names a recursive listing or glob leaves out by default. */
 export const DEFAULT_EXCLUDE: readonly string[] = Object.freeze([".git", "node_modules"]);
 const exclude = (description: string) =>
@@ -205,11 +204,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .record(z.string().regex(new RegExp(`^${ENV_NAME_BODY}$`, "u")), z.string())
           .refine((value) => Object.keys(value).length <= 128, { message: "env allows at most 128 entries." })
           // A refine rather than the key pattern, so the refusal says where PATH belongs; the published pattern also excludes it.
-          .refine((value) => !Object.hasOwn(value, "PATH"), { message: ENV_PATH_REFUSAL })
+          .refine((value) => !Object.hasOwn(value, "PATH"), {
+            message: PATH_REFUSAL_REASON,
+            params: { recovery: PATH_OVERRIDE_RECOVERY },
+          })
           .meta({ maxProperties: 128, propertyNames: { type: "string", pattern: `^(?!PATH$)${ENV_NAME_BODY}$` } })
           .default({})
           .describe(
-            "Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: set it with the path setting.",
+            "Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: extend it inside the command (export PATH=/dir:$PATH) or ask the operator to use the path setting. A SHELLOPTS set here stays exported, so child Bash scripts inherit pipefail too.",
           ),
         vcpuCount: z
           .number()

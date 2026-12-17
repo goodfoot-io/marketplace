@@ -511,7 +511,7 @@ When a call's arguments fail the tool's schema, the `INVALID_ARGUMENT` text teac
 
 - **Problems.** Each unknown key comes first, at the path of the object that holds it (`edits.0:`; no path at the top level), with the nearest accepted key when one is close enough. Up to three other problems follow, such as a missing required key or a wrong type. When the list would pass the 900-byte cap, it stops with `and N more`. An echoed key is cut to 40 characters and quoted, with control, format, bidirectional and line-separator characters escaped as `\uXXXX`.
 - **Accepted keys.** Then come the keys the tool accepts, required ones first and marked `(required)`. If an unknown key sat in a nested object, the keys that object accepts follow too, such as `Each edits item accepts: …`. The problem list is cut before these sentences, so they always arrive whole.
-- **Recovery.** A minimal valid call for the tool, after `Send only accepted keys, for example:` when there is an unknown key, or `Correct the arguments, for example:` when there is not (a missing key, a wrong type or a rule between keys).
+- **Recovery.** A minimal valid call for the tool, after `Send only accepted keys, for example:` when there is an unknown key, or `Correct the arguments, for example:` when there is not (a missing key, a wrong type or a rule between keys). A rule that has its own advice puts it first: `env` holding `PATH` leads with `Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting.`
 
 The nearest key comes from the first of these rules that matches, tried in order:
 

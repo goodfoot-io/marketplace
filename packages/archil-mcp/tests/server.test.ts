@@ -420,7 +420,15 @@ describe("tools/call", () => {
     const { client, harness, requests } = await connect();
     const result = await call(client, "exec_command", { command: "x", env: { PATH: "/x", BASH_ENV: "/y" } });
     expect(result.isError).toBe(true);
-    expect(textOf(result)).toContain("Error INVALID_ARGUMENT: env: set PATH with the path setting instead.");
+    const text = textOf(result);
+    // The refusal fits the teaching shape: the problem, then the accepted keys; the PATH advice leads the
+    // recovery, and the example call still shows a valid shape.
+    expect(text).toContain(
+      "Error INVALID_ARGUMENT: env: cannot set PATH, which would hide the shared tool directories. exec_command accepts: command (required),",
+    );
+    expect(text).toContain(
+      '\nRecovery: Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting. Correct the arguments, for example: exec_command {"command":"ls"}',
+    );
     expect(harness.serverless.starts).toHaveLength(0);
     expect(harness.dedicated.creates).toHaveLength(0);
     expect(requests).toHaveLength(0);

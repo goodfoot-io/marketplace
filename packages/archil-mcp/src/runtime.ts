@@ -82,8 +82,13 @@ export const BOOTSTRAP_ENV_NAME = `${RESERVED_ENV_PREFIX}BOOTSTRAP`;
  * limit on one environment string (MAX_ARG_STRLEN), with room for the name.
  */
 export const BOOTSTRAP_ENV_BYTES = 100 * 1024;
-/** Refusal for a caller override of PATH, which the `path` setting owns. */
-export const PATH_OVERRIDE_REFUSAL = "env: set PATH with the path setting instead.";
+/** Why a caller override of PATH is refused; the `path` setting owns PATH. */
+export const PATH_REFUSAL_REASON = "cannot set PATH, which would hide the shared tool directories.";
+/** Refusal for a caller override of PATH, as an `env` argument error. */
+export const PATH_OVERRIDE_REFUSAL = `env: ${PATH_REFUSAL_REASON}`;
+/** What a caller can do instead of overriding PATH: change it inside the command, or have the operator configure it. */
+export const PATH_OVERRIDE_RECOVERY =
+  "Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting.";
 
 export interface BootstrapInput {
   executionId: string;
@@ -240,7 +245,8 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
       );
     if (name.startsWith(RESERVED_ENV_PREFIX))
       throw new DomainError("INVALID_ARGUMENT", `Environment names beginning ${RESERVED_ENV_PREFIX} are reserved.`);
-    if (name === "PATH") throw new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL);
+    if (name === "PATH")
+      throw new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL, { recovery: PATH_OVERRIDE_RECOVERY });
     env[`${OVERRIDE_ENV_PREFIX}${name}`] = value;
   }
   env[SOURCE_ENV_NAME] = input.command;

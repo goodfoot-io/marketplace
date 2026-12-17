@@ -11,7 +11,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { DomainError, errorMessage } from "./errors.js";
-import type { ArgumentGuide, ArgumentIssue } from "./invalid-arguments.js";
+import { type ArgumentGuide, type ArgumentIssue, declaredRecovery } from "./invalid-arguments.js";
 import { renderResult } from "./response-text.js";
 import { textBytes } from "./result-budget.js";
 
@@ -91,6 +91,8 @@ function serializedBytes(text: string): number {
  * anything else becomes `OUTCOME_UNKNOWN`. With the called tool's guide, an
  * argument failure names the accepted keys, the nearest key for each unknown
  * one and an example call; without one it lists the first issues as they are.
+ * Either way, advice a schema refinement attaches to an issue in
+ * `params.recovery`, such as where PATH belongs, leads the recovery.
  *
  * @param error - The thrown value
  * @param guide - The called tool's argument guide; omitted for internal re-parses
@@ -99,7 +101,14 @@ function serializedBytes(text: string): number {
 export function toErrorResult(error: unknown, guide?: ArgumentGuide): Record<string, unknown> {
   if (error instanceof DomainError) return error.result();
   if (isZodError(error)) {
-    if (guide === undefined) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
+    if (guide === undefined) {
+      const recovery = declaredRecovery(error.issues);
+      return new DomainError(
+        "INVALID_ARGUMENT",
+        formatIssues(error.issues),
+        recovery === undefined ? {} : { recovery },
+      ).result();
+    }
     const { message, recovery } = guide(error.issues);
     return new DomainError("INVALID_ARGUMENT", message, { recovery }).result();
   }

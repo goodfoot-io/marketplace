@@ -270,7 +270,9 @@ export class Shell {
         return;
       }
       if (name === "PATH") {
-        this.fail(`export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).`);
+        this.fail(
+          `export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.`,
+        );
         return;
       }
       if (separator === -1) {

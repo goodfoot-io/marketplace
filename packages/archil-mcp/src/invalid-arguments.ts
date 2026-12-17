@@ -5,7 +5,8 @@
  *
  * The message lists the problems, unknown keys first with the nearest
  * accepted key, then the keys the tool accepts (and the keys of a nested
- * object that held an unknown key). The recovery shows a minimal valid call.
+ * object that held an unknown key). The recovery shows a minimal valid call,
+ * after any advice a schema refinement declared for one of the issues.
  * The accepted keys are derived from the published JSON Schema, so they
  * cannot drift from what the schema enforces. Both texts fit the error
  * detail cap by construction: the accepted-keys sentences are built first,
@@ -35,10 +36,24 @@ export interface ArgumentIssue {
   message: string;
   /** The unknown keys of an `unrecognized_keys` issue. */
   keys?: readonly string[];
+  /** A refinement's own parameters; `recovery` is advice that a generic example call cannot give. */
+  params?: { recovery?: unknown };
 }
 
 /** Turns one call's validation issues into the `INVALID_ARGUMENT` message and recovery. */
 export type ArgumentGuide = (issues: readonly ArgumentIssue[]) => { message: string; recovery: string };
+
+/**
+ * The advice the first issue that declares one carries in `params.recovery`,
+ * such as the env refinement's pointer to where PATH belongs.
+ *
+ * @param issues - The call's validation issues
+ * @returns The declared recovery, or undefined when no issue declares one
+ */
+export function declaredRecovery(issues: readonly ArgumentIssue[]): string | undefined {
+  for (const issue of issues) if (typeof issue.params?.recovery === "string") return issue.params.recovery;
+  return undefined;
+}
 
 /** Longest echo of a caller's key, in characters. */
 const KEY_ECHO_CHARS = 40;
@@ -398,7 +413,10 @@ export function createArgumentGuide(schemas: InputSchemas): (tool: ToolName) => 
     const problems = problemList(root, issues, budget);
     const message = problems === "" ? tail : `${problems}${/[.!?]$/u.test(problems) ? "" : "."} ${tail}`;
     const advice = issues.some(isUnknownKeys) ? "Send only accepted keys" : "Correct the arguments";
-    return { message, recovery: `${advice}, for example: ${tool} ${JSON.stringify(TOOL_EXAMPLES[tool])}` };
+    const example = `${advice}, for example: ${tool} ${JSON.stringify(TOOL_EXAMPLES[tool])}`;
+    // Advice the schema declared for an issue comes first; the example call still shows a valid shape.
+    const declared = declaredRecovery(issues);
+    return { message, recovery: declared === undefined ? example : `${declared} ${example}` };
   };
 }
 

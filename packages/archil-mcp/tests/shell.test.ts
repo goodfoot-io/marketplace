@@ -169,6 +169,13 @@ describe("splitWords", () => {
 });
 
 describe("remote lines", () => {
+  it("runs the PATH change the export refusal suggests as Bash, with no env PATH", async () => {
+    const h = harness();
+    await h.shell.runLine("PATH=/mnt/archil/bin:$PATH mytool --version");
+    expect(h.executor.execs[0]).toMatchObject({ command: "PATH=/mnt/archil/bin:$PATH mytool --version", env: {} });
+    expect(h.stderr()).toBe("");
+  });
+
   it("sends the line verbatim with the shell's cwd, exports and configured resources", async () => {
     const h = harness();
     h.shell.exports.set("FOO", "bar");
@@ -451,8 +458,14 @@ describe("local built-ins", () => {
     ["export 1A=x", 'export: "1A" is not a valid variable name.'],
     ["export ARCHIL_MCP_INTERNAL_X=1", 'export: "ARCHIL_MCP_INTERNAL_X" is not a valid variable name.'],
     ["export NAME", "export: NAME needs a value, written as NAME=value."],
-    ["export PATH=/x", 'export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).'],
-    ["export A=1 PATH=/x", 'export: set PATH with the path setting instead (--path or "path" in archil-mcp.json).'],
+    [
+      "export PATH=/x",
+      'export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.',
+    ],
+    [
+      "export A=1 PATH=/x",
+      'export: PATH cannot be exported, which would hide the shared tool directories. Set it with the path setting (--path or "path" in archil-mcp.json), or within one command line, as in PATH=/dir:$PATH cmd.',
+    ],
     ["unset a-b", 'unset: "a-b" is not a valid variable name.'],
   ])("rejects %j", async (line, message) => {
     const h = harness();

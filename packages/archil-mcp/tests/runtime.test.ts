@@ -28,6 +28,7 @@ import {
   corepackShim,
   DEFAULT_LANG,
   NONINTERACTIVE_ENVIRONMENT,
+  PATH_OVERRIDE_RECOVERY,
   PATH_OVERRIDE_REFUSAL,
   SOURCE_ENV_NAME,
   shellQuote,
@@ -198,11 +199,11 @@ describe("buildBootstrap", () => {
     expect(result.stdout).toBe(`/custom|${mount}/.tools/cache/uv\n`);
   });
 
-  it("refuses a PATH override and points to the path setting", () => {
+  it("refuses a PATH override and says how to change PATH instead", () => {
     expect(() => run("true", { path: ["/configured", "$PATH"], envOverrides: { PATH: "/mine" } })).toThrow(
-      new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL),
+      new DomainError("INVALID_ARGUMENT", PATH_OVERRIDE_REFUSAL, { recovery: PATH_OVERRIDE_RECOVERY }),
     );
-    expect(PATH_OVERRIDE_REFUSAL).toBe("env: set PATH with the path setting instead.");
+    expect(PATH_OVERRIDE_REFUSAL).toBe("env: cannot set PATH, which would hide the shared tool directories.");
   });
 
   it("expands the $PATH entry of a configured path to the default PATH", () => {

@@ -241,7 +241,10 @@ describe("admission", () => {
     const h = harness();
     const error = await rejection(h.manager.execCommand(execInput({ env: { PATH: "/x" } })));
     expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toBe("env: set PATH with the path setting instead.");
+    expect(error.message).toBe("env: cannot set PATH, which would hide the shared tool directories.");
+    expect(error.recovery).toBe(
+      "Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting.",
+    );
     expect(h.serverless.starts).toHaveLength(0);
     await h.manager.execCommand(execInput({ env: { BASH_ENV: "/y", SHELLOPTS: "xtrace" } }));
     expect(h.serverless.starts).toHaveLength(1);

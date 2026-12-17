@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
+import { PATH_OVERRIDE_RECOVERY } from "../src/runtime.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -97,7 +98,11 @@ describe("runtime-enforced constructs", () => {
     expect(parse({ PATH: "/x" })).toBe(false);
     expect(parse({ PATHX: "1", MY_PATH: "2", path: "3", BASH_ENV: "4", SHELLOPTS: "xtrace" })).toBe(true);
     expect(schemas.exec_command.safeParse({ command: "x", env: { PATH: "/x" } }).error?.issues).toEqual([
-      expect.objectContaining({ path: ["env"], message: "set PATH with the path setting instead." }),
+      expect.objectContaining({
+        path: ["env"],
+        message: "cannot set PATH, which would hide the shared tool directories.",
+        params: { recovery: PATH_OVERRIDE_RECOVERY },
+      }),
     ]);
     expect(parse(Object.fromEntries(Array.from({ length: 128 }, (_, index) => [`V${index}`, ""])))).toBe(true);
     expect(parse(Object.fromEntries(Array.from({ length: 129 }, (_, index) => [`V${index}`, ""])))).toBe(false);
