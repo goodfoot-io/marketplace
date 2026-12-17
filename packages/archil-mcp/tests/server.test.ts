@@ -401,7 +401,7 @@ describe("tools/call", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it.skip("teaches exec_command's shape when the call uses cmd", async () => {
+  it("teaches exec_command's shape when the call uses cmd", async () => {
     const { client, harness, requests } = await connect();
     const result = await call(client, "exec_command", { cmd: "ls" });
     expect(result.isError).toBe(true);
@@ -416,7 +416,7 @@ describe("tools/call", () => {
     expect(requests).toHaveLength(0);
   });
 
-  it.skip("teaches edit_file's nested shape when the edits use old_string and new_string", async () => {
+  it("teaches edit_file's nested shape when the edits use old_string and new_string", async () => {
     const { client, requests } = await connect();
     const result = await call(client, "edit_file", {
       path: "notes.txt",

@@ -65,7 +65,7 @@ function expectWhole(tool: ToolName, output: { message: string; recovery: string
 }
 
 describe("nearestKey", () => {
-  it.skip.each([
+  it.each([
     ["cmd", EXEC_KEYS, "command"],
     ["Command", EXEC_KEYS, "command"],
     ["checkoutPath", EXEC_KEYS, "checkoutPaths"],
@@ -81,7 +81,7 @@ describe("nearestKey", () => {
     expect(nearestKey(key, accepted)).toBe(expected);
   });
 
-  it.skip.each([
+  it.each([
     ["yield_time_ms", EXEC_KEYS],
     ["tty", EXEC_KEYS],
     ["login", EXEC_KEYS],
@@ -95,7 +95,7 @@ describe("nearestKey", () => {
 });
 
 describe("argument guide", () => {
-  it.skip("names an unknown key, its nearest accepted key, the accepted keys and an example", () => {
+  it("names an unknown key, its nearest accepted key, the accepted keys and an example", () => {
     const output = guide("exec_command", { cmd: "ls" });
     expect(output.message).toContain('unknown key "cmd" (did you mean "command"?)');
     expect(output.message).toContain("command: Invalid input: expected string, received undefined");
@@ -107,26 +107,26 @@ describe("argument guide", () => {
     expectWhole("exec_command", output);
   });
 
-  it.skip("names an unknown key without a suggestion when no accepted key is close", () => {
+  it("names an unknown key without a suggestion when no accepted key is close", () => {
     const output = guide("exec_command", { command: "ls", tty: true });
     expect(output.message).toContain('unknown key "tty"');
     expect(output.message).not.toContain("did you mean");
     expectWhole("exec_command", output);
   });
 
-  it.skip("reports a missing required key with the accepted keys", () => {
+  it("reports a missing required key with the accepted keys", () => {
     const output = guide("exec_command", {});
     expect(output.message).toContain("command: Invalid input: expected string, received undefined");
     expectWhole("exec_command", output);
   });
 
-  it.skip("reports a wrong type at its path", () => {
+  it("reports a wrong type at its path", () => {
     const output = guide("exec_command", { command: "ls", vcpuCount: "2" });
     expect(output.message).toMatch(/^vcpuCount: Invalid input: expected number/u);
     expectWhole("exec_command", output);
   });
 
-  it.skip("suggests nested keys and lists the nested accepted keys", () => {
+  it("suggests nested keys and lists the nested accepted keys", () => {
     const output = guide("edit_file", { path: "a", edits: [{ old_string: "a", new_string: "b" }] });
     expect(output.message).toContain('edits.0: unknown key "old_string" (did you mean "oldText"?)');
     expect(output.message).toContain('edits.0: unknown key "new_string" (did you mean "newText"?)');
@@ -135,7 +135,7 @@ describe("argument guide", () => {
     expectWhole("edit_file", output);
   });
 
-  it.skip("reports a cross-field rule at the root without a path", () => {
+  it("reports a cross-field rule at the root without a path", () => {
     const output = guide("read_process", { executionId: "exe-1", cursor: "c", from: "end" });
     expect(output.message).toMatch(
       /^cursor cannot be combined with from\. read_process accepts: executionId \(required\)/u,
@@ -143,35 +143,35 @@ describe("argument guide", () => {
     expectWhole("read_process", output);
   });
 
-  it.skip("keeps unknown keys when many other issues come first", () => {
+  it("keeps unknown keys when many other issues come first", () => {
     const edits = [0, 1, 2].map(() => ({ old_string: "a", new_string: "b" }));
     const output = guide("edit_file", { path: "a", edits });
     for (const index of [0, 1, 2]) expect(output.message).toContain(`edits.${index}: unknown key "old_string"`);
     expectWhole("edit_file", output);
   });
 
-  it.skip("echoes a hostile key as one bounded JSON string", () => {
+  it("echoes a hostile key as one bounded JSON string", () => {
     const key = `a"\nb${"x".repeat(100)}`;
     const output = guide("exec_command", { command: "ls", [key]: 1 });
     expect(output.message).not.toContain("\n");
-    expect(output.message).toContain(`unknown key ${JSON.stringify(key.slice(0, 40))}`);
+    expect(output.message).toContain(`unknown key ${JSON.stringify(`${key.slice(0, 40)}…`)}`);
     expect(output.message).not.toContain("x".repeat(41));
     expectWhole("exec_command", output);
   });
 });
 
 describe("tool examples", () => {
-  it.skip.each(TOOL_NAMES.map((tool) => [tool]))("%s's example passes its schema", (tool) => {
+  it.each(TOOL_NAMES.map((tool) => [tool]))("%s's example passes its schema", (tool) => {
     expect(schemas[tool].safeParse(TOOL_EXAMPLES[tool]).success).toBe(true);
   });
 });
 
 describe("bounds", () => {
-  it.skip("fits a 1 MiB key", () => {
+  it("fits a 1 MiB key", () => {
     expectWhole("exec_command", guide("exec_command", { ["k".repeat(1024 * 1024)]: 1 }));
   });
 
-  it.skip("fits 100 edits that all use the wrong keys, and says how many it left out", () => {
+  it("fits 100 edits that all use the wrong keys, and says how many it left out", () => {
     const edits = Array.from({ length: 100 }, () => ({ old_string: "a", new_string: "b" }));
     const output = guide("edit_file", { path: "a", edits });
     expect(output.message).toMatch(/and \d+ more/u);
@@ -179,17 +179,17 @@ describe("bounds", () => {
     expectWhole("edit_file", output);
   });
 
-  it.skip("fits 200 unknown keys", () => {
+  it("fits 200 unknown keys", () => {
     const args = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`unknown_key_${index}`, 1]));
     expectWhole("exec_command", guide("exec_command", { command: "ls", ...args }));
   });
 
-  it.skip("fits non-ASCII keys", () => {
+  it("fits non-ASCII keys", () => {
     const args = Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`ключ😀${"字".repeat(60)}${index}`, 1]));
     expectWhole("exec_command", guide("exec_command", { command: "ls", ...args }));
   });
 
-  it.skip("keeps every tool's accepted-keys sentences inside the reserved budget", () => {
+  it("keeps every tool's accepted-keys sentences inside the reserved budget", () => {
     for (const tool of TOOL_NAMES) {
       const issues: ArgumentIssue[] = [{ code: "unrecognized_keys", path: [], keys: ["zzz"], message: "" }];
       if (tool === "edit_file")
@@ -202,7 +202,7 @@ describe("bounds", () => {
 });
 
 describe("toErrorResult", () => {
-  it.skip("keeps the plain issue list for an internal re-parse with no guide", () => {
+  it("keeps the plain issue list for an internal re-parse with no guide", () => {
     const error = schemas.read_process.safeParse({ executionId: "x", cursor: "c", from: "end" }).error;
     expect(toErrorResult(error)).toEqual({
       resultKind: "error",
@@ -214,7 +214,7 @@ describe("toErrorResult", () => {
     });
   });
 
-  it.skip("uses the tool's guide when one is given", () => {
+  it("uses the tool's guide when one is given", () => {
     const error = schemas.exec_command.safeParse({ cmd: "ls" }).error;
     const result = toErrorResult(error, guideFor("exec_command")) as { error: { message: string; recovery: string } };
     expect(result.error.message).toContain('did you mean "command"');

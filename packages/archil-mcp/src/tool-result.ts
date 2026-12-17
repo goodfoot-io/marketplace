@@ -88,15 +88,21 @@ function serializedBytes(text: string): number {
 /**
  * The error result for anything a tool handler throws: a `DomainError` keeps
  * its code, an argument validation failure becomes `INVALID_ARGUMENT`, and
- * anything else becomes `OUTCOME_UNKNOWN`.
+ * anything else becomes `OUTCOME_UNKNOWN`. With the called tool's guide, an
+ * argument failure names the accepted keys, the nearest key for each unknown
+ * one and an example call; without one it lists the first issues as they are.
  *
  * @param error - The thrown value
- * @param _guide - The called tool's argument guide, which teaches the expected shape; omitted for internal re-parses
+ * @param guide - The called tool's argument guide; omitted for internal re-parses
  * @returns A structured error result under the documented error contract
  */
-export function toErrorResult(error: unknown, _guide?: ArgumentGuide): Record<string, unknown> {
+export function toErrorResult(error: unknown, guide?: ArgumentGuide): Record<string, unknown> {
   if (error instanceof DomainError) return error.result();
-  if (isZodError(error)) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
+  if (isZodError(error)) {
+    if (guide === undefined) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
+    const { message, recovery } = guide(error.issues);
+    return new DomainError("INVALID_ARGUMENT", message, { recovery }).result();
+  }
   return new DomainError("OUTCOME_UNKNOWN", `The request failed unexpectedly: ${errorMessage(error)}`).result();
 }
 
