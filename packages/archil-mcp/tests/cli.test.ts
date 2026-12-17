@@ -360,6 +360,62 @@ describe("bundled skill", () => {
   });
 });
 
+describe("protocol eras", () => {
+  const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
+
+  it("answers a 2026-07-28 server/discover with the Tasks and Skills extensions, then exits 0 when stdin ends", async () => {
+    const server = launch(["--disk-id=dsk-abc123", `--state-dir=${scratch()}`, ...unreachable], {
+      ARCHIL_API_KEY: SECRET,
+    });
+    let discovered: unknown;
+    try {
+      discovered = await new Promise<unknown>((resolve, reject) => {
+        let pending = "";
+        server.child.stdout.on("data", (chunk: Buffer) => {
+          pending += chunk.toString("utf8");
+          for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+            const message = JSON.parse(pending.slice(0, end)) as { id?: number };
+            pending = pending.slice(end + 1);
+            if (message.id === 1) resolve(message);
+          }
+        });
+        void server.outcome.then((ended) =>
+          reject(new Error(`exited ${ended.code} before server/discover: ${ended.stderr}`)),
+        );
+        // Claude Code opens a 2026-07-28 session this way, declaring the Tasks extension.
+        server.child.stdin.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "server/discover",
+            params: {
+              _meta: {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { name: "cli-test", version: "0" },
+                "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/tasks": {} } },
+              },
+            },
+          })}\n`,
+        );
+      });
+    } finally {
+      server.child.stdin.end();
+    }
+    expect(discovered).toMatchObject({
+      result: {
+        supportedVersions: expect.arrayContaining(["2026-07-28"]),
+        capabilities: {
+          extensions: {
+            "io.modelcontextprotocol/tasks": {},
+            "io.modelcontextprotocol/skills": { directoryRead: true },
+          },
+        },
+      },
+    });
+    expect((await server.outcome).code).toBe(0);
+  });
+});
+
 describe("startup failures exit 1", () => {
   const unreachable = ["--base-url=https://127.0.0.1:9", "--s3-base-url=https://127.0.0.1:9"];
 

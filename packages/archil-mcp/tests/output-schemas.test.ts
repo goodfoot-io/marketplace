@@ -11,17 +11,16 @@
  * @summary Conformance of tool results to the internal result schemas
  */
 
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
-import { createServer } from "../src/server.js";
 import { TokenCodec } from "../src/tokens.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
+import { closeConnections, connectServer } from "./support/mcp.js";
 
 interface Case {
   /** What the case covers, shown in the test name. */
@@ -175,7 +174,6 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
 
 let s3: FakeS3;
 let harness: Harness;
-let client: Client;
 let files: FileTools;
 const serverDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
 const schemas = buildInputSchemas(serverDefaults);
@@ -194,21 +192,16 @@ beforeAll(async () => {
   harness = createHarness();
   const objects = new ObjectClient({ baseUrl: s3.baseUrl, diskId: s3.diskId, apiKey: "key-test" });
   files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
-  const server = createServer({
+  const { client } = await connectServer({
+    harness,
     backend: async () => ({ manager: harness.manager, files }),
     defaults: serverDefaults,
-    outgoingMessageBytes: 16 * 1024 * 1024,
-    logger: harness.logger,
   });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  client = new Client({ name: "schema-test", version: "1.0.0" });
-  await client.connect(clientTransport);
   for (const tool of (await client.listTools()).tools) expect(tool.outputSchema, tool.name).toBeUndefined();
 });
 
 afterAll(async () => {
-  await client?.close();
+  await closeConnections();
   await harness?.manager.shutdown(2000);
   harness?.dispose();
   await s3?.stop();

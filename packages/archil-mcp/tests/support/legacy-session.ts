@@ -1,9 +1,10 @@
 /**
  * The golden 2025-era session: one scripted JSON-RPC conversation played over
  * stdio-shaped streams against the server built over fakes, the frozen fixture
- * skill root and a fake object service that always answers 503. Its stdout,
- * captured once under SDK 2.4.0 before the move to `serveStdio`, is the
- * witness that a 2025-era client still gets today's bytes.
+ * skill root and a fake object service that always answers 503. Its stdout
+ * was captured once, from HEAD 724d9b1's own composition under SDK 2.4.0
+ * before the move to `serveStdio`, by a one-off script deleted with that
+ * composition. It is the witness that a 2025-era client still gets those bytes.
  *
  * Exactly three transforms exist, all declared here. `normalizeNoise`
  * replaces the values that differ between two runs of the same build
@@ -20,11 +21,11 @@
 
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { DEFAULT_LIMITS } from "../../src/config.js";
 import { FileTools } from "../../src/files.js";
 import { SERVER_INSTRUCTIONS } from "../../src/instructions.js";
 import { ObjectClient } from "../../src/object-client.js";
+import { ObservedStdioTransport, serveMcp } from "../../src/serve.js";
 import { createServer, type ServerDependencies } from "../../src/server.js";
 import { loadBundledSkills } from "../../src/skills.js";
 import { TokenCodec } from "../../src/tokens.js";
@@ -60,11 +61,12 @@ export interface LegacySessionBackend {
 /**
  * Build the server dependencies the golden session runs against: the fake
  * execution harness, whose first command prints `hello` and exits 0 and whose
- * second exits 7, and file tools over an object service that answers 503.
+ * second exits 7, file tools over an object service that answers 503, and the
+ * frozen fixture skill.
  *
  * @returns The fakes, for disposal, and the dependencies to build the server from
  */
-export function legacySessionBackend(): LegacySessionBackend {
+export async function legacySessionBackend(): Promise<LegacySessionBackend> {
   const harness = createHarness();
   let starts = 0;
   harness.serverless.onStart = () => {
@@ -87,6 +89,7 @@ export function legacySessionBackend(): LegacySessionBackend {
       defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
       outgoingMessageBytes: 16 * 1024 * 1024,
       logger: harness.logger,
+      skills: await loadBundledSkills(harness.logger, FIXTURE_SKILLS_ROOT),
     },
   };
 }
@@ -139,23 +142,33 @@ export function sessionIo(stdin: PassThrough, stdout: PassThrough): SessionIo {
 }
 
 /**
- * Serve the legacy session the way HEAD 724d9b1's `startServer` composes the
- * server: `createServer`, then the bundled skill attached, then
- * `server.connect` on a `StdioServerTransport` with `maxBufferSize`.
+ * Serve the legacy session the way `startServer` composes the server:
+ * `serveMcp` over an `ObservedStdioTransport` with `maxBufferSize`, building
+ * each instance with `createServer` for the era the client opens with.
  *
  * @returns The running session
  */
-export async function startHeadSession(): Promise<StdioSession> {
-  const { harness, deps } = legacySessionBackend();
-  const server = createServer(deps);
-  (await loadBundledSkills(harness.logger, FIXTURE_SKILLS_ROOT)).attach(server);
+export async function startLegacySession(): Promise<StdioSession> {
+  const { harness, deps } = await legacySessionBackend();
   const stdin = new PassThrough();
   const stdout = new PassThrough();
-  await server.connect(new StdioServerTransport(stdin, stdout, { maxBufferSize: DEFAULT_LIMITS.incomingMessageBytes }));
+  const transport = new ObservedStdioTransport(
+    stdin,
+    stdout,
+    { maxBufferSize: DEFAULT_LIMITS.incomingMessageBytes },
+    () => undefined,
+  );
+  const handle = serveMcp({
+    build: (era) => createServer(deps, era),
+    transport,
+    logger: harness.logger,
+    // A factory failure answers -32603, which the transcript comparison reports.
+    fail: () => undefined,
+  });
   return {
     io: sessionIo(stdin, stdout),
     async close() {
-      await server.close();
+      await handle.close();
       await harness.manager.shutdown(2000);
       harness.dispose();
     },

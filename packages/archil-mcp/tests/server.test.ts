@@ -4,104 +4,69 @@
  * @summary Server tests over an in-memory MCP transport
  */
 
-import { readFileSync } from "node:fs";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
-import { FileTools } from "../src/files.js";
 import { SERVER_INSTRUCTIONS } from "../src/instructions.js";
-import { ObjectClient } from "../src/object-client.js";
+import { serveMcp } from "../src/serve.js";
 import {
-  createServer,
   MAX_RESULT_SIZE_CHARS,
   PROGRESS_DELAY_MS,
   progressMessage,
   RESULT_SIZE_CEILING,
   SERVER_NAME,
 } from "../src/server.js";
-import { TokenCodec } from "../src/tokens.js";
 import { SERVER_VERSION } from "../src/version.js";
-import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
+import { FakeProcess, SilentLogger, until } from "./support/fakes.js";
 import {
   capturedInstructions,
   capturedServerInfo,
   LEGACY_TRANSCRIPT_PATH,
   normalizeNoise,
   runLegacySession,
-  startHeadSession,
+  startLegacySession,
   withLiveInstructions,
   withLiveVersion,
 } from "./support/legacy-session.js";
+import {
+  type Connection,
+  type ConnectOptions,
+  closeConnections,
+  connectServer,
+  discoverRequest,
+  initializeRequest,
+  startStdioServer,
+} from "./support/mcp.js";
 
-interface Connected {
-  client: Client;
-  harness: Harness;
-  requests: string[];
-}
-
-const open: Connected[] = [];
-afterEach(async () => {
-  for (const connection of open.splice(0)) {
-    await connection.client.close();
-    await connection.harness.manager.shutdown(2000);
-    connection.harness.dispose();
-  }
-});
+afterEach(closeConnections);
 
 /**
- * Build the server over fakes and connect an in-memory client.
+ * Build the server over fakes through `serveMcp` and connect an in-memory legacy client.
  *
- * @param options - Size bounds, an optional backend failure and optional configured instructions
- * @param options.outgoingMessageBytes - Bound on one serialized response
- * @param options.resultBytes - Bound on the rendered plain-text result
- * @param options.instructions - The `instructions` setting passed to the server
+ * @param options - Server settings, plus an optional backend failure
  * @param options.backendFailure - When set, every backend request rejects with this error
- * @returns The connected client, the fakes and the recorded object requests
+ * @returns The connected client, the fakes, the recorded object requests and the backend call count
  */
 async function connect(
-  options: {
-    outgoingMessageBytes?: number;
-    resultBytes?: number;
-    backendFailure?: DomainError;
-    instructions?: string;
-  } = {},
-): Promise<Connected & { backendCalls: () => number }> {
-  const harness = createHarness();
-  const requests: string[] = [];
-  // No file tool in these tests should need the object service; record any attempt.
-  const objects = new ObjectClient({
-    baseUrl: "https://s3.example.test",
-    diskId: "dsk-test",
-    apiKey: "key-secret-value",
-    fetch: async (input) => {
-      requests.push(String(input));
-      return new Response(null, { status: 503 });
-    },
+  options: Omit<ConnectOptions, "backend"> & { backendFailure?: DomainError } = {},
+): Promise<Connection> {
+  const { backendFailure, ...rest } = options;
+  return connectServer({
+    ...rest,
+    ...(backendFailure === undefined
+      ? {}
+      : {
+          backend: async () => {
+            throw backendFailure;
+          },
+        }),
   });
-  const backend = { manager: harness.manager, files: new FileTools(objects, DEFAULT_LIMITS, new TokenCodec()) };
-  let backendCalls = 0;
-  const server = createServer({
-    backend: async () => {
-      backendCalls++;
-      if (options.backendFailure !== undefined) throw options.backendFailure;
-      return backend;
-    },
-    defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
-    ...(options.instructions === undefined ? {} : { instructions: options.instructions }),
-    outgoingMessageBytes: options.outgoingMessageBytes ?? 16 * 1024 * 1024,
-    ...(options.resultBytes === undefined ? {} : { resultBytes: options.resultBytes }),
-    logger: harness.logger,
-  });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: "test-client", version: "1.0.0" });
-  await client.connect(clientTransport);
-  const connection = { client, harness, requests, backendCalls: () => backendCalls };
-  open.push(connection);
-  return connection;
 }
 
 interface ToolResult {
@@ -503,12 +468,12 @@ describe("legacy session", () => {
   const fixture = (): string[] => readFileSync(LEGACY_TRANSCRIPT_PATH, "utf8").trimEnd().split("\n");
 
   /**
-   * Play the golden session against the server as it is composed today.
+   * Play the golden session against the server composed as `startServer` composes it.
    *
    * @returns The live transcript, with only the run-to-run noise normalized
    */
   async function liveTranscript(): Promise<string[]> {
-    const session = await startHeadSession();
+    const session = await startLegacySession();
     try {
       return normalizeNoise(await runLegacySession(session.io));
     } finally {
@@ -530,6 +495,96 @@ describe("legacy session", () => {
     expect(capturedInstructions(live)).toBe(SERVER_INSTRUCTIONS);
     expect(capturedServerInfo(live).version).toBe(SERVER_VERSION);
     expect(withLiveVersion(withLiveInstructions(captured))[0]).toBe(live[0]);
+  });
+});
+
+describe("stdio lifecycle", () => {
+  const directories: string[] = [];
+  afterEach(() => {
+    for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+  });
+  const scratch = (): string => {
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-serve-"));
+    directories.push(directory);
+    return directory;
+  };
+  const names = (events: Record<string, unknown>[]): unknown[] => events.map((event) => event.event);
+  const named = (events: Record<string, unknown>[], name: string) => events.filter((event) => event.event === name);
+
+  it("logs ready, then shuts down when stdin ends and exits 0", async () => {
+    const server = await startStdioServer(scratch());
+    server.io.write(initializeRequest(1));
+    await server.io.next(1);
+    server.stdin.end();
+    expect(await server.running.closed).toBe(0);
+    const events = server.events();
+    const order = names(events);
+    expect(order.indexOf("server.ready")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("server.ready")).toBeLessThan(order.indexOf("server.shutdown"));
+    expect(order.indexOf("server.shutdown")).toBeLessThan(order.indexOf("server.stopped"));
+    expect(named(events, "server.shutdown")).toEqual([expect.objectContaining({ reason: "stdin closed" })]);
+    expect(named(events, "server.stopped")).toEqual([expect.objectContaining({ unresolved: 0 })]);
+  });
+
+  it("closes on a line over the incoming message bound, logs it and exits 0", async () => {
+    const server = await startStdioServer(scratch(), (config) => ({
+      ...config,
+      limits: { ...config.limits, incomingMessageBytes: 1024 },
+    }));
+    server.stdin.write("x".repeat(2048));
+    expect(await server.running.closed).toBe(0);
+    const events = server.events();
+    expect(named(events, "server.protocol_error")).toHaveLength(1);
+    expect(named(events, "server.shutdown")).toEqual([expect.objectContaining({ reason: "stdin closed" })]);
+  });
+
+  it("falls back from a server/discover probe to initialize without shutting down", async () => {
+    const server = await startStdioServer(scratch());
+    server.io.write(discoverRequest(1));
+    const [discovered] = await server.io.next(1);
+    expect(JSON.parse(discovered ?? "{}")).toMatchObject({
+      result: { capabilities: { extensions: { "io.modelcontextprotocol/tasks": {} } } },
+    });
+    server.io.write(initializeRequest(2));
+    const [initialized] = await server.io.next(2);
+    expect(JSON.parse(initialized ?? "{}")).toMatchObject({ result: { protocolVersion: "2025-11-25" } });
+    server.io.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+    server.io.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }));
+    expect((await server.io.next(3)).at(-1)).toContain('"name":"exec_command"');
+    // Discarding the probe instance closes it, but not the connection.
+    expect(names(server.events())).not.toContain("server.shutdown");
+    server.stdin.end();
+    expect(await server.running.closed).toBe(0);
+    expect(named(server.events(), "server.shutdown")).toHaveLength(1);
+  });
+
+  it("answers -32603, logs one factory failure and fails once when no instance can be built", async () => {
+    const logger = new SilentLogger();
+    const failures: string[] = [];
+    const [client, server] = InMemoryTransport.createLinkedPair();
+    const handle = serveMcp({
+      build: () => {
+        throw new Error("the catalog is gone");
+      },
+      transport: server,
+      logger,
+      fail: (reason) => failures.push(reason),
+    });
+    const responses: unknown[] = [];
+    client.onmessage = (message) => responses.push(message);
+    await client.start();
+    await client.send(JSON.parse(initializeRequest(1)));
+    await client.send({ jsonrpc: "2.0", id: 2, method: "ping" });
+    await until(() => responses.length === 2);
+    expect(responses).toEqual(
+      [1, 2].map((id) => ({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal server error" } })),
+    );
+    expect(logger.events.filter((event) => event.name === "server.factory_failed")).toEqual([
+      { name: "server.factory_failed", fields: { era: "legacy", reason: "the catalog is gone" } },
+    ]);
+    expect(failures).toEqual(["the catalog is gone"]);
+    expect(logger.events.map((event) => event.name)).not.toContain("server.protocol_error");
+    await handle.close();
   });
 });
 

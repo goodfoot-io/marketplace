@@ -1,6 +1,7 @@
 /**
  * Builds the server the way `startServer` does, with the bundled skill loaded
- * strictly and attached before connect, over fakes whose backend always fails.
+ * strictly once and passed to every instance in `extensions` through
+ * `serveMcp`, over fakes whose backend always fails.
  * Checks the catalog and how its folder is located, what a Skills-aware client
  * and a plain client see, that serving the skill never reaches the backend or
  * the files on disk after startup, that a broken bundle fails closed and is
@@ -16,67 +17,59 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { SkillCatalogError } from "@modelcontextprotocol/server/ext/skills";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config.js";
 import { DomainError } from "../src/errors.js";
 import { startServer } from "../src/serve.js";
-import { createServer } from "../src/server.js";
+import type { ServerEra } from "../src/server.js";
 import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills, skillsRootFor } from "../src/skills.js";
 import { StartupError } from "../src/startup.js";
-import { createHarness, type Harness, SilentLogger } from "./support/fakes.js";
+import { SilentLogger } from "./support/fakes.js";
+import {
+  type Connection,
+  closeConnections,
+  connectServer,
+  discoverRequest,
+  initializeRequest,
+  startStdioServer,
+} from "./support/mcp.js";
+
+// A pass-through spy, so a test can count how often the catalog is loaded; every other test sees the real loader.
+vi.mock("../src/skills.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/skills.js")>();
+  return { ...actual, loadBundledSkills: vi.fn(actual.loadBundledSkills) };
+});
 
 const SKILL_BODY =
   "Opening a file on an Archil disk asks the Archil server each time (about a millisecond), except beneath a `checkoutPaths` checkout, where the client answers locally, so file-heavy commands run markedly faster with `checkoutPaths` on the narrowest subtrees they read.";
 
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
 
-interface Connected {
-  client: Client;
-  harness: Harness;
-  backendCalls: () => number;
-}
-
-const open: Connected[] = [];
 const directories: string[] = [];
 afterEach(async () => {
-  for (const connection of open.splice(0)) {
-    await connection.client.close();
-    await connection.harness.manager.shutdown(2000);
-    connection.harness.dispose();
-  }
+  await closeConnections();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
 /**
- * Build the server over fakes with a backend that fails like a bad key,
- * attach the bundled skills as `startServer` does and connect a plain client.
+ * Build the server as `startServer` does, through `serveMcp` with the bundled
+ * skills passed in `extensions`, over a backend that fails like a bad key,
+ * and connect a client of the chosen era.
  *
  * @param root - Folder of skill folders; the package's own by default
+ * @param era - The client's protocol era; legacy by default
  * @returns The connected client, the fakes and the backend call count
  */
-async function connect(root?: string): Promise<Connected> {
-  const harness = createHarness();
-  let backendCalls = 0;
-  const server = createServer({
+function connect(root?: string, era: ServerEra = "legacy"): Promise<Connection> {
+  return connectServer({
+    era,
+    ...(root === undefined ? {} : { skillsRoot: root }),
     backend: async () => {
-      backendCalls++;
       throw new DomainError("PROVIDER_REJECTED", "The API key was rejected.");
     },
-    defaults: { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 600 },
-    outgoingMessageBytes: 16 * 1024 * 1024,
-    logger: harness.logger,
   });
-  (await loadBundledSkills(harness.logger, root)).attach(server);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: "test-client", version: "1.0.0" });
-  await client.connect(clientTransport);
-  const connection = { client, harness, backendCalls: () => backendCalls };
-  open.push(connection);
-  return connection;
 }
 
 function scratch(): string {
@@ -144,8 +137,8 @@ describe("bundled catalog", () => {
 });
 
 describe("a client that supports the Skills extension", () => {
-  it("lists, gets and reads the skill with a verified digest", async () => {
-    const { client } = await connect();
+  it.each(["legacy", "modern"] as const)("lists, gets and reads the skill with a verified digest (%s)", async (era) => {
+    const { client } = await connect(undefined, era);
     expect(client.getServerCapabilities()?.extensions).toHaveProperty(["io.modelcontextprotocol/skills"]);
     const skills = new SkillsClient(client);
     expect(skills.supported).toBe(true);
@@ -218,6 +211,34 @@ describe("the startup snapshot", () => {
     expect(file.body?.trim()).toBe("Loaded at startup.");
     const raw = await client.readResource({ uri: BUNDLED_SKILL_URI });
     expect(raw.contents[0]).toMatchObject({ text: expect.stringContaining("Loaded at startup.") });
+  });
+});
+
+describe("loading at startup", () => {
+  it("loads the catalog once, before the transport, however many instances the connection builds", async () => {
+    const load = vi.mocked(loadBundledSkills);
+    load.mockClear();
+    const server = await startStdioServer(scratch());
+    expect(load).toHaveBeenCalledTimes(1);
+    // A server/discover probe builds a modern instance; the initialize fallback discards it and builds a legacy one.
+    server.io.write(discoverRequest(1));
+    const [discovered] = await server.io.next(1);
+    expect(JSON.parse(discovered ?? "{}")).toMatchObject({
+      result: { capabilities: { extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } } } },
+    });
+    server.io.write(initializeRequest(2));
+    const [initialized] = await server.io.next(2);
+    expect(JSON.parse(initialized ?? "{}")).toMatchObject({
+      result: { capabilities: { extensions: { "io.modelcontextprotocol/skills": { directoryRead: true } } } },
+    });
+    server.io.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+    server.io.write(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "skills/list", params: {} }));
+    expect(JSON.parse((await server.io.next(3)).at(-1) ?? "{}")).toMatchObject({
+      result: { skills: [{ uri: BUNDLED_SKILL_URI }] },
+    });
+    server.stdin.end();
+    expect(await server.running.closed).toBe(0);
+    expect(load).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -107,7 +107,7 @@ async function snapshotSkillFiles(files: SkillFiles): Promise<SkillFiles> {
  *
  * @param logger - Receives `skills.warning` for each catalog warning and `skills.loaded` on success
  * @param root - Folder of skill folders; the package's own `skills/` by default
- * @returns The catalog, ready to attach to an unconnected server
+ * @returns The catalog, ready to pass in the `extensions` of every server instance
  * @throws {Error} When the catalog cannot be loaded or holds anything but the one bundled skill
  */
 export async function loadBundledSkills(logger: Logger, root: string = bundledSkillsRoot()): Promise<SkillCatalog> {

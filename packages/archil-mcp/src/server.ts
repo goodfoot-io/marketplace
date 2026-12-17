@@ -7,7 +7,9 @@
  * @summary MCP registration for the eleven-tool Archil surface
  */
 
-import { McpServer, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+import { McpServer, type ServerExtension, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
+import type { SkillsExtension } from "@modelcontextprotocol/server/ext/skills";
+import { TasksExtension } from "@modelcontextprotocol/server/ext/tasks";
 import type { z } from "zod";
 import { DEFAULT_LIMITS } from "./config.js";
 import { buildInputSchemas, type StartupDefaults, TOOL_DESCRIPTIONS, type ToolName } from "./contracts.js";
@@ -16,6 +18,7 @@ import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import { composeInstructions } from "./instructions.js";
 import type { Logger } from "./logging.js";
+import { ExecutionTaskStore } from "./task-store.js";
 import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-result.js";
 import { SERVER_VERSION } from "./version.js";
 
@@ -95,25 +98,27 @@ export interface ServerDependencies {
   /** Largest rendered plain-text result accepted; defaults to {@link DEFAULT_LIMITS.resultBytes}. */
   resultBytes?: number;
   logger: Logger;
+  /** The bundled skill catalog, loaded once at startup and served by every instance. */
+  skills: SkillsExtension;
 }
+
+/** The protocol era an instance serves: `legacy` for 2025-era `initialize` sessions, `modern` for 2026-07-28. */
+export type ServerEra = "legacy" | "modern";
 
 type Handler = (input: unknown, signal: AbortSignal) => Promise<Record<string, unknown>>;
 
 /**
- * Builds the MCP server and registers every tool. Each call validates its
- * arguments, then awaits the backend (execution manager and file tools); a
- * failed Archil check becomes that call's error result.
+ * Builds the MCP server for one protocol era and registers every tool. Each
+ * call validates its arguments, then awaits the backend (execution manager
+ * and file tools); a failed Archil check becomes that call's error result.
+ * Both eras serve the bundled skill; only a modern instance carries the Tasks
+ * extension, so a 2025-era session's bytes stay exactly as they were.
  *
- * @param deps - Backend accessor, startup defaults, outgoing size bound and logger used by the tool handlers
+ * @param deps - Backend accessor, startup defaults, size bounds, logger and the bundled skill catalog
+ * @param era - The protocol era the instance will serve
  * @returns A configured server, not yet connected to a transport
  */
-export function createServer(deps: ServerDependencies): McpServer {
-  const server = new McpServer(
-    { name: SERVER_NAME, version: SERVER_VERSION },
-    {
-      instructions: composeInstructions(deps.instructions),
-    },
-  );
+export function createServer(deps: ServerDependencies, era: ServerEra): McpServer {
   const schemas = buildInputSchemas(deps.defaults);
   const limits: ToolResultLimits = {
     resultBytes: deps.resultBytes ?? DEFAULT_LIMITS.resultBytes,
@@ -122,6 +127,20 @@ export function createServer(deps: ServerDependencies): McpServer {
   // Arguments are validated before the backend is awaited, so a bad call fails without waiting on Archil.
   const manager = async (): Promise<ExecutionManager> => (await deps.backend()).manager;
   const files = async (): Promise<FileTools> => (await deps.backend()).files;
+  const extensions: ServerExtension[] =
+    era === "modern"
+      ? [new TasksExtension(new ExecutionTaskStore({ manager, readSchema: schemas.read_process, limits })), deps.skills]
+      : [deps.skills];
+  const server = new McpServer(
+    { name: SERVER_NAME, version: SERVER_VERSION },
+    {
+      instructions: composeInstructions(deps.instructions),
+      // Extensions merge their capabilities at construction, before any tool registers. Declaring
+      // tools and resources first keeps the 2025-era order: tools, resources, then extensions.
+      capabilities: { tools: { listChanged: true }, resources: { listChanged: true } },
+      extensions,
+    },
+  );
 
   const handlers: Record<ToolName, Handler> = {
     exec_command: async (input, signal) => {
