@@ -428,10 +428,15 @@ describe("ObjectClient", () => {
 
   it("shares one budget across the requests of an operation", async () => {
     s3.put("a", "x");
-    const budget = new OperationBudget(400);
+    // A timer may fire a millisecond before Date.now reaches its deadline, which would leave the
+    // budget 1 ms that the next request could still use; skewing the clock once the list has
+    // timed out makes "spent" exact instead of racing the timer.
+    let skewMs = 0;
+    const budget = new OperationBudget(400, () => Date.now() + skewMs);
     await client.head("a", budget);
     s3.intercept = () => true;
     expect((await failure(client.list({ prefix: "", delimiter: true, budget }))).code).toBe("FILE_OPERATION_TIMEOUT");
+    skewMs = 50;
     expect((await failure(client.head("a", budget))).code).toBe("FILE_OPERATION_TIMEOUT");
     expect(s3.requestsFor("HEAD")).toHaveLength(1);
   });
