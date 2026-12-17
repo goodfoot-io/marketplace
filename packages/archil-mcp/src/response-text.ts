@@ -42,6 +42,18 @@ export function renderResult(result: Result): string {
 }
 
 /**
+ * Render the one-line status of an execution, exactly as it appears on the
+ * second line of a compact execution result: "Running for 42.0s",
+ * "Still starting after 31.0s (likely provider fault)", "Exited with code 0 in 0.2s".
+ *
+ * @param state - Execution state fields (status, elapsed seconds, exit code, stop and start details)
+ * @returns The status line, without the execution ID or output
+ */
+export function renderStatusLine(state: Result): string {
+  return statusLine(state, { lowercase: false, separator: "; ", includeOutputBytes: false });
+}
+
+/**
  * Render one compact list_files entry line.
  *
  * @param entry - File entry returned by list_files

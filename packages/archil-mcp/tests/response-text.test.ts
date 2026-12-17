@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { renderResult } from "../src/response-text.js";
+import { renderResult, renderStatusLine } from "../src/response-text.js";
 import { resultBytes, textBytes } from "../src/result-budget.js";
 
 const EXECUTION_ID = "exe-7f3a1c9e2b4d-9a8b7c6d5e4f3a2b";
@@ -440,6 +440,27 @@ describe("compact execution states", () => {
         "more",
       ].join("\n"),
     );
+  });
+});
+
+describe("renderStatusLine", () => {
+  it.each([
+    ["starting", execution({ status: "starting", exitCode: null, elapsedSeconds: 0.5 }), "Starting for 0.5s"],
+    [
+      "slow to start",
+      execution({ status: "starting", exitCode: null, elapsedSeconds: 35, startingForSeconds: 35 }),
+      "Still starting after 35s (likely provider fault)",
+    ],
+    ["running", execution({ status: "running", exitCode: null, elapsedSeconds: 42 }), "Running for 42s"],
+    ["exited", execution({ exitCode: 7, elapsedSeconds: 1.5 }), "Exited with code 7 in 1.5s"],
+    [
+      "stopped on request",
+      execution({ exitCode: null, elapsedSeconds: 3, stopReason: "user" }),
+      "Stopped on request after 3s",
+    ],
+  ])("equals the second line of the compact result in the %s state", (_state, record, expected) => {
+    expect(renderStatusLine(record)).toBe(expected);
+    expect(renderResult(record).split("\n")[1]).toBe(expected);
   });
 });
 

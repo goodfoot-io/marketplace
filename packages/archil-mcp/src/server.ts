@@ -1,7 +1,8 @@
 /**
- * Registers the eleven tools on an MCP server, attaching annotations and
- * plain-text results, and the bound on outgoing result size. Domain failures
- * are returned as error results rather than thrown to the protocol layer.
+ * Registers the eleven tools on an MCP server with their annotations and
+ * progress notifications. Each result is rendered to bounded plain text by
+ * tool-result.ts. Domain failures are returned as error results rather than
+ * thrown to the protocol layer.
  *
  * @summary MCP registration for the eleven-tool Archil surface
  */
@@ -15,8 +16,7 @@ import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import { composeInstructions } from "./instructions.js";
 import type { Logger } from "./logging.js";
-import { renderResult } from "./response-text.js";
-import { textBytes } from "./result-budget.js";
+import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-result.js";
 import { SERVER_VERSION } from "./version.js";
 
 export const SERVER_NAME = "archil-mcp";
@@ -115,6 +115,10 @@ export function createServer(deps: ServerDependencies): McpServer {
     },
   );
   const schemas = buildInputSchemas(deps.defaults);
+  const limits: ToolResultLimits = {
+    resultBytes: deps.resultBytes ?? DEFAULT_LIMITS.resultBytes,
+    outgoingMessageBytes: deps.outgoingMessageBytes,
+  };
   // Arguments are validated before the backend is awaited, so a bad call fails without waiting on Archil.
   const manager = async (): Promise<ExecutionManager> => (await deps.backend()).manager;
   const files = async (): Promise<FileTools> => (await deps.backend()).files;
@@ -210,42 +214,14 @@ export function createServer(deps: ServerDependencies): McpServer {
         } finally {
           stopProgress();
         }
-        const resultLimit = deps.resultBytes ?? DEFAULT_LIMITS.resultBytes;
-        let text = renderResult(result);
-        if (textBytes(text) > resultLimit) {
-          isError = true;
-          result = new DomainError(
-            "RESOURCE_UNAVAILABLE",
-            `The result would exceed the configured ${resultLimit}-byte result limit.`,
-            { recovery: "Raise resultBytes for the client's result budget, or request less data." },
-          ).result();
-          text = renderResult(result);
-        }
-        // Bound the whole serialized response carrying the plain-text content block.
-        // A UTF-16 unit is at most three UTF-8 bytes and may escape to twice that:
-        // a small result is far under the bound without being serialized again to measure it.
-        if (
-          text.length * 9 + ENVELOPE_BYTES > deps.outgoingMessageBytes &&
-          serializedBytes(text) > deps.outgoingMessageBytes
-        ) {
-          isError = true;
-          result = new DomainError(
-            "RESOURCE_UNAVAILABLE",
-            "The response would exceed the 16 MiB stdio message limit.",
-            { recovery: "Request less output, or read the content in smaller pieces with a shell command." },
-          ).result();
-          text = renderResult(result);
-        }
+        const rendered = toCallToolResult(result, isError, limits);
         deps.logger.event("tool.call", {
           tool: name,
-          outcome: isError ? "error" : "ok",
-          code: isError ? String((result.error as { code?: unknown } | undefined)?.code ?? "") : null,
+          outcome: rendered.code === null ? "ok" : "error",
+          code: rendered.code,
           elapsedMs: Date.now() - started,
         });
-        return {
-          content: [{ type: "text" as const, text }],
-          ...(isError ? { isError: true } : {}),
-        };
+        return rendered.result;
       },
     );
   }
@@ -357,20 +333,6 @@ function shorten(value: string): string {
   return cut.length < first.length || lines.filter((line) => line.trim().length > 0).length > 1 ? `${cut}…` : cut;
 }
 
-/** Room for the JSON-RPC envelope around a tool result: jsonrpc, id and result keys. */
-const ENVELOPE_BYTES = 1024;
-
-/**
- * Bytes of the JSON-RPC response that will carry this plain-text result.
- *
- * @param text - Text content of the result
- * @returns UTF-8 size of the content block plus a fixed allowance for the JSON-RPC envelope
- */
-function serializedBytes(text: string): number {
-  const body = JSON.stringify({ content: [{ type: "text", text }] });
-  return Buffer.byteLength(body, "utf8") + ENVELOPE_BYTES;
-}
-
 /**
  * The argument path of the first string holding an unpaired UTF-16 surrogate, or null.
  *
@@ -429,30 +391,4 @@ function publishOnly(schema: z.ZodType): StandardSchemaWithJSON {
       jsonSchema: standard.jsonSchema,
     },
   };
-}
-
-function toErrorResult(error: unknown): Record<string, unknown> {
-  if (error instanceof DomainError) return error.result();
-  if (isZodError(error)) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
-  return new DomainError("OUTCOME_UNKNOWN", `The request failed unexpectedly: ${errorMessage(error)}`).result();
-}
-
-interface ZodLikeError {
-  issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>;
-}
-
-function isZodError(error: unknown): error is ZodLikeError {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "issues" in error &&
-    Array.isArray((error as { issues: unknown }).issues)
-  );
-}
-
-function formatIssues(issues: ZodLikeError["issues"]): string {
-  return issues
-    .slice(0, 5)
-    .map((issue) => (issue.path.length > 0 ? `${issue.path.map(String).join(".")}: ${issue.message}` : issue.message))
-    .join("; ");
 }
