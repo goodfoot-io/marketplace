@@ -269,7 +269,7 @@ describe("gate 11: package release over stdio and account checks", () => {
       `--log=${join(stateDir, "diag.jsonl")}`,
     ]);
     const init = await raw.initialize();
-    expect(init.result).toMatchObject({ serverInfo: { name: "archil-mcp" } });
+    expect(init.result).toMatchObject({ serverInfo: { name: "archil" } });
     const listed = await raw.request("tools/list", {});
     const tools = (listed.result as { tools: { name: string; annotations?: unknown; outputSchema?: unknown }[] }).tools;
     expect(tools.map((tool) => tool.name).sort()).toEqual([...TOOL_NAMES].sort());
@@ -313,7 +313,7 @@ describe("gate 11: package release over stdio and account checks", () => {
     ]);
     const started = Date.now();
     const initialized = await raw.initialize();
-    expect(initialized).toMatchObject({ result: { serverInfo: { name: "archil-mcp" } } });
+    expect(initialized).toMatchObject({ result: { serverInfo: { name: "archil" } } });
     // Initialize does not wait for the Archil checks.
     expect(Date.now() - started).toBeLessThan(5000);
     for (const [name, toolArgs] of [

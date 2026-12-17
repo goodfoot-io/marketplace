@@ -27,7 +27,7 @@ import { ExecutionTaskStore } from "./task-store.js";
 import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-result.js";
 import { SERVER_VERSION } from "./version.js";
 
-export const SERVER_NAME = "archil-mcp";
+export const SERVER_NAME = "archil";
 
 export interface Annotation {
   title: string;

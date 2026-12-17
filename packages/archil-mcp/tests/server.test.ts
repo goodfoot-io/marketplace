@@ -100,7 +100,7 @@ describe("initialize", () => {
   it("identifies the server by name and package version", async () => {
     const { client } = await connect();
     expect(client.getServerVersion()).toMatchObject({ name: SERVER_NAME, version: manifest.version });
-    expect(SERVER_NAME).toBe("archil-mcp");
+    expect(SERVER_NAME).toBe("archil");
     expect(SERVER_VERSION).toBe(manifest.version);
   });
 });

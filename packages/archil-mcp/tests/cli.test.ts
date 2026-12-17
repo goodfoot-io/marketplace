@@ -266,7 +266,7 @@ describe("Archil check failures are tool errors", () => {
       { ARCHIL_API_KEY: SECRET },
       { name: "list_files", arguments: { path: "/mnt/archil" } },
     );
-    expect(outcome.initialize).toMatchObject({ result: { serverInfo: { name: "archil-mcp" } } });
+    expect(outcome.initialize).toMatchObject({ result: { serverInfo: { name: "archil" } } });
     expect(outcome.call.result?.isError).toBe(true);
     expect(outcome.call.result?.structuredContent).toBeUndefined();
     const text = outcome.call.result?.content?.[0]?.text ?? "";
