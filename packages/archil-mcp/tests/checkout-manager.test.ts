@@ -14,6 +14,7 @@ import {
   execInput,
   FakeProcess,
   type Harness,
+  launchText,
   outputText,
   SilentLogger,
   until,
@@ -101,7 +102,7 @@ describe("checkoutPaths validation and identity", () => {
     const checkoutPaths = Array.from({ length: 16 }, (_, index) => `${String(index)}${"'".repeat(4094)}`);
     const error = await rejection(h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths })));
     expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toContain("102400-byte command limit");
+    expect(error.message).toContain("102400-byte limit");
     expect(h.dedicated.creates).toHaveLength(0);
   });
 });
@@ -115,7 +116,7 @@ describe("serverless checkout ownership", () => {
     const result = await h.manager.execCommand(execInput({ checkoutPaths: ["src/app", "/mnt/archil/docs"] }));
     expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     expect(h.serverless.starts[0]?.checkoutPaths).toEqual(["docs", "src/app"]);
-    expect(h.serverless.starts[0]?.script).not.toContain("__amcp_checkout_paths");
+    expect(launchText(h.serverless.starts[0])).not.toContain("__amcp_checkout_paths");
     expect(h.ledger.events).toEqual([expect.stringContaining("intent:"), expect.stringContaining("remove:")]);
     expect(h.delegations.revokes).toEqual([]);
     expect(h.delegations.listCalls).toBe(0);
@@ -327,7 +328,7 @@ describe("dedicated checkout ownership", () => {
     h.dedicated.onCreate = (sandbox) => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
-        script = sandbox.runs[0]?.script ?? "";
+        script = launchText(sandbox.runs[0]);
         const process = new FakeProcess();
         process.finish({ status: "completed", exitCode: 7, reason: null });
         return process;
@@ -350,7 +351,7 @@ describe("dedicated checkout ownership", () => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
         const process = new FakeProcess();
-        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
         process
           .emit("stdout", "command out\n")
           .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`)
@@ -435,7 +436,7 @@ describe("dedicated checkout ownership", () => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
         const process = new FakeProcess();
-        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
         process
           .emit("stdout", "out\n")
           .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`)
@@ -468,7 +469,7 @@ describe("dedicated checkout ownership", () => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
         const process = new FakeProcess();
-        const { sentinel, cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { sentinel, cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
         process
           .emit("stderr", `${sentinel} [NOT_FOUND] checkout /mnt/archil/missing failed: does not exist\n`)
           .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/first failed: checkin exploded\n`)
@@ -496,7 +497,7 @@ describe("dedicated checkout ownership", () => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
         const process = new FakeProcess();
-        const { sentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { sentinel } = sentinels(launchText(sandbox.runs[0]));
         process
           .emit("stderr", `${sentinel} [DELEGATION_CONFLICT] checkout /mnt/archil/project timed out\n`)
           .finish({ status: "completed", exitCode: 125, reason: null });

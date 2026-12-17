@@ -1,14 +1,14 @@
 /**
  * Guest bootstrap.
  *
- * Archil runs a command string with `/bin/sh`. The launcher built here checks
- * for Bash, then execs it with a body embedded through a quoted here-document
- * whose delimiter carries an unguessable nonce. The caller's source is not in
- * the launcher at all: it travels in the launch environment as
- * {@link SOURCE_ENV_NAME}, which the body reads and unsets before anything
- * else runs, so no process's argument list holds the source and a
- * `pkill -f` on text from the command cannot match the shells running it. The
- * body:
+ * Archil runs a command string with `/bin/sh`. The launcher built here is a
+ * fixed stub: it checks for Bash, cat and env, then execs
+ * `bash -c 'eval "$ARCHIL_MCP_INTERNAL_BOOTSTRAP"'`. The Bash body travels in
+ * the launch environment as {@link BOOTSTRAP_ENV_NAME} and the caller's source
+ * as {@link SOURCE_ENV_NAME}; the body unsets both before anything else runs.
+ * So no process's argument list holds the source, the working directory, the
+ * tools paths or the shim names, and a `pkill -f` on any of them cannot match
+ * the shells that run the command. The body:
  *
  * 1. verifies the tools directory resolves physically under /mnt/archil and
  *    creates the npm/uv/Cargo prefixes;
@@ -71,6 +71,17 @@ export const OVERRIDE_ENV_PREFIX = `${RESERVED_ENV_PREFIX}ENV_`;
  * to the user's shell, and the body unsets it before running anything.
  */
 export const SOURCE_ENV_NAME = `${RESERVED_ENV_PREFIX}SOURCE`;
+/**
+ * Launch-environment name that carries the Bash body to the launcher's fixed
+ * stub, so the body's paths stay out of every argument list. Outside
+ * {@link OVERRIDE_ENV_PREFIX} and unset by the body's first line.
+ */
+export const BOOTSTRAP_ENV_NAME = `${RESERVED_ENV_PREFIX}BOOTSTRAP`;
+/**
+ * Largest Bash body the launch environment carries: below Linux's 128 KiB
+ * limit on one environment string (MAX_ARG_STRLEN), with room for the name.
+ */
+export const BOOTSTRAP_ENV_BYTES = 100 * 1024;
 /** Refusal for a caller override of PATH, which the `path` setting owns. */
 export const PATH_OVERRIDE_REFUSAL = "env: set PATH with the path setting instead.";
 
@@ -111,7 +122,7 @@ export interface Bootstrap {
   sentinel: string;
   /** Prefix of a single-line guest check-in failure report on stderr. */
   cleanupSentinel: string;
-  /** The complete provider environment for the launch: caller overrides under their inert transport names, and the source under {@link SOURCE_ENV_NAME}. */
+  /** The complete provider environment for the launch: caller overrides under their inert transport names, the source under {@link SOURCE_ENV_NAME} and the Bash body under {@link BOOTSTRAP_ENV_NAME}. */
   env: Record<string, string>;
 }
 
@@ -204,19 +215,17 @@ export function toolPathDirectories(toolsDir: string): string[] {
 
 /**
  * Build the launcher script and launch environment for one execution. The
- * launcher is plain `sh` until it execs Bash and holds none of the caller's
- * text: the command travels in the launch environment and is never re-parsed
- * by sh.
+ * launcher is a fixed `sh` stub that execs Bash; the Bash body and the
+ * command travel in the launch environment and are never re-parsed by sh.
  *
  * @param input - Execution identity, command, working directory, environment overrides and tools directory
- * @param nonce - Unguessable token in the here-document delimiter and sentinels; random by default, fixed in tests
+ * @param nonce - Unguessable token in the sentinels; random by default, fixed in tests
  * @returns The script, failure sentinel and the full provider environment
  * @throws {DomainError} INVALID_ARGUMENT when an override name is not a valid variable name, uses the reserved prefix or is PATH
  */
 export function buildBootstrap(input: BootstrapInput, nonce: string = randomBytes(16).toString("hex")): Bootstrap {
   const sentinel = `__ARCHIL_MCP_BOOTSTRAP_${nonce}__`;
   const cleanupSentinel = `__ARCHIL_MCP_CLEANUP_${nonce}__`;
-  const outer = `__ARCHIL_MCP_OUTER_${nonce}`;
   const tools = input.toolsDir;
   const mount = input.mountRoot ?? WORKSPACE_ROOT;
   const checkoutPaths = input.checkoutPaths ?? [];
@@ -256,9 +265,11 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
   const runAs = input.runAs === undefined ? null : accountSwitch(input.runAs, tools);
 
   const body = [
+    // eval has already expanded the body, so it can leave the environment before anything inherits it.
+    `unset ${BOOTSTRAP_ENV_NAME}`,
     `__amcp_fail() { printf '%s %s\\n' ${shellQuote(sentinel)} "$1" >&2; exit 125; }`,
     // Take the source out of the environment before any tool, shim or the user's shell could inherit it.
-    `[ -n "\${${SOURCE_ENV_NAME}+set}" ] || __amcp_fail "the command source is missing from the launch environment"`,
+    `[ -n "\${${SOURCE_ENV_NAME}:-}" ] || __amcp_fail "the command source is missing or empty in the launch environment"`,
     `__amcp_source=$${SOURCE_ENV_NAME}`,
     `unset ${SOURCE_ENV_NAME}`,
     // Resolve the utilities that launch the user shell and read the command from the image's own PATH.
@@ -305,12 +316,12 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
         ]),
   ].join("\n");
 
+  env[BOOTSTRAP_ENV_NAME] = body;
+  // A fixed stub: the only per-execution text in any argument list is the failure sentinel.
   const script = [
     `if ! command -v bash >/dev/null 2>&1 || ! command -v cat >/dev/null 2>&1 || ! command -v env >/dev/null 2>&1; then printf '%s %s\\n' ${shellQuote(sentinel)} 'the selected image must provide bash, cat and env' >&2; exit 127; fi`,
-    `exec bash --noprofile --norc -c "$(cat <<'${outer}'`,
-    body,
-    outer,
-    `)" archil-mcp`,
+    `if [ -z "\${${BOOTSTRAP_ENV_NAME}:-}" ]; then printf '%s %s\\n' ${shellQuote(sentinel)} 'the bootstrap is missing from the launch environment' >&2; exit 125; fi`,
+    `exec bash --noprofile --norc -c 'eval "$${BOOTSTRAP_ENV_NAME}"' archil-mcp`,
   ].join("\n");
 
   return { script, sentinel, cleanupSentinel, env };

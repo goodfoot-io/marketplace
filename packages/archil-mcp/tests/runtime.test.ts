@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
 import {
+  BOOTSTRAP_ENV_NAME,
   type BootstrapInput,
   buildBootstrap,
   COREPACK_SHIMS,
@@ -101,6 +102,18 @@ function run(
  */
 function writeExecutable(directory: string, name: string, body: string): void {
   writeFileSync(join(directory, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+}
+
+/**
+ * The whole guest launch text for one input: the launcher stub and the Bash
+ * body it evaluates from the launch environment.
+ *
+ * @param input - Bootstrap input
+ * @returns The launcher, a newline, then the body
+ */
+function launchOf(input: BootstrapInput): string {
+  const bootstrap = buildBootstrap(input);
+  return `${bootstrap.script}\n${bootstrap.env[BOOTSTRAP_ENV_NAME] ?? ""}`;
 }
 
 describe("buildBootstrap", () => {
@@ -257,6 +270,7 @@ describe("buildBootstrap", () => {
       ARCHIL_MCP_INTERNAL_ENV_SHELLOPTS: "/x",
       ARCHIL_MCP_INTERNAL_ENV_BASH_ENV: "/y",
       [SOURCE_ENV_NAME]: "true",
+      [BOOTSTRAP_ENV_NAME]: expect.stringContaining("__amcp_fail()"),
     });
   });
 
@@ -274,9 +288,35 @@ describe("buildBootstrap", () => {
     expect(SOURCE_ENV_NAME).toBe("ARCHIL_MCP_INTERNAL_SOURCE");
     expect(bootstrap.env[SOURCE_ENV_NAME]).toBe(command);
     expect(bootstrap.script).not.toContain("amcp-source-marker-0f3c");
+    expect(bootstrap.env[BOOTSTRAP_ENV_NAME]).not.toContain("amcp-source-marker-0f3c");
   });
 
-  it("fails bootstrap when the launch environment lacks the source", () => {
+  it("launches through a fixed stub that names no path, shim or command text", () => {
+    const input: BootstrapInput = {
+      executionId: "e",
+      command: "yarn test",
+      cwd: "/mnt/archil/project-dir",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      runAs: { uid: 1000, gid: 1001 },
+    };
+    const first = buildBootstrap(input, "0".repeat(32));
+    const second = buildBootstrap({ ...input, cwd: "/mnt/archil/other", toolsDir: "/mnt/archil/t2" }, "0".repeat(32));
+    expect(first.script).toBe(second.script);
+    for (const text of ["/mnt/archil", "yarn", "pnpm", "corepack", ".tools", "project-dir"])
+      expect(first.script).not.toContain(text);
+    expect(BOOTSTRAP_ENV_NAME).toBe("ARCHIL_MCP_INTERNAL_BOOTSTRAP");
+    expect(first.env[BOOTSTRAP_ENV_NAME]).toContain("/mnt/archil/project-dir");
+  });
+
+  it.each<[string, (env: Record<string, string>) => Record<string, string>, string]>([
+    ["lacks the source", ({ [SOURCE_ENV_NAME]: _source, ...rest }) => rest, "the command source is missing or empty"],
+    ["holds an empty source", (env) => ({ ...env, [SOURCE_ENV_NAME]: "" }), "the command source is missing or empty"],
+    ["lacks the bootstrap", ({ [BOOTSTRAP_ENV_NAME]: _body, ...rest }) => rest, "the bootstrap is missing"],
+    ["holds an empty bootstrap", (env) => ({ ...env, [BOOTSTRAP_ENV_NAME]: "" }), "the bootstrap is missing"],
+  ])("fails bootstrap with 125 when the launch environment %s", (_case, edit, message) => {
     const bootstrap = buildBootstrap({
       executionId: "e",
       command: `touch ${shellQuote(join(mount, "ran"))}`,
@@ -288,17 +328,17 @@ describe("buildBootstrap", () => {
       mountRoot: mount,
     });
     const result = spawnSync("/usr/bin/dash", ["-c", bootstrap.script], {
-      env: { PATH: HOST_PATH },
+      env: { PATH: HOST_PATH, ...edit(bootstrap.env) },
       encoding: "utf8",
       timeout: RUN_TIMEOUT_MS,
     });
     expect(result.status).toBe(125);
-    expect(result.stderr).toContain(`${bootstrap.sentinel} the command source is missing`);
+    expect(result.stderr).toContain(`${bootstrap.sentinel} ${message}`);
     expect(existsSync(join(mount, "ran"))).toBe(false);
   });
 
   it("reads the source through the image's cat on an inherited descriptor, never by reopening /dev/fd/3", () => {
-    const { script } = buildBootstrap({
+    const script = launchOf({
       executionId: "e",
       command: "id",
       cwd: "/mnt/archil",
@@ -340,6 +380,38 @@ describe("buildBootstrap", () => {
     const result = run(`pkill -f ${marker}; status=$?; echo after; exit $status`);
     expect(result.stdout).toBe("after\n");
     expect(result.status).toBe(1);
+  });
+
+  it("exports pipefail to child Bash scripts only when the caller supplies SHELLOPTS", () => {
+    const child = "bash -c 'false | true; echo $?'";
+    // Bash semantics: an imported SHELLOPTS stays exported and now lists pipefail too.
+    expect(run(child, { envOverrides: { SHELLOPTS: "xtrace" } }).stdout).toBe("1\n");
+    expect(run(child).stdout).toBe("0\n");
+  });
+
+  it("keeps the working directory and tools paths out of every ancestor's argument list", () => {
+    const cwd = join(mount, "work-dir");
+    mkdirSync(cwd);
+    const tools = `${mount}/.tools`;
+    // Every ancestor of the user's shell, up to init, prints its argument list on one line.
+    const ancestors =
+      'p=$$; while [ "$p" -gt 1 ]; do printf "argv:"; tr "\\0" " " < /proc/$p/cmdline; echo; p=$(cut -d" " -f4 < /proc/$p/stat); done';
+    const result = run(
+      `pkill -f ${shellQuote(cwd)}; a=$?; pkill -f ${shellQuote(tools)}; b=$?; echo "alive $a $b"; ${ancestors}`,
+      { cwd },
+    );
+    expect(result.status).toBe(0);
+    const lines = result.stdout.trimEnd().split("\n");
+    expect(lines[0]).toBe("alive 1 1");
+    // The guest chain ends at the bootstrap shell, which the provider's sh exec'd into; above it is the test host.
+    const top = lines.findIndex((line) => line.includes(`eval "$${BOOTSTRAP_ENV_NAME}"`));
+    expect(top).toBeGreaterThanOrEqual(2);
+    const argvs = lines.slice(1, top + 1);
+    for (const line of argvs) {
+      expect(line).not.toContain(mount);
+      expect(line).not.toContain("yarn");
+      expect(line).not.toContain("pkill");
+    }
   });
 
   it("reports a signal death by status alone, without the wrapper's job report", () => {
@@ -421,7 +493,7 @@ describe("buildBootstrap", () => {
   });
 
   it("drops to the account with setpriv only for the user's shell, after the root setup", () => {
-    const { script } = buildBootstrap({
+    const script = launchOf({
       executionId: "exe-test",
       command: "id",
       cwd: mount,
@@ -441,7 +513,7 @@ describe("buildBootstrap", () => {
   });
 
   it("adds no account switch when no account is set", () => {
-    const { script } = buildBootstrap({
+    const script = launchOf({
       executionId: "exe-test",
       command: "id",
       cwd: mount,
@@ -470,7 +542,7 @@ describe("buildBootstrap", () => {
     expect(result.status).toBe(4);
     expect(result.stdout).toBe("done\n");
     expect(existsSync(join(mount, ".tools/.archil-mcp"))).toBe(false);
-    const { script } = buildBootstrap({
+    const script = launchOf({
       executionId: "e",
       command: "true",
       cwd: "/mnt/archil",
@@ -720,7 +792,7 @@ describe("buildBootstrap", () => {
 
   it("acquires dedicated checkout paths before the privilege drop", () => {
     const project = join(mount, "project");
-    const { script } = buildBootstrap({
+    const script = launchOf({
       executionId: "e",
       command: "id",
       cwd: mount,

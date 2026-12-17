@@ -21,6 +21,7 @@ import {
   FakeProcess,
   type FakeSandbox,
   type Harness,
+  launchText,
   outputText,
   SilentLogger,
   sentinelOf,
@@ -122,31 +123,32 @@ describe("routing", () => {
     expect(spec?.env).toEqual({
       ARCHIL_MCP_INTERNAL_ENV_FOO: "caller-value-7f3a",
       ARCHIL_MCP_INTERNAL_SOURCE: "echo hi",
+      ARCHIL_MCP_INTERNAL_BOOTSTRAP: expect.not.stringContaining("echo hi"),
     });
-    expect(spec?.script).not.toContain("caller-value-7f3a");
+    expect(launchText(spec)).not.toContain("caller-value-7f3a");
     expect(spec?.timeoutSeconds).toBeGreaterThanOrEqual(119);
     expect(spec?.timeoutSeconds).toBeLessThanOrEqual(120);
-    expect(spec?.script).not.toContain("echo hi");
+    expect(launchText(spec)).not.toContain("echo hi");
   });
 
   it("runs commands as the configured account on both routes and reports it", async () => {
     const commandUser = { uid: 1000, gid: 1001 };
     const h = harness({ config: { commandUser } });
     await h.manager.execCommand(execInput());
-    expect(h.serverless.starts[0]?.script).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
+    expect(launchText(h.serverless.starts[0])).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
     expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       defaults: { user: "1000:1001" },
     });
     const d = dedicatedHarness({ config: { commandUser } });
     await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
     await until(() => (d.dedicated.sandboxes[0]?.runs.length ?? 0) === 1);
-    expect(d.dedicated.sandboxes[0]?.runs[0]?.script).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
+    expect(launchText(d.dedicated.sandboxes[0]?.runs[0])).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
   });
 
   it("runs commands as root without a configured account", async () => {
     const h = harness();
     await h.manager.execCommand(execInput());
-    expect(h.serverless.starts[0]?.script).not.toContain("setpriv");
+    expect(launchText(h.serverless.starts[0])).not.toContain("setpriv");
     expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       defaults: { user: "root" },
     });
@@ -160,6 +162,7 @@ describe("routing", () => {
       ARCHIL_MCP_INTERNAL_ENV_SHARED: "caller",
       ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
       ARCHIL_MCP_INTERNAL_SOURCE: "echo hi",
+      ARCHIL_MCP_INTERNAL_BOOTSTRAP: expect.any(String),
     });
     const d = dedicatedHarness({ config: { commandEnv } });
     await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
@@ -220,12 +223,12 @@ describe("admission", () => {
     expect(result.resources).toEqual(shape);
   });
 
-  it("rejects a launch script above the provider's command limit before provisioning", async () => {
+  it("rejects a launch bootstrap above its environment-string limit before provisioning", async () => {
     const h = dedicatedHarness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
     const error = await rejection(h.manager.execCommand(execInput()));
     expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toContain("102400-byte command limit");
-    expect(error.recovery).toContain("the command's own text is not part of the launch script");
+    expect(error.message).toContain("102400-byte limit");
+    expect(error.recovery).toContain("the command's own text is not part of the bootstrap");
     expect(h.dedicated.creates).toHaveLength(0);
   });
 
@@ -308,7 +311,7 @@ describe("serverless execution", () => {
       status: "confirmed",
       detail: expect.stringContaining("documented guarantee for serverless execution"),
     });
-    expect(h.serverless.starts[0]?.script).not.toContain("sync");
+    expect(launchText(h.serverless.starts[0])).not.toContain("sync");
   });
 
   it.each([
@@ -614,8 +617,8 @@ describe("dedicated execution", () => {
       status: "confirmed",
       detail: "A clean stop flushed the shared workspace before deletion.",
     });
-    expect(sandbox?.runs[0]?.script).not.toContain("sync");
-    expect(sandbox?.runs[0]?.script).not.toContain(".archil-mcp");
+    expect(launchText(sandbox?.runs[0])).not.toContain("sync");
+    expect(launchText(sandbox?.runs[0])).not.toContain(".archil-mcp");
   });
 
   it("leaves durability unverified when the environment ends without a clean stop", async () => {

@@ -50,7 +50,7 @@ import type {
 import type { LedgerDelegation, LedgerIntentOptions } from "./ownership-store.js";
 import { LIST_EMPTY_EXECUTIONS, LIST_EXECUTIONS_HEADER, renderListingEntry } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
-import { buildBootstrap, PATH_OVERRIDE_REFUSAL } from "./runtime.js";
+import { BOOTSTRAP_ENV_BYTES, BOOTSTRAP_ENV_NAME, buildBootstrap, PATH_OVERRIDE_REFUSAL } from "./runtime.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 
 /** The provider's limit on one submitted command. */
@@ -805,14 +805,16 @@ export class ExecutionManager {
         ? { checkoutPaths: checkoutPaths.map((path) => path.absolute), checkoutQueueMs }
         : {}),
     });
+    // The launcher is a fixed stub; the body it evaluates is one launch-environment string with its own bound.
     const scriptBytes = Buffer.byteLength(bootstrap.script, "utf8");
-    if (scriptBytes > PROVIDER_COMMAND_BYTES)
+    const bodyBytes = Buffer.byteLength(bootstrap.env[BOOTSTRAP_ENV_NAME] ?? "", "utf8");
+    if (scriptBytes > PROVIDER_COMMAND_BYTES || bodyBytes > BOOTSTRAP_ENV_BYTES)
       throw new DomainError(
         "INVALID_ARGUMENT",
-        `The launch script is ${scriptBytes} bytes, above the provider's ${PROVIDER_COMMAND_BYTES}-byte command limit. No execution was created.`,
+        `The launch bootstrap is ${bodyBytes} bytes, above its ${BOOTSTRAP_ENV_BYTES}-byte limit. No execution was created.`,
         {
           recovery:
-            "Shorten the working directory, the tools directory, the configured path or the checkout paths; the command's own text is not part of the launch script.",
+            "Shorten the working directory, the tools directory, the configured path or the checkout paths; the command's own text is not part of the bootstrap.",
         },
       );
     let resolveProcessDone: () => void = () => undefined;

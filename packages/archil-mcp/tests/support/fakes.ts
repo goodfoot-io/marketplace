@@ -30,6 +30,7 @@ import type { ExecInput } from "../../src/contracts.js";
 import { ExecutionManager, type ManagerConfig, type OwnershipLedger } from "../../src/execution-manager.js";
 import type { LogFields, Logger } from "../../src/logging.js";
 import { TranscriptSpool } from "../../src/output/transcript.js";
+import { BOOTSTRAP_ENV_NAME } from "../../src/runtime.js";
 import { TokenCodec } from "../../src/tokens.js";
 
 const encoder = new TextEncoder();
@@ -533,6 +534,20 @@ export async function until(check: () => boolean | Promise<boolean>, timeoutMs =
     if (Date.now() > deadline) throw new Error("condition not reached in time");
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+}
+
+/**
+ * The whole guest launch text of a start or run: the fixed launcher stub and
+ * the Bash body it evaluates from the launch environment.
+ *
+ * @param spec - A recorded start or run, or undefined when there was none
+ * @param spec.script - The launcher passed as the provider command
+ * @param spec.env - The launch environment, holding the body
+ * @returns The launcher and the body, joined by a newline; empty without a spec
+ */
+export function launchText(spec: { script: string; env: Readonly<Record<string, string>> } | undefined): string {
+  if (spec === undefined) return "";
+  return `${spec.script}\n${spec.env[BOOTSTRAP_ENV_NAME] ?? ""}`;
 }
 
 /**
