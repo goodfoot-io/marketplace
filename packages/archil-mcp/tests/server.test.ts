@@ -401,6 +401,38 @@ describe("tools/call", () => {
     expect(requests).toHaveLength(0);
   });
 
+  it.skip("teaches exec_command's shape when the call uses cmd", async () => {
+    const { client, harness, requests } = await connect();
+    const result = await call(client, "exec_command", { cmd: "ls" });
+    expect(result.isError).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain("Error INVALID_ARGUMENT: ");
+    expect(text).toContain('"cmd"');
+    expect(text).toContain('did you mean "command"');
+    expect(text).toMatch(/exec_command accepts: command \(required\),[^.]*\bcheckoutPaths\b[^.]*\bwaitSeconds\b/u);
+    expect(text).toContain('exec_command {"command":"ls"}');
+    expect(harness.serverless.starts).toHaveLength(0);
+    expect(harness.dedicated.creates).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
+  it.skip("teaches edit_file's nested shape when the edits use old_string and new_string", async () => {
+    const { client, requests } = await connect();
+    const result = await call(client, "edit_file", {
+      path: "notes.txt",
+      edits: [{ old_string: "old", new_string: "new" }],
+    });
+    expect(result.isError).toBe(true);
+    const text = textOf(result);
+    expect(text).toContain("Error INVALID_ARGUMENT: ");
+    expect(text).toContain("edits.0");
+    expect(text).toContain('did you mean "oldText"');
+    expect(text).toContain('did you mean "newText"');
+    expect(text).toContain("Each edits item accepts: oldText (required), newText (required), replaceAll.");
+    expect(text).toContain('edit_file {"path":"notes.txt","edits":[{"oldText":"old","newText":"new"}]}');
+    expect(requests).toHaveLength(0);
+  });
+
   it("accepts a valid surrogate pair", async () => {
     const { client, harness } = await connect();
     const result = await call(client, "exec_command", { command: "echo 😀", timeoutSeconds: 60 });

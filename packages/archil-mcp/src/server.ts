@@ -22,6 +22,7 @@ import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
 import type { FileTools } from "./files.js";
 import { composeInstructions } from "./instructions.js";
+import { createArgumentGuide } from "./invalid-arguments.js";
 import type { Logger } from "./logging.js";
 import { ExecutionTaskStore } from "./task-store.js";
 import { type ToolResultLimits, toCallToolResult, toErrorResult } from "./tool-result.js";
@@ -126,6 +127,7 @@ type Handler = (input: unknown, ctx: ServerContext) => Promise<Record<string, un
  */
 export function createServer(deps: ServerDependencies, era: ServerEra): McpServer {
   const schemas = buildInputSchemas(deps.defaults);
+  const guideFor = createArgumentGuide(schemas);
   const limits: ToolResultLimits = {
     resultBytes: deps.resultBytes ?? DEFAULT_LIMITS.resultBytes,
     outgoingMessageBytes: deps.outgoingMessageBytes,
@@ -202,6 +204,7 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
     const annotation = ANNOTATIONS[name];
     const handler = handlers[name];
     const maxResultSizeChars = MAX_RESULT_SIZE_CHARS[name];
+    const guide = guideFor(name);
     server.registerTool(
       name,
       {
@@ -238,7 +241,7 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           answer = await handler(input, ctx);
         } catch (error) {
           isError = true;
-          answer = toErrorResult(error);
+          answer = toErrorResult(error, guide);
         } finally {
           // A task answer ends progress too: the client follows the task from here.
           stopProgress();

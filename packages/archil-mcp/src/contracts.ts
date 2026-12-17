@@ -51,6 +51,24 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only; symlinks appear as empty files and are not followed, and a directory under a symlinked directory reads as NOT_FOUND: use exec_command.",
 });
 
+/**
+ * A minimal valid call per tool, shown in the recovery of an `INVALID_ARGUMENT`
+ * error as `<tool> <JSON body>`. Each body must pass its tool's input schema.
+ */
+export const TOOL_EXAMPLES: Readonly<Record<ToolName, Readonly<Record<string, unknown>>>> = Object.freeze({
+  exec_command: { command: "ls" },
+  read_process: { executionId: "<id>" },
+  write_stdin: { executionId: "<id>", data: "y\n" },
+  terminate_process: { executionId: "<id>" },
+  list_processes: {},
+  read_file: { path: "notes.txt" },
+  write_file: { path: "notes.txt", content: "text" },
+  edit_file: { path: "notes.txt", edits: [{ oldText: "old", newText: "new" }] },
+  list_files: { path: "." },
+  stat_file: { path: "notes.txt" },
+  glob: { pattern: "**/*.ts" },
+});
+
 export interface StartupDefaults {
   vcpuCount: number;
   memSizeMib: number;

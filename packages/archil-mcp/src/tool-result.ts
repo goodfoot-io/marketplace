@@ -11,6 +11,7 @@
 
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import { DomainError, errorMessage } from "./errors.js";
+import type { ArgumentGuide, ArgumentIssue } from "./invalid-arguments.js";
 import { renderResult } from "./response-text.js";
 import { textBytes } from "./result-budget.js";
 
@@ -90,16 +91,17 @@ function serializedBytes(text: string): number {
  * anything else becomes `OUTCOME_UNKNOWN`.
  *
  * @param error - The thrown value
+ * @param _guide - The called tool's argument guide, which teaches the expected shape; omitted for internal re-parses
  * @returns A structured error result under the documented error contract
  */
-export function toErrorResult(error: unknown): Record<string, unknown> {
+export function toErrorResult(error: unknown, _guide?: ArgumentGuide): Record<string, unknown> {
   if (error instanceof DomainError) return error.result();
   if (isZodError(error)) return new DomainError("INVALID_ARGUMENT", formatIssues(error.issues)).result();
   return new DomainError("OUTCOME_UNKNOWN", `The request failed unexpectedly: ${errorMessage(error)}`).result();
 }
 
 interface ZodLikeError {
-  issues: ReadonlyArray<{ path: ReadonlyArray<PropertyKey>; message: string }>;
+  issues: readonly ArgumentIssue[];
 }
 
 function isZodError(error: unknown): error is ZodLikeError {
