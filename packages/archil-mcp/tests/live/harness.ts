@@ -224,7 +224,6 @@ export class LiveServer {
         executionId: start.executionId,
         cursor: last.nextCursor,
         waitSeconds: 20,
-        knownStateVersion: last.stateVersion,
       });
       if (last.isError) throw new Error(`read_process failed: ${JSON.stringify(last)}`);
       output += textOf(last);

@@ -84,6 +84,8 @@ const REATTACH_ATTEMPTS = 3;
 const CONFLICT_LISTING_MS = 3_000;
 /** Most blocking checkouts one conflict message names. */
 const CONFLICT_BLOCKERS_SHOWN = 5;
+/** Where a reader with an unusable cursor continues: its latest cursor, or an explicit start. */
+const CURSOR_INVALID_RECOVERY = "Pass the Next cursor from the latest result for this execution, or read with from.";
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
@@ -2120,7 +2122,7 @@ export class ExecutionManager {
       waitSeconds * 1000,
       input.maxOutputBytes,
       signal,
-      () => this.stateWake(record, undefined, initialVersion),
+      () => this.stateWake(record, initialVersion),
       false,
       start.wakeAt,
     );
@@ -2258,7 +2260,7 @@ export class ExecutionManager {
         waitSeconds * 1000,
         input.maxOutputBytes,
         signal,
-        () => this.stateWake(record, input.knownStateVersion, initialVersion),
+        () => this.stateWake(record, initialVersion),
         options.returnOnFirstOutput === true,
         wakeAt,
       );
@@ -2732,7 +2734,6 @@ export class ExecutionManager {
       startError: record.startError,
       stdinOpen: this.stdinOpen(record),
       terminal: record.terminal,
-      stateVersion: record.stateVersion,
       outputClosed: record.transcript.closed,
       totalOutputBytes: record.transcript.retainedBytes,
       outputLoss: loss,
@@ -2790,11 +2791,13 @@ export class ExecutionManager {
     const payload = this.deps.codec.openCursor(cursor);
     if (payload === undefined || payload.execution !== record.cursorHandle)
       throw new DomainError("CURSOR_INVALID", "The cursor was not issued for this execution by this server instance.", {
-        context: { executionId: record.executionId, restartCursor: this.cursor(record, record.transcript.earliest) },
+        context: { executionId: record.executionId },
+        recovery: CURSOR_INVALID_RECOVERY,
       });
     if (payload.position > record.transcript.latest)
       throw new DomainError("CURSOR_INVALID", "The cursor is beyond the retained output.", {
-        context: { executionId: record.executionId, restartCursor: this.cursor(record, record.transcript.earliest) },
+        context: { executionId: record.executionId },
+        recovery: CURSOR_INVALID_RECOVERY,
       });
     if (payload.position < record.transcript.earliest)
       throw new DomainError("CURSOR_EXPIRED", "Output before the earliest retained position is no longer available.", {
@@ -2932,17 +2935,14 @@ export class ExecutionManager {
    * Whether a state change should end a read's wait before any output arrives.
    *
    * @param record - Execution being observed
-   * @param knownStateVersion - The caller's last observed version, if it passed one
    * @param initialVersion - The version when the call began
    * @returns True for a change worth reporting while the command is active
    */
-  private stateWake(record: ExecutionRecord, knownStateVersion: number | undefined, initialVersion: number): boolean {
+  private stateWake(record: ExecutionRecord, initialVersion: number): boolean {
     // After the command has ended, cleanup and durability move through several
     // internal steps; only the final state, which `resting` detects, is worth a response.
     if (this.ended(record)) return false;
-    // A version older than the call is stale; it must not end the wait before any change.
-    const baseline = knownStateVersion === undefined ? initialVersion : Math.max(knownStateVersion, initialVersion);
-    return record.stateVersion > baseline;
+    return record.stateVersion > initialVersion;
   }
 
   private ended(record: ExecutionRecord): boolean {

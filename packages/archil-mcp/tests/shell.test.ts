@@ -6,7 +6,7 @@
  * @summary Unit tests for shell line parsing, command execution mapping and built-ins
  */
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { ExecInput, ReadInput, TerminateInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import type { ReadOptions } from "../src/execution-manager.js";
@@ -20,6 +20,7 @@ import {
   TIMEOUT_STATUS,
   ZERO_WAIT_POLL_MS,
 } from "../src/shell.js";
+import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
 
 type Event = { stream: "stdout" | "stderr"; data: string };
 type Final = Record<string, unknown>;
@@ -97,7 +98,6 @@ class FakeExecutor implements ShellExecutor {
       exitReason: null,
       output: events.map((event, sequence) => ({ sequence, offset: 0, ...event })),
       nextCursor: `cursor-${version}`,
-      stateVersion: version,
       outputLoss: null,
       observationComplete: done,
       durability: done ? { status: "confirmed", detail: "ok" } : { status: "pending", detail: "" },
@@ -477,5 +477,55 @@ describe("local built-ins", () => {
     expect(await h.shell.runLine("quit")).toEqual({ kind: "exit", status: 4 });
     expect(await h.shell.runLine("exit x")).toEqual({ kind: "continue" });
     expect(h.stderr()).toBe("archil-mcp: exit: x: numeric argument required.\n");
+  });
+});
+
+describe("state changes against the real execution manager", () => {
+  const managers: Harness[] = [];
+  afterEach(() => {
+    for (const created of managers.splice(0)) created.dispose();
+  });
+
+  /**
+   * Build a shell over a real execution manager whose reads may wait the full 20 seconds.
+   *
+   * @param process - The remote process every started command runs as
+   * @returns The shell and its collected stdout
+   */
+  function realShell(process: () => FakeProcess) {
+    const manager = createHarness({ config: { maxWaitSeconds: 20 } });
+    managers.push(manager);
+    manager.serverless.onStart = process;
+    const out: string[] = [];
+    const shell = new Shell({
+      executor: manager.manager,
+      stdout: { write: (text) => void out.push(text) },
+      stderr: { write: () => undefined },
+      workdir: "/mnt/archil",
+      vcpuCount: 2,
+      memSizeMib: 4096,
+      timeoutSeconds: 300,
+      maxWaitSeconds: 20,
+    });
+    return { shell, stdout: () => out.join("") };
+  }
+
+  it("reports a silent command that ends during a read without waiting out the read", async () => {
+    const h = realShell(() => new FakeProcess().finishLater({ status: "completed", exitCode: 3, reason: null }, 300));
+    const started = Date.now();
+    await h.shell.runLine("sleep 0.3");
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(h.shell.status).toBe(3);
+  });
+
+  it("reports a command that ended between two reads at once", async () => {
+    const h = realShell(() =>
+      new FakeProcess().emit("stdout", "done\n").finishLater({ status: "completed", exitCode: 0, reason: null }, 1),
+    );
+    const started = Date.now();
+    await h.shell.runLine("echo done");
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(h.shell.status).toBe(0);
+    expect(h.stdout()).toBe("done\n");
   });
 });

@@ -393,7 +393,7 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 | `operationId` | string, 1–128 chars | — | Reusing the same ID and arguments returns the original execution; conflicting arguments fail. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
-| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
+| `verbose` | boolean | `false` | Return the full execution record. |
 
 ### `read_process`
 
@@ -415,9 +415,8 @@ Results are compact by default: a grouped status line, output when there is any,
 | `waitSeconds` | integer, 0–50 | `10` | Waiting does not extend the execution deadline. |
 | `until` | `"output"` or `"exit"` | — | Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
-| `knownStateVersion` | integer, 0–9,007,199,254,740,991 | — | State version from a verbose record; the wait ends when it changes. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
-| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
+| `verbose` | boolean | `false` | Return the full execution record. |
 
 Do not combine `cursor` and `from`.
 
@@ -442,7 +441,7 @@ Input written before the environment is ready is queued and delivered in order. 
 | `waitSeconds` | integer, 0–50 | `1` | Wait starts after input is handed off and does not extend the execution deadline. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
-| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
+| `verbose` | boolean | `false` | Return the full execution record. |
 
 At least one must hold: `data` is non-empty, or `closeStdin` is `true`.
 
@@ -464,7 +463,7 @@ The stop is a hard one: the command receives no signal it could handle, so it ca
 | `waitSeconds` | integer, 0–50 | `10` | Waits for stop and cleanup confirmation; zero returns after requesting the stop. |
 | `maxOutputBytes` | integer, 4–65,536 | `24576` | Maximum output bytes in this page. |
 | `raw` | boolean | `false` | Return output exactly as received, including escapes and carriage-return redraws. |
-| `verbose` | boolean | `false` | Return the full execution record, including stateVersion. |
+| `verbose` | boolean | `false` | Return the full execution record. |
 
 Do not combine `cursor` and `from`.
 
@@ -485,7 +484,7 @@ A page fits the result byte budget; when the result ends with `Continue with con
 | `operationId` | string, 1–128 chars | — | Retry ID to look up, including completed results; not found does not prove the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
-| `verbose` | boolean | `false` | Return full records, including timestamps and stateVersion. |
+| `verbose` | boolean | `false` | Return full records, including timestamps. |
 
 Do not combine `operationId` and `continuationToken`.
 

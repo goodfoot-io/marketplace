@@ -54,8 +54,8 @@ export const FAILED_TO_START_STATUS = 125;
 
 const READ_PAGE_BYTES = 65_536;
 /**
- * The shell reads full records: it follows `stateVersion`, `observationComplete`
- * and `completionConfirmed`, and reports durability and exit details, which the
+ * The shell reads full records: it follows `observationComplete` and
+ * `completionConfirmed`, and reports durability and exit details, which the
  * compact form leaves out. Output is passed through as received.
  */
 const RECORD_FORM = { raw: true, verbose: true } as const;
@@ -395,7 +395,6 @@ export class Shell {
             ...(typeof record.nextCursor === "string" ? { cursor: record.nextCursor } : {}),
             waitSeconds: this.options.maxWaitSeconds,
             maxOutputBytes: READ_PAGE_BYTES,
-            ...(typeof record.stateVersion === "number" ? { knownStateVersion: record.stateVersion } : {}),
             ...RECORD_FORM,
           },
           detach,

@@ -94,7 +94,7 @@ const raw = z
   .boolean()
   .default(false)
   .describe("Return output exactly as received, including escapes and carriage-return redraws.");
-const verbose = z.boolean().default(false).describe("Return the full execution record, including stateVersion.");
+const verbose = z.boolean().default(false).describe("Return the full execution record.");
 
 /**
  * Reject a read that names both a cursor and a `from` position.
@@ -231,13 +231,6 @@ export function buildInputSchemas(defaults: StartupDefaults) {
             'Defaults to "output", which returns after a burst of output. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output.',
           ),
         maxOutputBytes: outputBytes,
-        knownStateVersion: z
-          .number()
-          .int()
-          .min(0)
-          .max(Number.MAX_SAFE_INTEGER)
-          .optional()
-          .describe("State version from a verbose record; the wait ends when it changes."),
         raw,
         verbose,
       })
@@ -308,7 +301,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         ).optional(),
         limit: z.number().int().min(1).max(100).default(100).describe("Maximum execution records to return."),
         continuationToken: previousPageToken.optional(),
-        verbose: z.boolean().default(false).describe("Return full records, including timestamps and stateVersion."),
+        verbose: z.boolean().default(false).describe("Return full records, including timestamps."),
       })
       .strict()
       .refine((value) => value.operationId === undefined || value.continuationToken === undefined, {
@@ -593,7 +586,6 @@ const executionSummary = {
   startError: startError.nullable(),
   stdinOpen: z.boolean(),
   terminal: z.boolean(),
-  stateVersion: count,
   outputClosed: z.boolean(),
   totalOutputBytes: count,
   outputLoss: outputLoss.nullable(),

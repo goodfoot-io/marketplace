@@ -1067,43 +1067,43 @@ describe("observation", () => {
     expect(last.observationComplete).toBe(true);
   });
 
-  it("waits for new output, ignores a stale known state version, and stops waiting on abort", async () => {
+  it("waits for new output, ends the wait when the command ends quietly, and stops waiting on abort", async () => {
     const h = harness();
     const process = new FakeProcess();
     h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ command: "slow" }))) as Execution;
     const cursor = String(started.nextCursor);
 
-    // A knownStateVersion older than the call's starting version is stale and does not end the wait.
-    const stale = Date.now();
-    const known = await h.manager.readProcess(
-      read(started.executionId, { cursor, waitSeconds: 1, knownStateVersion: 0 }),
-    );
-    expect(Date.now() - stale).toBeGreaterThanOrEqual(800);
-    expect(known.status).toBe("running");
-    expect(known.output).toEqual([]);
+    // With no output and no state change, a read waits out its full wait.
+    const quiet = Date.now();
+    const idle = await h.manager.readProcess(read(started.executionId, { cursor, waitSeconds: 1 }));
+    expect(Date.now() - quiet).toBeGreaterThanOrEqual(800);
+    expect(idle.status).toBe("running");
+    expect(idle.output).toEqual([]);
 
     setTimeout(() => process.emit("stdout", "late\n"), 100);
-    const waited = await h.manager.readProcess(
-      read(started.executionId, { cursor, waitSeconds: 2, knownStateVersion: Number(started.stateVersion) }),
-    );
+    const waited = await h.manager.readProcess(read(started.executionId, { cursor, waitSeconds: 2 }));
     expect(outputText(waited)).toBe("late\n");
 
     const controller = new AbortController();
     setTimeout(() => controller.abort(), 100);
     const aborted = Date.now();
     const result = await h.manager.readProcess(
-      read(started.executionId, {
-        cursor: String(waited.nextCursor),
-        waitSeconds: 2,
-        knownStateVersion: Number(waited.stateVersion),
-      }),
+      read(started.executionId, { cursor: String(waited.nextCursor), waitSeconds: 2 }),
       controller.signal,
     );
     expect(Date.now() - aborted).toBeLessThan(1500);
     expect(result.status).toBe("running");
     expect(process.killed).toBe(0);
-    process.finish({ status: "completed", exitCode: 0, reason: null });
+
+    // A state change during the call ends the wait even though no output arrives.
+    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 100);
+    const ending = Date.now();
+    const ended = await h.manager.readProcess(
+      read(started.executionId, { cursor: String(result.nextCursor), waitSeconds: 5 }),
+    );
+    expect(Date.now() - ending).toBeLessThan(2000);
+    expect(ended.status).toBe("exited");
   });
 
   it("rejects forged and foreign cursors and distinguishes stale handles", async () => {
@@ -1113,9 +1113,12 @@ describe("observation", () => {
     expect(String(a.nextCursor).length).toBeLessThanOrEqual(24);
     expect(a.nextCursor).not.toBe(b.nextCursor);
     expect((await h.manager.readProcess(read(a.executionId, { cursor: String(a.nextCursor) }))).status).toBe("exited");
-    expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: String(b.nextCursor) })))).code).toBe(
-      "CURSOR_INVALID",
-    );
+    const crossed = await rejection(h.manager.readProcess(read(a.executionId, { cursor: String(b.nextCursor) })));
+    expect(crossed.code).toBe("CURSOR_INVALID");
+    // Restarting from the earliest retained output would replay it all; the error points at the latest cursor instead.
+    expect(crossed.context.restartCursor).toBeUndefined();
+    expect(crossed.context.executionId).toBe(a.executionId);
+    expect(crossed.recovery).toBe("Pass the Next cursor from the latest result for this execution, or read with from.");
     expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: "forged.token" })))).code).toBe(
       "CURSOR_INVALID",
     );

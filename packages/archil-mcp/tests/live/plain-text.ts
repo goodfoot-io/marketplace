@@ -51,7 +51,7 @@ export function parseToolResponse(name: string, response: ToolResponse): Result 
 export function parseToolText(name: string, text: string, isError: boolean): Result {
   if (isError || text.startsWith("Error ")) return parseErrorText(text);
   if (name === "exec_command" || name === "read_process" || name === "write_stdin" || name === "terminate_process")
-    return text.includes("\nStatus: ") && text.includes("\nState version: ")
+    return text.includes("\nStatus: ") && text.includes("\nRecord: ")
       ? parseVerboseExecution(name, text)
       : parseCompactExecution(name, text);
   if (name === "list_files") return parseFileListing(text);
@@ -118,7 +118,6 @@ function parseVerboseExecution(name: string, text: string): Result {
     else if (line.startsWith("Status: ")) parseStatusText(line.slice("Status: ".length), result);
     else if (line.startsWith("Exit reason: ")) result.exitReason = line.slice("Exit reason: ".length);
     else if (line.startsWith("Flags: ")) parseFlagsLine(line.slice("Flags: ".length), result);
-    else if (line.startsWith("State version: ")) result.stateVersion = Number(line.slice("State version: ".length));
     else if (line.startsWith("Cleanup ")) result.cleanup = parseStateLine(line.slice("Cleanup ".length));
     else if (line.startsWith("Durability ")) result.durability = parseStateLine(line.slice("Durability ".length));
     else if (line.startsWith("Output loss: ")) result.outputLoss = parseOutputLoss(line.slice("Output loss: ".length));

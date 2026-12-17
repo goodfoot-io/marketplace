@@ -118,7 +118,7 @@
           },
           "verbose": {
             "default": false,
-            "description": "Return the full execution record, including stateVersion.",
+            "description": "Return the full execution record.",
             "type": "boolean"
           }
         },
@@ -187,12 +187,6 @@
             "minimum": 4,
             "maximum": 65536
           },
-          "knownStateVersion": {
-            "description": "State version from a verbose record; the wait ends when it changes.",
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 9007199254740991
-          },
           "raw": {
             "default": false,
             "description": "Return output exactly as received, including escapes and carriage-return redraws.",
@@ -200,7 +194,7 @@
           },
           "verbose": {
             "default": false,
-            "description": "Return the full execution record, including stateVersion.",
+            "description": "Return the full execution record.",
             "type": "boolean"
           }
         },
@@ -297,7 +291,7 @@
           },
           "verbose": {
             "default": false,
-            "description": "Return the full execution record, including stateVersion.",
+            "description": "Return the full execution record.",
             "type": "boolean"
           }
         },
@@ -391,7 +385,7 @@
           },
           "verbose": {
             "default": false,
-            "description": "Return the full execution record, including stateVersion.",
+            "description": "Return the full execution record.",
             "type": "boolean"
           }
         },
@@ -460,7 +454,7 @@
           },
           "verbose": {
             "default": false,
-            "description": "Return full records, including timestamps and stateVersion.",
+            "description": "Return full records, including timestamps.",
             "type": "boolean"
           }
         },

@@ -536,7 +536,6 @@ describe("verbose results", () => {
       startError: null,
       stdinOpen: false,
       terminal: true,
-      stateVersion: 4,
       outputClosed: true,
       totalOutputBytes: 6,
       outputLoss: null,
@@ -566,7 +565,6 @@ describe("verbose results", () => {
         "Times: accepted 2026-12-15T00:00:00.000Z; started 2026-12-15T00:00:00.100Z; exited 2026-12-15T00:00:00.200Z; deadline 2026-12-15T00:05:00.000Z",
         "Status: Exited with code 0 in 0.2s",
         "Flags: terminal output; output closed; completion confirmed",
-        "State version: 4",
         "Cleanup confirmed: the execution environment is stopped and deleted.",
         "Durability confirmed: a clean stop flushed the shared workspace before deletion.",
         "Retention: 3600s; expires 2026-12-15T01:00:00.000Z",
@@ -612,7 +610,6 @@ describe("verbose results", () => {
       startError: null,
       stdinOpen: true,
       terminal: false,
-      stateVersion: 2,
       outputClosed: false,
       totalOutputBytes: 4,
       outputLoss: null,
@@ -781,7 +778,6 @@ describe("list_processes states", () => {
           startError: null,
           stdinOpen: false,
           terminal: false,
-          stateVersion: 2,
           outputClosed: true,
           totalOutputBytes: 0,
           outputLoss: null,
@@ -796,7 +792,7 @@ describe("list_processes states", () => {
     expect(verbose).toContain("- exe-2 (build): make");
     expect(verbose).toContain("  Status: Exited with code 0 in 0.2s");
     expect(verbose).toContain("  Flags: output closed; completion confirmed");
-    expect(verbose).toContain("  State version: 2");
+    expect(verbose).not.toContain("State version");
     expect(verbose).not.toContain("  Command: make");
   });
 });

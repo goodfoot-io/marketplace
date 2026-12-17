@@ -454,8 +454,6 @@ function verboseLines(result: Result, indent: string): string[] {
   if (result.completionConfirmed === true) flags.push("completion confirmed");
   if (result.invalidUtf8Observed === true) flags.push("invalid UTF-8 observed");
   if (flags.length > 0) lines.push(`${indent}Flags: ${flags.join("; ")}`);
-  const stateVersion = num(result, "stateVersion");
-  if (stateVersion !== undefined) lines.push(`${indent}State version: ${stateVersion}`);
   if (result.cleanup !== undefined && isObj(result.cleanup)) {
     const cleanupStatus = humanWords(str(result.cleanup, "status") ?? "unknown");
     const detail = str(result.cleanup, "detail");

@@ -106,7 +106,7 @@ describe("runtime-enforced constructs", () => {
     ["exec_command", { command: "x", maxOutputBytes: 3 }],
     ["exec_command", { command: "" }],
     ["read_process", { executionId: "e", waitSeconds: 61 }],
-    ["read_process", { executionId: "e", knownStateVersion: -1 }],
+    ["read_process", { executionId: "e", knownStateVersion: 1 }],
     ["write_file", { path: "a", content: "", mode: 512 }],
     ["write_file", { path: "a", content: "", encoding: "hex" }],
     ["list_processes", { limit: 101 }],

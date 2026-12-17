@@ -103,7 +103,6 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 | `Exit reason: <reason>` | Archil's reason the command ended when it is not already part of the status phrase. |
 | `Start error: <CODE> — <message>` | A start failure if the status phrase did not already carry it. |
 | `Flags: …` | Present facts only: `terminal output`, `output closed`, `completion confirmed`, `invalid UTF-8 observed`. |
-| `State version: <n>` | A counter that increases on every state change. Pass it back as `knownStateVersion` to wait for the next change. |
 | `Cleanup <status>: <detail>` | Cleanup state and detail (always present in verbose results). See [Cleanup and durability](#cleanup-and-durability). |
 | `Durability <status>: <detail>` | Durability state and detail (always present in verbose results). |
 | `Output loss: [~]<n> bytes dropped (<reason>)` | Present only when output was discarded. |
@@ -202,7 +201,7 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 
 **Waiting.** `read_process` waits up to `waitSeconds` (default 10, at most 50, or the server's `--max-wait-seconds` if that is lower) for output new to the call or a state change, and returns early when any of these happens:
 - new output arrives and then stays quiet for about a second, or fills the page
-- while the command is starting or running, the state changes past whichever is newer of `knownStateVersion` and the version at the call's start (the starting version applies when `knownStateVersion` is omitted or older)
+- while the command is starting or running, its state changes after the call began
 - the execution reaches its final state
 
 With `until: "exit"` only the last applies: the read waits through output and state changes until the command has ended and its result is final, or `waitSeconds` passes. Without `cursor` or `from` it then returns the end of the output, as `from: "end"` does, so following a long command costs a few reads that each return its latest lines.
@@ -215,7 +214,7 @@ Once a command has ended, its cleanup and durability pass through several steps.
 
 A wait that times out, or an MCP request cancellation, ends only the wait, never the command.
 
-**Cursors.** Cursors are short opaque strings bound to this server instance and one execution. A cursor from another execution or server returns `CURSOR_INVALID` with a `restartCursor: …` context line. If old output was discarded, a cursor from before the earliest retained output returns `CURSOR_EXPIRED` with a `restartCursor: …` line and `outputLoss` context lines naming the reason, dropped bytes and whether the count is exact.
+**Cursors.** Cursors are short opaque strings bound to this server instance and one execution. A cursor from another execution or server, or beyond the retained output, returns `CURSOR_INVALID` with an `executionId: …` context line; to continue, pass the `Next cursor` from the latest result for this execution, or read with `from`. If old output was discarded, a cursor from before the earliest retained output returns `CURSOR_EXPIRED` with a `restartCursor: …` line and `outputLoss` context lines naming the reason, dropped bytes and whether the count is exact.
 
 ## Sending input
 
@@ -262,7 +261,7 @@ With `includeServerInfo: true`, the result starts with labeled lines:
 
 With `operationId`, the result starts with an `Operation <id>: …` line instead of `Executions:`. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
 
-With `verbose: true`, each entry is a bullet followed by indented labeled lines from the full record (`Status:`, `Record:`, `CWD:`, `Resources:`, `Times:`, `Flags:`, `State version:`, `Cleanup …`, `Durability …`, `Retention:`, …), without its output page.
+With `verbose: true`, each entry is a bullet followed by indented labeled lines from the full record (`Status:`, `Record:`, `CWD:`, `Resources:`, `Times:`, `Flags:`, `Cleanup …`, `Durability …`, `Retention:`, …), without its output page.
 
 Listing never creates compute.
 

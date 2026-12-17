@@ -338,7 +338,7 @@ describe("tools/call", () => {
     const verbose = textOf(await call(client, "read_process", { executionId, from: "start", verbose: true }));
     expect(verbose).toContain(`server ${harness.instanceId}`);
     expect(verbose).toContain("completion confirmed");
-    expect(verbose).toContain("State version: ");
+    expect(verbose).not.toContain("State version");
     const refused = await call(client, "read_process", {
       executionId,
       cursor: "cursor-from-result",
@@ -346,6 +346,12 @@ describe("tools/call", () => {
     });
     expect(refused.isError).toBe(true);
     expect(textOf(refused)).toContain("Error INVALID_ARGUMENT: ");
+    // The removed knownStateVersion is an unknown key like any other, not a tolerated no-op.
+    const removed = await call(client, "read_process", { executionId, knownStateVersion: 1 });
+    expect(removed.isError).toBe(true);
+    expect(textOf(removed)).toContain("Error INVALID_ARGUMENT: ");
+    expect(textOf(removed)).toContain("Unrecognized key");
+    expect(textOf(removed)).toContain("knownStateVersion");
   });
 
   it("keeps a default page of ordinary text well under 40,000 plain-text bytes", async () => {
