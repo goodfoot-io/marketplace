@@ -2998,15 +2998,30 @@ export class ExecutionManager {
       if (this.safeCompleted(record) && (record.completedAt ?? Number.POSITIVE_INFINITY) < cutoff) this.evict(record);
   }
 
+  /**
+   * Whether a finished task's record is held past the record limit: its
+   * result has not been delivered and the last `ttlMs` sent has not passed.
+   *
+   * @param record - Execution that may be bound to a task
+   * @returns True while the record must survive the record limit
+   */
+  private pinned(record: ExecutionRecord): boolean {
+    const task = record.task;
+    return task !== null && !task.released && task.terminal !== null && Date.now() < task.promisedUntil;
+  }
+
   private enforceRecordLimit(): void {
+    this.sweepTaskWindows();
     const completed = [...this.records.values()]
-      .filter((record) => this.safeCompleted(record))
+      .filter((record) => this.safeCompleted(record) && !this.pinned(record))
       .sort((a, b) => (a.completedAt ?? 0) - (b.completedAt ?? 0));
     for (const record of completed.slice(0, Math.max(0, completed.length - this.deps.config.limits.completedRecords)))
       this.evict(record);
   }
 
   private evict(record: ExecutionRecord): void {
+    // Only time expiry reaches a record still bound, and that is long after any promise.
+    this.releaseTask(record, "window");
     record.transcript.dispose();
     this.records.delete(record.executionId);
     this.providerOffsets.delete(record.executionId);
