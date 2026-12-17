@@ -337,11 +337,16 @@ function parseStatusText(line: string, result: Result): void {
       return text.slice(match[0].length);
     },
     (text, target) => {
-      const match = /^exited with code (-?\d+) in ([\d.]+)s/iu.exec(text);
+      // A reason (such as a named signal) may itself hold commas and semicolons, so it runs to the end of the line.
+      const match = /^exited with code (-?\d+) in ([\d.]+)s(?:: (.*))?/iu.exec(text);
       if (match === null) return undefined;
       target.status = "exited";
       target.exitCode = Number(match[1]);
       target.elapsedSeconds = Number(match[2]);
+      if (match[3] !== undefined) {
+        target.exitReason = match[3];
+        return "";
+      }
       return text.slice(match[0].length);
     },
     (text, target) => {

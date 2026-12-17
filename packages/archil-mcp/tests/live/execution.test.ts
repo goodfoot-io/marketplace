@@ -368,6 +368,35 @@ describe.concurrent("guest environment", () => {
   });
 });
 
+describe.concurrent("shell behavior", () => {
+  it("carries a 60 KiB command in the launch environment and runs it with pipefail, outside every argv", async ({
+    expect,
+  }) => {
+    const marker = `amcp-live-marker-${String(Date.now())}`;
+    // A long comment holds the size; the marker appears only in the command's own text.
+    const command = [
+      `# ${marker} ${"x".repeat(60 * 1024)}`,
+      `pkill -f ${marker}; echo "pkill=$?"`,
+      "false | true",
+    ].join("\n");
+    const { last, output } = await server.complete(await server.call("exec_command", { command }));
+    expect(output).toBe("pkill=1\n");
+    expect(last).toMatchObject({ status: "exited", exitCode: 1 });
+  });
+
+  it("names a signal that ends the command and keeps the wrapper out of its stderr", async ({ expect }) => {
+    const { last, output } = await server.complete(
+      await server.call("exec_command", { command: "echo before; kill -BUS $$" }),
+    );
+    expect(output).toBe("before\n");
+    expect(last).toMatchObject({
+      status: "exited",
+      exitCode: 135,
+      exitReason: "Killed by SIGBUS (signal 7), reported as exit code 135.",
+    });
+  });
+});
+
 describe.concurrent("model-facing results", () => {
   it("returns a compact page and the end of long output", async ({ expect }) => {
     const started = await server.call("exec_command", {
