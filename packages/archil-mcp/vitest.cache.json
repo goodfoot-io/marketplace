@@ -32,6 +32,11 @@
     "packages/archil-mcp/tests/shell-completion.test.ts": [],
     "packages/archil-mcp/tests/init.test.ts": [],
     "packages/archil-mcp/tests/startup.test.ts": [],
+    "packages/archil-mcp/tests/response-text.test.ts": [],
+    "packages/archil-mcp/tests/checkout.test.ts": [],
+    "packages/archil-mcp/tests/checkout-manager.test.ts": [],
+    "packages/archil-mcp/tests/adapters-checkout.test.ts": [],
+    "packages/archil-mcp/tests/delegation-cleanup.test.ts": [],
     "packages/archil-mcp/tests/skills.test.ts": [
       "packages/archil-mcp/skills/archil-mcp/SKILL.md",
       "packages/archil-mcp/README.md"
