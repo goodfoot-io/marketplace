@@ -22,10 +22,12 @@ module.exports = {
           const source = dependency.range.match(/^patch:([^#]+)/)?.[1];
           if (!source) return dependency;
 
-          return {
-            ...dependency,
-            range: structUtils.parseDescriptor(decodeURIComponent(source)).range,
-          };
+          // Rebuild through the struct helper so Yarn recomputes descriptorHash;
+          // spreading the descriptor would retain the patch range's hash.
+          return structUtils.makeDescriptor(
+            dependency,
+            structUtils.parseDescriptor(decodeURIComponent(source)).range
+          );
         },
       },
     };
