@@ -9,7 +9,15 @@ import { ProviderError } from "../src/adapters/types.js";
 import type { ReadInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { reconcileLedger } from "../src/execution-manager.js";
-import { createHarness, execInput, FakeProcess, type Harness, SilentLogger, until } from "./support/fakes.js";
+import {
+  createHarness,
+  execInput,
+  FakeProcess,
+  type Harness,
+  outputText,
+  SilentLogger,
+  until,
+} from "./support/fakes.js";
 
 const harnesses: Harness[] = [];
 function harness(options: Parameters<typeof createHarness>[0] = {}): Harness {
@@ -363,6 +371,62 @@ describe("dedicated checkout ownership", () => {
     expect(h.ledger.entries.size).toBe(0);
     expect(h.logger.events.some((event) => event.name === "execution.checkin_failed")).toBe(true);
     expect(h.logger.events.some((event) => event.name === "delegation.cleanup_succeeded")).toBe(true);
+  });
+
+  it("keeps a plain read's start within the output when the check-in marker is stripped from its end", async () => {
+    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (sandbox) => {
+      sandbox.pendingRefreshes = 0;
+      sandbox.onRun = () => {
+        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        return process
+          .emit("stdout", "command out\n")
+          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
+      };
+    };
+    const started = (await h.manager.execCommand(
+      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
+    )) as Record<string, unknown>;
+    const executionId = started.executionId as string;
+    await until(async () => {
+      const page = await h.manager.readProcess(read(executionId, { from: "start", waitSeconds: 0 }));
+      return (page.totalOutputBytes as number) > 12;
+    });
+    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 200);
+    const page = await h.manager.readProcess(read(executionId, { waitSeconds: 5, verbose: false }));
+    expect(page).toMatchObject({ status: "exited", skippedBytes: 12, output: [] });
+    const next = await h.manager.readProcess(
+      read(executionId, { cursor: page.nextCursor as string, waitSeconds: 0, verbose: false }),
+    );
+    expect(next).toMatchObject({ status: "exited", output: [] });
+  });
+
+  it("does not count output after the call as skipped when the check-in marker is removed before it", async () => {
+    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (sandbox) => {
+      sandbox.pendingRefreshes = 0;
+      sandbox.onRun = () => {
+        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        return process
+          .emit("stdout", "command out\n")
+          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
+      };
+    };
+    const started = (await h.manager.execCommand(
+      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
+    )) as Record<string, unknown>;
+    const executionId = started.executionId as string;
+    await until(async () => {
+      const page = await h.manager.readProcess(read(executionId, { from: "start", waitSeconds: 0 }));
+      return (page.totalOutputBytes as number) > 12;
+    });
+    // Buffered stdout arrives after the marker, so the marker is then removed from the middle of the output.
+    setTimeout(() => process.emit("stdout", "late\n").finish({ status: "completed", exitCode: 0, reason: null }), 100);
+    const page = await h.manager.readProcess(read(executionId, { waitSeconds: 5, verbose: false }));
+    expect(page).toMatchObject({ status: "exited", skippedBytes: 12 });
+    expect(outputText(page)).toBe("late\n");
   });
 
   it("exposes cleanup as unverified when guest check-in and host fallback both fail", async () => {

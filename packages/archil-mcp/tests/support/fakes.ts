@@ -83,7 +83,18 @@ export class FakeProcess implements RemoteProcess {
    * @returns This process, for chaining
    */
   emit(stream: "stdout" | "stderr", text: string, offset?: number): this {
-    const data = encoder.encode(text);
+    return this.emitBytes(stream, encoder.encode(text), offset);
+  }
+
+  /**
+   * Emit raw bytes, which may split a UTF-8 character across chunks.
+   *
+   * @param stream - Output stream the bytes are attributed to
+   * @param data - Bytes queued for the output iterator as given
+   * @param offset - Explicit provider offset across both streams; defaults to the end of the previous output
+   * @returns This process, for chaining
+   */
+  emitBytes(stream: "stdout" | "stderr", data: Uint8Array, offset?: number): this {
     const at = offset ?? this.offset;
     this.offset = Math.max(this.offset, at + data.byteLength);
     this.queue.push({ stream, offset: at, data });

@@ -27,8 +27,8 @@ export interface CleanedTerminalText {
 
 const ESC = 0x1b;
 const CSI_C1 = 0x9b;
-/** Longest incomplete sequence held back for the next page; a longer one is dropped instead. */
-const MAX_HELD_BACK = 4096;
+/** Longest incomplete sequence, in UTF-16 units, held back for the next page; a longer one is dropped instead. */
+export const MAX_HELD_BACK = 4096;
 /**
  * Columns of the pseudo-terminal Archil allocates (80×24). A cursor move names
  * any column it likes and the line is padded out to wherever the next

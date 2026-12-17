@@ -1934,6 +1934,39 @@ describe("reading without a position", () => {
     expect(OUTPUT_SCHEMAS.read_process.safeParse(page).success).toBe(true);
   });
 
+  it("starts before a character whose first byte arrived before the call", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const { started, process } = await quietAfter(h, "old\n");
+    process.emitBytes("stdout", Uint8Array.of(0xe2));
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "end" }))).totalOutputBytes === 5,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    setTimeout(() => process.emitBytes("stdout", Uint8Array.of(0x82, 0xac, 0x6f, 0x6b, 0x0a)), 100);
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2 }));
+    expect(outputText(page)).toBe("€ok\n");
+    expect(page).toMatchObject({ skippedBytes: 4, invalidUtf8Observed: false });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("starts before a terminal escape sequence that began before the call", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n\u001b[3");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ terminal: true }), AbortSignal.abort())) as Execution;
+    await until(
+      async () =>
+        outputText(await h.manager.readProcess(read(started.executionId, { from: "start", raw: true }))) ===
+        "old\n\u001b[3",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    emitLater(process, 100, "2mgreen\u001b[0m\n");
+    const page = await h.manager.readProcess(read(started.executionId, { waitSeconds: 2, verbose: false }));
+    expect(outputText(page)).toBe("green\n");
+    expect(page).toMatchObject({ skippedBytes: 4 });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
   it("pages new output larger than maxOutputBytes from the call position", async () => {
     const h = harness({ outputQuietMs: 200 });
     const { started, process } = await quietAfter(h, "old\n");
@@ -2297,6 +2330,22 @@ describe("write_stdin responses", () => {
       operationId: expect.any(String),
     });
     expect(OUTPUT_SCHEMAS.write_stdin.safeParse(verbose).success).toBe(true);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("starts the response before a character whose first byte arrived before the input", async () => {
+    const h = harness({ outputQuietMs: 200 });
+    const process = new FakeProcess().emit("stdout", "old\n").emitBytes("stdout", Uint8Array.of(0xe2));
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "end" }))).totalOutputBytes === 5,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    setTimeout(() => process.emitBytes("stdout", Uint8Array.of(0x82, 0xac, 0x6f, 0x6b, 0x0a)), 100);
+    const response = await h.manager.writeStdin(write(started.executionId, { data: "go\n", waitSeconds: 2 }));
+    expect(outputText(response)).toBe("€ok\n");
+    expect(response).toMatchObject({ invalidUtf8Observed: false });
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 

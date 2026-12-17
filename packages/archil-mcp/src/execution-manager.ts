@@ -272,6 +272,16 @@ interface PageRequest {
   effectiveWait: number;
 }
 
+/** Where a response's output page begins, captured when the call starts. */
+interface PageOrigin {
+  /** Transcript position the page starts at. */
+  position: number;
+  /** Output must pass this position before the wait for new output ends. */
+  wakeAt: number;
+  /** The transcript's removal count when `position` was taken, so later removals can be accounted for. */
+  removals: number;
+}
+
 /** Options the MCP tools do not expose, for the local shell. */
 export interface ReadOptions {
   /**
@@ -2014,8 +2024,16 @@ export class ExecutionManager {
       data: Buffer.from(bytes).toString("base64"),
       closeStdin: input.closeStdin,
     });
-    // The page starts where the response to this input can begin, unless the caller names an earlier position.
-    const start = input.cursor === undefined ? record.transcript.latest : this.position(record, input.cursor);
+    // The page starts where the response to this input can begin, unless the caller names an earlier position;
+    // it waits for output past the current end either way.
+    const transcript = record.transcript;
+    const position =
+      input.cursor === undefined ? transcript.latestPageStart(record.terminal) : this.position(record, input.cursor);
+    const start: PageOrigin = {
+      position,
+      wakeAt: input.cursor === undefined ? transcript.latest : position,
+      removals: transcript.removalCount,
+    };
     if (input.writeId !== undefined) {
       const existing = record.writes.get(input.writeId);
       if (existing !== undefined) {
@@ -2091,16 +2109,23 @@ export class ExecutionManager {
     write: WriteRecord,
     replayed: boolean,
     input: WriteInput,
-    start: number,
+    start: PageOrigin,
     signal: AbortSignal | undefined,
   ): Promise<Record<string, unknown>> {
     const waitSeconds = write.deliveryStatus === "handedOff" ? this.cappedWait(input.waitSeconds) : 0;
     const initialVersion = record.stateVersion;
-    await this.collect(record, start, waitSeconds * 1000, input.maxOutputBytes, signal, () =>
-      this.stateWake(record, undefined, initialVersion),
+    await this.collect(
+      record,
+      start.position,
+      waitSeconds * 1000,
+      input.maxOutputBytes,
+      signal,
+      () => this.stateWake(record, undefined, initialVersion),
+      false,
+      start.wakeAt,
     );
     const page: PageRequest = {
-      position: start,
+      position: record.transcript.rebase(start.position, start.removals),
       tail: false,
       reportSkipped: false,
       maxOutputBytes: input.maxOutputBytes,
@@ -2207,16 +2232,20 @@ export class ExecutionManager {
     // Waiting for the end is for the result, so an unpositioned read returns the end of the output.
     const tail = input.from === "end" || (untilExit && input.cursor === undefined && input.from === undefined);
     const latestAtCall = record.transcript.latest;
+    const removalsAtCall = record.transcript.removalCount;
     // A read that names no position returns only output new to the call and reports what came before it.
     const fromNow = input.cursor === undefined && input.from === undefined && !tail;
     // A tail read waits for output beyond what exists now, then reads the end as it stands on return;
-    // a read from the start replays from the earliest retained byte.
+    // a read from the start replays from the earliest retained byte; a read from now starts before any
+    // character or terminal escape sequence the output has only begun.
     const start =
       input.cursor !== undefined
         ? this.position(record, input.cursor)
         : input.from === "start"
           ? record.transcript.earliest
-          : latestAtCall;
+          : tail
+            ? latestAtCall
+            : record.transcript.latestPageStart(record.terminal);
     // A cursor read wakes for unread output already past it; every other read waits for output new to this call.
     const wakeAt = input.cursor === undefined ? latestAtCall : start;
     const waitSeconds = this.cappedWait(input.waitSeconds);
@@ -2234,7 +2263,8 @@ export class ExecutionManager {
         wakeAt,
       );
     return this.view(record, {
-      position: start,
+      // Output removed while the call waited moves what follows it down.
+      position: record.transcript.rebase(start, removalsAtCall),
       tail,
       reportSkipped: fromNow,
       maxOutputBytes: input.maxOutputBytes,
@@ -2536,9 +2566,9 @@ export class ExecutionManager {
     const transcript = record.transcript;
     const position = request.tail
       ? transcript.tailStart(request.maxOutputBytes)
-      : Math.max(request.position, transcript.earliest);
+      : Math.min(Math.max(request.position, transcript.earliest), transcript.latest);
     const page = this.readPage(record, position, request.maxOutputBytes, request.raw);
-    // The position is clamped to the earliest retained byte, so output evicted during a wait counts as zero here.
+    // The position is clamped into the retained output, so output evicted during a wait counts as zero here.
     const skipped = request.tail || request.reportSkipped ? { skippedBytes: position - transcript.earliest } : {};
     // A page that ends before the retained end leaves output the caller has not seen; say how much.
     const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};

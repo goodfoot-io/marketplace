@@ -13,6 +13,7 @@
 
 import { closeSync, ftruncateSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { cleanTerminalText, MAX_HELD_BACK } from "./terminal.js";
 
 export type OutputStream = "stdout" | "stderr" | "terminal";
 
@@ -102,6 +103,8 @@ export class Transcript {
   private stored = 0;
   private earliestPosition = 0;
   private lossRecord: OutputLoss | null = null;
+  /** Byte ranges taken out of the middle or end of the output, in the order they were removed. */
+  private readonly removals: { position: number; length: number }[] = [];
   private invalidUtf8 = false;
   private closedFlag = false;
   private disposed = false;
@@ -174,6 +177,7 @@ export class Transcript {
       return false;
     }
     this.spool.release(bytes.byteLength);
+    this.removals.push({ position: start, length: bytes.byteLength });
     this.stored = start;
     while (this.events.length > 0) {
       const last = this.events.at(-1);
@@ -245,6 +249,7 @@ export class Transcript {
       return false;
     }
     this.spool.release(length);
+    this.removals.push({ position, length });
     this.stored -= length;
     const adjusted: StoredEvent[] = [];
     for (const event of this.events) {
@@ -287,6 +292,55 @@ export class Transcript {
 
   get latest(): number {
     return this.stored;
+  }
+
+  /**
+   * The latest position a page can start at without splitting what arrives
+   * next: before an incomplete trailing UTF-8 character and, for terminal
+   * output, before an incomplete trailing escape sequence.
+   *
+   * @param terminal - Whether the output comes from a terminal, whose escape sequences a page must not split
+   * @returns A position between the earliest retained byte and the end
+   */
+  latestPageStart(terminal: boolean): number {
+    const window = Math.min(this.stored - this.earliestPosition, terminal ? MAX_HELD_BACK * 3 + 3 : 3);
+    if (window === 0) return this.stored;
+    const from = this.stored - window;
+    const bytes = this.readBytes(from, window);
+    let end = safeUtf8End(bytes, bytes.byteLength);
+    if (terminal) {
+      const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(0, end));
+      const held = cleanTerminalText(text, false).heldBack;
+      if (held > 0) end -= Buffer.byteLength(text.slice(text.length - held), "utf8");
+    }
+    return from + end;
+  }
+
+  /**
+   * How many byte ranges have been removed so far.
+   *
+   * @returns The count to pass to {@link rebase} later
+   */
+  get removalCount(): number {
+    return this.removals.length;
+  }
+
+  /**
+   * Translate a position taken when {@link removalCount} was `since` into the
+   * same place in the output after any later removals, so bytes that moved
+   * down are neither skipped nor shown twice.
+   *
+   * @param position - Transcript position recorded earlier
+   * @param since - The removal count when `position` was recorded
+   * @returns The position after the removals made since then
+   */
+  rebase(position: number, since: number): number {
+    let moved = position;
+    for (const removal of this.removals.slice(since)) {
+      if (moved >= removal.position + removal.length) moved -= removal.length;
+      else if (moved > removal.position) moved = removal.position;
+    }
+    return moved;
   }
 
   get loss(): OutputLoss | null {
