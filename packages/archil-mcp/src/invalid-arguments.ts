@@ -72,10 +72,14 @@ const RENAMED_KEYS: Readonly<Record<string, string>> = Object.freeze({
  * 1. equal after lower-casing and dropping everything but letters and digits (`max_outputBytes`);
  * 2. an edit distance of at most a fifth of the accepted key's length (`checkoutPath`);
  * 3. a one-word key of at least three characters whose characters appear in
- *    order in the accepted key, starting with its first (`cmd`, `timeout`);
+ *    order in the accepted key, starting with its first, and that is not one
+ *    of its words (`cmd`);
  * 4. the same first word as an accepted key of two or more words, where
  *    every other word of the sent key agrees with one of that key's other
- *    words (`old_string`, `waitMs`, `max_output_tokens`, `memoryMib`, `vcpus`);
+ *    words (`old_string`, `waitMs`, `max_output_tokens`, `memoryMib`); a
+ *    one-word key must equal that first word, and the rest of the accepted
+ *    key may only give a unit or measure (`timeout`, `vcpus`, `memory`; not
+ *    `replace` for `replaceAll` or `close` for `closeStdin`);
  * 5. the sent key ends with the whole accepted key (`file_path` to `path`,
  *    `max_wait_seconds` to `waitSeconds`), its other words naming no other
  *    accepted key, or is the accepted key without a leading `max`, `min`,
@@ -135,7 +139,36 @@ const SYNONYMS: ReadonlyArray<ReadonlySet<string>> = [
   new Set(["string", "str", "text"]),
   new Set(["ms", "msec", "millis", "milliseconds", "s", "sec", "secs", "seconds"]),
   new Set(["tokens", "token", "bytes", "byte", "chars", "characters"]),
+  new Set(["mem", "memory", "ram"]),
 ];
+
+/**
+ * Words that only give a key's unit or measure. A one-word key may stand for
+ * an accepted key whose other words are all of these: `timeout` for
+ * `timeoutSeconds`, `vcpus` for `vcpuCount`, but not `replace` for `replaceAll`.
+ */
+const MEASURE_WORDS: ReadonlySet<string> = new Set(["seconds", "ms", "count", "size", "mib", "bytes", "id"]);
+
+/**
+ * A word without a plural `s` (`vcpus` to `vcpu`; `stdin`, `class` unchanged).
+ *
+ * @param word - A lower-case word
+ * @returns The word with one trailing `s` dropped when it reads as a plural
+ */
+function singular(word: string): string {
+  return word.length > 3 && word.endsWith("s") && !word.endsWith("ss") ? word.slice(0, -1) : word;
+}
+
+/**
+ * Whether two key words are the same word, ignoring a plural `s` and synonyms.
+ *
+ * @param a - One lower-case word
+ * @param b - Another lower-case word
+ * @returns True when the words are equal in that sense
+ */
+function sameWord(a: string, b: string): boolean {
+  return singular(a) === singular(b) || SYNONYMS.some((group) => group.has(a) && group.has(b));
+}
 
 /** Leading words an accepted key may carry that a caller often leaves out. */
 const SIZE_MODIFIERS: ReadonlySet<string> = new Set(["max", "min", "num", "total"]);
@@ -192,7 +225,8 @@ function closeSpelling(sent: KeyForms, target: KeyForms): boolean {
 
 /**
  * Tier 3: a one-word key of at least three characters found in order in the
- * accepted key, starting with its first character.
+ * accepted key, starting with its first character, that is not itself one of
+ * the accepted key's words (a whole word is tier 4's to judge).
  *
  * @param sent - The key the caller sent, in both forms
  * @param target - One accepted key, in both forms
@@ -201,6 +235,7 @@ function closeSpelling(sent: KeyForms, target: KeyForms): boolean {
 function abbreviation(sent: KeyForms, target: KeyForms): boolean {
   return (
     sent.words.length === 1 &&
+    !target.words.some((word) => sameWord(word, sent.normalized)) &&
     sent.normalized.length >= 3 &&
     sent.normalized[0] === target.normalized[0] &&
     isSubsequence(sent.normalized, target.normalized)
@@ -210,7 +245,9 @@ function abbreviation(sent: KeyForms, target: KeyForms): boolean {
 /**
  * Tier 4: the same first word as an accepted key of two or more words, every
  * other sent word agreeing with one of its other words, and no other accepted
- * key spelled out whole by the sent words.
+ * key spelled out whole by the sent words. A one-word key must be that first
+ * word exactly (plural and synonyms aside), and the accepted key's other words
+ * must only give a unit or measure.
  *
  * @param sent - The key the caller sent, in both forms
  * @param target - One accepted key, in both forms
@@ -220,7 +257,10 @@ function abbreviation(sent: KeyForms, target: KeyForms): boolean {
 function sharedFirstWord(sent: KeyForms, target: KeyForms, others: readonly KeyForms[]): boolean {
   const [first = "", ...rest] = sent.words;
   const [other = "", ...targetRest] = target.words;
-  if (targetRest.length === 0 || Math.min(first.length, other.length) < 3 || !wordsAgree(first, other)) return false;
+  if (targetRest.length === 0 || Math.min(first.length, other.length) < 3) return false;
+  if (rest.length === 0) {
+    if (!sameWord(first, other) || !targetRest.every((word) => MEASURE_WORDS.has(word))) return false;
+  } else if (!wordsAgree(first, other)) return false;
   if (!rest.every((word) => targetRest.some((candidate) => wordsAgree(word, candidate)))) return false;
   return !others.some((key) => key.words.every((word) => sent.words.some((sentWord) => wordsAgree(sentWord, word))));
 }

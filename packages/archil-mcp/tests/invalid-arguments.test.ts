@@ -105,7 +105,6 @@ describe("nearestKey", () => {
     ["cpu_count", EXEC_KEYS, "vcpuCount"],
     ["exec_id", READ_KEYS, "executionId"],
     ["timeout_ms", EXEC_KEYS, "timeoutSeconds"],
-    ["close", STDIN_KEYS, "closeStdin"],
     ["dir_path", READ_FILE_KEYS, "path"],
     ["max_wait_seconds", READ_KEYS, "waitSeconds"],
     ["maxWaitSeconds", EXEC_KEYS, "waitSeconds"],
@@ -138,6 +137,9 @@ describe("nearestKey", () => {
     ["max_cpus", EXEC_KEYS],
     ["stdin", STDIN_KEYS],
     ["wait_until", READ_KEYS],
+    ["replacement", EDIT_KEYS],
+    ["replace", EDIT_KEYS],
+    ["close", STDIN_KEYS],
     ["wait_for_exit", READ_KEYS],
     ["wait_exit", READ_KEYS],
   ])("suggests nothing for %s rather than a misleading key", (key, accepted) => {
@@ -162,6 +164,8 @@ describe("nearestKey never offers a key that means something else", () => {
     ["wait_for_exit", "waitSeconds", READ_KEYS],
     ["wait_exit", "waitSeconds", READ_KEYS],
     ["lineOffset", "lineCharOffset", READ_FILE_KEYS],
+    ["replacement", "replaceAll", EDIT_KEYS],
+    ["replace", "replaceAll", EDIT_KEYS],
   ])("does not offer %s the key %s, which means something else", (key, wrong, accepted) => {
     expect(nearestKey(key, accepted)).not.toBe(wrong);
   });
