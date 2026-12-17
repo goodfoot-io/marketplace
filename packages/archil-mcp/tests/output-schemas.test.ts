@@ -269,6 +269,31 @@ describe("internal output schemas", () => {
     });
   });
 
+  it.skip("accepts tail pages, grep matches and special entries", async () => {
+    s3.put("logs/big.log", Buffer.alloc(DEFAULT_LIMITS.fileBytes + 10, 0x0a));
+    s3.special.add("doc/link");
+    const results: [ToolName, Record<string, unknown>][] = [
+      ["read_file", { path: "doc/long.txt", from: "end", limit: 5, lineNumbers: true }],
+      ["read_file", { path: "doc/minified.js", from: "end" }],
+      ["read_file", { path: "logs/big.log", from: "end", limit: 3 }],
+      ["read_file", { path: "doc/long.txt", from: "end", offset: 3 }],
+      ["grep", { pattern: "line 1", directory: "doc", limit: 2 }],
+      ["grep", { pattern: "x", regex: true, exclude: [] }],
+      ["grep", { pattern: "(", regex: true }],
+      ["stat_file", { path: "doc/link" }],
+      ["list_files", { path: "doc" }],
+      ["glob", { pattern: "doc/*" }],
+    ];
+    for (const [name, args] of results) {
+      const { isError: _isError, ...result } = await call(name, args);
+      const parsed = OUTPUT_SCHEMAS[name].safeParse(result);
+      expect(
+        parsed.success,
+        `${name} ${JSON.stringify(args)}: ${parsed.success ? "" : JSON.stringify(parsed.error.issues)}`,
+      ).toBe(true);
+    }
+  });
+
   it("rejects a result with a field outside the contract", () => {
     expect(
       OUTPUT_SCHEMAS.stat_file.safeParse({

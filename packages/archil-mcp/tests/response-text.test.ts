@@ -1077,6 +1077,190 @@ describe("file tool states", () => {
   });
 });
 
+describe("native read results", () => {
+  it.skip("renders a numbered tail page with the forward read before it", () => {
+    expect(
+      renderResult({
+        resultKind: "file",
+        path: "/mnt/archil/logs/app.log",
+        encoding: "utf8",
+        from: "end",
+        content: "line 9\nline 10\n",
+        sizeBytes: 70,
+        etag: "etag-70",
+        lastModified: "2026-12-17T22:45:42.000Z",
+        startByte: 56,
+        endByte: 70,
+        startLine: 9,
+        endLine: 10,
+        totalLines: 10,
+        previous: { offset: 7, limit: 2 },
+      }),
+    ).toBe(
+      [
+        "Path: /mnt/archil/logs/app.log",
+        "End of file: lines 9-10 of 10",
+        "Read at: size 70 bytes, ETag etag-70, modified 2026-12-17T22:45:42.000Z",
+        "Earlier lines: offset 7 limit 2",
+        "Content:",
+        "line 9\nline 10\n",
+      ].join("\n"),
+    );
+  });
+
+  it.skip("renders a tail page past the counted size with byte positions and the backward call", () => {
+    const page = {
+      resultKind: "file",
+      path: "/mnt/archil/logs/test.log",
+      encoding: "utf8",
+      from: "end",
+      content: "done\n",
+      sizeBytes: 1088895,
+      etag: "a694",
+      lastModified: null,
+      startByte: 1088890,
+      endByte: 1088895,
+      startLine: null,
+      endLine: null,
+      totalLines: null,
+      previous: { beforeByte: 1088890 },
+    };
+    expect(renderResult(page)).toBe(
+      [
+        "Path: /mnt/archil/logs/test.log",
+        "End of file: bytes 1088890-1088894 of 1088895 (line numbers are not counted past 1 MiB)",
+        "Read at: size 1088895 bytes, ETag a694",
+        'Earlier lines: from "end" with beforeByte 1088890',
+        "Content:",
+        "done\n",
+      ].join("\n"),
+    );
+    expect(
+      renderResult({ ...page, endByte: 1088893, startByte: 1000, cutLine: true, previous: { beforeByte: 1000 } }),
+    ).toContain(
+      'Before byte 1088893: bytes 1000-1088892 of 1088895 (line numbers are not counted past 1 MiB)\nRead at: size 1088895 bytes, ETag a694\nEarlier lines: from "end" with beforeByte 1000 (the first line starts before byte 1000)',
+    );
+    expect(
+      renderResult({
+        ...page,
+        content: "",
+        sizeBytes: 0,
+        startByte: 0,
+        endByte: 0,
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        previous: undefined,
+      }),
+    ).toContain("End of file: empty");
+  });
+
+  it.skip("renders grep matches with what was scanned, skipped and excluded, and why it stopped", () => {
+    const page = {
+      resultKind: "matches",
+      pattern: "OperationBudget",
+      regex: false,
+      ignoreCase: false,
+      directory: "/mnt/archil/packages",
+      matches: [
+        { path: "/mnt/archil/packages/a.ts", line: 22, text: "import { OperationBudget } from x;" },
+        { path: "/mnt/archil/packages/b.js", line: 1, text: "…OperationBudget…", cut: true },
+      ],
+      filesScanned: 412,
+      bytesRead: 3100000,
+      skipped: { binary: 3, tooLarge: 2, empty: 5 },
+      excluded: { count: 1, directories: ["/mnt/archil/packages/a/node_modules"] },
+      stoppedBy: "matchLimit",
+      continuationToken: "tok",
+    };
+    expect(renderResult(page)).toBe(
+      [
+        'Search: "OperationBudget" (literal) in /mnt/archil/packages',
+        "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 2 over 1 MiB, 5 empty files, symlinks or special files",
+        "Excluded 1 directory: /mnt/archil/packages/a/node_modules",
+        "Stopped: match limit reached after 2 matches",
+        "/mnt/archil/packages/a.ts:22:import { OperationBudget } from x;",
+        "/mnt/archil/packages/b.js:1:…OperationBudget…",
+        "Continue with continuationToken tok",
+      ].join("\n"),
+    );
+    expect(
+      renderResult({
+        ...page,
+        regex: true,
+        ignoreCase: true,
+        matches: [],
+        filesScanned: 1,
+        bytesRead: 1,
+        skipped: { binary: 0, tooLarge: 0, empty: 0 },
+        excluded: undefined,
+        restartedFile: "/mnt/archil/packages/a.ts",
+        stoppedBy: null,
+        continuationToken: undefined,
+      }),
+    ).toBe(
+      [
+        'Search: "OperationBudget" (regex, ignoring case) in /mnt/archil/packages',
+        "Scanned: 1 file, 1 byte read",
+        "Restarted: /mnt/archil/packages/a.ts changed since the previous page and was searched again from line 1",
+        "Search complete",
+        "No matches",
+      ].join("\n"),
+    );
+    for (const [stoppedBy, line] of [
+      ["resultBytes", "Stopped: the result byte limit was reached"],
+      ["budget", "Stopped: the time budget ran out"],
+      ["bytesLimit", "Stopped: this call read its 64 MiB limit"],
+    ])
+      expect(renderResult({ ...page, stoppedBy })).toContain(`\n${line}\n`);
+  });
+
+  it.skip("renders symbolic links and special files in stat, listings and glob", () => {
+    expect(
+      renderResult({
+        resultKind: "file",
+        path: "/mnt/archil/link",
+        kind: "special",
+        sizeBytes: null,
+        etag: null,
+        lastModified: "2026-12-09T01:21:33.000Z",
+      }),
+    ).toBe(
+      [
+        "Symlink or special file /mnt/archil/link: the object API cannot read it or where it points; run readlink in exec_command.",
+        "Modified: 2026-12-09T01:21:33.000Z",
+      ].join("\n"),
+    );
+    expect(
+      renderResult({
+        resultKind: "files",
+        path: "/mnt/archil",
+        recursive: false,
+        entries: [{ path: "/mnt/archil/link", kind: "special", sizeBytes: null, lastModified: null }],
+      }),
+    ).toBe(["Immediate listing of /mnt/archil:", "- /mnt/archil/link — symlink or special file"].join("\n"));
+    expect(
+      renderResult({
+        resultKind: "files",
+        directory: "/mnt/archil",
+        pattern: "*",
+        paths: ["/mnt/archil/a", "/mnt/archil/link"],
+        special: ["/mnt/archil/link"],
+        scannedEntries: 2,
+        scanLimitReached: false,
+      }),
+    ).toBe(
+      [
+        "Search: * in /mnt/archil",
+        "Scanned: 2 entries, limit was not reached",
+        "Paths:",
+        "/mnt/archil/a",
+        "/mnt/archil/link (symlink or special file)",
+      ].join("\n"),
+    );
+  });
+});
+
 describe("error results", () => {
   it("renders code, message, recovery and context without JSON syntax", () => {
     expect(

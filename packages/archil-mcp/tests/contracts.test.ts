@@ -6,8 +6,16 @@
 
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_DESCRIPTIONS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
+import {
+  buildInputSchemas,
+  GREP_DEFAULT_EXCLUDE,
+  OUTPUT_SCHEMAS,
+  TOOL_DESCRIPTIONS,
+  TOOL_NAMES,
+  type ToolName,
+} from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
+import { type ArgumentIssue, createArgumentGuide, nearestKey } from "../src/invalid-arguments.js";
 import { PATH_OVERRIDE_RECOVERY } from "../src/runtime.js";
 
 type JsonObject = Record<string, unknown>;
@@ -49,6 +57,69 @@ describe.each(TOOL_NAMES)("%s input schema", (name) => {
       (property) => !((published(name).required as string[] | undefined) ?? []).includes(property),
     );
     if (optional !== undefined) expect(schemas[name].safeParse({ [optional]: null }).success).toBe(false);
+  });
+});
+
+describe("native read contracts", () => {
+  const message = (result: { success: boolean; error?: { issues: { message: string }[] } }) =>
+    result.error?.issues.map((issue) => issue.message).join("; ") ?? "";
+
+  it.skip("accepts a tail read and refuses the combinations that cannot apply to it", () => {
+    expect(schemas.read_file.parse({ path: "a", from: "end", limit: 5, lineNumbers: true, beforeByte: 9 })).toEqual({
+      path: "a",
+      encoding: "utf8",
+      from: "end",
+      limit: 5,
+      lineNumbers: true,
+      beforeByte: 9,
+    });
+    expect(message(schemas.read_file.safeParse({ path: "a", from: "end", offset: 3 }))).toContain("beforeByte");
+    expect(schemas.read_file.safeParse({ path: "a", from: "end", lineCharOffset: 3 }).success).toBe(false);
+    expect(message(schemas.read_file.safeParse({ path: "a", beforeByte: 3 }))).toContain('needs from "end"');
+    expect(schemas.read_file.safeParse({ path: "a", from: "start", beforeByte: 3 }).success).toBe(false);
+    expect(schemas.read_file.safeParse({ path: "a", encoding: "base64", from: "end" }).success).toBe(false);
+    expect(schemas.read_file.safeParse({ path: "a", from: "start", offset: 2 }).success).toBe(true);
+  });
+
+  it.skip("refuses an unknown key with the nearest accepted key and the full list", () => {
+    const guideFor = createArgumentGuide(schemas);
+    const issuesOf = (result: { error?: { issues: unknown[] } }) => (result.error?.issues ?? []) as ArgumentIssue[];
+    expect(nearestKey("form", Object.keys(schemas.read_file.shape))).toBe("from");
+    const tail = guideFor("read_file")(issuesOf(schemas.read_file.safeParse({ path: "a", form: "end" }))).message;
+    expect(tail).toContain('"from"');
+    expect(tail).toContain("beforeByte");
+    const grep = guideFor("grep")(issuesOf(schemas.grep.safeParse({ pattern: "x", zzzzzzzz: 1 })));
+    expect(grep.message).toContain("grep accepts:");
+    expect(grep.message).toContain("continuationToken");
+    expect(grep.recovery).toContain('grep {"pattern"');
+  });
+
+  it.skip("defaults grep to a literal search of the workspace with the build-output excludes", () => {
+    expect(schemas.grep.parse({ pattern: "x" })).toEqual({
+      pattern: "x",
+      regex: false,
+      ignoreCase: false,
+      directory: ".",
+      exclude: [...GREP_DEFAULT_EXCLUDE],
+      limit: 100,
+    });
+    expect(GREP_DEFAULT_EXCLUDE).toEqual([
+      ".git",
+      "node_modules",
+      ".wrangler",
+      "dist",
+      "build",
+      "target",
+      ".next",
+      ".turbo",
+      ".cache",
+      "coverage",
+      "__pycache__",
+      ".venv",
+    ]);
+    expect(schemas.grep.safeParse({ pattern: "a\nb" }).success).toBe(false);
+    expect(schemas.grep.safeParse({ pattern: "" }).success).toBe(false);
+    expect(schemas.grep.safeParse({ pattern: "x", limit: 1001 }).success).toBe(false);
   });
 });
 

@@ -46,6 +46,8 @@ export class FakeS3 {
    * and the whole body, as the live service does, instead of 416.
    */
   pastEndWholeBody = false;
+  /** Milliseconds to wait before answering a request; none when unset or zero. */
+  latency: ((recorded: RecordedRequest) => number) | undefined;
   private server: Server | undefined;
   private port = 0;
 
@@ -121,6 +123,8 @@ export class FakeS3 {
       headers: request.headers,
     };
     this.requests.push(recorded);
+    const delay = this.latency?.(recorded) ?? 0;
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     if (this.intercept?.(request, response, recorded) === true) return;
     const body = await readBody(request);
     if (request.headers.authorization !== "Bearer key-test")

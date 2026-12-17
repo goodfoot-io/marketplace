@@ -14,7 +14,9 @@ import { DEFAULT_LIMITS } from "../src/config.js";
 import { contractVersion } from "../src/contract-version.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
+import { FileTools } from "../src/files.js";
 import { CLIENT_INSTRUCTION_LIMIT, overBudgetNotice, SERVER_INSTRUCTIONS } from "../src/instructions.js";
+import { ObjectClient } from "../src/object-client.js";
 import { serveMcp } from "../src/serve.js";
 import {
   MAX_RESULT_SIZE_CHARS,
@@ -23,8 +25,10 @@ import {
   RESULT_SIZE_CEILING,
   SERVER_NAME,
 } from "../src/server.js";
+import { TokenCodec } from "../src/tokens.js";
 import { SERVER_VERSION } from "../src/version.js";
-import { FakeProcess, SilentLogger, until } from "./support/fakes.js";
+import { FakeS3 } from "./helpers/fake-s3.js";
+import { createHarness, FakeProcess, SilentLogger, until } from "./support/fakes.js";
 import {
   type Connection,
   type ConnectOptions,
@@ -526,6 +530,49 @@ describe("tools/call", () => {
       { onprogress: (update) => updates.push(update) },
     );
     expect(updates).toEqual([]);
+  });
+});
+
+describe("native read metrics", () => {
+  it.skip("adds what a grep page scanned and the byte range of a tail read to tool.call", async () => {
+    const s3 = new FakeS3();
+    await s3.start();
+    try {
+      s3.put("src/a.ts", "hit\nmiss\nhit\n");
+      s3.put("logs/run.log", "one\ntwo\n");
+      const objects = new ObjectClient({ baseUrl: s3.baseUrl, diskId: s3.diskId, apiKey: "key-test" });
+      const files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
+      const harness = createHarness();
+      const { client } = await connectServer({ harness, backend: async () => ({ manager: harness.manager, files }) });
+      expect((await call(client, "grep", { pattern: "hit", directory: "src", limit: 1 })).isError).not.toBe(true);
+      expect((await call(client, "read_file", { path: "logs/run.log", from: "end" })).isError).not.toBe(true);
+      expect((await call(client, "read_file", { path: "logs/run.log" })).isError).not.toBe(true);
+      const calls = harness.logger.events.filter((event) => event.name === "tool.call").map((event) => event.fields);
+      expect(calls).toEqual([
+        {
+          tool: "grep",
+          outcome: "ok",
+          code: null,
+          elapsedMs: expect.any(Number),
+          filesScanned: 1,
+          bytesRead: 12,
+          matches: 1,
+          stoppedBy: "matchLimit",
+        },
+        {
+          tool: "read_file",
+          outcome: "ok",
+          code: null,
+          elapsedMs: expect.any(Number),
+          from: "end",
+          startByte: 0,
+          endByte: 8,
+        },
+        { tool: "read_file", outcome: "ok", code: null, elapsedMs: expect.any(Number) },
+      ]);
+    } finally {
+      await s3.stop();
+    }
   });
 });
 

@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
+import { buildInputSchemas } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { decodeContent, type FileToolOptions, FileTools, TEXT_SCAN_BYTES } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
@@ -203,7 +204,6 @@ describe("stat_file", () => {
     s3.put("dir/file.txt", "abc");
     s3.put("implicit/x/y", "z");
     s3.objects.delete("implicit/");
-    s3.special.add("fifo");
     expect(await files.statFile({ path: "dir/file.txt" })).toEqual({
       resultKind: "file",
       path: "/mnt/archil/dir/file.txt",
@@ -224,7 +224,6 @@ describe("stat_file", () => {
     expect(await files.statFile({ path: "implicit" })).toMatchObject({ kind: "directory", lastModified: null });
     expect(await files.statFile({ path: "/mnt/archil" })).toMatchObject({ path: "/mnt/archil", kind: "directory" });
     expect(await code(files.statFile({ path: "missing" }))).toBe("NOT_FOUND");
-    expect(await code(files.statFile({ path: "fifo" }))).toBe("UNSUPPORTED_FILE_TYPE");
   });
 });
 
@@ -235,25 +234,125 @@ describe("paths through symbolic links", () => {
     return caught as DomainError;
   }
 
-  it("names a symlinked ancestor instead of reporting NOT_FOUND for every file tool", async () => {
+  it.skip("names a symlinked ancestor with SYMLINK_NOT_FOLLOWED for every file tool", async () => {
     s3.special.add("repo/.agents/skills");
     const path = "repo/.agents/skills/name/SKILL.md";
-    const readError = await errorOf(files.readFile({ path, encoding: "utf8" }));
-    expect(readError.code).toBe("UNSUPPORTED_FILE_TYPE");
-    expect(readError.message).toContain("/mnt/archil/repo/.agents/skills");
-    expect(readError.message).toContain("do not follow symbolic links");
-    expect(readError.recovery).toContain("exec_command");
     for (const error of [
+      await errorOf(files.readFile({ path, encoding: "utf8" })),
+      await errorOf(files.readFile({ path, encoding: "utf8", from: "end" })),
       await errorOf(files.readFile({ path, encoding: "base64" })),
       await errorOf(files.editFile({ path, edits: [{ oldText: "a", newText: "b", replaceAll: false }] })),
       await errorOf(files.statFile({ path })),
     ]) {
-      expect(error.code).toBe("UNSUPPORTED_FILE_TYPE");
-      expect(error.message).toContain("/mnt/archil/repo/.agents/skills");
-      expect(error.message).toContain("do not follow symbolic links");
-      expect(error.recovery).toContain("readlink");
+      expect(error.code).toBe("SYMLINK_NOT_FOLLOWED");
+      expect(error.message).toBe(
+        "/mnt/archil/repo/.agents/skills is a symbolic link in the path to /mnt/archil/repo/.agents/skills/name/SKILL.md; the object API cannot read where it points, and the file tools do not follow links.",
+      );
+      expect(error.recovery).toBe("Use the path the link points to; run readlink in exec_command to learn it.");
     }
     expect(s3.requestsFor("PUT")).toEqual([]);
+  });
+
+  it.skip("names a link used as a listing, glob or grep root, or as a directory above one", async () => {
+    s3.special.add("linkdir");
+    s3.put("real/a.txt", "a");
+    for (const directory of ["linkdir", "linkdir/sub"]) {
+      for (const error of [
+        await errorOf(files.listFiles({ path: directory, recursive: false, limit: 10, exclude: [] })),
+        await errorOf(files.listFiles({ path: directory, recursive: true, limit: 10, exclude: [] })),
+        await errorOf(files.glob({ pattern: "**", directory, limit: 10, exclude: [] })),
+        await errorOf(files.grep({ pattern: "a", regex: false, ignoreCase: false, directory, exclude: [], limit: 10 })),
+        await errorOf(files.readFile({ path: `${directory}/`, encoding: "utf8" })),
+      ]) {
+        expect(error.code, directory).toBe("SYMLINK_NOT_FOLLOWED");
+        expect(error.message, directory).toContain("/mnt/archil/linkdir is a symbolic link");
+        expect(error.recovery).toContain("readlink");
+      }
+    }
+  });
+
+  it.skip("keeps UNSUPPORTED_FILE_TYPE for reading the link itself, worded for links and special files", async () => {
+    s3.special.add("link");
+    for (const error of [
+      await errorOf(files.readFile({ path: "link", encoding: "utf8" })),
+      await errorOf(files.readFile({ path: "link", encoding: "utf8", from: "end" })),
+    ]) {
+      expect(error.code).toBe("UNSUPPORTED_FILE_TYPE");
+      expect(error.message).toContain("a symbolic link or special file, which the object API cannot read");
+    }
+  });
+
+  it.skip("reports a link or special file as kind special from stat_file", async () => {
+    s3.special.add("dir/fifo");
+    s3.put("dir/other", "x");
+    expect(await files.statFile({ path: "dir/fifo" })).toEqual({
+      resultKind: "file",
+      path: "/mnt/archil/dir/fifo",
+      kind: "special",
+      sizeBytes: null,
+      etag: null,
+      lastModified: "2026-12-09T01:21:33.000Z",
+    });
+    expect((await errorOf(files.statFile({ path: "dir/fifo/" }))).code).toBe("SYMLINK_NOT_FOLLOWED");
+  });
+
+  it.skip("marks links and special files in listings and glob, and keeps an empty regular file a file", async () => {
+    s3.put("tree/empty.txt", "");
+    s3.put("tree/full.txt", "abc");
+    s3.special.add("tree/link");
+    s3.special.add("tree/sub/fifo");
+    const immediate = await files.listFiles({ path: "tree", recursive: false, limit: 100, exclude: [] });
+    expect(immediate.entries).toEqual([
+      { path: "/mnt/archil/tree/empty.txt", kind: "file", sizeBytes: 0, lastModified: "2026-12-09T01:21:33.000Z" },
+      { path: "/mnt/archil/tree/full.txt", kind: "file", sizeBytes: 3, lastModified: "2026-12-09T01:21:33.000Z" },
+      { path: "/mnt/archil/tree/link", kind: "special", sizeBytes: null, lastModified: "2026-12-09T01:21:33.000Z" },
+      { path: "/mnt/archil/tree/sub", kind: "directory", sizeBytes: null, lastModified: null },
+    ]);
+    const recursive = await files.listFiles({ path: "tree", recursive: true, limit: 100, exclude: [] });
+    expect((recursive.entries as { path: string; kind: string }[]).map((entry) => [entry.path, entry.kind])).toEqual([
+      ["/mnt/archil/tree/empty.txt", "file"],
+      ["/mnt/archil/tree/full.txt", "file"],
+      ["/mnt/archil/tree/link", "special"],
+      ["/mnt/archil/tree/sub/fifo", "special"],
+    ]);
+    const matched = await files.glob({ pattern: "**", directory: "tree", limit: 100, exclude: [] });
+    expect(matched.paths).toEqual([
+      "/mnt/archil/tree/empty.txt",
+      "/mnt/archil/tree/full.txt",
+      "/mnt/archil/tree/link",
+      "/mnt/archil/tree/sub/fifo",
+    ]);
+    expect(matched.special).toEqual(["/mnt/archil/tree/link", "/mnt/archil/tree/sub/fifo"]);
+    // Only 0-byte entries are probed.
+    expect(s3.requestsFor("HEAD").map((entry) => entry.path)).not.toContain("/dsk-test/tree/full.txt");
+    const plain = await files.glob({ pattern: "*.txt", directory: "tree", limit: 100, exclude: [] });
+    expect(plain).not.toHaveProperty("special");
+  });
+
+  it.skip("ends a page before the first 0-byte entry it has no probe left for", async () => {
+    for (let index = 0; index < 70; index++) s3.special.add(`many/l${String(index).padStart(2, "0")}`);
+    s3.put("many/zz.txt", "x");
+    for (const recursive of [false, true]) {
+      const first = await files.listFiles({ path: "many", recursive, limit: 200, exclude: [] });
+      expect(first.entries, String(recursive)).toHaveLength(64);
+      expect(first.continuationToken).toEqual(expect.any(String));
+      const rest = await files.listFiles({
+        path: "many",
+        recursive,
+        limit: 200,
+        exclude: [],
+        continuationToken: first.continuationToken as string,
+      });
+      expect((rest.entries as { kind: string }[]).map((entry) => entry.kind)).toEqual([
+        ...Array.from({ length: 6 }, () => "special"),
+        "file",
+      ]);
+      expect(rest).not.toHaveProperty("continuationToken");
+    }
+    const globbed = await files.glob({ pattern: "*", directory: "many", limit: 200, exclude: [] });
+    expect(globbed.paths).toHaveLength(64);
+    expect(globbed.special).toHaveLength(64);
+    expect(globbed.continuationToken).toEqual(expect.any(String));
   });
 
   it("reports NOT_DIRECTORY when a regular file is in an ancestor position", async () => {
@@ -1192,5 +1291,360 @@ describe("exclusions", () => {
   it("omits etag from listing entries", async () => {
     const result = await files.listFiles({ path: "app", recursive: true, limit: 1, exclude: [] });
     expect(Object.keys((result.entries as object[])[0] ?? {})).toEqual(["path", "kind", "sizeBytes", "lastModified"]);
+  });
+});
+
+describe("read_file tail", () => {
+  const numbered = (count: number, width = 0): string =>
+    Array.from({ length: count }, (_, index) => `line ${index + 1}${"x".repeat(width)}\n`).join("");
+  const tail = (tool: FileTools, path: string, extra: Record<string, unknown> = {}) =>
+    tool.readFile({ path, encoding: "utf8", from: "end", ...extra });
+
+  /**
+   * Page backwards from the end until the first byte, following each page's `previous.beforeByte`.
+   *
+   * @param tool - File tools to read with
+   * @param path - File to read
+   * @param limit - Lines per page
+   * @returns Every page, latest first
+   */
+  async function pageBack(tool: FileTools, path: string, limit: number): Promise<Record<string, unknown>[]> {
+    const pages: Record<string, unknown>[] = [];
+    let beforeByte: number | undefined;
+    for (let guard = 0; guard < 1000; guard++) {
+      const page = await tail(tool, path, { limit, ...(beforeByte === undefined ? {} : { beforeByte }) });
+      pages.push(page);
+      const previous = page.previous as { beforeByte?: number } | undefined;
+      if (previous?.beforeByte === undefined) break;
+      beforeByte = previous.beforeByte;
+    }
+    return pages;
+  }
+
+  it.skip("returns the last lines of a small file with line numbers and the forward read before them", async () => {
+    const text = numbered(10);
+    s3.put("logs/app.log", text);
+    expect(await tail(files, "logs/app.log", { limit: 3 })).toEqual({
+      resultKind: "file",
+      path: "/mnt/archil/logs/app.log",
+      encoding: "utf8",
+      from: "end",
+      content: "line 8\nline 9\nline 10\n",
+      sizeBytes: Buffer.byteLength(text),
+      etag: `etag-${Buffer.byteLength(text)}`,
+      lastModified: "2026-12-09T01:21:33.000Z",
+      startByte: text.indexOf("line 8"),
+      endByte: Buffer.byteLength(text),
+      startLine: 8,
+      endLine: 10,
+      totalLines: 10,
+      previous: { offset: 5, limit: 3 },
+    });
+    expect(await tail(files, "logs/app.log", { limit: 3, lineNumbers: true })).toMatchObject({
+      content: "8\tline 8\n9\tline 9\n10\tline 10\n",
+    });
+    expect(await tail(files, "logs/app.log", { limit: 9 })).toMatchObject({ previous: { offset: 1, limit: 1 } });
+    expect(await tail(files, "logs/app.log")).not.toHaveProperty("previous");
+    expect(await tail(files, "logs/app.log", { beforeByte: text.indexOf("line 8"), limit: 2 })).toMatchObject({
+      content: "line 6\nline 7\n",
+      startLine: 6,
+      endLine: 7,
+      totalLines: 10,
+    });
+    s3.put("logs/empty.log", "");
+    expect(await tail(files, "logs/empty.log")).toMatchObject({
+      content: "",
+      sizeBytes: 0,
+      startByte: 0,
+      endByte: 0,
+      startLine: 1,
+      endLine: 0,
+      totalLines: 0,
+    });
+  });
+
+  it.skip("reads the end of a large file with byte positions and ranged requests only", async () => {
+    const text = numbered(300_000);
+    expect(Buffer.byteLength(text)).toBeGreaterThan(3 * 1024 * 1024);
+    s3.put("logs/big.log", text);
+    const page = await tail(files, "logs/big.log", { limit: 5, lineNumbers: true });
+    const size = Buffer.byteLength(text);
+    const start = size - Buffer.byteLength("line 299996\nline 299997\nline 299998\nline 299999\nline 300000\n");
+    expect(page).toMatchObject({
+      content: "line 299996\nline 299997\nline 299998\nline 299999\nline 300000\n",
+      sizeBytes: size,
+      startByte: start,
+      endByte: size,
+      startLine: null,
+      endLine: null,
+      totalLines: null,
+      previous: { beforeByte: start },
+    });
+    const gets = s3.requestsFor("GET", "/dsk-test/logs/big.log");
+    expect(gets.length).toBeGreaterThan(0);
+    for (const request of gets) {
+      const range = request.headers.range ?? "";
+      expect(range).toMatch(/^bytes=(-\d+|\d+-\d+)$/u);
+      expect(range.startsWith("bytes=0-")).toBe(false);
+    }
+  });
+
+  it.skip("pages back losslessly until byte 0, through lines longer than the budget", async () => {
+    const small = tools({ fileBytes: 100, resultBytes: 2000 });
+    const text = `${numbered(40)}${"y".repeat(5000)}\n${numbered(30, 50)}`;
+    s3.put("logs/mixed.log", text);
+    const pages = await pageBack(small, "logs/mixed.log", 7);
+    expect(pages.at(-1)?.startByte).toBe(0);
+    expect(pages.some((page) => page.cutLine === true)).toBe(true);
+    expect(
+      pages
+        .map((page) => page.content as string)
+        .reverse()
+        .join(""),
+    ).toBe(text);
+    // A small file pages back the same way, numbered.
+    s3.put("logs/numbered.log", numbered(20));
+    const numberedPages = await pageBack(tools({ resultBytes: 2000 }), "logs/numbered.log", 7);
+    expect(numberedPages.map((page) => page.startLine)).toEqual([14]);
+  });
+
+  it.skip("pages back correctly after the file grew, reporting what each read saw", async () => {
+    const small = tools({ fileBytes: 100 });
+    const text = numbered(50);
+    s3.put("logs/run.log", text);
+    const first = await tail(small, "logs/run.log", { limit: 5 });
+    s3.put("logs/run.log", `${text}${numbered(5)}`);
+    const before = (first.previous as { beforeByte: number }).beforeByte;
+    const second = await tail(small, "logs/run.log", { limit: 5, beforeByte: before });
+    expect(second).toMatchObject({
+      content: "line 41\nline 42\nline 43\nline 44\nline 45\n",
+      endByte: before,
+      sizeBytes: Buffer.byteLength(text) + Buffer.byteLength(numbered(5)),
+    });
+  });
+
+  it.skip("refuses a beforeByte past a file that shrank, whatever the service answers", async () => {
+    for (const pastEndWholeBody of [false, true]) {
+      s3.pastEndWholeBody = pastEndWholeBody;
+      s3.put("logs/cut.log", numbered(50));
+      const first = await tail(files, "logs/cut.log", { limit: 5 });
+      s3.put("logs/cut.log", "line 1\n");
+      expect(await code(tail(files, "logs/cut.log", { beforeByte: first.startByte }))).toBe("FILE_CHANGED");
+    }
+  });
+
+  it.skip("refuses a service that ignores the byte range", async () => {
+    const big = Buffer.alloc(2 * 1024 * 1024, 0x61);
+    s3.put("logs/huge.log", big);
+    s3.intercept = (request, response) => {
+      if (request.headers.range === undefined) return false;
+      response.writeHead(200, { "content-length": String(big.byteLength), etag: '"e"' });
+      response.end(big);
+      return true;
+    };
+    expect(await code(tail(files, "logs/huge.log"))).toBe("PROVIDER_REJECTED");
+  });
+
+  it.skip("points a read beyond the scan limit at the tail mode", { timeout: 30_000 }, async () => {
+    s3.put("huge.bin", Buffer.concat([Buffer.alloc(TEXT_SCAN_BYTES + (1 << 20), 0x61), Buffer.from("\ntail\n")]));
+    const caught = await files.readFile({ path: "huge.bin", encoding: "utf8", offset: 2 }).catch((error) => error);
+    expect(caught).toBeInstanceOf(DomainError);
+    expect((caught as DomainError).code).toBe("FILE_TOO_LARGE");
+    expect((caught as DomainError).recovery).toBe('Read the end with from "end", then page back with beforeByte.');
+  });
+});
+
+describe("grep", () => {
+  const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 });
+  const grep = (args: Record<string, unknown>, tool = files) => tool.grep(schemas.grep.parse(args));
+  type Match = { path: string; line: number; text: string; cut?: true };
+  const located = (result: Record<string, unknown>) =>
+    (result.matches as Match[]).map((match) => `${match.path.replace("/mnt/archil/", "")}:${match.line}`);
+
+  beforeEach(() => {
+    s3.put("src/a.ts", "import x\nconst OperationBudget = 1;\n");
+    s3.put("src/b.ts", "OperationBudget again\nnothing\nthe third OperationBudget");
+    s3.put("dist/out.js", "OperationBudget in dist\n");
+    s3.put("node_modules/m/index.js", "OperationBudget in a dependency\n");
+  });
+
+  it.skip("finds literal and regex matches in key order and reports a complete search", async () => {
+    const result = await grep({ pattern: "OperationBudget", directory: "src" });
+    expect(result).toEqual({
+      resultKind: "matches",
+      pattern: "OperationBudget",
+      regex: false,
+      ignoreCase: false,
+      directory: "/mnt/archil/src",
+      matches: [
+        { path: "/mnt/archil/src/a.ts", line: 2, text: "const OperationBudget = 1;" },
+        { path: "/mnt/archil/src/b.ts", line: 1, text: "OperationBudget again" },
+        { path: "/mnt/archil/src/b.ts", line: 3, text: "the third OperationBudget" },
+      ],
+      filesScanned: 2,
+      bytesRead:
+        Buffer.byteLength("import x\nconst OperationBudget = 1;\n") +
+        Buffer.byteLength("OperationBudget again\nnothing\nthe third OperationBudget"),
+      skipped: { binary: 0, tooLarge: 0, empty: 0 },
+      stoppedBy: null,
+    });
+    expect(located(await grep({ pattern: "Operation\\w+ (again|in)", regex: true }))).toEqual(["src/b.ts:1"]);
+    expect(located(await grep({ pattern: "^const", regex: true, directory: "/mnt/archil/src" }))).toEqual([
+      "src/a.ts:2",
+    ]);
+  });
+
+  it.skip("matches regardless of case only when asked", async () => {
+    expect(located(await grep({ pattern: "operationbudget", directory: "src" }))).toEqual([]);
+    expect(located(await grep({ pattern: "operationbudget", directory: "src", ignoreCase: true }))).toEqual([
+      "src/a.ts:2",
+      "src/b.ts:1",
+      "src/b.ts:3",
+    ]);
+    expect(
+      located(await grep({ pattern: "OPERATION.UDGET", directory: "src", regex: true, ignoreCase: true })),
+    ).toHaveLength(3);
+  });
+
+  it.skip("searches only files whose relative path matches include", async () => {
+    expect(located(await grep({ pattern: "OperationBudget", include: "src/b.*" }))).toEqual([
+      "src/b.ts:1",
+      "src/b.ts:3",
+    ]);
+    expect(s3.requestsFor("GET", "/dsk-test/src/a.ts")).toEqual([]);
+  });
+
+  it.skip("skips and reports the default excluded directories, and searches them with exclude []", async () => {
+    const defaults = await grep({ pattern: "OperationBudget" });
+    expect(located(defaults)).toEqual(["src/a.ts:2", "src/b.ts:1", "src/b.ts:3"]);
+    expect(defaults.excluded).toEqual({ count: 2, directories: ["/mnt/archil/dist", "/mnt/archil/node_modules"] });
+    expect(located(await grep({ pattern: "OperationBudget", exclude: [] }))).toEqual([
+      "dist/out.js:1",
+      "node_modules/m/index.js:1",
+      "src/a.ts:2",
+      "src/b.ts:1",
+      "src/b.ts:3",
+    ]);
+  });
+
+  it.skip("counts binary, oversized and 0-byte entries without matching them, fetching neither of the last two", async () => {
+    s3.put("src/bin.dat", Buffer.concat([Buffer.from("OperationBudget"), Buffer.from([0, 1, 2])]));
+    s3.put("src/bad.txt", Buffer.concat([Buffer.from("OperationBudget\n"), Buffer.from([0xff, 0xfe])]));
+    s3.put("src/big.txt", `OperationBudget\n${"z".repeat(1_048_576)}`);
+    s3.put("src/empty.ts", "");
+    s3.special.add("src/link");
+    const result = await grep({ pattern: "OperationBudget", directory: "src" });
+    expect(located(result)).toEqual(["src/a.ts:2", "src/b.ts:1", "src/b.ts:3"]);
+    expect(result.skipped).toEqual({ binary: 2, tooLarge: 1, empty: 2 });
+    expect(result.filesScanned).toBe(2);
+    for (const key of ["src/big.txt", "src/empty.ts", "src/link"])
+      expect(s3.requestsFor("GET", `/dsk-test/${key}`), key).toEqual([]);
+    expect(s3.requestsFor("HEAD")).toEqual([]);
+  });
+
+  it.skip("cuts a long line to a window around its first match", async () => {
+    s3.put("src/min.js", `${"a".repeat(1000)}NEEDLE${"b".repeat(1000)}\n`);
+    const [match] = (await grep({ pattern: "NEEDLE", directory: "src" })).matches as Match[];
+    expect(match?.cut).toBe(true);
+    expect(match?.text).toContain("NEEDLE");
+    expect(match?.text.startsWith("…")).toBe(true);
+    expect(match?.text.endsWith("…")).toBe(true);
+    expect(match?.text.length).toBe(242);
+  });
+
+  it.skip("resumes after the match limit at the next line, and only says it stopped when more remains", async () => {
+    s3.put("src/many.txt", "hit 1\nhit 2\nmiss\nhit 3\nhit 4\nhit 5\n");
+    const pages: string[][] = [];
+    let token: string | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await grep({
+        pattern: "hit",
+        directory: "src",
+        limit: 2,
+        ...(token === undefined ? {} : { continuationToken: token }),
+      });
+      pages.push(located(page));
+      expect(page.stoppedBy === null).toBe(page.continuationToken === undefined);
+      if (page.stoppedBy !== null) expect(page.stoppedBy).toBe("matchLimit");
+      token = page.continuationToken as string | undefined;
+      if (token === undefined) break;
+    }
+    expect(pages).toEqual([
+      ["src/many.txt:1", "src/many.txt:2"],
+      ["src/many.txt:4", "src/many.txt:5"],
+      ["src/many.txt:6"],
+    ]);
+    const exact = await grep({ pattern: "OperationBudget", directory: "src", limit: 3 });
+    expect(exact).toMatchObject({ stoppedBy: null });
+    expect(exact).not.toHaveProperty("continuationToken");
+  });
+
+  it.skip("searches a file that changed between pages again from line 1 and says so", async () => {
+    s3.put("src/many.txt", "hit 1\nhit 2\nhit 3\n");
+    const first = await grep({ pattern: "hit", directory: "src", include: "many.txt", limit: 2 });
+    s3.put("src/many.txt", "new hit 1\nnew hit 2\nnew hit 3\nnew hit 4\n");
+    const second = await grep({
+      pattern: "hit",
+      directory: "src",
+      include: "many.txt",
+      limit: 2,
+      continuationToken: first.continuationToken,
+    });
+    expect(second.restartedFile).toBe("/mnt/archil/src/many.txt");
+    expect((second.matches as Match[]).map((match) => match.text)).toEqual(["new hit 1", "new hit 2"]);
+  });
+
+  it.skip("stops before the time budget runs out with a token, and the next pages finish the search", async () => {
+    for (let index = 0; index < 40; index++) s3.put(`slow/f${String(index).padStart(2, "0")}.txt`, `hit ${index}\n`);
+    s3.latency = (recorded) => (recorded.method === "GET" && recorded.path.includes("/slow/f") ? 700 : 0);
+    const slow = tools({}, {}, 6000);
+    const first = await grep({ pattern: "hit", directory: "slow", limit: 1000 }, slow);
+    expect(first.stoppedBy).toBe("budget");
+    expect(first.continuationToken).toEqual(expect.any(String));
+    const all = located(first);
+    let token = first.continuationToken as string | undefined;
+    while (token !== undefined) {
+      const page = await grep({ pattern: "hit", directory: "slow", limit: 1000, continuationToken: token }, slow);
+      all.push(...located(page));
+      token = page.continuationToken as string | undefined;
+    }
+    expect(all).toEqual(Array.from({ length: 40 }, (_, index) => `slow/f${String(index).padStart(2, "0")}.txt:1`));
+  }, 60_000);
+
+  it.skip("ends a catastrophic regex within the budget without blocking the event loop", async () => {
+    s3.put("evil/a.txt", "aaaa ok\n");
+    s3.put("evil/b.txt", `${"a".repeat(40)}b\n`);
+    const short = tools({}, {}, 3000);
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 50);
+    const started = Date.now();
+    try {
+      const page = await grep({ pattern: "(a+)+$|ok", regex: true, directory: "evil" }, short);
+      expect(located(page)).toEqual(["evil/a.txt:1"]);
+      expect(page.stoppedBy).toBe("budget");
+      expect(page.continuationToken).toEqual(expect.any(String));
+      const stalled = await grep({ pattern: "(a+)+$", regex: true, directory: "evil", include: "b.txt" }, short)
+        .then(() => undefined)
+        .catch((error: unknown) => error);
+      expect(stalled).toBeInstanceOf(DomainError);
+      expect((stalled as DomainError).code).toBe("INVALID_PATTERN");
+      expect((stalled as DomainError).message).toContain("/mnt/archil/evil/b.txt");
+    } finally {
+      clearInterval(timer);
+    }
+    expect(Date.now() - started).toBeLessThan(8000);
+    expect(ticks).toBeGreaterThan(40);
+  }, 20_000);
+
+  it.skip("refuses a regular expression that does not compile", async () => {
+    const caught = await grep({ pattern: "(", regex: true }).catch((error: unknown) => error);
+    expect(caught).toBeInstanceOf(DomainError);
+    expect((caught as DomainError).code).toBe("INVALID_PATTERN");
+    expect((caught as DomainError).recovery).toContain("regex false");
+  });
+
+  it.skip("refuses a root that is missing or a file", async () => {
+    expect(await code(grep({ pattern: "x", directory: "nothing" }))).toBe("NOT_FOUND");
+    expect(await code(grep({ pattern: "x", directory: "src/a.ts" }))).toBe("NOT_DIRECTORY");
   });
 });

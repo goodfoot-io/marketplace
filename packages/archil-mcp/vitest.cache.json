@@ -11,6 +11,7 @@
     "packages/archil-mcp/tests/ownership-store.test.ts": [],
     "packages/archil-mcp/tests/object-client.test.ts": [],
     "packages/archil-mcp/tests/files.test.ts": [],
+    "packages/archil-mcp/tests/tail-pages.test.ts": [],
     "packages/archil-mcp/tests/edit.test.ts": [],
     "packages/archil-mcp/tests/output-schemas.test.ts": ["packages/archil-mcp/skills/**"],
     "packages/archil-mcp/tests/execution-manager.test.ts": [],
