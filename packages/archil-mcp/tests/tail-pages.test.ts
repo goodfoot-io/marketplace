@@ -29,7 +29,7 @@ function whole(text: string | Buffer, end?: number): TailWindow {
 }
 
 describe("tailPage", () => {
-  it.skip("returns the last lines, with and without a final newline, keeping \\r", () => {
+  it("returns the last lines, with and without a final newline, keeping \\r", () => {
     expect(tailPage(whole("a\nb\nc\n"), options({ limit: 2 }))).toEqual({
       content: "b\nc\n",
       startByte: 2,
@@ -51,7 +51,7 @@ describe("tailPage", () => {
     expect(tailPage(whole("a\nb\n"), options())).toMatchObject({ content: "a\nb\n", startByte: 0, lines: 2 });
   });
 
-  it.skip("numbers the lines when the window's line numbers are known, counting prefixes against the budget", () => {
+  it("numbers the lines when the window's line numbers are known, counting prefixes against the budget", () => {
     expect(tailPage(whole("a\nb\nc\n"), options({ limit: 2, lineNumbers: true }))).toMatchObject({
       content: "2\tb\n3\tc\n",
       startLine: 2,
@@ -64,7 +64,7 @@ describe("tailPage", () => {
     });
   });
 
-  it.skip("ends a page at the budget with fewer lines than the limit", () => {
+  it("ends a page at the budget with fewer lines than the limit", () => {
     expect(tailPage(whole("aaaa\nbbbb\ncccc\n"), options({ budgetBytes: 10 }))).toEqual({
       content: "bbbb\ncccc\n",
       startByte: 5,
@@ -76,7 +76,7 @@ describe("tailPage", () => {
     });
   });
 
-  it.skip("pages back from an earlier end", () => {
+  it("pages back from an earlier end", () => {
     expect(tailPage(whole("a\nb\nc\n", 4), options({ limit: 1 }))).toMatchObject({
       content: "b\n",
       startByte: 2,
@@ -85,7 +85,7 @@ describe("tailPage", () => {
     });
   });
 
-  it.skip("leaves line numbers unknown and asks for earlier bytes when the window starts mid-file", () => {
+  it("leaves line numbers unknown and asks for earlier bytes when the window starts mid-file", () => {
     const window: TailWindow = { bytes: Buffer.from("xx\nb\nc\n"), start: 100, firstLine: null };
     expect(tailPage(window, options())).toEqual({
       content: "b\nc\n",
@@ -105,7 +105,7 @@ describe("tailPage", () => {
     expect(tailPage(window, options({ limit: 2 }))).toMatchObject({ needsEarlierBytes: false });
   });
 
-  it.skip("cuts a line longer than the budget at a character boundary and continues losslessly", () => {
+  it("cuts a line longer than the budget at a character boundary and continues losslessly", () => {
     const file = Buffer.from(`short\n${"é".repeat(30)}`, "utf8");
     const pages: string[] = [];
     let end = file.byteLength;
@@ -125,7 +125,7 @@ describe("tailPage", () => {
     expect(pages.join("")).toBe(file.toString("utf8"));
   });
 
-  it.skip("names the byte range of invalid UTF-8", () => {
+  it("names the byte range of invalid UTF-8", () => {
     const caught = (() => {
       try {
         tailPage(whole(Buffer.from([0x61, 0x0a, 0xff, 0x0a])), options());
@@ -140,7 +140,7 @@ describe("tailPage", () => {
     expect((caught as DomainError).message).toContain(SUBJECT);
   });
 
-  it.skip("returns an empty page for an empty file", () => {
+  it("returns an empty page for an empty file", () => {
     expect(tailPage(whole(""), options())).toEqual({
       content: "",
       startByte: 0,
@@ -152,7 +152,7 @@ describe("tailPage", () => {
     });
   });
 
-  it.skip("refuses a budget that cannot fit one character", () => {
+  it("refuses a budget that cannot fit one character", () => {
     expect(() => tailPage(whole("abc\n"), options({ budgetBytes: 0 }))).toThrow(DomainError);
   });
 });

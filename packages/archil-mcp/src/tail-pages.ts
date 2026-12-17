@@ -18,6 +18,11 @@
  * @summary Pure backward line paging over a byte window for read_file tail reads
  */
 
+import { DomainError } from "./errors.js";
+import { textBytes } from "./result-budget.js";
+
+const NEWLINE = 0x0a;
+
 /** Bytes `[start, start + bytes.byteLength)` of a file, ending where the page must end. */
 export interface TailWindow {
   bytes: Uint8Array;
@@ -67,7 +72,126 @@ export interface TailPage {
  * @throws {DomainError} INVALID_ENCODING naming the byte range when the returned bytes are not valid UTF-8; RESOURCE_UNAVAILABLE when the budget cannot fit one character
  */
 export function tailPage(window: TailWindow, options: TailPageOptions): TailPage {
-  void window;
-  void options;
-  throw new Error("Not Implemented");
+  const { bytes, start } = window;
+  const end = start + bytes.byteLength;
+  const numbered = window.firstLine !== null;
+  // Line number of the line starting at `end`; each accepted line moves it back by one.
+  let nextLine = window.firstLine === null ? 0 : window.firstLine + countNewlines(bytes);
+  const at = (position: number): number => bytes[position - start] ?? 0;
+  const prefixBytes = (line: number): number => (options.lineNumbers && numbered ? textBytes(`${String(line)}\t`) : 0);
+
+  /** Accepted lines, latest first: [first byte, byte after the last, line number]. */
+  const accepted: [number, number, number][] = [];
+  let used = 0;
+  let lineEnd = end;
+  let needsEarlierBytes = false;
+  while (accepted.length < options.limit && lineEnd > start) {
+    // The byte before lineEnd ends the line when it is a newline; its start follows the newline before that.
+    let index = lineEnd - 1 - (at(lineEnd - 1) === NEWLINE ? 1 : 0);
+    while (index >= start && at(index) !== NEWLINE) index--;
+    const known = index >= start || start === 0;
+    const lineStart = index >= start ? index + 1 : start;
+    // A line ended by a newline precedes the line that starts at lineEnd; an unterminated one is that line.
+    const lineNumber = endsWithNewline(lineEnd) ? nextLine - 1 : nextLine;
+    const cost = lineEnd - lineStart + prefixBytes(lineNumber);
+    if (!known) {
+      // The line may begin before the window: fetch more only if it could still fit whole.
+      if (used + cost <= options.budgetBytes) {
+        needsEarlierBytes = true;
+        break;
+      }
+      if (accepted.length > 0) break;
+      return cutPage(window, options, lineEnd, lineNumber);
+    }
+    if (used + cost > options.budgetBytes) {
+      if (accepted.length > 0) break;
+      return cutPage(window, options, lineEnd, lineNumber);
+    }
+    accepted.push([lineStart, lineEnd, lineNumber]);
+    used += cost;
+    nextLine = lineNumber;
+    lineEnd = lineStart;
+  }
+  const lines = accepted.reverse();
+  const content = lines
+    .map(
+      ([first, after, line]) =>
+        `${options.lineNumbers && numbered ? `${String(line)}\t` : ""}${decode(window, first, after, options.subject)}`,
+    )
+    .join("");
+  return {
+    content,
+    startByte: lineEnd,
+    endByte: end,
+    lines: lines.length,
+    startLine: numbered ? (lines[0]?.[2] ?? nextLine) : null,
+    cutLine: false,
+    needsEarlierBytes,
+  };
+
+  function endsWithNewline(position: number): boolean {
+    return position > start && at(position - 1) === NEWLINE;
+  }
+}
+
+/**
+ * A page holding only the end of the line that ends at `lineEnd`, which is
+ * longer than the budget: its trailing bytes from a character boundary.
+ *
+ * @param window - File bytes ending where the page ends, holding the line's trailing part
+ * @param options - Byte budget, whether to number lines, and the path named in errors
+ * @param lineEnd - File offset after the cut line's last byte, where the page also ends
+ * @param lineNumber - Number printed before the cut text; ignored when the window's numbers are unknown
+ * @returns The line's trailing bytes from a character boundary, marked cut
+ * @throws {DomainError} RESOURCE_UNAVAILABLE when the budget cannot fit one character
+ */
+function cutPage(window: TailWindow, options: TailPageOptions, lineEnd: number, lineNumber: number): TailPage {
+  const numbered = window.firstLine !== null;
+  const prefix = options.lineNumbers && numbered ? `${String(lineNumber)}\t` : "";
+  let first = lineEnd - (options.budgetBytes - textBytes(prefix));
+  // Never start inside a UTF-8 sequence: skip continuation bytes (10xxxxxx).
+  while (first < lineEnd && ((window.bytes[first - window.start] ?? 0) & 0xc0) === 0x80) first++;
+  if (options.budgetBytes - textBytes(prefix) <= 0 || first >= lineEnd)
+    throw new DomainError("RESOURCE_UNAVAILABLE", `The result limit cannot fit one character of ${options.subject}.`, {
+      recovery: "Raise resultBytes.",
+    });
+  return {
+    content: `${prefix}${decode(window, first, lineEnd, options.subject)}`,
+    startByte: first,
+    endByte: lineEnd,
+    lines: 1,
+    startLine: numbered ? lineNumber : null,
+    cutLine: true,
+    needsEarlierBytes: false,
+  };
+}
+
+/**
+ * Decode file bytes `[first, after)` from the window, strictly.
+ *
+ * @param window - Window holding the bytes
+ * @param first - File offset of the first byte
+ * @param after - File offset after the last byte
+ * @param subject - Path named in the error
+ * @returns The text
+ * @throws {DomainError} INVALID_ENCODING naming the byte range
+ */
+function decode(window: TailWindow, first: number, after: number, subject: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      window.bytes.subarray(first - window.start, after - window.start),
+    );
+  } catch {
+    throw new DomainError(
+      "INVALID_ENCODING",
+      `${subject} is not valid UTF-8 text in bytes ${String(first)}-${String(after - 1)}.`,
+      { recovery: "Read the file with encoding base64, or inspect it with a shell command." },
+    );
+  }
+}
+
+function countNewlines(bytes: Uint8Array): number {
+  let count = 0;
+  for (let index = bytes.indexOf(NEWLINE); index !== -1; index = bytes.indexOf(NEWLINE, index + 1)) count++;
+  return count;
 }

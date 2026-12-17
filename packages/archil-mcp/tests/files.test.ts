@@ -892,11 +892,6 @@ describe("read_file line pages", () => {
     expect(page.sizeBytes).toBe(Buffer.byteLength(numbered(200_000)));
   });
 
-  it("refuses a page that starts beyond the scan limit", { timeout: 30_000 }, async () => {
-    s3.put("huge.bin", Buffer.concat([Buffer.alloc(TEXT_SCAN_BYTES + (1 << 20), 0x61), Buffer.from("\ntail\n")]));
-    expect(await code(files.readFile({ path: "huge.bin", encoding: "utf8", offset: 2 }))).toBe("FILE_TOO_LARGE");
-  });
-
   it("decodes only the lines it returns, strictly", async () => {
     s3.put("mixed.txt", Buffer.concat([Buffer.from("ok\n"), Buffer.from([0xff, 0x0a]), Buffer.from("fine\n")]));
     expect(await files.readFile({ path: "mixed.txt", encoding: "utf8", limit: 1 })).toMatchObject({
@@ -1321,7 +1316,7 @@ describe("read_file tail", () => {
     return pages;
   }
 
-  it.skip("returns the last lines of a small file with line numbers and the forward read before them", async () => {
+  it("returns the last lines of a small file with line numbers and the forward read before them", async () => {
     const text = numbered(10);
     s3.put("logs/app.log", text);
     expect(await tail(files, "logs/app.log", { limit: 3 })).toEqual({
@@ -1363,7 +1358,7 @@ describe("read_file tail", () => {
     });
   });
 
-  it.skip("reads the end of a large file with byte positions and ranged requests only", async () => {
+  it("reads the end of a large file with byte positions and ranged requests only", async () => {
     const text = numbered(300_000);
     expect(Buffer.byteLength(text)).toBeGreaterThan(3 * 1024 * 1024);
     s3.put("logs/big.log", text);
@@ -1389,7 +1384,7 @@ describe("read_file tail", () => {
     }
   });
 
-  it.skip("pages back losslessly until byte 0, through lines longer than the budget", async () => {
+  it("pages back losslessly until byte 0, through lines longer than the budget", async () => {
     const small = tools({ fileBytes: 100, resultBytes: 2000 });
     const text = `${numbered(40)}${"y".repeat(5000)}\n${numbered(30, 50)}`;
     s3.put("logs/mixed.log", text);
@@ -1408,7 +1403,7 @@ describe("read_file tail", () => {
     expect(numberedPages.map((page) => page.startLine)).toEqual([14]);
   });
 
-  it.skip("pages back correctly after the file grew, reporting what each read saw", async () => {
+  it("pages back correctly after the file grew, reporting what each read saw", async () => {
     const small = tools({ fileBytes: 100 });
     const text = numbered(50);
     s3.put("logs/run.log", text);
@@ -1423,7 +1418,7 @@ describe("read_file tail", () => {
     });
   });
 
-  it.skip("refuses a beforeByte past a file that shrank, whatever the service answers", async () => {
+  it("refuses a beforeByte past a file that shrank, whatever the service answers", async () => {
     for (const pastEndWholeBody of [false, true]) {
       s3.pastEndWholeBody = pastEndWholeBody;
       s3.put("logs/cut.log", numbered(50));
@@ -1433,7 +1428,7 @@ describe("read_file tail", () => {
     }
   });
 
-  it.skip("refuses a service that ignores the byte range", async () => {
+  it("refuses a service that ignores the byte range", async () => {
     const big = Buffer.alloc(2 * 1024 * 1024, 0x61);
     s3.put("logs/huge.log", big);
     s3.intercept = (request, response) => {
@@ -1445,7 +1440,7 @@ describe("read_file tail", () => {
     expect(await code(tail(files, "logs/huge.log"))).toBe("PROVIDER_REJECTED");
   });
 
-  it.skip("points a read beyond the scan limit at the tail mode", { timeout: 30_000 }, async () => {
+  it("refuses a forward page beyond the scan limit and points at the tail mode", { timeout: 30_000 }, async () => {
     s3.put("huge.bin", Buffer.concat([Buffer.alloc(TEXT_SCAN_BYTES + (1 << 20), 0x61), Buffer.from("\ntail\n")]));
     const caught = await files.readFile({ path: "huge.bin", encoding: "utf8", offset: 2 }).catch((error) => error);
     expect(caught).toBeInstanceOf(DomainError);

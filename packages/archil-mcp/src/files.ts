@@ -26,6 +26,7 @@ import type { ObjectClient, OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
 import { GLOB_EMPTY_PATHS, GLOB_PATHS_HEADER, LIST_EMPTY_ENTRY, renderFileEntryLine } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
+import { type TailWindow, tailPage } from "./tail-pages.js";
 import { ContinuationStore, type TokenCodec } from "./tokens.js";
 import { type ScanEntry, type ScanState, startScan, TreeScan } from "./tree-scan.js";
 
@@ -168,7 +169,7 @@ export class FileTools {
       throw new DomainError(
         "FILE_TOO_LARGE",
         `Line ${page.startLine} of ${path.absolute} is not within the first ${TEXT_SCAN_BYTES} bytes that a read scans.`,
-        { recovery: "Read that part with a shell command such as sed -n or tail." },
+        { recovery: 'Read the end with from "end", then page back with beforeByte.' },
       );
     const result = {
       resultKind: "file",
@@ -474,9 +475,116 @@ export class FileTools {
     path: WorkspacePath,
     options: { limit: number; lineNumbers: boolean; beforeByte: number | undefined; budget: OperationBudget },
   ): Promise<Record<string, unknown>> {
-    void path;
-    void options;
-    throw new Error("Not Implemented");
+    const { budget, beforeByte } = options;
+    const budgetBytes = tailContentBudget(this.limits.resultBytes, path.absolute);
+    // One byte more than a page can hold decides every line boundary the page could start at.
+    const windowBytes = budgetBytes + 1;
+    const first =
+      beforeByte === undefined
+        ? await this.objects.readTail(path.key, windowBytes, budget)
+        : await this.objects.readSlice(
+            path.key,
+            Math.max(0, beforeByte - windowBytes),
+            Math.max(1, beforeByte),
+            budget,
+          );
+    if (first.kind === "notFound") throw await this.missingFile(path, budget);
+    const size = first.totalBytes;
+    if (beforeByte !== undefined && beforeByte > size)
+      throw shrankDuringTail(path, `is now ${size} bytes, before byte ${beforeByte}`);
+    const end = beforeByte ?? size;
+    let window: TailWindow = {
+      bytes: first.bytes.subarray(0, Math.max(0, end - first.start)),
+      start: first.start,
+      firstLine: null,
+    };
+    const pageOptions = { limit: options.limit, lineNumbers: options.lineNumbers, budgetBytes, subject: path.absolute };
+    const counted = size <= this.limits.fileBytes;
+    let totalLines: number | null = null;
+    if (counted) {
+      // A file within the read limit is read whole, so its lines are numbered and counted.
+      const whole = await this.wholeForTail(path, first, size, budget);
+      window = { bytes: whole.subarray(0, end), start: 0, firstLine: 1 };
+      totalLines = countLines(whole);
+    }
+    let page = tailPage(window, pageOptions);
+    if (page.needsEarlierBytes && window.start > 0) {
+      const earlier = await this.objects.readSlice(
+        path.key,
+        Math.max(0, window.start - windowBytes),
+        window.start,
+        budget,
+      );
+      if (earlier.kind === "notFound") throw shrankDuringTail(path, "was removed");
+      if (earlier.totalBytes < size) throw shrankDuringTail(path, `is now ${earlier.totalBytes} bytes`);
+      const start = earlier.start;
+      window = { bytes: concatBytes(earlier.bytes, window.bytes), start, firstLine: start === 0 ? 1 : null };
+      page = tailPage(window, pageOptions);
+    }
+    const startLine = counted ? page.startLine : null;
+    const previous =
+      page.startByte === 0
+        ? undefined
+        : page.cutLine || startLine === null
+          ? { beforeByte: page.startByte }
+          : { offset: Math.max(1, startLine - options.limit), limit: Math.min(options.limit, startLine - 1) };
+    return this.assertFits({
+      resultKind: "file",
+      path: path.absolute,
+      encoding: "utf8",
+      from: "end",
+      content: page.content,
+      sizeBytes: size,
+      etag: first.metadata.etag,
+      lastModified: first.metadata.lastModified,
+      startByte: page.startByte,
+      endByte: page.endByte,
+      startLine,
+      endLine: startLine === null ? null : startLine + page.lines - 1,
+      totalLines,
+      ...(page.cutLine ? { cutLine: true } : {}),
+      ...(previous === undefined ? {} : { previous }),
+    });
+  }
+
+  /**
+   * The whole of a file within the read limit, given one ranged read of it:
+   * the bytes before and after that read are fetched with bounded slices. A
+   * file that grew meanwhile is fine, since appends never move earlier bytes;
+   * one that shrank fails closed.
+   *
+   * @param path - File being read
+   * @param first - The ranged read already made
+   * @param first.bytes - The bytes that read returned
+   * @param first.start - File offset of its first byte
+   * @param size - The size that read saw
+   * @param budget - The call's operation budget
+   * @returns Bytes `[0, size)`
+   * @throws {DomainError} FILE_CHANGED when the file shrank or vanished between the requests
+   */
+  private async wholeForTail(
+    path: WorkspacePath,
+    first: { bytes: Uint8Array; start: number },
+    size: number,
+    budget: OperationBudget,
+  ): Promise<Uint8Array> {
+    const firstEnd = first.start + first.bytes.byteLength;
+    const parts: Uint8Array[] = [];
+    for (const [start, end] of [
+      [0, first.start],
+      [firstEnd, size],
+    ] as const) {
+      if (end <= start) {
+        parts.push(new Uint8Array());
+        continue;
+      }
+      const slice = await this.objects.readSlice(path.key, start, end, budget);
+      if (slice.kind === "notFound") throw shrankDuringTail(path, "was removed");
+      if (slice.totalBytes < size || slice.bytes.byteLength !== end - start)
+        throw shrankDuringTail(path, `is now ${slice.totalBytes} bytes`);
+      parts.push(slice.bytes);
+    }
+    return concatBytes(concatBytes(parts[0] ?? new Uint8Array(), first.bytes), parts[1] ?? new Uint8Array());
   }
 
   private async readBase64(
@@ -975,6 +1083,82 @@ function textContentBudget(resultBytes: number, path: string): number {
       { recovery: "Raise resultBytes." },
     );
   return budget;
+}
+
+/**
+ * Plain-text byte budget for a tail page's content, after the longest form of
+ * the fixed tail-page fields.
+ *
+ * @param resultBytes - Limit on the rendered plain-text result
+ * @param path - Absolute path that will be reported in the result
+ * @returns Bytes available to the raw content, line-number prefixes included
+ * @throws {DomainError} RESOURCE_UNAVAILABLE when the limit cannot fit the fixed fields and one character
+ */
+function tailContentBudget(resultBytes: number, path: string): number {
+  const placeholder = Number.MAX_SAFE_INTEGER;
+  const probe = {
+    resultKind: "file",
+    path,
+    encoding: "utf8",
+    from: "end",
+    content: "",
+    sizeBytes: placeholder,
+    etag: "x".repeat(64),
+    lastModified: "2026-12-15T21:28:52.756Z",
+    startByte: placeholder - 1,
+    endByte: placeholder - 1,
+    cutLine: true,
+    previous: { beforeByte: placeholder },
+  };
+  const budget =
+    resultBytes -
+    Math.max(
+      renderedBytes({ ...probe, startLine: null, endLine: null, totalLines: null }),
+      renderedBytes({ ...probe, startLine: placeholder, endLine: placeholder, totalLines: placeholder }),
+      renderedBytes({
+        ...probe,
+        startLine: placeholder,
+        endLine: placeholder,
+        totalLines: placeholder,
+        cutLine: undefined,
+        previous: { offset: placeholder, limit: placeholder },
+      }),
+    );
+  if (budget < 6)
+    throw new DomainError(
+      "RESOURCE_UNAVAILABLE",
+      `The ${resultBytes}-byte result limit cannot fit a text page for ${path}.`,
+      { recovery: "Raise resultBytes." },
+    );
+  return budget;
+}
+
+/**
+ * Lines in a whole file, counted as the forward pager counts them: one per
+ * newline, plus a final line without one.
+ *
+ * @param bytes - The whole file
+ * @returns The line count
+ */
+function countLines(bytes: Uint8Array): number {
+  let count = 0;
+  for (let index = bytes.indexOf(10); index !== -1; index = bytes.indexOf(10, index + 1)) count++;
+  return count + (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] !== 10 ? 1 : 0);
+}
+
+function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
+  if (left.byteLength === 0) return right;
+  if (right.byteLength === 0) return left;
+  const joined = new Uint8Array(left.byteLength + right.byteLength);
+  joined.set(left, 0);
+  joined.set(right, left.byteLength);
+  return joined;
+}
+
+function shrankDuringTail(path: WorkspacePath, detail: string): DomainError {
+  return new DomainError("FILE_CHANGED", `${path.absolute} shrank while it was read: it ${detail}.`, {
+    recovery: 'Read from "end" again; paging back with beforeByte assumes earlier bytes do not change, as in a log.',
+  });
 }
 
 /**

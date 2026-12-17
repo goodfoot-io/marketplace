@@ -280,10 +280,17 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
  * @param name - Tool that was called
  * @param answer - The structured result the call produced
  * @returns Fields to add to the record; empty for other tools and other reads
- * @throws {Error} Not Implemented for grep and tail reads until their metrics land
  */
 export function callMetrics(name: ToolName, answer: Record<string, unknown>): Record<string, unknown> {
-  if (name === "grep" || answer.from === "end") throw new Error("Not Implemented");
+  if (name === "grep" && answer.resultKind === "matches")
+    return {
+      filesScanned: answer.filesScanned,
+      bytesRead: answer.bytesRead,
+      matches: Array.isArray(answer.matches) ? answer.matches.length : 0,
+      stoppedBy: answer.stoppedBy,
+    };
+  if (name === "read_file" && answer.from === "end")
+    return { from: "end", startByte: answer.startByte, endByte: answer.endByte };
   return {};
 }
 

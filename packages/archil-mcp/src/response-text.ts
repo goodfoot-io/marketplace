@@ -664,6 +664,7 @@ function renderFile(result: Result): string {
 }
 
 function renderTextFile(result: Result): string {
+  if (result.from === "end") return renderTailPage(result);
   const lines: string[] = [];
   const path = str(result, "path") ?? "";
   lines.push(`Path: ${path}`);
@@ -682,6 +683,53 @@ function renderTextFile(result: Result): string {
   const content = str(result, "content") ?? "";
   lines.push("Content:");
   lines.push(content);
+  return lines.join("\n");
+}
+
+/**
+ * Render a `read_file` page read from the end: which lines or bytes it holds,
+ * what the read saw, and the call that reads the page before it.
+ *
+ * @param result - A read_file answer to a from "end" call, with byte positions and optional line numbers
+ * @returns Path, range, what the read saw, the earlier-lines call and the content, one per line
+ */
+function renderTailPage(result: Result): string {
+  const path = str(result, "path") ?? "";
+  const size = num(result, "sizeBytes") ?? 0;
+  const startByte = num(result, "startByte") ?? 0;
+  const endByte = num(result, "endByte") ?? 0;
+  const startLine = nullableNum(result, "startLine");
+  const endLine = nullableNum(result, "endLine");
+  const totalLines = nullableNum(result, "totalLines");
+  const where = endByte === size ? "End of file" : `Before byte ${endByte}`;
+  let range: string;
+  if (startLine !== null && startLine !== undefined && endLine !== null && endLine !== undefined)
+    range =
+      totalLines === 0
+        ? "empty"
+        : endLine < startLine
+          ? `no lines of ${totalLines ?? "?"}`
+          : `${startLine === endLine ? `line ${startLine}` : `lines ${startLine}-${endLine}`} of ${totalLines ?? "?"}`;
+  else
+    range = `${endByte > startByte ? `bytes ${startByte}-${endByte - 1}` : "no bytes"} of ${size} (line numbers are not counted past 1 MiB)`;
+  const seen = [`size ${bytesPhrase(size)}`];
+  const etag = str(result, "etag");
+  if (etag !== undefined) seen.push(`ETag ${etag}`);
+  const modified = str(result, "lastModified");
+  if (modified !== undefined) seen.push(`modified ${modified}`);
+  const lines = [`Path: ${path}`, `${where}: ${range}`, `Read at: ${seen.join(", ")}`];
+  const previous = isObj(result.previous) ? result.previous : undefined;
+  if (previous !== undefined) {
+    const beforeByte = num(previous, "beforeByte");
+    const offset = num(previous, "offset");
+    const limit = num(previous, "limit");
+    if (beforeByte !== undefined)
+      lines.push(
+        `Earlier lines: from "end" with beforeByte ${beforeByte}${result.cutLine === true ? ` (the first line starts before byte ${beforeByte})` : ""}`,
+      );
+    else if (offset !== undefined && limit !== undefined) lines.push(`Earlier lines: offset ${offset} limit ${limit}`);
+  }
+  lines.push("Content:", str(result, "content") ?? "");
   return lines.join("\n");
 }
 

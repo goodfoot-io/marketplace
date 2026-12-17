@@ -64,7 +64,7 @@ describe("native read contracts", () => {
   const message = (result: { success: boolean; error?: { issues: { message: string }[] } }) =>
     result.error?.issues.map((issue) => issue.message).join("; ") ?? "";
 
-  it.skip("accepts a tail read and refuses the combinations that cannot apply to it", () => {
+  it("accepts a tail read and refuses the combinations that cannot apply to it", () => {
     expect(schemas.read_file.parse({ path: "a", from: "end", limit: 5, lineNumbers: true, beforeByte: 9 })).toEqual({
       path: "a",
       encoding: "utf8",
@@ -81,7 +81,7 @@ describe("native read contracts", () => {
     expect(schemas.read_file.safeParse({ path: "a", from: "start", offset: 2 }).success).toBe(true);
   });
 
-  it.skip("refuses an unknown key with the nearest accepted key and the full list", () => {
+  it("refuses an unknown key with the nearest accepted key and the full list", () => {
     const guideFor = createArgumentGuide(schemas);
     const issuesOf = (result: { error?: { issues: unknown[] } }) => (result.error?.issues ?? []) as ArgumentIssue[];
     expect(nearestKey("form", Object.keys(schemas.read_file.shape))).toBe("from");
@@ -94,7 +94,7 @@ describe("native read contracts", () => {
     expect(grep.recovery).toContain('grep {"pattern"');
   });
 
-  it.skip("defaults grep to a literal search of the workspace with the build-output excludes", () => {
+  it("defaults grep to a literal search of the workspace with the build-output excludes", () => {
     expect(schemas.grep.parse({ pattern: "x" })).toEqual({
       pattern: "x",
       regex: false,

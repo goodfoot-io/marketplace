@@ -1078,7 +1078,7 @@ describe("file tool states", () => {
 });
 
 describe("native read results", () => {
-  it.skip("renders a numbered tail page with the forward read before it", () => {
+  it("renders a numbered tail page with the forward read before it", () => {
     expect(
       renderResult({
         resultKind: "file",
@@ -1108,7 +1108,7 @@ describe("native read results", () => {
     );
   });
 
-  it.skip("renders a tail page past the counted size with byte positions and the backward call", () => {
+  it("renders a tail page past the counted size with byte positions and the backward call", () => {
     const page = {
       resultKind: "file",
       path: "/mnt/archil/logs/test.log",

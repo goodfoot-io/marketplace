@@ -364,10 +364,7 @@ export class ObjectClient {
    * @returns The bytes, where they start, the object's size and metadata, or `notFound`
    */
   async readTail(key: string, bytes: number, budget: OperationBudget): Promise<RangeRead> {
-    void key;
-    void bytes;
-    void budget;
-    throw new Error("Not Implemented");
+    return this.rangedRead(key, { header: `bytes=-${bytes}`, start: null, span: bytes }, budget);
   }
 
   /**
@@ -386,11 +383,95 @@ export class ObjectClient {
    * @returns The bytes, where they start, the object's size and metadata, or `notFound`
    */
   async readSlice(key: string, start: number, endExclusive: number, budget: OperationBudget): Promise<RangeRead> {
-    void key;
-    void start;
-    void endExclusive;
-    void budget;
-    throw new Error("Not Implemented");
+    return this.rangedRead(
+      key,
+      { header: `bytes=${start}-${endExclusive - 1}`, start, span: endExclusive - start },
+      budget,
+    );
+  }
+
+  /**
+   * One suffix or bounded ranged GET, checked against what was asked for.
+   *
+   * @param key - Object key relative to the disk root, without a leading slash
+   * @param range - The `Range` header, the first byte asked for (null for a suffix) and the most bytes asked for
+   * @param range.header - The `Range` header value
+   * @param range.start - First byte of a bounded range; null for a suffix range
+   * @param range.span - Most bytes the range covers
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @returns The bytes with their position and the object's size, or `notFound`
+   */
+  private async rangedRead(
+    key: string,
+    range: { header: string; start: number | null; span: number },
+    budget: OperationBudget,
+  ): Promise<RangeRead> {
+    return this.withReadRetries("GetObject", key, budget, async () => {
+      const response = await this.request("GET", key, budget.signal(), { headers: { range: range.header } });
+      if (response.status === 404) {
+        await discard(response);
+        return { kind: "notFound" } as const;
+      }
+      if (response.status === 416) {
+        await discard(response);
+        // An unsatisfiable range reads as an empty object, or as the size the service names.
+        const named = /^bytes \*\/(\d+)$/u.exec(response.headers.get("content-range") ?? "");
+        const totalBytes = named === null ? 0 : Number(named[1]);
+        return {
+          kind: "ok",
+          bytes: new Uint8Array(),
+          start: range.start ?? totalBytes,
+          totalBytes,
+          metadata: metadataFrom(response.headers, totalBytes),
+        } as const;
+      }
+      if (!response.ok) throw await this.failure("GetObject", key, response);
+      const declared = parseLength(response.headers.get("content-length"));
+      if (response.status === 200) {
+        const start = range.start ?? 0;
+        // The live service answers a range that starts past the end with 200 and the whole body.
+        if (declared !== null && start > 0 && declared <= start) {
+          await discard(response);
+          return {
+            kind: "ok",
+            bytes: new Uint8Array(),
+            start,
+            totalBytes: declared,
+            metadata: metadataFrom(response.headers, declared),
+          } as const;
+        }
+        if (declared === null || start > 0 || declared > range.span) {
+          await discard(response);
+          throw ignoredRange(key);
+        }
+        const bytes = await readExactly(response, declared, key);
+        return {
+          kind: "ok",
+          bytes,
+          start: 0,
+          totalBytes: declared,
+          metadata: metadataFrom(response.headers, declared),
+        };
+      }
+      const content = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(response.headers.get("content-range") ?? "");
+      const first = Number(content?.[1] ?? Number.NaN);
+      const last = Number(content?.[2] ?? Number.NaN);
+      const totalBytes = Number(content?.[3] ?? Number.NaN);
+      const expectedFirst = range.start ?? Math.max(0, totalBytes - range.span);
+      if (
+        response.status !== 206 ||
+        content === null ||
+        first !== expectedFirst ||
+        last < first ||
+        last >= totalBytes ||
+        last - first + 1 > range.span
+      ) {
+        await discard(response);
+        throw ignoredRange(key);
+      }
+      const bytes = await readExactly(response, last - first + 1, key);
+      return { kind: "ok", bytes, start: first, totalBytes, metadata: metadataFrom(response.headers, totalBytes) };
+    });
   }
 
   /**
@@ -1109,7 +1190,7 @@ export class ObjectClient {
     if (response.status === 501)
       return new DomainError(
         "UNSUPPORTED_FILE_TYPE",
-        `${subject} is a symlink or special file that the native object API cannot read.`,
+        `${subject} is a symbolic link or special file, which the object API cannot read.`,
       );
     if (response.status === 409 && code === "OperationAborted" && /blocks the path/iu.test(message))
       return new DomainError(
@@ -1215,6 +1296,48 @@ function unquote(etag: string | null): string | null {
 function parseLength(value: string | null): number | null {
   if (value === null || !/^\d+$/u.test(value)) return null;
   return Number(value);
+}
+
+/**
+ * Read a response body that must hold exactly `length` bytes, cancelling it as
+ * soon as more arrive.
+ *
+ * @param response - Response whose body is read
+ * @param length - Bytes the body must hold
+ * @param key - Object key, shown in the error message
+ * @returns The body's bytes
+ * @throws {DomainError} Retryable RESOURCE_UNAVAILABLE when the body ends short, PROVIDER_REJECTED when it runs long
+ */
+async function readExactly(response: Response, length: number, key: string): Promise<Uint8Array> {
+  const bytes = new Uint8Array(length);
+  let received = 0;
+  const reader = response.body?.getReader();
+  if (reader !== undefined) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (received + value.byteLength > length) {
+        await reader.cancel().catch(() => undefined);
+        throw ignoredRange(key);
+      }
+      bytes.set(value, received);
+      received += value.byteLength;
+    }
+  }
+  if (received < length)
+    throw new DomainError(
+      "RESOURCE_UNAVAILABLE",
+      `The object service ended the body of ${displayKey(key)} after ${received} of ${length} bytes.`,
+      { context: { retryable: true } },
+    );
+  return bytes;
+}
+
+function ignoredRange(key: string): DomainError {
+  return new DomainError(
+    "PROVIDER_REJECTED",
+    `The object service ignored the byte range for ${displayKey(key)}; nothing beyond the requested bytes was read.`,
+  );
 }
 
 async function discard(response: Response): Promise<void> {

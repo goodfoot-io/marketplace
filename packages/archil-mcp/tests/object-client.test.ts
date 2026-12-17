@@ -471,7 +471,7 @@ describe("ObjectClient", () => {
 describe("ranged tail reads", () => {
   const budget = (): OperationBudget => new OperationBudget(5000);
 
-  it.skip("reads a suffix with the size from Content-Range, and the whole object when it is shorter", async () => {
+  it("reads a suffix with the size from Content-Range, and the whole object when it is shorter", async () => {
     s3.put("log", "0123456789");
     const tail = await client.readTail("log", 4, budget());
     expect(tail).toMatchObject({ kind: "ok", start: 6, totalBytes: 10 });
@@ -483,7 +483,7 @@ describe("ranged tail reads", () => {
     expect(all.kind === "ok" && all.bytes.byteLength).toBe(10);
   });
 
-  it.skip("reads a bounded slice", async () => {
+  it("reads a bounded slice", async () => {
     s3.put("log", "0123456789");
     const slice = await client.readSlice("log", 2, 5, budget());
     expect(slice).toMatchObject({ kind: "ok", start: 2, totalBytes: 10 });
@@ -491,16 +491,17 @@ describe("ranged tail reads", () => {
     expect(s3.requestsFor("GET")[0]?.headers.range).toBe("bytes=2-4");
   });
 
-  it.skip("reads 416 as an empty object and 404 as not found", async () => {
+  it("reads 416 as an empty object and 404 as not found", async () => {
     s3.put("empty", "");
     expect(await client.readTail("empty", 10, budget())).toMatchObject({ kind: "ok", start: 0, totalBytes: 0 });
     s3.put("short", "abc");
-    expect(await client.readSlice("short", 5, 8, budget())).toMatchObject({ kind: "ok", totalBytes: 0 });
+    // A 416 that names the object's size reports it.
+    expect(await client.readSlice("short", 5, 8, budget())).toMatchObject({ kind: "ok", start: 5, totalBytes: 3 });
     expect(await client.readTail("missing", 10, budget())).toEqual({ kind: "notFound" });
     expect(await client.readSlice("missing", 0, 10, budget())).toEqual({ kind: "notFound" });
   });
 
-  it.skip("reads the whole-body answer to a slice past the end as the object's size, without its body", async () => {
+  it("reads the whole-body answer to a slice past the end as the object's size, without its body", async () => {
     s3.pastEndWholeBody = true;
     s3.put("short", "abc");
     const slice = await client.readSlice("short", 5, 8, budget());
@@ -508,7 +509,7 @@ describe("ranged tail reads", () => {
     expect(slice.kind === "ok" && slice.bytes.byteLength).toBe(0);
   });
 
-  it.skip("refuses a 200 longer than the requested span, cancelling its body", async () => {
+  it("refuses a 200 longer than the requested span, cancelling its body", async () => {
     s3.put("big", Buffer.alloc(64 * 1024, 0x61));
     s3.intercept = (request, response) => {
       if (request.headers.range === undefined) return false;
@@ -530,7 +531,7 @@ describe("ranged tail reads", () => {
     expect(await client.readSlice("small", 0, 3, budget())).toMatchObject({ kind: "ok", start: 0, totalBytes: 3 });
   });
 
-  it.skip("retries a transient failure", async () => {
+  it("retries a transient failure", async () => {
     s3.put("log", "0123456789");
     let failures = 2;
     s3.intercept = (_request, response) => {
@@ -544,7 +545,7 @@ describe("ranged tail reads", () => {
     expect(s3.requestsFor("GET")).toHaveLength(3);
   });
 
-  it.skip("reports a symbolic link or special file as UNSUPPORTED_FILE_TYPE", async () => {
+  it("reports a symbolic link or special file as UNSUPPORTED_FILE_TYPE", async () => {
     s3.special.add("link");
     const error = await failure(client.readTail("link", 10, budget()));
     expect(error.code).toBe("UNSUPPORTED_FILE_TYPE");
