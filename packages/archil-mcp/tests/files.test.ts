@@ -2033,6 +2033,26 @@ describe("grep tells an append from a longer rewrite", () => {
     }
   });
 
+  it("checks the anchors again on every growth, so a rewrite after a confirmed append is never read as growth", async () => {
+    expect(Buffer.byteLength(oldRun)).toBeGreaterThan(2 * 1_048_576);
+    s3.put("out/run.log", oldRun);
+    let ranges = 0;
+    s3.intercept = (request) => {
+      const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? "");
+      if (request.method !== "GET" || !request.url?.endsWith("/out/run.log") || range === null) return false;
+      // Count the search's ranges, not the 4 KiB anchor reads.
+      if (Number(range[2]) - Number(range[1]) + 1 <= 4096) return false;
+      ranges++;
+      if (ranges === 2) s3.put("out/run.log", `${oldRun}appended hit\n`);
+      if (ranges === 3) s3.put("out/run.log", newRun);
+      return false;
+    };
+    const result = await grep({ pattern: "hit", directory: "out" });
+    expect(result.restartedFile).toBe("/mnt/archil/out/run.log");
+    expect(reasons(result)).not.toContain("grew");
+    expect(texts(result)).toEqual(["new hit 1", "new hit 2"]);
+  });
+
   it("counts a file with a long line once when it is searched again after a change", async () => {
     const wide = `hit\n${"z".repeat(1_100_000)}\n${"row\n".repeat(300_000)}hit\n`;
     s3.put("wide/a.js", wide, null, "etag-1");

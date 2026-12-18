@@ -578,8 +578,8 @@ export class Grep {
     pass: for (;;) {
       let longLine = false;
       let anchors = from.anchors;
-      // Growth is confirmed as an append once per page; later growth on the page is read the same way.
-      let appendConfirmed = false;
+      // The size and ETag last confirmed as an append; any other grown version is checked again.
+      let confirmed = null as { sizeBytes: number; etag: string | null } | null;
       let position = from.byte;
       let line = from.line;
       let skipping = from.skipping;
@@ -652,9 +652,11 @@ export class Grep {
         // that size, with ranges bounded by it, and names the file as grown. A file that shrank, or changed
         // without growing, has no such reading.
         let grew = total !== null && read.totalBytes > total && read.bytes.byteLength === end - position;
-        if (grew && !appendConfirmed) {
-          // A longer rewrite, such as a rerun of `cmd > out.log`, also grows: trust growth only while the
-          // bytes already searched are still there.
+        const unconfirmed: boolean =
+          confirmed === null || confirmed.sizeBytes !== read.totalBytes || confirmed.etag !== read.metadata.etag;
+        if (grew && unconfirmed) {
+          // A longer rewrite, such as a rerun of `cmd > out.log`, also grows, and can land after an append was
+          // confirmed: every grown version is trusted only while the bytes already searched are still there.
           let holds: boolean;
           try {
             holds = anchors !== null && (await this.anchorsHold(entry.key, anchors, { page, run, budget }));
@@ -665,7 +667,7 @@ export class Grep {
             }
             throw error;
           }
-          appendConfirmed = holds;
+          confirmed = holds ? { sizeBytes: read.totalBytes, etag: read.metadata.etag } : null;
           grew = holds;
         }
         if (grew) grownTo = Math.max(grownTo ?? 0, read.totalBytes);
