@@ -36,6 +36,11 @@ export const DURABILITY_ACTIONS: Readonly<Record<"pending" | "unverified" | "fai
 const VERBOSE_PENDING_ACTION = 'read again with the next cursor on the latest Page: line; until: "exit" waits for it';
 /** The `pending` action of a listing entry, which carries no cursor. */
 const LISTING_PENDING_ACTION = 'read it with read_process; until: "exit" waits for it';
+/**
+ * The `pending` action for a record of another server instance: this server
+ * holds no connection to it and cannot wait on it, so no cursor or wait is offered.
+ */
+const GHOST_PENDING_ACTION = "the instance that ran it confirms it; read_process later shows its latest state";
 /** Where a line is rendered, which decides how a pending durability tells the caller to read again. */
 type LineContext = "result" | "verbose" | "listing";
 /** Hint on a running result's quiet time: output sent to a file never reaches the transcript. */
@@ -261,6 +266,9 @@ function handleLine(result: Result, replayed: boolean): string | undefined {
   const head = `Execution ${id}${label ? ` (label: ${label})` : ""}${replayed ? " (replayed)" : ""} is the handle for this run; `;
   const cursor = str(result, "nextCursor");
   const call = `read_process executionId=${id}${cursor === undefined ? "" : ` cursor=${cursor}`}`;
+  // Another instance's run has no output here and nothing this server can wait on: only a later read helps.
+  if (result.resting !== true && ghost(result))
+    return `${head}another live server instance has it: read_process executionId=${id} later shows its latest state`;
   if (result.resting !== true) {
     const status = str(result, "status");
     const until = status === "starting" || status === "running" ? "the end" : "the final state";
@@ -268,6 +276,17 @@ function handleLine(result: Result, replayed: boolean): string | undefined {
   }
   const unread = num(result, "unreadBytes") ?? 0;
   return unread > 0 ? `${head}final result; the rest: ${call}` : `${head}final result; nothing after this page`;
+}
+
+/**
+ * Whether a result describes another server instance's record, which this
+ * server holds no output or connection for and cannot wait on.
+ *
+ * @param result - Execution result or listing entry
+ * @returns True for an earlier or other live instance's record
+ */
+function ghost(result: Result): boolean {
+  return result.outputRetained === false;
 }
 
 /**
@@ -566,7 +585,7 @@ function stateDetailLines(result: Result, indent: string, context: LineContext):
     const detail = str(result.cleanup, "detail");
     lines.push(`${indent}Cleanup ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
   }
-  if (isObj(result.durability)) lines.push(`${indent}${durabilityLine(result.durability, context)}`);
+  if (isObj(result.durability)) lines.push(`${indent}${durabilityLine(result.durability, context, ghost(result))}`);
   const checkout = checkoutLine(result.checkout);
   if (checkout !== undefined) lines.push(`${indent}${checkout}`);
   if (isObj(result.outputLoss)) {
@@ -583,15 +602,17 @@ function stateDetailLines(result: Result, indent: string, context: LineContext):
  *
  * @param durability - The durability state and detail
  * @param context - Where the line is rendered, which decides the pending action's wording
+ * @param foreign - Whether the record belongs to another server instance, which this one cannot wait on
  * @returns The line, without indentation
  */
-function durabilityLine(durability: Result, context: LineContext): string {
+function durabilityLine(durability: Result, context: LineContext, foreign: boolean): string {
   const key = str(durability, "status") ?? "unknown";
   const detail = str(durability, "detail");
   let action: string | undefined;
   if (key === "pending")
-    action =
-      context === "listing"
+    action = foreign
+      ? GHOST_PENDING_ACTION
+      : context === "listing"
         ? LISTING_PENDING_ACTION
         : context === "verbose"
           ? VERBOSE_PENDING_ACTION
@@ -753,7 +774,7 @@ function verboseLines(result: Result, indent: string, context: LineContext): str
     lines.push(`${indent}Cleanup ${cleanupStatus}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
   }
   if (result.durability !== undefined && isObj(result.durability))
-    lines.push(`${indent}${durabilityLine(result.durability, context)}`);
+    lines.push(`${indent}${durabilityLine(result.durability, context, ghost(result))}`);
   const checkout = checkoutLine(result.checkout);
   if (checkout !== undefined) lines.push(`${indent}${checkout}`);
   if (isObj(result.outputLoss)) {

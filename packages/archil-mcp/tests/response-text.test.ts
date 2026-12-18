@@ -439,6 +439,14 @@ describe("compact execution states", () => {
     ).toContain("stop requested: user (sending it failed)");
   });
 
+  it("never tells the caller to wait on another instance's record whose durability is still pending", () => {
+    const text = renderResult(
+      execution({ durability: { status: "pending", detail: "Recorded elsewhere." }, outputRetained: false }),
+    );
+    expect(text).toContain("Durability pending: Recorded elsewhere — the instance that ran it confirms it");
+    expect(text).not.toContain('until: "exit"');
+  });
+
   it("parses back a signal reason, the state facts after it and the window line with the live result parser", () => {
     for (const [exitCode, exitReason] of [
       [141, signalExitReason(141, true) ?? "missing"],

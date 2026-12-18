@@ -3929,6 +3929,24 @@ describe("earlier and other instances", () => {
       expect.objectContaining({ executionId: running.executionId, status: "running", outputRetained: false }),
     ]);
     expect((listing.executions as Record<string, unknown>[])[0]).not.toHaveProperty("earlierInstance");
+    // This server cannot wait on another instance's run: no result offers a cursor or a wait it cannot honour.
+    const ghostTexts = [
+      renderResult(await self.manager.readProcess(read(running.executionId, { verbose: false }))),
+      renderResult(await self.manager.readProcess(read(running.executionId, { verbose: true }))),
+      renderResult(await self.manager.listProcesses(list({ includeCompleted: true, verbose: true }))),
+    ];
+    for (const text of ghostTexts) {
+      expect(text).not.toContain('until: "exit"');
+      expect(text).not.toContain("cursor on");
+    }
+    expect(ghostTexts[0]).toContain(
+      `is the handle for this run; another live server instance has it: read_process executionId=${running.executionId} later shows its latest state`,
+    );
+    expect(ghostTexts[0]).not.toContain("cursor=");
+    for (const text of ghostTexts.slice(1))
+      expect(text).toContain(
+        "Durability pending: Recorded by the server instance that ran the execution; its detail was not kept — the instance that ran it confirms it; read_process later shows its latest state",
+      );
     // Its own instance still runs it: the task is working, and a default listing counts nothing as completed.
     expect(self.manager.persistedTaskView(running.executionId)).toMatchObject({ status: "working" });
     expect(await self.manager.listProcesses(list({ verbose: false }))).not.toHaveProperty("hiddenCompleted");
