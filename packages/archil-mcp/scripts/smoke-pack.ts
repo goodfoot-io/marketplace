@@ -7,7 +7,8 @@
  * `--version` and every command's `--help` exit 0 with the text the source
  * defines, and that the packed server, started against unreachable Archil
  * endpoints with a placeholder key, serves exactly the bundled skill through
- * `skills/list` and that reading it verifies against its size and digest.
+ * `skills/list`, lists every one of its files, and that reading each file
+ * verifies against its size and digest.
  *
  *   yarn workspace @goodfoot/archil-mcp run smoke:pack          check and clean up
  *   yarn workspace @goodfoot/archil-mcp run smoke:pack --keep   keep the temporary directory
@@ -35,6 +36,18 @@ const packageDir = new URL("../", import.meta.url).pathname;
 const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as { version: string };
 const keep = process.argv.includes("--keep");
 
+/**
+ * Every file of the bundled skill, relative to its folder. The tarball must
+ * hold each, and the packed server must list each and serve it verified.
+ */
+const SKILL_FILES = [
+  "SKILL.md",
+  "references/checkouts-and-git.md",
+  "references/disk-behaviour.md",
+  "references/following-and-recovery.md",
+  "references/sizing.md",
+] as const;
+
 /** Entries the tarball must contain, relative to its `package/` root. */
 const REQUIRED_ENTRIES = [
   "package.json",
@@ -44,9 +57,9 @@ const REQUIRED_ENTRIES = [
   "docs/configuration.md",
   "docs/results.md",
   "docs/tools.json",
-  "skills/archil-mcp/SKILL.md",
+  ...SKILL_FILES.map((file) => `skills/archil-mcp/${file}`),
   "build/dist/src/main.js",
-] as const;
+];
 
 /** Paths that must never be packed: sources, tests, scripts, env files and local build state. */
 const FORBIDDEN_ENTRY = /^(?:src|tests|scripts|node_modules)\/|(?:^|\/)\.env(?:\.|$)|\.tsbuildinfo$|^vitest[.\w]*$/u;
@@ -130,9 +143,10 @@ function isolatedEnv(root: string): NodeJS.ProcessEnv {
 
 /**
  * Starts the packed server through npx against unreachable Archil endpoints
- * and checks that a Skills-aware client finds exactly the bundled skill and
- * that reading it verifies against its size and digest. The key is a
- * placeholder: serving the skill must never need Archil.
+ * and checks that a Skills-aware client finds exactly the bundled skill, that
+ * its entry lists exactly the skill's files, and that reading each verifies
+ * against its size and digest. The key is a placeholder: serving the skill
+ * must never need Archil.
  *
  * @param tarball - The packed package
  * @param root - Temporary directory for the server's state directory
@@ -169,15 +183,22 @@ async function checkSkills(tarball: string, root: string, cwd: string, env: Node
     const listing = await skills.list();
     const uris = listing.skills.map((skill) => skill.uri);
     const [entry] = listing.skills;
-    const file = entry === undefined ? undefined : await skills.read(entry);
+    const expected = SKILL_FILES.map((file) => `skill://archil-mcp/${file}`).sort();
+    const listed = entry === undefined || entry.resources === "dynamic" ? [] : entry.resources;
+    const resources = listed.map((resource) => resource.uri).sort();
+    const unverified: string[] = [];
+    if (entry !== undefined) {
+      for (const uri of resources) if ((await skills.read(entry, uri)).verified !== true) unverified.push(uri);
+    }
     check(
       skills.supported &&
         listing.invalid.length === 0 &&
         uris.length === 1 &&
         uris[0] === BUNDLED_SKILL_URI &&
-        file?.verified === true,
+        resources.join("\n") === expected.join("\n") &&
+        unverified.length === 0,
       label,
-      `supported: ${String(skills.supported)}\nlisted: ${uris.join(", ") || "none"}\ninvalid: ${listing.invalid.length}\nverified: ${String(file?.verified)}`,
+      `supported: ${String(skills.supported)}\nlisted: ${uris.join(", ") || "none"}\ninvalid: ${listing.invalid.length}\nresources: ${resources.join(", ") || "none"}\nexpected: ${expected.join(", ")}\nunverified: ${unverified.join(", ") || "none"}`,
     );
   } catch (error) {
     check(false, label, `${error instanceof Error ? error.message : String(error)}\nstderr: ${stderr.trim()}`);
