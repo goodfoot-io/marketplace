@@ -6,6 +6,8 @@ This page is for anyone writing an agent or client against `archil-mcp`. It expl
 
 - [How results arrive](#how-results-arrive)
 - [Execution results](#execution-results)
+- [Handles](#handles)
+- [Lost connections and restarts](#lost-connections-and-restarts)
 - [Checkout paths](#checkout-paths)
 - [Cleanup and durability](#cleanup-and-durability)
 - [Following output](#following-output)
@@ -41,11 +43,12 @@ Execution results are compact unless you pass `verbose: true`; see [Execution re
 A client that declares the MCP Tasks extension (protocol 2026-07-28, for example through `TasksClientExtension` in `@modelcontextprotocol/client`) can get a task back from `exec_command` instead of a result. Everything else is unchanged: other tools, and every call from a client without tasks or from a 2025-era session, answer inline as described above.
 
 - **When.** `exec_command` returns a task when the command is still running at the end of its wait (`waitSeconds`, 10 by default) and has neither `stdin` nor `terminal` set. A command that ends within the wait, or whose outcome is already unknown, answers inline. While 64 tasks are outstanding, a further command answers inline too.
-- **Identity.** The task ID is the execution ID. `read_process`, `list_processes` and `terminate_process` accept it, and replaying the `operationId` while the command runs returns the same task.
+- **Identity.** The task ID is the execution ID. `read_process`, `list_processes` and `terminate_process` accept it, and replaying the `operationId` while the command runs returns the same task. Task requests take the exact ID only: a label or ID suffix is not a task ID.
 - **Status.** While the command runs, `tasks/get` reports `working` with the compact status line as its `statusMessage` (`Starting for 1.2s`, `Running for 42.0s; quiet for 31.2s`, `Still starting after 31.0s`). A running task's status message says how long the command has been quiet, or `no output yet`. It never contains the command. `pollIntervalMs` suggests polling every 2 seconds at first, growing with the task's age to a twentieth of it and at most 30 seconds, and never more than a quarter of the 10-minute retention window.
 - **Result.** Once the command has ended and its cleanup has finished, or has stopped short of confirmation (a deletion that could not be confirmed, for example), the task is `completed`. That verdict does not change afterwards, even if a later cleanup retry succeeds. Its result is exactly the text `read_process` with `until: "exit"` and `waitSeconds: 0` returns at that moment, without waiting, using the call's `maxOutputBytes`, `raw` and `verbose`, plus the `Run:` line, because a task client never sees the first `exec_command` result. A non-zero exit, a failed start and an unknown outcome are `completed` too, with `isError` set exactly when the tool would set it. `failed` is never used: it is reserved for a request that failed as a request.
 - **Cancel.** `tasks/cancel` stops the command as `terminate_process` does and answers at once. The task stays `working` until the stop is confirmed, then ends `cancelled` with `Stopped on request after …`. If the command had already ended, ended on its own before the stop took effect, or was stopped but its cleanup could not be confirmed, the task ends `completed`. Either way the output stays readable with `read_process`.
-- **Not found.** An ID that this server never bound to a task, an execution from another server instance, and a task whose record has been discarded all answer `tasks/get` and `tasks/cancel` with `-32602` ("Task not found"), never a guessed status. See [Retries and retention](#retries-and-retention) for how long a task is kept.
+- **After a restart.** An execution an earlier server instance ran, found by its exact ID in the persisted registry, answers `tasks/get` as `completed`, with exactly the text `read_process` gives for that record (status only; see [Lost connections and restarts](#lost-connections-and-restarts)). `tasks/cancel` on it is acknowledged and stops nothing.
+- **Not found.** An ID that this server never bound to a task and the registry does not hold, and a task whose record has been discarded, answer `tasks/get` and `tasks/cancel` with `-32602` ("Task not found"), never a guessed status. See [Retries and retention](#retries-and-retention) for how long a task is kept.
 - **Progress.** A call that returns a task sends no more progress notifications; follow the task instead.
 
 ## Execution results
@@ -90,7 +93,13 @@ The cursor appears only on this line. Pass it as `cursor` to continue exactly wh
 
 A status of 129 to 159 is Bash's report of signal 1 to 31, named from the Linux numbering when the signal ends a process by default. SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG and SIGWINCH do not, so 145 to 151 and 156 stay ordinary exit codes with no reason. `141` (SIGPIPE) adds `: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`. A stop on timeout, request or shutdown keeps its stop phrase and names no signal. For exit code -1 the reason is `A signal ended the command, and Archil reports this as exit code -1 without naming the signal`. When the command's text holds `kill`, `pkill` or `killall` as a whole word, even as an argument such as `xargs kill`, either reason except SIGPIPE's ends with ` (the command ran kill, pkill or killall, which may have stopped its own shell)`. A signal reason holds no semicolon and no closing period, so the state facts that follow it after `; ` stay separable.
 
-A still-running or still-starting execution reports no exit code. A running execution adds `waited <w>`, how long this call waited before answering, and `quiet for <q>`, how long since its last output, or `no output yet`; either is followed by `(output redirected to a file is not shown here: read it with read_file)`, since a command that writes only to a file looks quiet here. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), and `stdin open` or `stdin closed` (for a running execution started with input).
+A still-running or still-starting execution reports no exit code. A running execution adds `waited <w>`, how long this call waited before answering, and `quiet for <q>`, how long since its last output, or `no output yet`; either is followed by `(output redirected to a file is not shown here: read it with read_file)`, since a command that writes only to a file looks quiet here. Additional state facts follow on the same line, separated by `; `, only when they apply:
+
+- `last contact <s> ago` for an unknown outcome: how long since the server last heard from the command. The elapsed time in `Outcome unknown after <elapsed>` stops at that last contact (its last output, its start, or an acknowledged stop or input), so it never counts time nobody observed. A run lost well before its deadline is not reported as having reached it.
+- `from an earlier server instance, no output kept` or `from another live server instance, no output kept` for a record read from the persisted registry; see [Lost connections and restarts](#lost-connections-and-restarts).
+- `timeout reached`.
+- `stop requested: <reason> (<delivery>)` when no stop reason is confirmed yet. The delivery says whether the stop reached the command: `delivered` (Archil accepted the kill, or the environment was retired), `not delivered: no live connection to the command` (the connection was already lost, or the record belongs to another server instance), or `sending it failed`. A stop still being sent is not shown.
+- `stdin open` or `stdin closed` (for a running execution started with input).
 
 **Run line.** The first result a caller gets for a run, the inline `exec_command` result (first or replayed) and a completed task's result, carries `Run: <v> vCPU, <m> MiB; operationId <op>`: the resources the run got and the `operationId` to look it up or replay it with. Every `list_processes` entry carries it too. Later `read_process`, `write_stdin` and `terminate_process` results leave it out.
 
@@ -129,11 +138,11 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 
 | Line | Meaning |
 |---|---|
-| `Execution: <id> (replayed)` | The handle (`exe-…`) and whether an `operationId` matched an existing execution. The handle belongs to this server process; another instance answers `STALE_HANDLE`. |
+| `Execution: <id> (replayed)` | The handle (`exe-…`) and whether an `operationId` matched an existing execution. A later server instance over the same state directory still finds it by ID; see [Handles](#handles). |
 | `Record: operation <id>; server <id>` | Your `operationId` (or one the server generated, `op-…`) and this server process (`srv-…`). |
-| `Command: <summary> (label: <label>)` | The first line of the command, cut to 160 characters, and your label when given. |
-| `CWD: <path>` | The resolved working directory. |
-| `Resources: <n> vCPU, <n> MiB, timeout <n>s` | The requested resources and time budget. |
+| `Command: <summary> (label: <label>)` | The first line of the command, cut to 160 characters, and your label when given. Absent for a record from another server instance. |
+| `CWD: <path>` | The resolved working directory. Absent for a record from another server instance. |
+| `Resources: <n> vCPU, <n> MiB, timeout <n>s` | The requested resources and time budget. Absent for a record from another server instance. |
 | `Times: accepted …; started …; exited …; deadline …` | ISO 8601 times; a step that has not happened prints `not yet`. |
 | `Status: …` | The same grouped state phrase as compact results, including a stop reason, signal reason or unknown outcome when present. |
 | `Exit reason: <reason>` | Why the command ended, when it is not already part of the status phrase: the status phrase carries the reason of an unknown outcome and of an exit code reported without a stop, such as a named signal or -1. |
@@ -162,7 +171,7 @@ starting ──► running ──► exited
 | `running` | Archil reported that the command started |
 | `exited` | The command ended. Check the exit code or stop wording, and any timeout or stop-request fact. This state alone says nothing about cleanup or durability. |
 | `failedToStart` | The command never ran. The `Failed to start` line says why and that the command did not run. |
-| `unknown` | The server lost track of the outcome, for example when submission failed without a clear answer. It does not resubmit. The result says the command may have run and names the `list_processes` lookup by `operationId`; check it and the disk before running the command again. |
+| `unknown` | The server lost track of the outcome, for example when submission failed without a clear answer or the connection to the command was lost. It does not resubmit and never guesses an exit. It becomes `exited` only on evidence: the exit-status file the command left (see [Lost connections and restarts](#lost-connections-and-restarts)). The result says the command may have run and names the `list_processes` lookup by `operationId`; check it and the disk before running the command again. |
 
 ### Start errors
 
@@ -177,6 +186,39 @@ starting ──► running ──► exited
 | `PROVIDER_REJECTED` | Archil refused the request for a reason in the request (size, image, quota or permissions), or the sandbox did not match what was requested. Only a known refusal code is reported this way. |
 | `RESOURCE_UNAVAILABLE` | Archil could not provide capacity or failed transiently before the command started, for example with an internal server error or an unreachable VM; submitting again may succeed. |
 | `OUTCOME_UNKNOWN` | The start request had no clear answer, including a connection that closed before Archil confirmed the start. The command may have run, and an unrecognized provider error is reported this way rather than as a definite refusal. |
+
+## Handles
+
+`read_process`, `write_stdin` and `terminate_process` take an execution reference in `executionId`. They accept, in this order:
+
+1. the exact execution ID, of this instance or one the persisted registry holds;
+2. otherwise, an exact `label` among this instance's executions, or a unique ID suffix of at least 6 characters (any instance).
+
+A reference that matches exactly one execution names it. One that matches more than one, including a label of one execution that is also the ID suffix of another, fails with `EXECUTION_AMBIGUOUS` and lists every candidate (ID, label, status and owning instance) as context; it never picks one, and nothing is read, sent or stopped. One that matches nothing fails with `EXECUTION_NOT_FOUND` and lists as candidates up to 5 executions whose ID or label is within two edits of it, such as a mistyped hex digit. `STALE_HANDLE` is left for a full ID carrying another instance's tag that the registry does not hold either.
+
+Labels are persisted in the state directory with the rest of the record and work as handles, so never put a secret in one. Task requests (`tasks/get`, `tasks/cancel`) take only the exact ID.
+
+```text
+→ read_process {"executionId": "exe-7f3a1c9e2b4d-001122339a8b7c6d"}
+→ read_process {"executionId": "nightly-build"}
+→ read_process {"executionId": "9a8b7c6d"}
+```
+
+## Lost connections and restarts
+
+**Lost connection.** When the connection to a running command closes without an exit, the record becomes `unknown`. Its elapsed time stops at the last contact, and its state line says how long ago that was (`last contact <s> ago`). After the command ends, the bootstrap writes its exit status to `<toolsDir>/.archil-mcp/exit/<instance>/<execution>` on the disk (a temporary name, then a rename, holding only the exit code and end time). While the record is `unknown` and its deadline plus 60 seconds has not passed, the server looks for that file when the execution is read, stopped or listed, and every 30 seconds, at most once every 5 seconds per execution. If the file is there, the record becomes `exited` with its exit code; durability stays unverified, because the file says nothing about the commit. Without the file, the record stays `unknown` for good: the server never infers an exit from silence. A command Archil stopped because its connection closed leaves no file.
+
+The file write is best effort and never changes the command's exit code, stdout or stderr; it fails silently when, for example, another execution's checkout covers the tools directory. The server deletes a file once it has read it, deletes it in the background after a normal exit, and sweeps files older than `retentionSeconds` once an hour.
+
+**Restart.** Each server instance keeps a registry of its executions in the state directory (identities, label, `operationId`, route, status, exit code, stop reason, durability status and times; never the command, working directory, environment, input or output). The next server over the same directory adopts the registry of an instance whose process has exited:
+
+- `list_processes` with `includeCompleted` and `operationId` lookups find those executions, and `read_process` reads one by ID or ID suffix;
+- an execution the earlier instance stopped at shutdown reads `Stopped by server shutdown after …`;
+- one it left starting or running, because its process died, reads `Outcome unknown after …: The server instance ended while it was running` unless its exit-status file settles it;
+- the result says `from an earlier server instance, no output kept`, holds no output, and `Command:`, `CWD:`, `Resources:` and `Run:` lines are absent;
+- a cursor from the earlier instance fails with `CURSOR_INVALID`, `write_stdin` with `STDIN_CLOSED`, and `terminate_process` says the stop was `not delivered`.
+
+The records of another server instance that is still running and shares the directory are shown the same way, marked `from another live server instance`. They are read-only: this server never stops or changes them. Registry records follow `retentionSeconds` and `completedRecords` like in-memory ones.
 
 ## Checkout paths
 
@@ -238,7 +280,7 @@ A verbose result's `pending` action says `read again with the next cursor on the
 
 A stopped or timed-out command reports `Durability unverified` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command. Host-side revocation of orphaned checkout delegations is a forced release; it runs only after the client is gone and after a clean stop has flushed the sandbox, and it cannot recover unsent writes.
 
-**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 1800 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the result says `Stopped on request` (or the applicable stop reason) with no exit code. If the stop itself could not be sent, the result reports `Outcome unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
+**Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 1800 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the result says `Stopped on request` (or the applicable stop reason) with no exit code. If the stop itself could not be sent, the result reports `Outcome unknown` instead, with `stop requested: user (sending it failed)`. A stop on an execution whose connection is already lost, or on another server instance's record, reaches nothing: Archil has no endpoint that cancels a serverless command, so the result keeps its state and says `not delivered`. Archil stops a streamed command when its connection closes, so such a command has usually ended already. A stop requested while the command is still starting is applied as soon as Archil has started it.
 
 ## Following output
 
@@ -309,11 +351,13 @@ Executions on this server instance (srv-7f3a1c9e2b4d5678): 1 listed; 3 completed
   Run: 2 vCPU, 4096 MiB; operationId op-5f1c9e2a7b3d4c10
 ```
 
-The header says `<n> listed` for the entries on this page, or `none`. `; <n> completed hidden (includeCompleted: true)` follows when completed executions were left out because `includeCompleted` is false, so a listing never says `none` while it hides finished runs. The listing covers only this server instance; another instance's executions are not in it.
+The header says `<n> listed` for the entries on this page, or `none`. `; <n> completed hidden (includeCompleted: true)` follows when completed executions were left out because `includeCompleted` is false, so a listing never says `none` while it hides finished runs. With `includeCompleted: true` the listing also holds the executions of earlier server instances over the same state directory, and the read-only records of other live instances sharing it; without it they are counted among the hidden. Such an entry has no command line and no `Run:` line, and its state line says where it came from.
+
+`label` lists only the executions with exactly that label. It combines with `includeCompleted` and cannot be combined with `operationId`.
 
 The bullet is `- <executionId> (<label>): <commandSummary>`; the label is omitted when none was given, and `commandSummary` is the command's first line, cut at 160 characters, with ` …` when the command has more lines. The indented state line carries the same facts as a compact execution state line, in lowercase and comma-separated: status, elapsed time, quiet time while running, stdin availability, output size, stop and failure facts, and output-loss facts. The `Run:` line gives the vCPU, memory and `operationId` the run got. Indented `Cleanup …` and `Durability …` lines appear when they are not the expected outcome. Entries carry no output and no cursor; read one with `read_process`.
 
-When more summaries remain, the result ends with `Continue with continuationToken <token>`; pass that token back with the same `includeCompleted` and `limit` arguments. Changing them returns `CURSOR_INVALID`.
+When more summaries remain, the result ends with `Continue with continuationToken <token>`; pass that token back with the same `includeCompleted`, `limit` and `label` arguments. Changing them returns `CURSOR_INVALID`.
 
 With `includeServerInfo: true`, the result starts with labeled lines:
 
@@ -323,7 +367,7 @@ With `includeServerInfo: true`, the result starts with labeled lines:
 - `Capabilities: stdin; terminal 80x24` (facts the server provides)
 - `Limits: <name> <value>, …` for concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), result byte budget, input and file limits, retention, and the transcript bytes kept per execution. To check for a tool in the image, run `command -v <tool>`.
 
-With `operationId`, the result has an `Operation <id>: … on this server instance` line instead of the `Executions` header. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
+With `operationId`, the result has an `Operation <id>: … on this server instance` line instead of the `Executions` header. The lookup searches this instance's executions first, then the persisted registry, so it also finds an operation an earlier instance ran. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
 
 With `includeCheckouts: true`, the result ends with every checkout hold Archil lists on the disk, from one listing bounded at 3 seconds, sorted by path:
 
@@ -639,7 +683,7 @@ Hidden files match like any others. Patterns are limited to 4,096 UTF-8 bytes. A
 **Continuation tokens:**
 - `list_files` and `glob` together keep at most 128 tokens and 64 MiB of state. A token unused for 15 minutes expires, and the least recently used is evicted first. A token that is gone returns `CURSOR_EXPIRED`; repeat the query without it.
 - `list_processes` keeps its own last 4,096 tokens.
-- All handles, cursors and tokens are signed for one server process and stop working after a restart.
+- Cursors and continuation tokens are signed for one server process and stop working after a restart. Execution IDs keep working: a later instance over the same state directory finds an earlier instance's execution by ID or ID suffix in the persisted registry.
 
 ## Errors
 
@@ -675,7 +719,7 @@ Each code and its default recovery text:
 | `EDIT_AMBIGUOUS` | An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written. | Make oldText match once, or set replaceAll. |
 | `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes; do not restart the command automatically. |
 | `EXECUTION_AMBIGUOUS` | The reference matches more than one execution by label or ID suffix; context lists the candidates. | Use a longer ID suffix or the full executionId from the candidates, or list_processes. |
-| `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | Use list_processes on this instance. |
+| `STALE_HANDLE` | A full execution ID carrying another server instance's tag that neither this instance nor the persisted registry in its state directory holds; an earlier instance's execution is still found by ID. | Use list_processes on this instance. |
 | `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId. |
 | `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId. |
 | `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or use from (write_stdin: omit cursor). | Use a cursor from a previous response. |

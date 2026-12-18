@@ -395,6 +395,13 @@ function statusLine(result: Result, options: StatusOptions): string {
   return parts.map((part, index) => (index === 0 ? lowerFirst(part) : part)).join(options.separator);
 }
 
+/** How a status line says whether a requested stop reached the command. */
+const STOP_DELIVERY: Readonly<Record<string, string>> = {
+  delivered: "delivered",
+  notDelivered: "not delivered: no live connection to the command",
+  failed: "sending it failed",
+};
+
 function statusParts(result: Result, options: StatusOptions): string[] {
   const status = str(result, "status") ?? "unknown";
   const elapsed = seconds(num(result, "elapsedSeconds") ?? 0);
@@ -463,9 +470,17 @@ function statusParts(result: Result, options: StatusOptions): string[] {
       parts.push(`Exited after ${elapsed}`);
     }
   }
+  const sinceContact = num(result, "sinceContactSeconds");
+  if (status === "unknown" && sinceContact !== undefined) parts.push(`last contact ${seconds(sinceContact)} ago`);
+  if (result.earlierInstance === true) parts.push("from an earlier server instance, no output kept");
+  else if (result.outputRetained === false) parts.push("from another live server instance, no output kept");
   if (result.timeoutReached === true && stopReason !== "timeout") parts.push("timeout reached");
-  if (stopRequested !== undefined && (stopReason === undefined || stopRequested !== stopReason))
-    parts.push(`stop requested: ${stopRequested}`);
+  if (stopRequested !== undefined && (stopReason === undefined || stopRequested !== stopReason)) {
+    const delivery = str(result, "stopDelivery");
+    parts.push(
+      `stop requested: ${stopRequested}${delivery === undefined ? "" : ` (${STOP_DELIVERY[delivery] ?? delivery})`}`,
+    );
+  }
   const stdinOpen = bool(result, "stdinOpen");
   if (stdinOpen === true) parts.push("stdin open");
   else if (stdinOpen === false && (status === "starting" || status === "running")) parts.push("stdin closed");

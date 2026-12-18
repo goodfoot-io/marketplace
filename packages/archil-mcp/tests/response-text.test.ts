@@ -412,6 +412,33 @@ describe("compact execution states", () => {
     );
   });
 
+  it("says when a lost run was last heard from, where a record came from and whether a stop was delivered", () => {
+    const lost = renderResult(
+      execution({
+        status: "unknown",
+        exitCode: null,
+        elapsedSeconds: 735,
+        sinceContactSeconds: 40,
+        stopRequested: "user",
+        stopDelivery: "notDelivered",
+        stopReason: "interrupted",
+        exitReason: "The server instance ended while it was running.",
+        earlierInstance: true,
+        outputRetained: false,
+      }),
+    );
+    expect(lost).toContain("Outcome unknown after 735s");
+    expect(lost).toContain(
+      "; last contact 40s ago; from an earlier server instance, no output kept; stop requested: user (not delivered: no live connection to the command)",
+    );
+    expect(renderResult(execution({ status: "running", exitCode: null, outputRetained: false }))).toContain(
+      "from another live server instance, no output kept",
+    );
+    expect(
+      renderResult(execution({ status: "unknown", exitCode: null, stopRequested: "user", stopDelivery: "failed" })),
+    ).toContain("stop requested: user (sending it failed)");
+  });
+
   it("parses back a signal reason, the state facts after it and the window line with the live result parser", () => {
     for (const [exitCode, exitReason] of [
       [141, signalExitReason(141, true) ?? "missing"],

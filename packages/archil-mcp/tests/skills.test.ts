@@ -634,6 +634,48 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     await dedicated.manager.shutdown(2000);
     dedicated.dispose();
   }
+
+  // A restart over one state directory: an instance that closed in order (one run finished, one stopped
+  // by its shutdown), another that crashed with a run still going, and the instance that comes after both.
+  const stateDir = mkdtempSync(join(tmpdir(), "archil-mcp-manual-"));
+  const earlier = createHarness({ limits: { initialObservationSeconds: 0 }, stateDir });
+  const crashed = createHarness({
+    limits: { initialObservationSeconds: 0 },
+    stateDir,
+    instanceId: "srv-1111111111111111",
+  });
+  let later: ReturnType<typeof createHarness> | undefined;
+  const orphan = new FakeProcess();
+  try {
+    earlier.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const tests = String(
+      (await earlier.manager.execCommand(execInput({ ...compact, operationId: "test-7", label: "unit tests" })))
+        .executionId,
+    );
+    await until(async () => (await earlier.manager.readProcess(read(tests, {}))).status === "exited");
+    earlier.serverless.onStart = () => new FakeProcess();
+    const stopped = String((await earlier.manager.execCommand(execInput(compact))).executionId);
+    await earlier.manager.shutdown(2000);
+    earlier.dispose();
+    crashed.serverless.onStart = () => orphan;
+    const running = String((await crashed.manager.execCommand(execInput(compact))).executionId);
+    await until(() => crashed.registry.records().some((entry) => entry.status === "running"));
+    // A crash: the registry file stays as last written, and the process holding it is gone.
+    crashed.registry.release();
+
+    later = createHarness({ stateDir, instanceId: "srv-fedcba9876543210" });
+    add("list_processes", {}, await later.manager.listProcesses(list({ operationId: "test-7" })));
+    add("read_process", {}, await later.manager.readProcess(read(stopped, {})));
+    add("read_process", {}, await later.manager.readProcess(read(running, {})));
+  } finally {
+    orphan.finish({ status: "completed", exitCode: 0, reason: null });
+    await crashed.manager.shutdown(2000);
+    crashed.dispose();
+    await later?.manager.shutdown(2000);
+    later?.dispose();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
   return rendered;
 }
 

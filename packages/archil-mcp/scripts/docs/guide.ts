@@ -123,7 +123,8 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   EXECUTION_NOT_FOUND: "No retained execution has this handle. It may have been evicted.",
   EXECUTION_AMBIGUOUS:
     "The reference matches more than one execution by label or ID suffix; context lists the candidates.",
-  STALE_HANDLE: "The handle was issued by a different server instance, for example before a restart.",
+  STALE_HANDLE:
+    "A full execution ID carrying another server instance's tag that neither this instance nor the persisted registry in its state directory holds; an earlier instance's execution is still found by ID.",
   OPERATION_CONFLICT: "The `operationId` was already used with different arguments.",
   WRITE_CONFLICT: "The `writeId` was already used with different input.",
   CURSOR_INVALID:

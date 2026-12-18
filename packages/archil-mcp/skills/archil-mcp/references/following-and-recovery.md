@@ -134,7 +134,27 @@ A replayed failed start looks like this; `the command did not run` is why a new 
 
 The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line. Without `includeCompleted`, the listing leaves out finished runs and says how many, as in `Executions on this server instance (srv-…): <n> listed; <n> completed hidden (includeCompleted: true)`.
 
-`EXECUTION_NOT_FOUND` means the record was discarded or the ID is wrong. `STALE_HANDLE` means the handle came from another server instance, so this server has no record of it. In both cases use `list_processes` and check effects on disk; do not restart the command automatically.
+A label or a unique ID suffix works wherever an execution ID does, except for tasks:
+
+```text
+→ read_process {"executionId": "unit tests", "until": "exit", "waitSeconds": 50}
+→ terminate_process {"executionId": "9a8b7c6d"}
+```
+
+`EXECUTION_AMBIGUOUS` lists every execution the reference matched; read or stop the one you mean by its full ID. `EXECUTION_NOT_FOUND` means the record was discarded or the reference is wrong; its candidates are the executions whose ID or label is one or two characters off. `STALE_HANDLE` means a full ID from another server instance that neither this server nor the registry in its state directory knows. In all three cases use `list_processes` and check effects on disk; do not restart the command automatically.
+
+## After a restart or reconnect
+
+The client may restart the server, for example on `Connection closed`. The new server keeps the earlier one's executions in its state directory: look before rerunning anything.
+
+```text
+→ list_processes {"operationId": "test-7", "includeCompleted": true}
+← Operation test-7: found on this server instance
+  - exe-… (unit tests)
+    exited with code 0 in 412.0s, from an earlier server instance, no output kept
+```
+
+`read_process` on that ID (or an ID suffix) gives the status only: the output stayed with the earlier server. Read the command's own log or result files with `read_file`. A run the earlier server stopped at shutdown reads `Stopped by server shutdown`; one that was still running when it died reads `Outcome unknown after …: The server instance ended while it was running`. Records of another server that is still running on the same state directory say `from another live server instance` and cannot be stopped from here.
 
 ## Outcome unknown
 
@@ -143,13 +163,13 @@ A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to
 ```text
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
 ← Execution exe-… is the handle for this run; final result; nothing after this page
-  Outcome unknown after 31.0s: The connection to the execution was lost before its exit was observed; the command may have run — look it up with list_processes operationId=build-42 before running it again
+  Outcome unknown after 31.0s: The connection to the execution was lost before its exit was observed; the command may have run — look it up with list_processes operationId=build-42 before running it again; last contact 4.0s ago
   Durability unverified: the execution's writes could not be confirmed — files this command wrote may be incomplete; check them with stat_file or read_file before relying on them
   Output:
   …
 ```
 
-`read_process` will show nothing more for it. Check its effects on disk before running it again.
+The elapsed time stops at the last contact, and `last contact <t> ago` says how long ago that was. A lost serverless connection stops the command on Archil's side, so an unknown outcome usually means it was cut short. If the command did finish, it left its exit status on the disk, and the next `read_process` or `list_processes` before its deadline plus a minute turns the result into `Exited with code …` (durability still unverified). Otherwise the outcome stays unknown. A stop on it says `not delivered`: nothing is left to stop. Check its effects on disk before running it again.
 
 ## After an uncertain file write
 

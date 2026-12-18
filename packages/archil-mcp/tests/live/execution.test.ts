@@ -7,6 +7,9 @@
 
 import type { Archil, Disk } from "disk";
 import { afterAll, beforeAll, describe, it } from "vitest";
+import { ArchilServerless } from "../../src/adapters/archil.js";
+import { DEFAULT_BASE_IMAGE } from "../../src/config.js";
+import { exitStatusPath } from "../../src/exit-status.js";
 import { BOOTSTRAP_ENV_BYTES, BOOTSTRAP_ENV_NAME, buildBootstrap } from "../../src/runtime.js";
 import {
   archilClient,
@@ -21,6 +24,7 @@ import {
   type Result,
   sleep,
   teardown,
+  tempDir,
   textOf,
 } from "./harness.js";
 
@@ -541,3 +545,102 @@ describe.concurrent("model-facing results", () => {
 export function summary(result: Result): string {
   return `${String(result.status)} exit=${String(result.exitCode)} ${textOf(result).slice(0, 80)}`;
 }
+
+describe("exit-status files and earlier instances", () => {
+  /**
+   * The plain text of a tool call, for results the live parser does not break into fields.
+   *
+   * @param target - Server to call
+   * @param name - Tool to call
+   * @param args - Tool arguments
+   * @returns The result's text
+   */
+  async function rawText(target: LiveServer, name: string, args: Record<string, unknown>): Promise<string> {
+    const response = (await target.client.callTool({ name, arguments: args }, { timeout: 120_000 })) as {
+      content: { text?: string }[];
+    };
+    return response.content.map((item) => item.text ?? "").join("");
+  }
+
+  it("leaves an exit-status file after a command, which the server removes after a normal exit", async ({ expect }) => {
+    // The bootstrap alone, run as the server runs it, leaves the file with the command's status and end time.
+    const executionId = `exe-livecheck-${Date.now().toString(16)}`;
+    const bootstrap = buildBootstrap({
+      executionId,
+      command: "echo checked; exit 7",
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      serverInstanceId: "srv-livecheck",
+    });
+    const process = await new ArchilServerless(archil, disk.id).start({
+      script: bootstrap.script,
+      env: bootstrap.env,
+      vcpuCount: 2,
+      memSizeMib: 4096,
+      timeoutSeconds: 120,
+      terminal: false,
+      image: { kind: "baseImage", ref: DEFAULT_BASE_IMAGE, source: "default" },
+    });
+    for await (const _ of process.output()) {
+      // Drain the stream so the exit frame arrives.
+    }
+    expect(await process.wait()).toMatchObject({ exitCode: 7 });
+    const left = exitStatusPath("/mnt/archil/.tools", "srv-livecheck", executionId);
+    // read_file prints the file's content after its `Content:` line.
+    expect(await rawText(server, "read_file", { path: left })).toMatch(/\n7 \d+\n?$/u);
+
+    // Through the server, the file of a command whose exit frame arrived is deleted in the background.
+    const started = await server.call("exec_command", { command: "echo normal" });
+    const { last } = await server.complete(started);
+    expect(last).toMatchObject({ status: "exited", exitCode: 0 });
+    const own = exitStatusPath("/mnt/archil/.tools", String(last.serverInstanceId), String(started.executionId));
+    const deadline = Date.now() + 30_000;
+    let stat = await server.call("stat_file", { path: own });
+    while (errorCode(stat) !== "NOT_FOUND" && Date.now() < deadline) {
+      await sleep(1000);
+      stat = await server.call("stat_file", { path: own });
+    }
+    expect(errorCode(stat)).toBe("NOT_FOUND");
+  });
+
+  it("lists and reads, by ID, the executions of an earlier server over the same state directory", async ({
+    expect,
+  }) => {
+    const stateDir = tempDir("restart");
+    const earlier = await LiveServer.start(credentials, disk.id, [], stateDir);
+    owners.push(earlier.ownerId);
+    let executionId = "";
+    try {
+      const started = await earlier.call("exec_command", {
+        command: "echo before-restart; exit 4",
+        label: "restart-check",
+        operationId: "op-restart-check",
+      });
+      executionId = String(started.executionId);
+      const { last } = await earlier.complete(started);
+      expect(last).toMatchObject({ status: "exited", exitCode: 4 });
+    } finally {
+      await earlier.close();
+    }
+
+    const later = await LiveServer.start(credentials, disk.id, [], stateDir);
+    try {
+      const listing = await rawText(later, "list_processes", { includeCompleted: true });
+      expect(listing).toContain(executionId);
+      expect(listing).toContain("from an earlier server instance, no output kept");
+      const read = await later.call("read_process", { executionId });
+      expect(errorCode(read)).toBeUndefined();
+      expect(read).toMatchObject({ status: "exited", exitCode: 4 });
+      const bySuffix = await later.call("read_process", { executionId: executionId.slice(-8) });
+      expect(bySuffix).toMatchObject({ executionId, exitCode: 4 });
+      const lookup = await later.call("list_processes", { operationId: "op-restart-check" });
+      expect(lookup.operation).toMatchObject({ operationId: "op-restart-check" });
+      expect(String((lookup.operation as { status: string }).status)).toMatch(/^found/u);
+    } finally {
+      await later.close();
+    }
+  });
+});
