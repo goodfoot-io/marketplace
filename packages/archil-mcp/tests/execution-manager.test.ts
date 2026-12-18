@@ -2338,20 +2338,24 @@ describe("compact results", () => {
       "sudo -n kill 1",
       "env FOO=1 pkill x",
       "if kill -0 1; then echo up; fi",
+      "pgrep x | xargs kill",
+      "timeout 5 pkill x",
+      "/bin/kill 1",
+      "\\kill 1",
+      "sudo -u root kill 1",
     ])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
         exitReason: `${signalledExitReason(false)} (the command ran kill, pkill or killall, which may have stopped its own shell)`,
       });
-    // Only a kill, pkill or killall in command position counts; the word as an argument does not.
+    // The match is a whole shell word, so longer words that contain kill do not count.
     for (const command of [
-      "echo kill",
       "echo skill",
       "./kill.sh",
       "kill-port 3000",
       "echo pkill-me",
-      "ps aux | grep kill | head -1",
-      "man killall",
-      "echo done # kill",
+      "killall5 -9",
+      "my-kill now",
+      "run --kill",
     ])
       expect(await h.manager.execCommand(execInput({ command, verbose: false }))).toMatchObject({
         exitReason: signalledExitReason(false),

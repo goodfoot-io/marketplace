@@ -183,14 +183,15 @@ export function signalExitReason(code: number, killedSelf = false): string | nul
   return killedSelf ? `${reason}${SELF_KILL_HINT}` : reason;
 }
 /**
- * A kill, pkill or killall that the command runs: the word in command
- * position, at the start of a line or after `;`, `&`, `|`, `(`, `{`, `` ` ``,
- * `$(` or a keyword such as `then`, optionally behind variable assignments
- * and `sudo`, `env`, `command`, `exec`, `nohup` or `time` with their options.
- * An argument such as `echo kill` or `grep kill` does not count.
+ * A deliberately broad heuristic for a command that may signal its own shell:
+ * kill, pkill or killall as a whole shell word anywhere in the source,
+ * optionally path-qualified (`/bin/kill`) or backslash-escaped (`\kill`).
+ * It cannot tell `xargs kill` or `timeout 5 pkill` from `echo kill`, and it
+ * errs toward matching: the hint it enables is hedged ("may have") and shows
+ * only on a signal death, so a missed kill costs more than a false one.
+ * `killall5`, `skill`, `kill-port`, `my-kill` and `--kill` are other words.
  */
-const SENDS_SIGNALS =
-  /(?:^|[;&|({`]|\$\(|(?:^|[\s;&|(])(?:if|then|else|elif|do|while|until|!)(?=\s))[ \t]*(?:(?:[A-Za-z_]\w*=\S*|sudo|env|command|exec|nohup|time)(?:[ \t]+-\S+)*[ \t]+)*(?:kill|pkill|killall)(?=[\s;&|)`]|$)/mu;
+const SENDS_SIGNALS = /(?:^|[\s;&|(){}`])\\?(?:[^\s;&|(){}`]*\/)?(?:kill|pkill|killall)(?=[\s;&|)]|$)/u;
 const HEAD_BYTES = 512;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
 const ERROR_TAIL_BYTES = 2048;
