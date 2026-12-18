@@ -3622,6 +3622,72 @@ describe("exit-status evidence", () => {
     }
   });
 
+  it("shares one read and one removal between a lost dedicated execution's retirement and a concurrent probe", async () => {
+    const h = dedicatedHarness();
+    let releaseReads: () => void = () => undefined;
+    h.exitStatus.readGate = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => {
+        setTimeout(() => {
+          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
+            exitCode: 4,
+            exitedAt: Date.now(),
+          });
+          created.status = "stopped";
+          process.breakStream();
+        }, 20);
+        return process;
+      };
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    // The retirement's read is waiting on the disk when a read of the execution probes for the same file.
+    await until(() => h.exitStatus.reads.length === 1);
+    const probed = h.manager.readProcess(read(started.executionId));
+    releaseReads();
+    await probed;
+    await until(async () => (await active(h)) === 0);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "exited", exitCode: 4 });
+    await until(() => !h.exitStatus.files.has(key(h, started.executionId)));
+    expect(h.exitStatus.reads).toEqual([key(h, started.executionId)]);
+    expect(h.exitStatus.removals).toEqual([key(h, started.executionId)]);
+  });
+
+  it("waits at shutdown for the removal of a file evidence settled", async () => {
+    const h = dedicatedHarness();
+    let releaseRemovals: () => void = () => undefined;
+    h.exitStatus.removeGate = new Promise<void>((resolve) => {
+      releaseRemovals = resolve;
+    });
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => {
+        setTimeout(() => {
+          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
+            exitCode: 0,
+            exitedAt: Date.now(),
+          });
+          created.status = "stopped";
+          process.breakStream();
+        }, 20);
+        return process;
+      };
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(() => h.exitStatus.removals.includes(key(h, started.executionId)));
+    let shutDown = false;
+    const shutdown = h.manager.shutdown(5000).then(() => {
+      shutDown = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(shutDown).toBe(false);
+    releaseRemovals();
+    await shutdown;
+    expect(h.exitStatus.files.has(key(h, started.executionId))).toBe(false);
+  });
+
   it("tells the bootstrap where to leave the exit-status file", async () => {
     const h = harness();
     const done = (await h.manager.execCommand(execInput())) as Execution;

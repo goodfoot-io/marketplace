@@ -419,6 +419,10 @@ export class MemoryExitStatusStore implements ExitStatusStore {
   readonly sweeps: number[] = [];
   /** When set, reads reject as an unreachable disk does. */
   readFailure: string | null = null;
+  /** When set, every read waits for it after being recorded, as a slow disk does. */
+  readGate: Promise<void> | null = null;
+  /** When set, every removal waits for it after being recorded and before the file goes. */
+  removeGate: Promise<void> | null = null;
 
   /**
    * Leave a file as the bootstrap does after the command ends.
@@ -435,6 +439,7 @@ export class MemoryExitStatusStore implements ExitStatusStore {
   async read(instanceId: string, executionId: string): Promise<ExitStatus | null> {
     const key = `${instanceId}/${executionId}`;
     this.reads.push(key);
+    if (this.readGate !== null) await this.readGate;
     if (this.readFailure !== null) throw new DomainError("RESOURCE_UNAVAILABLE", this.readFailure);
     const file = this.files.get(key);
     return file === undefined ? null : { ...file.exitStatus };
@@ -443,6 +448,7 @@ export class MemoryExitStatusStore implements ExitStatusStore {
   async remove(instanceId: string, executionId: string): Promise<boolean> {
     const key = `${instanceId}/${executionId}`;
     this.removals.push(key);
+    if (this.removeGate !== null) await this.removeGate;
     return this.files.delete(key);
   }
 

@@ -632,6 +632,8 @@ export class ExecutionManager {
   private nextCursorHandle = 1;
   /** When stale exit-status files were last swept, in epoch milliseconds; 0 before the first sweep. */
   private exitStatusSweptAt = 0;
+  /** Exit-status file deletions in flight, which shutdown waits for within its grace. */
+  private readonly exitStatusRemovals = new Set<Promise<void>>();
 
   constructor(private readonly deps: ManagerDependencies) {
     this.instanceTag = deps.instanceId.replace(/^srv-/u, "").slice(0, 12);
@@ -2108,7 +2110,7 @@ export class ExecutionManager {
     record.lastContactAt = record.exitedAt;
     record.providerExitStatus = exit.status;
     // The exit frame arrived, so the file the bootstrap may have left is not needed.
-    void this.removeExitStatus(record);
+    this.removeExitStatus(record);
     this.consumeCheckinMarker(record);
     record.stdinClosed = true;
     const head = Buffer.from(record.head).toString("utf8");
@@ -2391,41 +2393,35 @@ export class ExecutionManager {
   /**
    * Read the exit-status file of a dedicated execution whose connection was
    * lost, once its environment has stopped, and take its exit code when the
-   * file is there. Unlike {@link recordEvidenceExit} it leaves finalization to
-   * the retirement in progress. A missing file, a failed read or one slower
-   * than {@link EVIDENCE_BUDGET_MS} leaves the outcome unknown; a later read
-   * may still settle it.
+   * file is there. The read is the record's shared probe, so a probe already
+   * in flight is joined rather than repeated, and a probe started meanwhile
+   * joins this one; either way the file is read and removed once. Unlike a
+   * probe it starts, it leaves finalization to the retirement in progress. A
+   * missing file, a failed read or one slower than {@link EVIDENCE_BUDGET_MS}
+   * leaves the outcome unknown; a later read may still settle it.
    *
    * @param record - Dedicated execution whose outcome is unknown
    */
   private async settleFromEvidence(record: ExecutionRecord): Promise<void> {
     const store = this.deps.exitStatus;
     if (store === undefined) return;
-    let evidence: ExitStatus | null | undefined;
-    try {
-      evidence = await withinBudget(store.read(record.serverInstanceId, record.executionId), EVIDENCE_BUDGET_MS);
-    } catch (error) {
-      this.deps.logger.event("execution.evidence_probe_failed", {
-        executionId: record.executionId,
-        reason: errorMessage(error),
+    if (record.evidenceProbe === null) {
+      record.evidenceProbedAt = Date.now();
+      record.evidenceProbe = this.readEvidence(store, record, false).finally(() => {
+        record.evidenceProbe = null;
       });
-      return;
     }
-    if (evidence === null || evidence === undefined || record.status !== "unknown") return;
-    record.status = "exited";
-    record.exitCode = evidence.exitCode;
-    record.exitedAt = evidence.exitedAt;
-    if (record.stopReason === "interrupted") record.stopReason = null;
-    record.exitReason = signalExitReason(evidence.exitCode, record.commandSendsSignals);
-    this.deps.logger.event("execution.resolved_from_evidence", {
-      executionId: record.executionId,
-      source: "exitStatusFile",
-      exitCode: evidence.exitCode,
-    });
-    void this.removeExitStatus(record);
+    await withinBudget(record.evidenceProbe, EVIDENCE_BUDGET_MS);
   }
 
-  private async readEvidence(store: ExitStatusStore, record: ExecutionRecord): Promise<void> {
+  /**
+   * Read an execution's exit-status file and settle it from what the file says.
+   *
+   * @param store - Where the file is read
+   * @param record - Execution whose outcome is unknown
+   * @param finalize - Whether settling also finalizes; false while a retirement in progress will
+   */
+  private async readEvidence(store: ExitStatusStore, record: ExecutionRecord, finalize = true): Promise<void> {
     let evidence: ExitStatus | null;
     try {
       evidence = await store.read(record.serverInstanceId, record.executionId);
@@ -2437,7 +2433,7 @@ export class ExecutionManager {
       return;
     }
     if (evidence === null || record.status !== "unknown") return;
-    this.recordEvidenceExit(record, evidence);
+    this.recordEvidenceExit(record, evidence, finalize);
   }
 
   /**
@@ -2449,31 +2445,44 @@ export class ExecutionManager {
    *
    * @param record - Execution whose outcome was unknown
    * @param evidence - The exit code and end time the file records
+   * @param finalize - Whether to finalize now; false when a retirement in progress finalizes the record itself
    */
-  private recordEvidenceExit(record: ExecutionRecord, evidence: ExitStatus): void {
+  private recordEvidenceExit(record: ExecutionRecord, evidence: ExitStatus, finalize: boolean): void {
     record.status = "exited";
     record.exitCode = evidence.exitCode;
     record.exitedAt = evidence.exitedAt;
     if (record.stopReason === "interrupted") record.stopReason = null;
     record.exitReason = signalExitReason(evidence.exitCode, record.commandSendsSignals);
-    record.resolveProcessDone();
     this.deps.logger.event("execution.resolved_from_evidence", {
       executionId: record.executionId,
       source: "exitStatusFile",
       exitCode: evidence.exitCode,
     });
-    void this.removeExitStatus(record);
+    this.removeExitStatus(record);
+    if (!finalize) {
+      this.touch(record);
+      return;
+    }
+    record.resolveProcessDone();
     this.finalize(record);
   }
 
   /**
-   * Delete an execution's exit-status file in the background; a failure is logged and the sweep retries it.
+   * Delete an execution's exit-status file in the background, tracked so
+   * shutdown can wait for it; a failure is logged and the sweep retries it.
    *
    * @param record - Execution whose file is no longer needed
    */
-  private async removeExitStatus(record: ExecutionRecord): Promise<void> {
+  private removeExitStatus(record: ExecutionRecord): void {
     const store = this.deps.exitStatus;
     if (store === undefined) return;
+    const removal = this.deleteExitStatus(store, record).finally(() => {
+      this.exitStatusRemovals.delete(removal);
+    });
+    this.exitStatusRemovals.add(removal);
+  }
+
+  private async deleteExitStatus(store: ExitStatusStore, record: ExecutionRecord): Promise<void> {
     try {
       const existed = await store.remove(record.serverInstanceId, record.executionId);
       this.deps.logger.event("execution.exit_status_removed", { executionId: record.executionId, existed });
@@ -4572,6 +4581,9 @@ export class ExecutionManager {
       }
     }
     await Promise.race([Promise.allSettled(pending), sleep(Math.max(0, deadline - Date.now()))]);
+    // Retirements may have settled records from evidence; their files go now rather than wait for a later sweep.
+    if (this.exitStatusRemovals.size > 0)
+      await Promise.race([Promise.allSettled(this.exitStatusRemovals), sleep(Math.max(0, deadline - Date.now()))]);
     const unresolved = [...this.records.values()].filter((record) => {
       if (record.route === "dedicated") return record.sandbox !== null && record.cleanup.status !== "confirmed";
       return (
