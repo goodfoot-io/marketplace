@@ -376,9 +376,13 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
  * file is created exclusively, and the final name must be neither a link nor
  * a directory.
  *
- * The write runs in a process substitution the bootstrap waits on for at
- * most {@link STATUS_WRITE_LIMIT_SECONDS}: on a hung mount it is abandoned,
- * and the command's exit code and output are reported as they are.
+ * The write runs as a background job whose only output is a pipe into a
+ * `read` that waits at most {@link STATUS_WRITE_LIMIT_SECONDS} for the pipe
+ * to close: on a hung mount the writer is abandoned, and the command's exit
+ * code and output are reported as they are. The job is started by the
+ * pipeline's first element, which exits at once, so the pipeline never waits
+ * for the writer itself; and unlike a process substitution, a pipe needs no
+ * `/dev/fd`, which an image without `/proc` lacks.
  *
  * @param tools - Guest path of the tools directory
  * @param instanceId - Server instance whose directory holds the file
@@ -408,10 +412,10 @@ function statusWrite(tools: string, instanceId: string, executionId: string): st
     `  __amcp_end=\${EPOCHSECONDS:-}`,
     `  [ -n "$__amcp_end" ] || __amcp_end=$(date +%s)`,
     `  case "$__amcp_end" in ''|*[!0-9]*) __amcp_end="";; esac`,
-    // The writer's only tie to this shell is the substitution's pipe: exec leaves none of the saved output descriptors
-    // open in it, so an abandoned writer holds neither the command's output nor its exit.
+    // The writer's only tie to this shell is the pipe into read: its stdin and stderr are /dev/null, and the exec
+    // closes the saved output descriptors, so an abandoned writer holds neither the command's output nor its exit.
     // The writer's text travels in its environment, so the file's path stays out of every argument list.
-    `  read -r -t ${STATUS_WRITE_LIMIT_SECONDS} __amcp_written < <(__amcp_writer=${shellQuote(writer)} exec "$__amcp_bash" --noprofile --norc -c 'eval "$__amcp_writer"' archil-mcp "$__amcp_status" "$__amcp_end" </dev/null 2>/dev/null)`,
+    `  { __amcp_writer=${shellQuote(writer)} "$__amcp_bash" --noprofile --norc -c 'eval "$__amcp_writer"' archil-mcp "$__amcp_status" "$__amcp_end" </dev/null 2>/dev/null & } | read -r -t ${STATUS_WRITE_LIMIT_SECONDS} __amcp_written`,
     `} </dev/null >/dev/null 2>&1`,
   ];
 }

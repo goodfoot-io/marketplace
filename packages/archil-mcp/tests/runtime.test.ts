@@ -946,6 +946,25 @@ describe("buildBootstrap exit-status file", () => {
     });
   }, 30_000);
 
+  it("bounds the write without process substitution, which an image without /proc cannot open", () => {
+    const body = launchOf({
+      executionId: "exe-test",
+      command: "exit 0",
+      cwd: mount,
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: `${mount}/.tools`,
+      mountRoot: mount,
+      checkoutPaths: [join(mount, "project")],
+      serverInstanceId: instance,
+    });
+    // Bash opens a process substitution through /dev/fd, a link into /proc: without it the wait would fail at once.
+    expect(body).not.toMatch(/[<>]\(/u);
+    expect(body).not.toContain("/dev/fd");
+    expect(body).toContain(`read -r -t ${STATUS_WRITE_LIMIT_SECONDS} `);
+  });
+
   it("records the end time without date in the image", () => {
     const bin = join(outside, "bin");
     mkdirSync(bin);
