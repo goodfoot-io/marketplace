@@ -430,14 +430,13 @@ const REQUIRED = {
 
 /**
  * Behaviour sibling cards will ship and the manual must not claim before they
- * land: main-25 (a read_file tail mode and a grep tool) and main-27
- * (write_file expectedEtag). When one lands, its contract check below fails:
- * delete its entry and reword the manual. main-24 (pipefail by default, named
- * signals, the PATH refusal) has landed, and its behaviour is pinned as shipped.
+ * land: main-27 (write_file expectedEtag). When it lands, its contract check
+ * below fails: delete its entry and reword the manual. main-24 (pipefail by
+ * default, named signals, the PATH refusal) and main-25 (the read_file tail
+ * mode, grep, symlink refusals) have landed, and their behaviour is pinned as
+ * shipped.
  */
 const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [
-  { card: "main-25", claim: /`read_file`[^.\n]*\btail\b|\btail mode\b/iu },
-  { card: "main-25", claim: /`grep`|mcp__archil__grep\b/u },
   { card: "main-27", claim: /`write_file`[^.\n]*`expectedEtag`|write_file \{[^}\n]*"expectedEtag"/u },
 ];
 
@@ -458,7 +457,9 @@ const SCHEMAS = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSecon
  */
 function exampleCalls(text: string): { tool: string; json: string; start: number; end: number }[] {
   const calls: { tool: string; json: string; start: number; end: number }[] = [];
-  for (const match of text.matchAll(/\b([a-z]+(?:_[a-z]+)+) \{/gu)) {
+  // A snake_case name before " {" is a call; a one-word tool name such as grep is listed by name.
+  const oneWord = TOOL_NAMES.filter((name) => !name.includes("_")).join("|");
+  for (const match of text.matchAll(new RegExp(`\\b([a-z]+(?:_[a-z]+)+|${oneWord}) \\{`, "gu"))) {
     const start = (match.index ?? 0) + (match[1]?.length ?? 0) + 1;
     let depth = 0;
     let quoted = false;
@@ -778,16 +779,21 @@ describe("the manual", () => {
     }
   });
 
+  it("teaches the shipped native reads: the tail mode and grep for a running job's log", () => {
+    expect(TOOL_NAMES).toContain("grep");
+    expect(Object.keys(SCHEMAS.read_file.shape)).toEqual(expect.arrayContaining(["from", "beforeByte"]));
+    const skill = files.find(({ file }) => file === "SKILL.md")?.text ?? "";
+    expect(skill).toMatch(/read_file \{[^}\n]*"from": "end"/u);
+    expect(skill).toMatch(/grep \{"pattern"/u);
+    expect(skill).toContain("SYMLINK_NOT_FOLLOWED");
+  });
+
   it("claims no behaviour that has not shipped", () => {
     for (const { card, claim } of UNSHIPPED) expect(all, `${card}: ${claim.source}`).not.toMatch(claim);
     // The contract still lacks each feature; when a card lands, the matching check fails and its entry goes.
-    // A new read_file or write_file parameter of any name, or a grep tool, means a sibling card landed.
+    // A new write_file parameter of any name means a sibling card landed.
     const keys = (tool: ToolName) =>
       Object.keys((z.toJSONSchema(SCHEMAS[tool], { io: "input" }) as { properties?: object }).properties ?? {}).sort();
-    expect(TOOL_NAMES).not.toContain("grep");
-    expect(keys("read_file")).toEqual(
-      ["continuationToken", "encoding", "limit", "lineCharOffset", "lineNumbers", "offset", "path"].sort(),
-    );
     expect(keys("write_file")).toEqual(["content", "encoding", "mode", "path"]);
   });
 
