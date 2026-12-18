@@ -69,6 +69,16 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
   write_file: [
     { label: "a new file", args: { path: "out/new.txt", content: "hello\n" }, expect: "file" },
     { label: "a directory", args: { path: "doc", content: "x" }, expect: "error:IS_DIRECTORY" },
+    {
+      label: "a changed file",
+      args: { path: "doc/a.txt", content: "x", expectedEtag: "00000000000000000000000000000000" },
+      expect: "error:FILE_CHANGED",
+    },
+    {
+      label: "a value that is not an MD5",
+      args: { path: "doc/a.txt", content: "x", expectedEtag: "etag-0" },
+      expect: "error:INVALID_ARGUMENT",
+    },
   ],
   edit_file: [
     {
@@ -87,8 +97,12 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
       expect: "error:EDIT_AMBIGUOUS",
     },
     {
-      label: "a stale ETag",
-      args: { path: "doc/edit.txt", edits: [{ oldText: "alpha", newText: "x" }], expectedEtag: "etag-0" },
+      label: "a changed file",
+      args: {
+        path: "doc/edit.txt",
+        edits: [{ oldText: "alpha", newText: "x" }],
+        expectedEtag: "00000000000000000000000000000000",
+      },
       expect: "error:FILE_CHANGED",
     },
   ],

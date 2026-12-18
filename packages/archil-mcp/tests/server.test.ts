@@ -619,7 +619,7 @@ describe("native read metrics", () => {
 });
 
 describe("write settlement logs", () => {
-  it.skip("records an unsettled write's error code in tool.call beside its write.settled event", async () => {
+  it("records an unsettled write's error code in tool.call beside its write.settled event", async () => {
     const s3 = new FakeS3();
     await s3.start();
     try {

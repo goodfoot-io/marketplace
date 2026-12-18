@@ -975,7 +975,7 @@ const writtenFile = {
   mode: z.number().int().min(0).max(511),
   etag: z.string().nullable(),
   /** MD5 of the bytes written: pass it as the next write's expectedEtag. */
-  contentMd5: contentMd5.optional(),
+  contentMd5,
 };
 const statResult = z.union([
   z

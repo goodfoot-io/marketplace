@@ -15,14 +15,13 @@
  * @summary The seven native file tools over the disk's object API with budgeted, paged results
  */
 
-import { createHash } from "node:crypto";
 import type { Limits } from "./config.js";
 import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError } from "./errors.js";
 import { compileGlob } from "./glob.js";
 import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
-import type { ObjectClient, OperationBudget } from "./object-client.js";
+import { md5Hex, type ObjectClient, type OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
 import {
   GLOB_EMPTY_PATHS,
@@ -230,10 +229,22 @@ export class FileTools {
         "FILE_TOO_LARGE",
         `The decoded content is ${bytes.byteLength} bytes; writes are limited to ${this.limits.fileBytes} bytes.`,
       );
+    const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
     const budget = this.objects.budget();
-    if (input.expectedEtag !== undefined) await this.guardedRead(path, input.expectedEtag, budget);
-    const { etag } = await this.objects.put(path.key, bytes, input.mode, budget);
-    return { resultKind: "file", path: path.absolute, sizeBytes: bytes.byteLength, mode: input.mode, etag };
+    const prior = expected === undefined ? undefined : await this.guardedRead(path, expected, budget);
+    const { etag } = await this.objects.put(path.key, bytes, input.mode, budget, {
+      tool: "write_file",
+      guarded: prior !== undefined,
+      ...(prior === undefined ? {} : { prior }),
+    });
+    return {
+      resultKind: "file",
+      path: path.absolute,
+      sizeBytes: bytes.byteLength,
+      mode: input.mode,
+      etag,
+      contentMd5: md5Hex(bytes),
+    };
   }
 
   /**
@@ -242,10 +253,10 @@ export class FileTools {
    * @param input - Validated edit_file arguments
    * @param input.path - File to edit
    * @param input.edits - Replacements applied in order, all or nothing
-   * @param input.expectedEtag - MD5 ETag the file must still have when it is read and that the content must still match
+   * @param input.expectedEtag - Content MD5 the file must still have; omitted edits unguarded
    * @param input.mode - Permission bits for the rewritten file
-   * @returns The written file's path, size, mode and ETag, the replacement count and the changed line ranges
-   * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
+   * @returns The written file's path, size, mode, ETag and content MD5, the replacement count and the changed line ranges
+   * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ARGUMENT, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
    */
   async editFile(input: {
     path: string;
@@ -254,46 +265,19 @@ export class FileTools {
     mode?: number | undefined;
   }): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
+    const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
     const budget = this.objects.budget();
-    const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
-    if (read.kind === "notFound") throw await this.missingFile(path, budget);
-    if (read.kind === "tooLarge") throw tooLarge(path, this.limits.fileBytes, read.sizeBytes);
-    if (input.expectedEtag !== undefined) {
-      const expected = input.expectedEtag.replace(/^"(.*)"$/u, "$1");
-      if (read.metadata.etag === null)
-        throw new DomainError(
-          "PROVIDER_REJECTED",
-          `The object service reported no ETag for ${path.absolute}, so expectedEtag cannot be checked. Nothing was written.`,
-          { recovery: "Read the file again, then edit it without expectedEtag." },
-        );
-      if (read.metadata.etag !== expected)
-        throw new DomainError(
-          "FILE_CHANGED",
-          `${path.absolute} changed: ETag is ${read.metadata.etag}, expected ${expected}. Nothing was written.`,
-          { context: { etag: read.metadata.etag } },
-        );
-      // Archil keeps an object's ETag after an in-place write through the mount,
-      // so matching ETags alone do not prove the content is the one the caller read.
-      if (!/^[0-9a-f]{32}$/iu.test(expected))
-        throw new DomainError(
-          "PROVIDER_REJECTED",
-          `The ETag for ${path.absolute} (${expected}) is not an MD5 content hash. Nothing was written.`,
-          { recovery: "Read the file again, then edit it without expectedEtag." },
-        );
-      const digest = createHash("md5").update(read.bytes).digest("hex");
-      if (digest !== expected.toLowerCase())
-        throw new DomainError(
-          "FILE_CHANGED",
-          `${path.absolute} changed: ETag ${read.metadata.etag} matches, but the content MD5 is ${digest}. Nothing was written.`,
-          {
-            recovery: "Read the file again, then edit it without expectedEtag.",
-            context: { etag: read.metadata.etag, contentMd5: digest },
-          },
-        );
+    let prior: Uint8Array;
+    if (expected !== undefined) prior = await this.guardedRead(path, expected, budget);
+    else {
+      const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
+      if (read.kind === "notFound") throw await this.missingFile(path, budget);
+      if (read.kind === "tooLarge") throw tooLarge(path, this.limits.fileBytes, read.sizeBytes);
+      prior = read.bytes;
     }
     let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read.bytes);
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(prior);
     } catch {
       throw new DomainError("INVALID_ENCODING", `${path.absolute} is not valid UTF-8 text. Nothing was written.`, {
         recovery: "edit_file changes text files only; replace a binary file whole with write_file and encoding base64.",
@@ -308,13 +292,18 @@ export class FileTools {
       );
     // The current mode cannot be read back, so a script is recognised by its first line and kept executable.
     const mode = input.mode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
-    const { etag } = await this.objects.put(path.key, bytes, mode, budget, { prior: read.bytes });
+    const { etag } = await this.objects.put(path.key, bytes, mode, budget, {
+      prior,
+      tool: "edit_file",
+      guarded: expected !== undefined,
+    });
     return {
       resultKind: "file",
       path: path.absolute,
       sizeBytes: bytes.byteLength,
       mode,
       etag,
+      contentMd5: md5Hex(bytes),
       replacements: outcome.replacements,
       changedLines: outcome.changedLines,
     };
@@ -322,20 +311,47 @@ export class FileTools {
 
   /**
    * Read the whole current file for a guarded write and check that its
-   * content MD5 equals the caller's expectedEtag. The bytes become the
-   * write's prior state, which proves a resend safe.
+   * content MD5 equals the caller's. The bytes become the write's prior
+   * state, which proves a resend safe. Nothing is sent when the check fails.
    *
    * @param path - File the write targets
-   * @param expectedEtag - Content MD5 the caller last read, optionally quoted, any case
+   * @param expected - Content MD5 the caller last read, normalised by {@link guardValue}
    * @param budget - The call's operation budget
    * @returns The file's current bytes
-   * @throws {DomainError} INVALID_ARGUMENT for a value that is not an MD5; FILE_CHANGED when the file is gone or its content differs; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
+   * @throws {DomainError} FILE_CHANGED when the file is gone or its content differs; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
    */
-  private async guardedRead(path: WorkspacePath, expectedEtag: string, budget: OperationBudget): Promise<Uint8Array> {
-    void path;
-    void expectedEtag;
-    void budget;
-    throw new Error("Not Implemented");
+  private async guardedRead(path: WorkspacePath, expected: string, budget: OperationBudget): Promise<Uint8Array> {
+    const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
+    if (read.kind === "notFound") {
+      const missing = await this.missingFile(path, budget);
+      if (missing.code !== "NOT_FOUND") throw missing;
+      throw new DomainError(
+        "FILE_CHANGED",
+        `${path.absolute} no longer exists, so it changed since it was read. Nothing was written.`,
+        {
+          recovery:
+            "Check the path with list_files or glob: the content you read is gone, so decide from what is there now whether the file should exist.",
+        },
+      );
+    }
+    if (read.kind === "tooLarge")
+      throw new DomainError(
+        "FILE_TOO_LARGE",
+        `${path.absolute} exceeds the ${this.limits.fileBytes}-byte limit${read.sizeBytes === null ? "" : ` (${read.sizeBytes} bytes)`}, so expectedEtag cannot be checked against its content. Nothing was written.`,
+        { recovery: "Change the file with a shell command in exec_command." },
+      );
+    const actual = md5Hex(read.bytes);
+    if (actual !== expected)
+      throw new DomainError(
+        "FILE_CHANGED",
+        `${path.absolute} changed since it was read: its Content MD5 is now ${actual}, not ${expected}. Nothing was written.`,
+        {
+          recovery:
+            "Read the file again, redo the change against its current content, and retry with the Content MD5 it reports as expectedEtag.",
+          context: { contentMd5: actual, sizeBytes: read.bytes.byteLength },
+        },
+      );
+    return read.bytes;
   }
 
   async statFile(input: { path: string }): Promise<Record<string, unknown>> {
@@ -1336,6 +1352,23 @@ function excludedReport(prefixes: readonly string[]): { excluded?: { count: numb
   return {
     excluded: { count: unique.length, directories: unique.slice(0, EXCLUDED_REPORTED).map(absoluteFromKey) },
   };
+}
+
+/**
+ * Normalise an expectedEtag argument to the lowercase content MD5 it must hold.
+ *
+ * @param raw - The caller's value, optionally in double quotes, in any case
+ * @returns 32 lowercase hex digits
+ * @throws {DomainError} INVALID_ARGUMENT when the value is not an MD5
+ */
+function guardValue(raw: string): string {
+  const value = raw.replace(/^"(.*)"$/u, "$1");
+  if (!/^[0-9a-f]{32}$/iu.test(value))
+    throw new DomainError("INVALID_ARGUMENT", "expectedEtag must be a content MD5: 32 hexadecimal digits.", {
+      recovery:
+        "Pass the Content MD5 that read_file, write_file or edit_file reported for the file; the ETag is not the same value.",
+    });
+  return value.toLowerCase();
 }
 
 /**
