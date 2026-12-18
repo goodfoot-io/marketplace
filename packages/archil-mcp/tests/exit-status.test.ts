@@ -16,13 +16,13 @@ const TOOLS = "/mnt/archil/.tools";
 const PREFIX = ".tools/.archil-mcp/exit";
 
 describe("exitStatusPath", () => {
-  it.skip("places one file per execution in its instance's directory under the tools directory", () => {
+  it("places one file per execution in its instance's directory under the tools directory", () => {
     expect(exitStatusPath(TOOLS, "srv-0123456789abcdef", "exe-0123456789ab-0011223344556677")).toBe(
       "/mnt/archil/.tools/.archil-mcp/exit/srv-0123456789abcdef/exe-0123456789ab-0011223344556677",
     );
   });
 
-  it.skip("refuses IDs that are not a single path segment", () => {
+  it("refuses IDs that are not a single path segment", () => {
     for (const bad of ["", ".", "..", "a/b", "/a", "a\0b"]) {
       expect(() => exitStatusPath(TOOLS, bad, "exe-1")).toThrow(Error);
       expect(() => exitStatusPath(TOOLS, "srv-1", bad)).toThrow(Error);
@@ -31,23 +31,23 @@ describe("exitStatusPath", () => {
 });
 
 describe("parseExitStatus", () => {
-  it.skip("reads a code and an end time", () => {
+  it("reads a code and an end time", () => {
     expect(parseExitStatus("0 1765243293\n")).toEqual({ exitCode: 0, endEpochSeconds: 1765243293 });
     expect(parseExitStatus("137 1\n")).toEqual({ exitCode: 137, endEpochSeconds: 1 });
     expect(parseExitStatus("255 0\n")).toEqual({ exitCode: 255, endEpochSeconds: 0 });
   });
 
-  it.skip("reads a code alone, written when the guest had no clock", () => {
+  it("reads a code alone, written when the guest had no clock", () => {
     expect(parseExitStatus("0\n")).toEqual({ exitCode: 0, endEpochSeconds: null });
     expect(parseExitStatus("42\n")).toEqual({ exitCode: 42, endEpochSeconds: null });
   });
 
-  it.skip("rejects a truncated file", () => {
+  it("rejects a truncated file", () => {
     for (const truncated of ["", "0", "1", "12", "0 ", "0 1765", "0 1765243293"])
       expect(parseExitStatus(truncated)).toBeNull();
   });
 
-  it.skip("rejects garbage", () => {
+  it("rejects garbage", () => {
     for (const garbage of [
       "abc\n",
       "\n",
@@ -81,20 +81,20 @@ describe("ObjectExitStatusStore", () => {
     await s3.stop();
   });
 
-  it.skip("reads the code and end time from the execution's object", async () => {
+  it("reads the code and end time from the execution's object", async () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "3 1765243293\n");
     const store = new ObjectExitStatusStore(objects, TOOLS);
     await expect(store.read("srv-a", "exe-1")).resolves.toEqual({ exitCode: 3, exitedAt: 1765243293_000 });
     expect(s3.requestsFor("GET", `/${s3.diskId}/${PREFIX}/srv-a/exe-1`)).toHaveLength(1);
   });
 
-  it.skip("takes the end time from the object's last-modified time when the file holds the code alone", async () => {
+  it("takes the end time from the object's last-modified time when the file holds the code alone", async () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "0\n");
     const store = new ObjectExitStatusStore(objects, TOOLS);
     await expect(store.read("srv-a", "exe-1")).resolves.toEqual({ exitCode: 0, exitedAt: FAKE_LAST_MODIFIED });
   });
 
-  it.skip("finds no evidence in a missing, malformed or oversized file", async () => {
+  it("finds no evidence in a missing, malformed or oversized file", async () => {
     s3.put(`${PREFIX}/srv-a/garbage`, "exited\n");
     s3.put(`${PREFIX}/srv-a/truncated`, "0 17");
     s3.put(`${PREFIX}/srv-a/large`, `0 ${"1".repeat(EXIT_STATUS_MAX_BYTES)}\n`);
@@ -103,14 +103,14 @@ describe("ObjectExitStatusStore", () => {
       await expect(store.read("srv-a", id), id).resolves.toBeNull();
   });
 
-  it.skip("keeps instances apart", async () => {
+  it("keeps instances apart", async () => {
     s3.put(`${PREFIX}/srv-b/exe-1`, "9 1\n");
     const store = new ObjectExitStatusStore(objects, TOOLS);
     await expect(store.read("srv-a", "exe-1")).resolves.toBeNull();
     await expect(store.read("srv-b", "exe-1")).resolves.toEqual({ exitCode: 9, exitedAt: 1000 });
   });
 
-  it.skip("removes one execution's file and tolerates one already gone", async () => {
+  it("removes one execution's file and tolerates one already gone", async () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "0 1\n");
     s3.put(`${PREFIX}/srv-a/exe-2`, "0 1\n");
     const store = new ObjectExitStatusStore(objects, TOOLS);
@@ -120,7 +120,7 @@ describe("ObjectExitStatusStore", () => {
     expect(s3.objects.has(`${PREFIX}/srv-a/exe-2`)).toBe(true);
   });
 
-  it.skip("sweeps files of every instance, including abandoned temporaries, once they are old enough", async () => {
+  it("sweeps files of every instance, including abandoned temporaries, once they are old enough", async () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "0 1\n");
     s3.put(`${PREFIX}/srv-b/exe-2`, "1\n");
     s3.put(`${PREFIX}/srv-b/.exe-3.tmp`, "");
@@ -134,7 +134,7 @@ describe("ObjectExitStatusStore", () => {
     expect([...s3.objects.keys()].filter((key) => !key.endsWith("/"))).toEqual([".tools/npm/bin/keep"]);
   });
 
-  it.skip("sweeps nothing when no file was ever written", async () => {
+  it("sweeps nothing when no file was ever written", async () => {
     const store = new ObjectExitStatusStore(objects, TOOLS);
     await expect(store.sweep(0)).resolves.toBe(0);
   });

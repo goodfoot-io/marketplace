@@ -12,6 +12,7 @@
  */
 
 import { type ObjectClient, OperationBudget } from "./object-client.js";
+import { resolveWorkspacePath } from "./paths.js";
 
 /** Largest exit-status file accepted; a valid one is at most 17 bytes. */
 export const EXIT_STATUS_MAX_BYTES = 64;
@@ -57,10 +58,7 @@ export interface ExitStatusStore {
  * @throws {Error} When an ID is empty, `.`, `..`, or contains `/` or NUL
  */
 export function exitStatusPath(toolsDir: string, instanceId: string, executionId: string): string {
-  void toolsDir;
-  void instanceId;
-  void executionId;
-  throw new Error("Not Implemented");
+  return `${exitStatusRoot(toolsDir)}/${segment(instanceId)}/${segment(executionId)}`;
 }
 
 /**
@@ -70,11 +68,13 @@ export function exitStatusPath(toolsDir: string, instanceId: string, executionId
  *
  * @param text - The file's contents
  * @returns The exit code and end time, or null for a truncated or malformed file
- * @throws {Error} Not Implemented (stub)
  */
 export function parseExitStatus(text: string): ParsedExitStatus | null {
-  void text;
-  throw new Error("Not Implemented");
+  const match = /^(0|[1-9][0-9]{0,2})(?: (0|[1-9][0-9]{0,11}))?\n$/u.exec(text);
+  if (match === null) return null;
+  const exitCode = Number(match[1]);
+  if (exitCode > 255) return null;
+  return { exitCode, endEpochSeconds: match[2] === undefined ? null : Number(match[2]) };
 }
 
 /** Options for {@link ObjectExitStatusStore}. */
@@ -98,17 +98,17 @@ export class ObjectExitStatusStore implements ExitStatusStore {
    *
    * @param instanceId - Server instance that started the execution; names the directory
    * @param executionId - Execution whose status the file holds; names the file
-   * @returns The evidence, or null when the file is missing, too large or malformed
+   * @returns The evidence, or null when the file is missing, too large or malformed, or holds no end time and the object no last-modified time
    * @throws {DomainError} When the disk cannot be read within the budget
    */
   async read(instanceId: string, executionId: string): Promise<ExitStatus | null> {
-    void instanceId;
-    void executionId;
-    void this.objects;
-    void this.toolsDir;
-    void this.options;
-    void OperationBudget;
-    throw new Error("Not Implemented");
+    const read = await this.objects.getBounded(this.key(instanceId, executionId), EXIT_STATUS_MAX_BYTES, this.budget());
+    if (read.kind !== "ok") return null;
+    const parsed = parseExitStatus(new TextDecoder("utf-8", { fatal: false }).decode(read.bytes));
+    if (parsed === null) return null;
+    const exitedAt =
+      parsed.endEpochSeconds === null ? Date.parse(read.metadata.lastModified ?? "") : parsed.endEpochSeconds * 1000;
+    return Number.isFinite(exitedAt) ? { exitCode: parsed.exitCode, exitedAt } : null;
   }
 
   /**
@@ -119,20 +119,64 @@ export class ObjectExitStatusStore implements ExitStatusStore {
    * @throws {DomainError} When the disk refuses the delete or the budget runs out
    */
   async remove(instanceId: string, executionId: string): Promise<void> {
-    void instanceId;
-    void executionId;
-    throw new Error("Not Implemented");
+    await this.objects.delete(this.key(instanceId, executionId), this.budget());
   }
 
   /**
-   * Delete stale files of every instance.
+   * Delete stale files of every instance, abandoned temporaries included.
+   * Directory markers are left alone.
    *
    * @param olderThanMs - Minimum age, by last-modified time, of a deleted file
    * @returns How many files were deleted
    * @throws {DomainError} When listing or deleting fails
    */
   async sweep(olderThanMs: number): Promise<number> {
-    void olderThanMs;
-    throw new Error("Not Implemented");
+    const cutoff = (this.options.now ?? Date.now)() - olderThanMs;
+    const budget = this.objects.budget();
+    const prefix = `${resolveWorkspacePath(exitStatusRoot(this.toolsDir)).key}/`;
+    const stale: string[] = [];
+    let continuationToken: string | null = null;
+    do {
+      const page = await this.objects.list({ prefix, delimiter: false, continuationToken, budget });
+      for (const object of page.objects) {
+        if (object.key.endsWith("/")) continue;
+        const modified = Date.parse(object.lastModified ?? "");
+        if (Number.isFinite(modified) && modified < cutoff) stale.push(object.key);
+      }
+      continuationToken = page.isTruncated ? page.nextContinuationToken : null;
+    } while (continuationToken !== null);
+    for (const key of stale) await this.objects.delete(key, budget);
+    return stale.length;
   }
+
+  private key(instanceId: string, executionId: string): string {
+    return resolveWorkspacePath(exitStatusPath(this.toolsDir, instanceId, executionId)).key;
+  }
+
+  private budget(): OperationBudget {
+    return new OperationBudget(this.options.budgetMs ?? EXIT_STATUS_READ_BUDGET_MS);
+  }
+}
+
+/**
+ * The directory that holds every instance's exit-status directory.
+ *
+ * @param toolsDir - Guest path of the tools directory
+ * @returns `<toolsDir>/.archil-mcp/exit`
+ */
+function exitStatusRoot(toolsDir: string): string {
+  return `${toolsDir.replace(/\/+$/u, "")}/.archil-mcp/exit`;
+}
+
+/**
+ * An ID checked to be exactly one path segment.
+ *
+ * @param id - Instance or execution ID
+ * @returns The ID unchanged
+ * @throws {Error} When the ID is empty, `.`, `..`, or contains `/` or NUL
+ */
+function segment(id: string): string {
+  if (id === "" || id === "." || id === ".." || id.includes("/") || id.includes("\0"))
+    throw new Error(`${JSON.stringify(id)} is not a single path segment.`);
+  return id;
 }

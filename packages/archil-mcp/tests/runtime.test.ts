@@ -842,7 +842,7 @@ describe("buildBootstrap exit-status file", () => {
   /** A command that writes to both streams and exits non-zero. */
   const noisy = "printf 'out\\n'; printf 'err\\n' >&2; exit 3";
 
-  it.skip("writes the exit code and end time to the execution's file after the command", () => {
+  it("writes the exit code and end time to the execution's file after the command", () => {
     const before = Math.floor(Date.now() / 1000);
     const result = run("echo out; exit 7", { serverInstanceId: instance });
     const after = Math.ceil(Date.now() / 1000);
@@ -858,19 +858,19 @@ describe("buildBootstrap exit-status file", () => {
     expect(readdirSync(join(mount, ".tools/.archil-mcp/exit", instance))).toEqual(["exe-test"]);
   });
 
-  it.skip("records a signal death by its shell status", () => {
+  it("records a signal death by its shell status", () => {
     const result = run("kill -BUS $$", { serverInstanceId: instance });
     expect(result.status).toBe(135);
     expect(readFileSync(statusFile(), "utf8")).toMatch(/^135 \d+\n$/u);
   });
 
-  it.skip("writes nothing without an instance ID", () => {
+  it("writes nothing without an instance ID", () => {
     const result = run("exit 0");
     expect(result.status).toBe(0);
     expect(existsSync(join(mount, ".tools/.archil-mcp"))).toBe(false);
   });
 
-  it.skip("keeps the exit code, stdout and stderr byte-identical when the file cannot be written", () => {
+  it("keeps the exit code, stdout and stderr byte-identical when the file cannot be written", () => {
     const baseline = run(noisy);
     expect(baseline).toMatchObject({ status: 3, stdout: "out\n", stderr: "err\n" });
     // A file where the directory belongs makes every write step fail.
@@ -885,7 +885,7 @@ describe("buildBootstrap exit-status file", () => {
     expect(readFileSync(join(mount, ".tools/.archil-mcp"), "utf8")).toBe("not a directory");
   });
 
-  it.skip("never writes through a planted symbolic link", () => {
+  it("never writes through a planted symbolic link", () => {
     mkdirSync(join(mount, ".tools/.archil-mcp"), { recursive: true });
     symlinkSync(outside, join(mount, ".tools/.archil-mcp/exit"));
     const result = run(noisy, { serverInstanceId: instance });
@@ -897,7 +897,7 @@ describe("buildBootstrap exit-status file", () => {
     expect(readdirSync(outside)).toEqual([]);
   });
 
-  it.skip("leaves a directory planted at the file's name untouched", () => {
+  it("leaves a directory planted at the file's name untouched", () => {
     mkdirSync(statusFile(), { recursive: true });
     const result = run(noisy, { serverInstanceId: instance });
     expect(result.status).toBe(3);
@@ -905,7 +905,7 @@ describe("buildBootstrap exit-status file", () => {
     expect(readdirSync(join(mount, ".tools/.archil-mcp/exit", instance))).toEqual(["exe-test"]);
   });
 
-  it.skip("records the end time without date in the image", () => {
+  it("records the end time without date in the image", () => {
     const bin = join(outside, "bin");
     mkdirSync(bin);
     for (const name of ["bash", "cat", "env", "mkdir", "chmod", "mv", "rm"]) {
@@ -918,7 +918,7 @@ describe("buildBootstrap exit-status file", () => {
     expect(readFileSync(statusFile(), "utf8")).toMatch(/^5( \d+)?\n$/u);
   });
 
-  it.skip("writes with the image's utilities, not the writable shared tool directories", () => {
+  it("writes with the image's utilities, not the writable shared tool directories", () => {
     const plantedLog = join(outside, "planted.log");
     const toolBin = join(mount, ".tools", "npm", "bin");
     mkdirSync(toolBin, { recursive: true });
@@ -930,7 +930,7 @@ describe("buildBootstrap exit-status file", () => {
     expect(readFileSync(statusFile(), "utf8")).toMatch(/^2 \d+\n$/u);
   });
 
-  it.skip("writes the file after the command and before check-in on the checkout path", () => {
+  it("writes the file after the command and before check-in on the checkout path", () => {
     const bin = join(outside, "bin");
     const project = join(mount, "project");
     const log = join(outside, "archil.log");
@@ -960,14 +960,14 @@ describe("buildBootstrap exit-status file", () => {
     expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["checkout no status", "command", "checkin status 5"]);
   });
 
-  it.skip("writes no file when bootstrap fails before the command", () => {
+  it("writes no file when bootstrap fails before the command", () => {
     const result = run("echo ran", { serverInstanceId: instance, cwd: join(mount, "missing") });
     expect(result.status).toBe(125);
     expect(result.stdout).toBe("");
     expect(existsSync(statusFile())).toBe(false);
   });
 
-  it.skip("keeps the file's path out of the launcher's argument list", () => {
+  it("keeps the file's path out of the launcher's argument list", () => {
     const bootstrap = buildBootstrap({
       executionId: "exe-test",
       command: "true",

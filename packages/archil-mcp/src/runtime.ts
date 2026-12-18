@@ -35,7 +35,11 @@
  *    `checkoutWaitSeconds` budget (5 seconds by default) for conflicts; after
  *    the command it runs `archil checkin` for every acquired path, including
  *    on non-zero exits;
- * 6. exits with the command's status after check-in (including non-zero
+ * 6. when the server passed its instance ID, records the command's status
+ *    and end time in the execution's exit-status file ({@link exitStatusPath})
+ *    as root with the image's PATH, silently and without changing the status,
+ *    before check-in;
+ * 7. exits with the command's status after check-in (including non-zero
  *    exits). A check-in failure is reported behind a second sentinel and
  *    stripped from the visible output by the execution manager, which then
  *    runs the host-side delegation cleanup fallback. A serverless command's
@@ -61,7 +65,7 @@ import { randomBytes } from "node:crypto";
 import { CHECKOUT_QUEUE_MS } from "./checkout.js";
 import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
-import type { exitStatusPath } from "./exit-status.js";
+import { exitStatusPath } from "./exit-status.js";
 
 /** Names beginning with this are reserved for the server. */
 export const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
@@ -317,15 +321,22 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
     `  done`,
     `  exec ${runAs?.launch ?? ""}"$__amcp_envbin"${runAs?.environment ?? ""}${pathArgument} "\${__amcp_args[@]}" "$__amcp_bash" --noprofile --norc -o pipefail -c "$__amcp_reader" bash 3<<<"$__amcp_source"`,
     `)${redirect} 2>&4 4>&-; } 2>/dev/null`,
-    ...(checkoutPaths.length === 0
+    ...(checkoutPaths.length === 0 && input.serverInstanceId === undefined
       ? [`exit $?`]
       : [
           `__amcp_status=$?`,
           `exec 4>&-`,
-          // Root check-in runs after the user command, so restore the image PATH before its tools execute.
+          // The root steps after the user command use the image PATH, never the writable shared tool directories.
           `PATH=$__amcp_system_path`,
-          `__amcp_checkin_acquired`,
-          `if [ -n "$__amcp_cleanup_message" ]; then printf '%s %s\\n' ${shellQuote(cleanupSentinel)} "$__amcp_cleanup_message" >&2; fi`,
+          ...(input.serverInstanceId === undefined
+            ? []
+            : statusWrite(exitStatusPath(tools, input.serverInstanceId, input.executionId))),
+          ...(checkoutPaths.length === 0
+            ? []
+            : [
+                `__amcp_checkin_acquired`,
+                `if [ -n "$__amcp_cleanup_message" ]; then printf '%s %s\\n' ${shellQuote(cleanupSentinel)} "$__amcp_cleanup_message" >&2; fi`,
+              ]),
           `exit "$__amcp_status"`,
         ]),
   ].join("\n");
@@ -339,6 +350,47 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
   ].join("\n");
 
   return { script, sentinel, cleanupSentinel, env };
+}
+
+/**
+ * The lines that record the command's exit status in its exit-status file,
+ * as `"<code> <endEpochSeconds>\n"`, or `"<code>\n"` when the guest has
+ * neither Bash's EPOCHSECONDS nor `date`. The file is written to a temporary
+ * name and renamed into place, so a reader sees a whole record or nothing.
+ *
+ * The write is best-effort and silent: every output goes to /dev/null, a
+ * failure leaves no file, and `__amcp_status` is only read. Because the
+ * bootstrap is root and the user's command may not be, the three directories
+ * below the tools directory are created one at a time and must each be a
+ * real directory owned by the bootstrap's account, the temporary file is
+ * created exclusively, and the final name must be neither a link nor a
+ * directory, so a planted link can never redirect the write.
+ *
+ * @param file - Guest path of the execution's exit-status file, from {@link exitStatusPath}
+ * @returns Bash lines for the bootstrap body, run after `__amcp_status` is captured
+ */
+function statusWrite(file: string): string[] {
+  const instanceDir = file.slice(0, file.lastIndexOf("/"));
+  const exitDir = instanceDir.slice(0, instanceDir.lastIndexOf("/"));
+  const rootDir = exitDir.slice(0, exitDir.lastIndexOf("/"));
+  const temporary = `${instanceDir}/.${file.slice(file.lastIndexOf("/") + 1)}.tmp`;
+  const target = shellQuote(file);
+  const scratch = shellQuote(temporary);
+  return [
+    `{`,
+    `  __amcp_end=\${EPOCHSECONDS:-}`,
+    `  [ -n "$__amcp_end" ] || __amcp_end=$(date +%s)`,
+    `  case "$__amcp_end" in ''|*[!0-9]*) __amcp_end="";; esac`,
+    `  __amcp_exit_ok=1`,
+    `  for __amcp_dir in ${[rootDir, exitDir, instanceDir].map(shellQuote).join(" ")}; do`,
+    `    if [ ! -L "$__amcp_dir" ] && { [ -d "$__amcp_dir" ] || mkdir -- "$__amcp_dir"; } && [ -d "$__amcp_dir" ] && [ ! -L "$__amcp_dir" ] && [ -O "$__amcp_dir" ]; then :; else __amcp_exit_ok=0; break; fi`,
+    `  done`,
+    `  if [ "$__amcp_exit_ok" = 1 ]; then`,
+    `    rm -f -- ${scratch}`,
+    `    if (set -C; printf '%s\\n' "$__amcp_status\${__amcp_end:+ $__amcp_end}" > ${scratch}) && [ ! -L ${target} ] && [ ! -d ${target} ] && mv -f -- ${scratch} ${target}; then :; else rm -f -- ${scratch}; fi`,
+    `  fi`,
+    `} </dev/null >/dev/null 2>&1`,
+  ];
 }
 
 /**
