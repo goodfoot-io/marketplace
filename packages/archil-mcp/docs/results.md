@@ -674,6 +674,7 @@ Each code and its default recovery text:
 | `EDIT_NO_MATCH` | An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written. | Copy oldText exactly from the file, including whitespace and line endings. |
 | `EDIT_AMBIGUOUS` | An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written. | Make oldText match once, or set replaceAll. |
 | `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes; do not restart the command automatically. |
+| `EXECUTION_AMBIGUOUS` | The reference matches more than one execution by label or ID suffix; context lists the candidates. | Use a longer ID suffix or the full executionId from the candidates, or list_processes. |
 | `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | Use list_processes on this instance. |
 | `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId. |
 | `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId. |

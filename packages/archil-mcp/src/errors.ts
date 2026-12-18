@@ -21,6 +21,7 @@ export type ErrorCode =
   | "EDIT_NO_MATCH"
   | "EDIT_AMBIGUOUS"
   | "EXECUTION_NOT_FOUND"
+  | "EXECUTION_AMBIGUOUS"
   | "STALE_HANDLE"
   | "OPERATION_CONFLICT"
   | "WRITE_CONFLICT"
@@ -54,6 +55,7 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   EDIT_NO_MATCH: "Copy oldText exactly from the file, including whitespace and line endings.",
   EDIT_AMBIGUOUS: "Make oldText match once, or set replaceAll.",
   EXECUTION_NOT_FOUND: "Use list_processes; do not restart the command automatically.",
+  EXECUTION_AMBIGUOUS: "Use a longer ID suffix or the full executionId from the candidates, or list_processes.",
   STALE_HANDLE: "Use list_processes on this instance.",
   OPERATION_CONFLICT: "Use a new operationId.",
   WRITE_CONFLICT: "Use a new writeId.",

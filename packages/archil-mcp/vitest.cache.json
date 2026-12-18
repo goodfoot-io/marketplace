@@ -15,6 +15,7 @@
     "packages/archil-mcp/tests/edit.test.ts": [],
     "packages/archil-mcp/tests/output-schemas.test.ts": ["packages/archil-mcp/skills/**"],
     "packages/archil-mcp/tests/execution-manager.test.ts": [],
+    "packages/archil-mcp/tests/execution-handles.test.ts": [],
     "packages/archil-mcp/tests/errors.test.ts": [],
     "packages/archil-mcp/tests/invalid-arguments.test.ts": [],
     "packages/archil-mcp/tests/server.test.ts": ["packages/archil-mcp/skills/**"],

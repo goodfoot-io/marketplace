@@ -121,6 +121,8 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   EDIT_NO_MATCH: "An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written.",
   EDIT_AMBIGUOUS: "An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written.",
   EXECUTION_NOT_FOUND: "No retained execution has this handle. It may have been evicted.",
+  EXECUTION_AMBIGUOUS:
+    "The reference matches more than one execution by label or ID suffix; context lists the candidates.",
   STALE_HANDLE: "The handle was issued by a different server instance, for example before a restart.",
   OPERATION_CONFLICT: "The `operationId` was already used with different arguments.",
   WRITE_CONFLICT: "The `writeId` was already used with different input.",
