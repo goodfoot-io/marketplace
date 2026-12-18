@@ -2,7 +2,8 @@
  * Live gates for `exec_command` checkoutPaths: serverless mount acquisition,
  * contention, missing-path cleanup, exclusive lock behavior across executions
  * and file tools, dedicated guest CLI checkout and check-in, and the root
- * bootstrap under commandUser file-owner.
+ * bootstrap under commandUser file-owner. Also release confirmation after a
+ * stop, the disk-wide holder listing, and write_file waiting out a holder.
  *
  * @summary Live verification of checkout acquisition, locking and cleanup
  */
@@ -20,6 +21,7 @@ import {
   teardown,
   textOf,
 } from "./harness.js";
+import { responseText, type ToolResponse } from "./plain-text.js";
 
 let credentials: Credentials;
 let archil: Archil;
@@ -191,6 +193,99 @@ describe("serverless checkout gates", () => {
     const reserved = await server.call("exec_command", { command: "true", checkoutPaths: [".archil"] });
     expect(reserved.isError).toBe(true);
     expect(errorCode(reserved)).toBe("INVALID_ARGUMENT");
+  });
+});
+
+/**
+ * Call a tool and return the plain text the model receives.
+ *
+ * @param name - Tool to call
+ * @param args - Tool arguments
+ * @returns The text and whether the call was an error
+ */
+async function plain(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
+  const response = (await server.client.callTool({ name, arguments: args }, { timeout: 120_000 })) as ToolResponse;
+  return { text: responseText(response), isError: response.isError === true };
+}
+
+describe("release confirmation and holders", () => {
+  it("reports released in terminate_process's result and in list_processes", async ({ expect }) => {
+    await createDirectory("release-confirm");
+    const holder = await server.call("exec_command", {
+      command: "echo ready; sleep 60",
+      stdin: true,
+      timeoutSeconds: 120,
+      checkoutPaths: ["release-confirm"],
+    });
+    await waitForDelegations(
+      (delegations) => delegations.some((entry) => entry.path?.includes("release-confirm")),
+      "the release-confirm checkout",
+    );
+    const stopped = await plain("terminate_process", { executionId: holder.executionId, waitSeconds: 20 });
+    expect(stopped.text).toMatch(/Checkout: \S*release-confirm — released/u);
+    const listing = await plain("list_processes", { includeCompleted: true });
+    const entry = listing.text.split("\n- ").find((block) => block.includes(String(holder.executionId)));
+    expect(entry).toMatch(/Checkout: \S*release-confirm — released/u);
+    await waitNoDelegations();
+  });
+
+  it("names the running holder by execution ID and label with includeCheckouts", async ({ expect }) => {
+    await createDirectory("holder-view");
+    const holder = await server.call("exec_command", {
+      command: "echo ready; sleep 60",
+      stdin: true,
+      label: "holder probe",
+      timeoutSeconds: 120,
+      checkoutPaths: ["holder-view"],
+    });
+    await waitForDelegations(
+      (delegations) => delegations.some((entry) => entry.path?.includes("holder-view")),
+      "the holder-view checkout",
+    );
+    const listing = await plain("list_processes", { includeCheckouts: true });
+    expect(listing.isError).toBe(false);
+    const line = listing.text.split("\n").find((text) => /^- \S*holder-view \(/u.test(text));
+    expect(line, listing.text).toContain(`held by ${String(holder.executionId)} "holder probe")`);
+    expect(listing.text).not.toContain("Checkouts: none");
+    expect(listing.text).not.toContain("listing unavailable");
+    await server.call("terminate_process", { executionId: holder.executionId, waitSeconds: 20 });
+    await waitNoDelegations();
+    const after = await plain("list_processes", { includeCheckouts: true });
+    expect(after.text).not.toMatch(/^- \S*holder-view \(/mu);
+  });
+
+  it("lets write_file wait out a holder that ends, while the default fails at once", async ({ expect }) => {
+    await createDirectory("wait-write");
+    const holder = await server.call("exec_command", {
+      command: "sleep 10",
+      timeoutSeconds: 60,
+      waitSeconds: 0,
+      checkoutPaths: ["wait-write"],
+    });
+    await waitForDelegations(
+      (delegations) => delegations.some((entry) => entry.path?.includes("wait-write")),
+      "the wait-write checkout",
+    );
+    const quickStart = Date.now();
+    const quick = await plain("write_file", { path: "wait-write/out.txt", content: "now\n" });
+    expect(quick.isError).toBe(true);
+    expect(quick.text).toContain("DELEGATION_CONFLICT");
+    expect(Date.now() - quickStart).toBeLessThan(5_000);
+
+    const waitedStart = Date.now();
+    const waited = await plain("write_file", {
+      path: "wait-write/out.txt",
+      content: "after\n",
+      checkoutWaitSeconds: 30,
+    });
+    const waitedMs = Date.now() - waitedStart;
+    expect(waited.isError, waited.text).toBe(false);
+    expect(waitedMs).toBeGreaterThan(1_000);
+    expect(waitedMs).toBeLessThan(40_000);
+    const read = await server.call("read_file", { path: "wait-write/out.txt" });
+    expect(read.content).toBe("after\n");
+    await server.complete(holder);
+    await waitNoDelegations();
   });
 });
 

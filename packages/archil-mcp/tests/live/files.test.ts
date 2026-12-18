@@ -343,6 +343,7 @@ describe("write guard and settlement", () => {
       });
     };
     const settled: Record<string, unknown>[] = [];
+    const failures: string[] = [];
     const client = new ObjectClient({
       baseUrl: s3BaseUrl,
       diskId: disk.id,
@@ -365,14 +366,17 @@ describe("write guard and settlement", () => {
       faults.push(...plan);
       await client
         .put("settle/a.txt", next, 0o644, client.budget(), { prior, tool: "write_file", guarded: true })
-        .catch((error: unknown) => settled.push({ error: String(error) }));
+        .catch((error: unknown) => failures.push(String(error)));
       faults.length = 0;
       // The next write's prior is whatever the file holds now, whether or not this one landed.
       const current = await client.getBounded("settle/a.txt", 1024);
       if (current.kind === "ok") prior = Buffer.from(current.bytes);
     }
-    console.log(`write.settled outcomes: ${JSON.stringify(settled)}`);
+    console.log(`write.settled outcomes: ${JSON.stringify(settled)}; failures: ${JSON.stringify(failures)}`);
     expect(settled).toHaveLength(plans.length);
     for (const event of settled) expect(["applied", "resent", "notApplied"]).toContain(event.outcome);
+    // Only a write proven not applied fails its caller, and each such failure says so.
+    expect(failures).toHaveLength(settled.filter((event) => event.outcome === "notApplied").length);
+    for (const failure of failures) expect(failure).toContain("the write was not applied");
   });
 });

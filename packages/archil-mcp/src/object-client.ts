@@ -275,13 +275,8 @@ export class ObjectClient {
   /**
    * Start the budget for one file-tool operation; pass it to every request the operation makes.
    *
-   * @returns Fresh budget whose deadline is the configured operation budget from now
-   */
-  /**
-   * A fresh operation budget.
-   *
    * @param totalMs - A shorter budget for this operation; the configured one is the ceiling
-   * @returns The budget, starting now
+   * @returns Fresh budget whose deadline is the shorter of the two from now
    */
   budget(totalMs = this.budgetMs): OperationBudget {
     return new OperationBudget(Math.min(this.budgetMs, totalMs));
