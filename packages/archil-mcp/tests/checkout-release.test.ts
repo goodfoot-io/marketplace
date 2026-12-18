@@ -10,12 +10,15 @@ import { describe, expect, it } from "vitest";
 import type { Delegation } from "../src/adapters/types.js";
 import {
   CheckoutReleaseMonitor,
+  heldReason,
+  inheritedDescriptor,
+  intentReleaseCheckUntil,
   type ReleaseDescriptor,
   type ReleaseLedger,
   type ReleaseSettlement,
 } from "../src/checkout-release.js";
 import type { CheckoutHold } from "../src/contracts.js";
-import type { LedgerRelease } from "../src/ownership-store.js";
+import type { LedgerEntry, LedgerRelease } from "../src/ownership-store.js";
 import { FakeDelegations, SilentLogger } from "./support/fakes.js";
 
 const START = Date.parse("2026-12-18T00:00:00.000Z");
@@ -85,7 +88,7 @@ function held(overrides: Partial<Delegation> & { clientId: string; inodeId: numb
 }
 
 describe("CheckoutReleaseMonitor", () => {
-  it.skip("reports released from the inline first check when the listing is already empty", async () => {
+  it("reports released from the inline first check when the listing is already empty", async () => {
     const r = rig();
     const hold = await r.monitor.enrol(descriptor());
     expect(hold).toEqual({ state: "released" });
@@ -97,7 +100,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("rechecks inline before handing a still-listed entry to the timer", async () => {
+  it("rechecks inline before handing a still-listed entry to the timer", async () => {
     const r = rig();
     r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
     const hold = await r.monitor.enrol(descriptor());
@@ -112,7 +115,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("takes one listing per tick for every pending execution", async () => {
+  it("takes one listing per tick for every pending execution", async () => {
     const r = rig();
     r.delegations.delegations = [
       held({ clientId: "a", inodeId: 1, path: "one" }),
@@ -141,7 +144,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("revokes an owned orphaned entry and reports released only after the next listing", async () => {
+  it("revokes an owned orphaned entry and reports released only after the next listing", async () => {
     const r = rig();
     r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
     await r.monitor.enrol(descriptor());
@@ -157,7 +160,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("stays releasing while the listing fails, then becomes releaseUnconfirmed at the deadline", async () => {
+  it("stays releasing while the listing fails, then becomes releaseUnconfirmed at the deadline", async () => {
     const r = rig();
     r.delegations.listFailure = new Error("disk API down");
     const hold = await r.monitor.enrol(descriptor());
@@ -181,7 +184,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("names the entry still held when the deadline passes with it listed", async () => {
+  it("names the entry still held when the deadline passes with it listed", async () => {
     const r = rig();
     r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
     await r.monitor.enrol(descriptor());
@@ -197,7 +200,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("keeps its own descriptor, so a check outlives the execution record", async () => {
+  it("keeps its own descriptor, so a check outlives the execution record", async () => {
     const r = rig();
     r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
     await r.monitor.enrol(descriptor({ label: "long tests" }));
@@ -211,7 +214,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("does not list before checkFrom, for an outcome that may still be running", async () => {
+  it("does not list before checkFrom, for an outcome that may still be running", async () => {
     const r = rig();
     const hold = await r.monitor.enrol(descriptor({ reason: "outcome_unknown", checkFrom: START + 120_000 }));
     expect(hold.state).toBe("releasing");
@@ -224,7 +227,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("keeps the ledger entry until release and removes it only then", async () => {
+  it("keeps the ledger entry until release and removes it only then", async () => {
     const r = rig();
     r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
     await r.monitor.enrol(descriptor());
@@ -237,7 +240,7 @@ describe("CheckoutReleaseMonitor", () => {
     r.monitor.stop();
   });
 
-  it.skip("adopts an inherited check without an inline listing and confirms it on a tick", async () => {
+  it("adopts an inherited check without an inline listing and confirms it on a tick", async () => {
     const r = rig();
     r.monitor.adopt(descriptor({ executionId: "exe-old", reason: "restart", recordedIds: [], ownedClientIds: [] }));
     expect(r.delegations.listCalls).toBe(0);
@@ -246,5 +249,81 @@ describe("CheckoutReleaseMonitor", () => {
     expect(r.monitor.hold("exe-old")).toEqual({ state: "released" });
     expect(r.ledger.removed).toEqual(["exe-old"]);
     r.monitor.stop();
+  });
+});
+
+describe("bounded listing", () => {
+  it("gives up on a listing that does not answer within the listing bound and stays releasing", async () => {
+    const r = rig();
+    const hung = new CheckoutReleaseMonitor({
+      delegations: { list: () => new Promise(() => undefined), revoke: async () => undefined },
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 0, listingMs: 20, windowMs: WINDOW_MS },
+    });
+    const hold = await hung.enrol(descriptor());
+    expect(hold.state).toBe("releasing");
+    expect(r.logger.events.find((event) => event.name === "checkout.release_listing_failed")?.fields.reason).toContain(
+      "no answer within",
+    );
+    hung.stop();
+  });
+});
+
+describe("deadlines and inherited entries", () => {
+  function entry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
+    return {
+      executionId: "exe-old",
+      route: "serverless",
+      sandboxId: null,
+      checkoutPaths: ["/mnt/archil/project"],
+      delegations: [{ clientId: "mine", inodeId: 1 }],
+      status: "intent",
+      deadlineAt: new Date(START).toISOString(),
+      cleanupAttempts: 0,
+      lastCleanupError: null,
+      updatedAt: new Date(START).toISOString(),
+      ownedClientIds: ["mine"],
+      releaseReason: null,
+      releaseCheckUntil: new Date(START + 600_000).toISOString(),
+      ...overrides,
+    };
+  }
+
+  it("sets the intent deadline to 60 s plus the 20-minute window past the command deadline", () => {
+    expect(intentReleaseCheckUntil(START)).toBe(START + 60_000 + WINDOW_MS);
+  });
+
+  it("monitors a serverless entry with a future deadline, from the retry time when it was left mid-run", () => {
+    expect(inheritedDescriptor(entry(), START)).toMatchObject({
+      executionId: "exe-old",
+      reason: "restart",
+      recordedIds: [{ clientId: "mine", inodeId: 1 }],
+      ownedClientIds: ["mine"],
+      requesterClientId: null,
+      checkFrom: START + 60_000,
+      checkUntil: START + 600_000,
+    });
+    expect(inheritedDescriptor(entry({ releaseReason: "stopped" }), START)?.checkFrom).toBe(START);
+  });
+
+  it("leaves every other entry to the single startup attempt", () => {
+    expect(inheritedDescriptor(entry({ releaseCheckUntil: null }), START)).toBeNull();
+    expect(inheritedDescriptor(entry({ releaseCheckUntil: undefined }), START)).toBeNull();
+    expect(inheritedDescriptor(entry({ releaseCheckUntil: new Date(START).toISOString() }), START)).toBeNull();
+    expect(inheritedDescriptor(entry({ route: "dedicated" }), START)).toBeNull();
+    expect(inheritedDescriptor(entry({ checkoutPaths: [] }), START)).toBeNull();
+  });
+
+  it("names each held entry with its state and holder class", () => {
+    expect(
+      heldReason([
+        { path: "/mnt/archil/a", state: "active", holder: "execution" },
+        { path: "inode 6 (path unresolved)", state: "pending", holder: "unidentified" },
+      ]),
+    ).toBe(
+      "still held: /mnt/archil/a (active, this execution), inode 6 (path unresolved) (pending, an unidentified client)",
+    );
   });
 });

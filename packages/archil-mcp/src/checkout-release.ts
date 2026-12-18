@@ -19,9 +19,16 @@
  * @summary One shared, bounded, restart-safe checker that confirms checkout release from Archil's listing
  */
 
-import type { DelegationBackend } from "./adapters/types.js";
+import type { Delegation, DelegationBackend } from "./adapters/types.js";
 import type { CheckoutHold } from "./contracts.js";
-import type { DelegationIdentifier, HeldDelegation } from "./delegation-cleanup.js";
+import {
+  type DelegationIdentifier,
+  delegationDisplayPath,
+  delegationState,
+  type HeldDelegation,
+  selectOrphanedDelegations,
+} from "./delegation-cleanup.js";
+import { boundErrorDetail, errorMessage } from "./errors.js";
 import type { Logger } from "./logging.js";
 import type { LedgerEntry, LedgerRelease } from "./ownership-store.js";
 
@@ -111,13 +118,54 @@ export interface ReleaseMonitorOptions {
   onChange?: (executionId: string, hold: CheckoutHold, settlement: ReleaseSettlement | null) => void;
 }
 
+/** Most settled holds kept for lookup after their check ends. */
+const SETTLED_KEPT = 1024;
+
+/** A check in progress. */
+interface PendingCheck {
+  descriptor: ReleaseDescriptor;
+  hold: CheckoutHold;
+  /** Delegations this monitor revoked for the execution. */
+  revoked: number;
+  /** What the last check saw, quoted as the reason if the deadline passes now. */
+  lastSeen: string;
+  /** Whether the last check saw the listing, so a deadline now means `held` rather than `unconfirmed`. */
+  listed: boolean;
+  /** The last revoke failure logged for this execution, so a repeat is not logged again. */
+  loggedRevokeFailure: string | null;
+  /** The inline check owns the entry; ticks leave it alone. */
+  inline: boolean;
+}
+
+type Listing = { ok: true; delegations: Delegation[] } | { ok: false; reason: string };
+
 export class CheckoutReleaseMonitor {
+  private readonly checks = new Map<string, PendingCheck>();
+  private readonly settled = new Map<string, CheckoutHold>();
+  private readonly timing: ReleaseTiming;
+  private readonly now: () => number;
+  private timer: NodeJS.Timeout | null = null;
+  private ticking = false;
+  private stopped = false;
+  /** The listing failure last logged; cleared by a successful listing, so each new failure is logged once. */
+  private loggedListingFailure: string | null = null;
+
   /**
    * Create a monitor with no pending checks; the timer starts at the first enrolment.
    *
    * @param options - Delegation backend, ledger, logger, clock, timing and change callback
    */
-  constructor(readonly options: ReleaseMonitorOptions) {}
+  constructor(private readonly options: ReleaseMonitorOptions) {
+    this.timing = {
+      tickMs: RELEASE_TICK_MS,
+      listingMs: RELEASE_LISTING_MS,
+      windowMs: RELEASE_WINDOW_MS,
+      recheckMs: INLINE_RECHECK_MS,
+      rechecks: INLINE_RECHECKS,
+      ...options.timing,
+    };
+    this.now = options.now ?? Date.now;
+  }
 
   /**
    * Enrol an ended execution and run its inline check: one listing, then up
@@ -126,20 +174,36 @@ export class CheckoutReleaseMonitor {
    *
    * @param descriptor - The execution's paths, evidence, ending and deadline
    * @returns The hold after the inline check: `released`, or `releasing` until `checkUntil`
-   * @throws {Error} Always, until the monitor is implemented
    */
   async enrol(descriptor: ReleaseDescriptor): Promise<CheckoutHold> {
-    throw new Error(`Not implemented: enrol(${descriptor.executionId})`);
+    const check = this.track(descriptor);
+    if (this.now() < descriptor.checkFrom) {
+      this.schedule();
+      return check.hold;
+    }
+    check.inline = true;
+    try {
+      for (let attempt = 0; attempt <= this.timing.rechecks; attempt++) {
+        if (attempt > 0) await delay(this.timing.recheckMs);
+        if (!this.checks.has(descriptor.executionId)) break;
+        await this.check(check, await this.list());
+        if (!this.checks.has(descriptor.executionId)) break;
+      }
+    } finally {
+      check.inline = false;
+    }
+    this.schedule();
+    return this.hold(descriptor.executionId) ?? check.hold;
   }
 
   /**
    * Take over a check a previous server left in the ledger, without an inline listing.
    *
    * @param descriptor - The inherited execution, with reason `restart`
-   * @throws {Error} Always, until the monitor is implemented
    */
   adopt(descriptor: ReleaseDescriptor): void {
-    throw new Error(`Not implemented: adopt(${descriptor.executionId})`);
+    this.track(descriptor);
+    this.schedule();
   }
 
   /**
@@ -147,51 +211,220 @@ export class CheckoutReleaseMonitor {
    *
    * @param executionId - Execution to look up
    * @returns Its hold, or undefined when the monitor never saw it
-   * @throws {Error} Always, until the monitor is implemented
    */
   hold(executionId: string): CheckoutHold | undefined {
-    throw new Error(`Not implemented: hold(${executionId})`);
+    return this.checks.get(executionId)?.hold ?? this.settled.get(executionId);
   }
 
   /**
    * Descriptors of every pending check, for holder attribution after a record is evicted.
    *
    * @returns The pending descriptors
-   * @throws {Error} Always, until the monitor is implemented
    */
   descriptors(): readonly ReleaseDescriptor[] {
-    throw new Error("Not implemented: descriptors()");
+    return [...this.checks.values()].map((check) => check.descriptor);
   }
 
   /**
    * Checks not yet settled.
    *
    * @returns The number of pending checks
-   * @throws {Error} Always, until the monitor is implemented
    */
   get pending(): number {
-    throw new Error("Not implemented: pending");
+    return this.checks.size;
   }
 
   /**
    * One timer tick: a single listing for every due entry, then selection,
    * revocation and settlement. A failed or slow listing leaves entries
    * `releasing` until their deadline.
-   *
-   * @throws {Error} Always, until the monitor is implemented
    */
   async tick(): Promise<void> {
-    throw new Error("Not implemented: tick()");
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      const now = this.now();
+      const due = [...this.checks.values()].filter((check) => !check.inline && now >= check.descriptor.checkFrom);
+      if (due.length === 0) return;
+      const listing = await this.list();
+      for (const check of due) {
+        if (this.checks.get(check.descriptor.executionId) !== check || check.inline) continue;
+        await this.check(check, listing);
+      }
+    } finally {
+      this.ticking = false;
+      this.schedule();
+    }
+  }
+
+  /** Stop the timer. Pending entries stay in the ledger for the next start. */
+  stop(): void {
+    this.stopped = true;
+    if (this.timer !== null) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  private track(descriptor: ReleaseDescriptor): PendingCheck {
+    const check: PendingCheck = {
+      descriptor,
+      hold: { state: "releasing", checkingUntil: new Date(descriptor.checkUntil).toISOString() },
+      revoked: 0,
+      lastSeen: "no delegation listing was taken before checking stopped",
+      listed: false,
+      loggedRevokeFailure: null,
+      inline: false,
+    };
+    this.checks.set(descriptor.executionId, check);
+    this.settled.delete(descriptor.executionId);
+    this.options.ledger.recordRelease?.(descriptor.executionId, {
+      ownedClientIds: descriptor.ownedClientIds,
+      releaseReason: descriptor.reason,
+      releaseCheckUntil: new Date(descriptor.checkUntil).toISOString(),
+    });
+    this.options.onChange?.(descriptor.executionId, check.hold, null);
+    return check;
   }
 
   /**
-   * Stop the timer. Pending entries stay in the ledger for the next start.
+   * Apply one listing to one check: settle it as released when the listing
+   * shows none of its entries, otherwise revoke what selection proves is its
+   * own and wait for a later listing; settle it unconfirmed past its deadline.
    *
-   * @throws {Error} Always, until the monitor is implemented
+   * @param check - The pending check
+   * @param listing - A listing taken after any earlier revoke, or why it failed
    */
-  stop(): void {
-    throw new Error("Not implemented: stop()");
+  private async check(check: PendingCheck, listing: Listing): Promise<void> {
+    const { descriptor } = check;
+    if (!listing.ok) {
+      check.lastSeen = `the delegation listing was unavailable: ${listing.reason}`;
+      check.listed = false;
+    } else {
+      const selection = selectOrphanedDelegations({
+        route: descriptor.route,
+        checkoutPaths: descriptor.checkoutPaths,
+        delegations: listing.delegations,
+        recordedIds: descriptor.recordedIds,
+        ownedClientIds: descriptor.ownedClientIds,
+        ...(descriptor.requesterClientId === null ? {} : { requesterClientId: descriptor.requesterClientId }),
+      });
+      if (selection.targets.length === 0 && selection.held.length === 0) {
+        this.settle(check, { state: "released" }, "released");
+        return;
+      }
+      const blocking: HeldDelegation[] = [...selection.held];
+      const byKey = new Map(listing.delegations.map((entry) => [`${entry.clientId}/${String(entry.inodeId)}`, entry]));
+      for (const target of selection.targets) {
+        const entry = byKey.get(`${target.clientId}/${String(target.inodeId)}`);
+        if (entry !== undefined)
+          blocking.push({ path: delegationDisplayPath(entry), state: delegationState(entry), holder: "execution" });
+        try {
+          await this.options.delegations.revoke(target);
+          check.revoked++;
+        } catch (error) {
+          const reason = boundErrorDetail(errorMessage(error));
+          if (check.loggedRevokeFailure !== reason) {
+            check.loggedRevokeFailure = reason;
+            this.options.logger.event("checkout.release_revoke_failed", {
+              executionId: descriptor.executionId,
+              clientId: target.clientId,
+              inodeId: target.inodeId,
+              reason,
+            });
+          }
+        }
+      }
+      check.lastSeen = heldReason(blocking);
+      check.listed = true;
+    }
+    if (this.now() >= descriptor.checkUntil)
+      this.settle(
+        check,
+        { state: "releaseUnconfirmed", reason: check.lastSeen },
+        check.listed ? "held" : "unconfirmed",
+      );
   }
+
+  private settle(check: PendingCheck, hold: CheckoutHold, outcome: ReleaseSettlement["outcome"]): void {
+    const { descriptor } = check;
+    if (this.checks.get(descriptor.executionId) !== check) return;
+    this.checks.delete(descriptor.executionId);
+    this.settled.set(descriptor.executionId, hold);
+    if (this.settled.size > SETTLED_KEPT) {
+      const oldest = this.settled.keys().next().value;
+      if (oldest !== undefined) this.settled.delete(oldest);
+    }
+    check.hold = hold;
+    if (hold.state === "released") this.options.ledger.remove(descriptor.executionId);
+    const settlement: ReleaseSettlement = {
+      executionId: descriptor.executionId,
+      reason: descriptor.reason,
+      paths: descriptor.checkoutPaths,
+      revoked: check.revoked,
+      outcome,
+      heldMs: Math.max(0, this.now() - descriptor.endedAt),
+      hold,
+    };
+    this.options.logger.event("checkout.release", {
+      executionId: settlement.executionId,
+      reason: settlement.reason,
+      paths: settlement.paths.join(", "),
+      revoked: settlement.revoked,
+      outcome: settlement.outcome,
+      heldMs: settlement.heldMs,
+    });
+    this.options.onChange?.(descriptor.executionId, hold, settlement);
+  }
+
+  /**
+   * One delegation listing, bounded by the listing timeout. A failure is
+   * logged once until a listing succeeds again.
+   *
+   * @returns The delegations, or why the listing failed
+   */
+  private async list(): Promise<Listing> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const delegations = await Promise.race([
+        this.options.delegations.list(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`no answer within ${String(this.timing.listingMs / 1000)} s`)),
+            this.timing.listingMs,
+          );
+        }),
+      ]);
+      this.loggedListingFailure = null;
+      return { ok: true, delegations };
+    } catch (error) {
+      const reason = boundErrorDetail(errorMessage(error));
+      if (this.loggedListingFailure !== reason) {
+        this.loggedListingFailure = reason;
+        this.options.logger.event("checkout.release_listing_failed", { reason, pending: this.checks.size });
+      }
+      return { ok: false, reason };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private schedule(): void {
+    if (this.stopped || this.timer !== null || this.checks.size === 0) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.tick();
+    }, this.timing.tickMs);
+    this.timer.unref();
+  }
+}
+
+/**
+ * Wait without keeping the process alive.
+ *
+ * @param ms - Milliseconds to wait
+ * @returns Resolves after the wait
+ */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref());
 }
 
 /**
@@ -200,25 +433,47 @@ export class CheckoutReleaseMonitor {
  *
  * @param deadlineAt - The execution's deadline, in epoch milliseconds
  * @returns The checking deadline, in epoch milliseconds
- * @throws {Error} Always, until the monitor is implemented
  */
 export function intentReleaseCheckUntil(deadlineAt: number): number {
-  throw new Error(`Not implemented: intentReleaseCheckUntil(${deadlineAt})`);
+  return deadlineAt + OUTCOME_RETRY_MS + RELEASE_WINDOW_MS;
 }
 
 /**
  * The descriptor a restarted server monitors for an inherited ledger entry:
  * a serverless entry whose `releaseCheckUntil` is still in the future, checked
- * from `deadlineAt + 60 s` with reason `restart`. Any other entry gets today's
- * single startup attempt instead.
+ * with reason `restart`. An entry the earlier server had already enrolled is
+ * checked at once; one it left mid-run is checked from `deadlineAt + 60 s`,
+ * like an unknown outcome, because the command may still be running. Any
+ * other entry gets today's single startup attempt instead.
  *
  * @param entry - A ledger entry left by an earlier server
  * @param now - Current time, in epoch milliseconds
  * @returns The descriptor to adopt, or null when the entry is not monitored
- * @throws {Error} Always, until the monitor is implemented
  */
 export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDescriptor | null {
-  throw new Error(`Not implemented: inheritedDescriptor(${entry.executionId}, ${now})`);
+  if (entry.route !== "serverless" || entry.checkoutPaths.length === 0) return null;
+  if (typeof entry.releaseCheckUntil !== "string") return null;
+  const checkUntil = Date.parse(entry.releaseCheckUntil);
+  if (!Number.isFinite(checkUntil) || checkUntil <= now) return null;
+  const enrolled = typeof entry.releaseReason === "string";
+  const deadlineAt = Date.parse(entry.deadlineAt);
+  const checkFrom = enrolled || !Number.isFinite(deadlineAt) ? now : Math.max(now, deadlineAt + OUTCOME_RETRY_MS);
+  return {
+    executionId: entry.executionId,
+    label: null,
+    route: "serverless",
+    checkoutPaths: [...entry.checkoutPaths],
+    recordedIds: entry.delegations.map((delegation) => ({
+      clientId: delegation.clientId,
+      inodeId: delegation.inodeId,
+    })),
+    ownedClientIds: [...(entry.ownedClientIds ?? [])],
+    requesterClientId: null,
+    reason: "restart",
+    endedAt: now,
+    checkFrom,
+    checkUntil,
+  };
 }
 
 /**
@@ -227,8 +482,11 @@ export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDes
  *
  * @param held - The entries that keep the checkout from being released
  * @returns One line naming every entry
- * @throws {Error} Always, until the monitor is implemented
  */
 export function heldReason(held: readonly HeldDelegation[]): string {
-  throw new Error(`Not implemented: heldReason(${held.length})`);
+  const entries = held.map(
+    (entry) =>
+      `${entry.path} (${entry.state}, ${entry.holder === "execution" ? "this execution" : "an unidentified client"})`,
+  );
+  return `still held: ${entries.join(", ")}`;
 }
