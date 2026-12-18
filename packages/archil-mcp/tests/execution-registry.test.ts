@@ -144,7 +144,7 @@ function events(name: string): Record<string, unknown>[] {
 }
 
 describe("ExecutionRegistry", () => {
-  it.skip("writes its own owner-only file atomically and coalesces upserts into one later write", async () => {
+  it("writes its own owner-only file atomically and coalesces upserts into one later write", async () => {
     const registry = open("srv-1");
     expect(statSync(executionsDir()).mode & 0o777).toBe(0o700);
     expect(statSync(fileOf(process.pid, "srv-1")).mode & 0o777).toBe(0o600);
@@ -166,14 +166,14 @@ describe("ExecutionRegistry", () => {
     expect(files().filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
-  it.skip("flush writes pending changes synchronously", () => {
+  it("flush writes pending changes synchronously", () => {
     const registry = open("srv-1");
     registry.upsert(record("exe-1"));
     registry.flush();
     expect(saved(process.pid, "srv-1").records.map((entry) => entry.executionId)).toEqual(["exe-1"]);
   });
 
-  it.skip("persists exactly the allow-listed fields, whatever the caller passes", () => {
+  it("persists exactly the allow-listed fields, whatever the caller passes", () => {
     const registry = open("srv-1");
     const leaky = {
       ...record("exe-1", { label: "build" }),
@@ -193,7 +193,7 @@ describe("ExecutionRegistry", () => {
     expect(Object.keys(registry.records()[0] ?? {}).sort()).toEqual(ALLOWED_KEYS);
   });
 
-  it.skip("adopts an exited instance's file, turning interrupted records unknown", () => {
+  it("adopts an exited instance's file, turning interrupted records unknown", () => {
     const dead = deadPid();
     const before = Date.now();
     leave(dead, "srv-dead", [
@@ -235,14 +235,14 @@ describe("ExecutionRegistry", () => {
     expect(open("srv-3").records()).toEqual([]);
   });
 
-  it.skip("adopts a file left by an earlier process that had the same PID", () => {
+  it("adopts a file left by an earlier process that had the same PID", () => {
     leave(process.pid, "srv-before-restart", [record("exe-a", { serverInstanceId: "srv-before-restart" })]);
     const registry = open("srv-after-restart");
     expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-a"]);
     expect(files()).toEqual([`${process.pid}-srv-after-restart.json`]);
   });
 
-  it.skip("carries records forward across a chain of two restarts", () => {
+  it("carries records forward across a chain of two restarts", () => {
     const dead = deadPid();
     leave(dead, "srv-a", [
       record("exe-a", { serverInstanceId: "srv-a", status: "running", exitCode: null, completedAt: null }),
@@ -265,7 +265,7 @@ describe("ExecutionRegistry", () => {
     expect(files()).toEqual([`${process.pid}-srv-c.json`]);
   });
 
-  it.skip("reads live instances' files without adopting or writing them", () => {
+  it("reads live instances' files without adopting or writing them", () => {
     // The parent process is alive, so its file belongs to a live instance.
     const peerFile = leave(process.ppid, "srv-peer", [
       record("exe-peer", { serverInstanceId: "srv-peer", status: "running", exitCode: null, completedAt: null }),
@@ -285,7 +285,7 @@ describe("ExecutionRegistry", () => {
     expect(first.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-peer"]);
   });
 
-  it.skip("caches live instances' records for two seconds", () => {
+  it("caches live instances' records for two seconds", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const first = open("srv-1");
     const second = open("srv-2");
@@ -297,7 +297,7 @@ describe("ExecutionRegistry", () => {
     expect(second.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-1"]);
   });
 
-  it.skip("skips and logs a corrupt file without blocking startup", () => {
+  it("skips and logs a corrupt file without blocking startup", () => {
     const garbage = join(executionsDir(), `${deadPid()}-srv-garbage.json`);
     mkdirSync(executionsDir(), { recursive: true });
     writeFileSync(garbage, "{not json");
@@ -311,7 +311,7 @@ describe("ExecutionRegistry", () => {
     expect(existsSync(invalid)).toBe(true);
   });
 
-  it.skip("prunes records past retention and completed records over the limit, oldest first", () => {
+  it("prunes records past retention and completed records over the limit, oldest first", () => {
     const now = Date.now();
     const limits = { retentionSeconds: 60, completedRecords: 2 };
     leave(deadPid(), "srv-dead", [
@@ -336,7 +336,7 @@ describe("ExecutionRegistry", () => {
     ).toEqual(ids);
   });
 
-  it.skip("logs a failed write and never throws", () => {
+  it("logs a failed write and never throws", () => {
     const registry = open("srv-1");
     // A directory where the file belongs makes the atomic rename fail.
     rmSync(fileOf(process.pid, "srv-1"));
@@ -347,7 +347,7 @@ describe("ExecutionRegistry", () => {
     expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-1"]);
   });
 
-  it.skip("opens without throwing when the state directory is unusable", () => {
+  it("opens without throwing when the state directory is unusable", () => {
     writeFileSync(join(root, "not-a-directory"), "");
     const registry = ExecutionRegistry.open(join(root, "not-a-directory"), "srv-1", LIMITS, logger);
     opened.push(registry);
@@ -357,7 +357,7 @@ describe("ExecutionRegistry", () => {
     expect(events("registry.write_failed").length).toBeGreaterThan(0);
   });
 
-  it.skip("removes an empty file on release and keeps one with records", () => {
+  it("removes an empty file on release and keeps one with records", () => {
     ExecutionRegistry.open(state, "srv-empty", LIMITS, logger).release();
     expect(files()).toEqual([]);
     const busy = ExecutionRegistry.open(state, "srv-busy", LIMITS, logger);
