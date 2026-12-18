@@ -3300,8 +3300,19 @@ describe("execution handles", () => {
     const missing = await rejection(h.manager.readProcess(read(typo)));
     expect(missing.code).toBe("EXECUTION_NOT_FOUND");
     expect(missing.context.candidates).toEqual([
-      { executionId: done.executionId, label: "nightly-build", status: "exited", serverInstanceId: h.instanceId },
+      {
+        executionId: done.executionId,
+        label: "nightly-build",
+        status: "exited",
+        serverInstanceId: h.instanceId,
+        origin: null,
+      },
     ]);
+    expect(missing.message).toBe(
+      `No execution matches ${typo}; did you mean ${done.executionId} ("nightly-build", exited)?`,
+    );
+    expect(missing.context.suggestedExecutionId).toBe(done.executionId);
+    expect(missing.recovery).toMatch(/^If that is the execution you meant, retry with its ID\. /u);
     const misspelt = await rejection(h.manager.readProcess(read("nightly-buidl")));
     expect(misspelt.context.candidates).toEqual([expect.objectContaining({ executionId: done.executionId })]);
     expect(resolvedKinds(h)).toEqual([]);
@@ -4150,6 +4161,10 @@ describe("earlier and other instances", () => {
       const missed = await rejection(later.manager.readProcess(read(typo)));
       expect(missed.code, typo).toBe("EXECUTION_NOT_FOUND");
       expect(missed.context.candidates, typo).toEqual([expect.objectContaining({ executionId: meant })]);
+      expect(missed.context.suggestedExecutionId, typo).toBe(meant);
+      expect(missed.message, typo).toContain(
+        meant === done.executionId ? "run by another server instance)?" : `did you mean ${meant} (`,
+      );
     }
   });
 

@@ -4198,7 +4198,7 @@ export class ExecutionManager {
    * What handle resolution and its error candidates show of an execution.
    *
    * @param record - Execution being described
-   * @returns Its ID, label, status and owning instance
+   * @returns Its ID, label, status, owning instance and whether a registry record of another instance
    */
   private handleCandidate(record: ExecutionRecord): HandleCandidate {
     return {
@@ -4206,6 +4206,7 @@ export class ExecutionManager {
       label: record.label,
       status: record.status,
       serverInstanceId: record.serverInstanceId,
+      origin: record.origin,
     };
   }
 

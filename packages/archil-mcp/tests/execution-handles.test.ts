@@ -14,6 +14,7 @@ const rec = (executionId: string, label: string | null = null, serverInstanceId 
   label,
   status: "running",
   serverInstanceId,
+  origin: serverInstanceId === "a" ? null : "peer",
 });
 const resolve = (reference: string, current: HandleCandidate[], persisted: HandleCandidate[] = []) =>
   resolveHandleReference(reference, current, persisted, (t) => t);
@@ -120,5 +121,54 @@ describe("resolveHandleReference", () => {
   it("returns an empty candidate list when nothing is close", () => {
     const a = rec("exe-aaa-abcdef123456", "build");
     expect(failure(() => resolve("nothing-like-it", [a])).context.candidates).toEqual([]);
+  });
+
+  it("suggests the single nearest execution with its label and state", () => {
+    const a = rec("exe-aaa-0123456789abcdef", "nightly build");
+    const far = rec("exe-aaa-0123456789abcdxx");
+    const error = failure(() => resolve("exe-aaa-0123456789abcdeg", [a, far]));
+    expect(error.code).toBe("EXECUTION_NOT_FOUND");
+    expect(error.message).toBe(
+      'No execution matches exe-aaa-0123456789abcdeg; did you mean exe-aaa-0123456789abcdef ("nightly build", running)?',
+    );
+    expect(error.recovery).toBe(
+      "If that is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.",
+    );
+    expect(error.context).toEqual({ candidates: [a, far], suggestedExecutionId: a.executionId });
+  });
+
+  it("lists equally near executions without picking one", () => {
+    const a = rec("exe-aaa-0123456789abcdef");
+    const b = rec("exe-aaa-0123456789abcdee");
+    const error = failure(() => resolve("exe-aaa-0123456789abcdeg", [a, b]));
+    expect(error.message).toBe(
+      "No execution matches exe-aaa-0123456789abcdeg; did you mean one of exe-aaa-0123456789abcdee (running), exe-aaa-0123456789abcdef (running)?",
+    );
+    expect(error.recovery).toContain("If one of them is the execution you meant, retry with its ID.");
+    expect(error.context.suggestedExecutionId).toBeUndefined();
+    expect(error.context.candidates).toEqual([b, a]);
+  });
+
+  it("suggests the execution whose label is a near miss", () => {
+    const a = rec("exe-aaa-abcdef123456", "build");
+    const error = failure(() => resolve("biuld", [a]));
+    expect(error.message).toBe('No execution matches biuld; did you mean exe-aaa-abcdef123456 ("build", running)?');
+    expect(error.context.suggestedExecutionId).toBe(a.executionId);
+  });
+
+  it("marks a near miss read from another instance's registry record", () => {
+    const old = { ...rec("exe-bbb-0123456789abcdef", null, "b"), status: "exited" };
+    const error = failure(() => resolve("exe-bbb-0123456789abcdeg", [], [old]));
+    expect(error.message).toBe(
+      "No execution matches exe-bbb-0123456789abcdeg; did you mean exe-bbb-0123456789abcdef (exited, run by another server instance)?",
+    );
+    expect(error.context.suggestedExecutionId).toBe(old.executionId);
+  });
+
+  it("keeps the default recovery when nothing is close", () => {
+    const error = failure(() => resolve("nothing-like-it", [rec("exe-aaa-abcdef123456", "build")]));
+    expect(error.message).toBe("No execution matches nothing-like-it.");
+    expect(error.recovery).toBe("Use list_processes; do not restart the command automatically.");
+    expect(error.context.suggestedExecutionId).toBeUndefined();
   });
 });

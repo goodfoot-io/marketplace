@@ -24,7 +24,19 @@ export interface HandleCandidate {
   label: string | null;
   status: string;
   serverInstanceId: string;
+  /**
+   * Null for an execution of this server instance; `adopted` or `peer` for a
+   * registry record of an earlier or another live instance, whose output
+   * this instance cannot read and whose command it cannot stop.
+   */
+  origin: "adopted" | "peer" | null;
 }
+
+/** Recovery when a near miss is offered: the caller decides; the server never picks for it. */
+const NEAR_MISS_RECOVERY =
+  "If that is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.";
+const NEAR_MISSES_RECOVERY =
+  "If one of them is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.";
 
 /** The record a reference resolved to, and which rule matched it. */
 export type HandleMatch<T> = { kind: "exact" | "label" | "suffix"; target: T };
@@ -72,9 +84,40 @@ export function resolveHandleReference<T>(
       context: { candidates: found.map((match) => describe(match.target)) },
     });
   }
-  throw new DomainError("EXECUTION_NOT_FOUND", `No execution matches ${reference}.`, {
-    context: { candidates: nearMisses(reference, all, describe) },
-  });
+  const near = nearMisses(reference, all, describe);
+  const candidates = near.map((entry) => entry.candidate);
+  const [first, second] = near;
+  if (first === undefined)
+    throw new DomainError("EXECUTION_NOT_FOUND", `No execution matches ${reference}.`, { context: { candidates } });
+  if (second === undefined || second.distance > first.distance)
+    throw new DomainError(
+      "EXECUTION_NOT_FOUND",
+      `No execution matches ${reference}; did you mean ${first.candidate.executionId} (${candidateFacts(first.candidate)})?`,
+      {
+        recovery: NEAR_MISS_RECOVERY,
+        context: { candidates, suggestedExecutionId: first.candidate.executionId },
+      },
+    );
+  const tied = near.filter((entry) => entry.distance === first.distance).map((entry) => entry.candidate);
+  throw new DomainError(
+    "EXECUTION_NOT_FOUND",
+    `No execution matches ${reference}; did you mean one of ${tied.map((candidate) => `${candidate.executionId} (${candidateFacts(candidate)})`).join(", ")}?`,
+    { recovery: NEAR_MISSES_RECOVERY, context: { candidates } },
+  );
+}
+
+/**
+ * The facts a near-miss suggestion shows of a candidate.
+ *
+ * @param candidate - A near miss
+ * @returns Its label when set, its status, and whether another server instance ran it
+ */
+function candidateFacts(candidate: HandleCandidate): string {
+  return [
+    ...(candidate.label === null ? [] : [`"${candidate.label}"`]),
+    candidate.status,
+    ...(candidate.origin === null ? [] : ["run by another server instance"]),
+  ].join(", ");
 }
 
 /**
@@ -87,11 +130,19 @@ function randomPart(executionId: string): string {
   return /^exe-[0-9a-z]+-(.+)$/u.exec(executionId)?.[1] ?? executionId;
 }
 
+/**
+ * The retained executions whose ID or label is within a small edit distance of a reference.
+ *
+ * @param reference - The reference that matched nothing
+ * @param records - Every retained execution, of this instance and from the registry
+ * @param describe - Projection of a record onto its handle fields
+ * @returns At most {@link MAX_NEAR_MISSES} candidates with their distance, nearest first
+ */
 function nearMisses<T>(
   reference: string,
   records: readonly T[],
   describe: (t: T) => HandleCandidate,
-): HandleCandidate[] {
+): { candidate: HandleCandidate; distance: number }[] {
   const wanted = randomPart(reference);
   // A reference that is no full ID may be a mistyped suffix: it is compared with the ends of IDs, one character
   // shorter to one longer than itself, so a dropped or doubled character still counts as one edit.
@@ -113,8 +164,7 @@ function nearMisses<T>(
   }
   return [...scored.values()]
     .sort((a, b) => a.distance - b.distance || a.candidate.executionId.localeCompare(b.candidate.executionId))
-    .slice(0, MAX_NEAR_MISSES)
-    .map((entry) => entry.candidate);
+    .slice(0, MAX_NEAR_MISSES);
 }
 
 /**
