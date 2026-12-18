@@ -1,7 +1,7 @@
-packages/archil-mcp/AGENTS.md#L78-L78 rk64:7ccd4717c668962f
+packages/archil-mcp/AGENTS.md#L89-L89 rk64:7ccd4717c668962f
 packages/archil-mcp/src/env-file.ts#L30-L30 rk64:b996897c18284c51
-packages/archil-mcp/tests/cli.test.ts#L32-L68 rk64:b71344923b118e43
-packages/archil-mcp/tests/config.test.ts#L28-L34 rk64:412f322e560e4626
+packages/archil-mcp/tests/cli.test.ts#L33-L69 rk64:b71344923b118e43
+packages/archil-mcp/tests/config.test.ts#L34-L40 rk64:412f322e560e4626
 packages/archil-mcp/tests/live/harness.ts#L97-L102 rk64:8f96a08bf103b80d
 
 The CLI discovers .env.archil and .env in its working directory, and the package directory holds the live, credential-bearing .env, so every test that spawns the CLI or parses config starts from an empty scratch directory (NEUTRAL_CWD for live spawns, scratch() in cli.test.ts, EMPTY_CWD in config.test.ts) or passes --no-env-file. A test launched from the package directory fails only while that .env is world-writable; once it is chmod 600 the test silently uses the real key.

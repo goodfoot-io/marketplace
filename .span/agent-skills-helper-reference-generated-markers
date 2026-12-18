@@ -1,4 +1,4 @@
-packages/agent-skills/README.md#L174-L174 rk64:0a52ef1673a450a4
+packages/agent-skills/README.md#L164-L164 rk64:0a52ef1673a450a4
 packages/agent-skills/src/helper-reference.ts rk64:721d116db0a695bf
 plugins-claude/agent-skills/scripts/sync-helper-reference.mjs rk64:55f6499d1445e18c
 skills-src/agent-skills/agent-skills/reference/helper-reference.md.eta rk64:78045eda6f98801c

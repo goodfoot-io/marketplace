@@ -5,10 +5,10 @@ packages/shell-mcp/src/config.ts#L4-L6 rk64:e2f1465bdf8a5a09
 packages/shell-mcp/src/contracts.ts rk64:f6383a05b2e0a34a
 packages/shell-mcp/src/main.ts#L52-L66 rk64:e28afef5342f9d79
 packages/shell-mcp/src/main.ts#L75-L83 rk64:03948079809a1bf8
-packages/shell-mcp/src/serve.ts#L14-L33 rk64:127ffb40adde4e76
-packages/shell-mcp/src/serve.ts#L129-L139 rk64:1ed1f89817288491
-packages/shell-mcp/src/serve.ts#L299-L313 rk64:bdb03f64121d1c4f
-packages/shell-mcp/src/server.ts#L17-L99 rk64:74d7c2301ae8bdc4
+packages/shell-mcp/src/serve.ts#L13-L32 rk64:127ffb40adde4e76
+packages/shell-mcp/src/serve.ts#L128-L138 rk64:1ed1f89817288491
+packages/shell-mcp/src/serve.ts#L298-L312 rk64:bdb03f64121d1c4f
+packages/shell-mcp/src/server.ts#L18-L100 rk64:74d7c2301ae8bdc4
 packages/shell-mcp/wiki/smoke-test.md rk64:340adbe1c31bfa94
 
 The smoke procedure is this package's only third-party-client evidence — the Vitest suite talks to the server in-process — and its two scripts and the contract its documentation states (the readiness record's shape and default path, the loopback port and MCP route, the five tools' input schemas and annotation hints, and the credential-free Inspector gates) must all match the server, which nothing automated compares them against; the implementation is authoritative, so a transport, HTTP-composition, or tool-surface change is re-verified by re-running the procedure and updating its expected outputs.

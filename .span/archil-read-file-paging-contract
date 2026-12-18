@@ -1,13 +1,13 @@
 packages/archil-mcp/docs/results.md#L320-L389 rk64:814781d11b57c10c
 packages/archil-mcp/scripts/docs/guide.ts#L51-L57 rk64:0a3d731abdd1f266
-packages/archil-mcp/src/contracts.ts#L43-L43 rk64:4dd7856b3ae68b1d
-packages/archil-mcp/src/contracts.ts#L414-L473 rk64:a04454db3fa0a8c0
+packages/archil-mcp/src/contracts.ts#L48-L48 rk64:4dd7856b3ae68b1d
+packages/archil-mcp/src/contracts.ts#L469-L528 rk64:a04454db3fa0a8c0
 packages/archil-mcp/src/contracts.ts#L899-L957 rk64:3feb5806a1768133
 packages/archil-mcp/src/files.ts#L131-L203 rk64:526023ca1d2f30ec
 packages/archil-mcp/src/files.ts#L542-L614 rk64:bfe055ccde051f5b
 packages/archil-mcp/src/files.ts#L616-L662 rk64:1c2e774fd770a983
-packages/archil-mcp/src/files.ts#L1136-L1171 rk64:57c0e27883911c99
-packages/archil-mcp/src/files.ts#L1248-L1285 rk64:0cf632f45681711a
+packages/archil-mcp/src/files.ts#L1499-L1534 rk64:57c0e27883911c99
+packages/archil-mcp/src/files.ts#L1628-L1665 rk64:0cf632f45681711a
 packages/archil-mcp/src/line-pages.ts rk64:58f1321777d54a98
 packages/archil-mcp/src/response-text.ts#L868-L993 rk64:4b98e6bb316922f2
 packages/archil-mcp/src/tail-pages.ts rk64:6c2ec2732493ea96

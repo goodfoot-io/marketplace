@@ -1,12 +1,12 @@
 packages/archil-mcp/README.md#L285-L286 rk64:c42c0dc93126d506
-packages/archil-mcp/docs/results.md#L82-L83 rk64:396b68795489345c
-packages/archil-mcp/docs/results.md#L91-L91 rk64:776b5d4381dc31f4
+packages/archil-mcp/docs/results.md#L85-L86 rk64:396b68795489345c
+packages/archil-mcp/docs/results.md#L94-L94 rk64:776b5d4381dc31f4
 packages/archil-mcp/scripts/docs/guide.ts#L18-L18 rk64:fd5c2d2b53ab48f2
 packages/archil-mcp/skills/archil-mcp/SKILL.md#L42-L48 rk64:a9411486600f22d0
 packages/archil-mcp/src/contracts.ts#L37-L37 rk64:07c2d018643caad6
-packages/archil-mcp/src/contracts.ts#L219-L219 rk64:356ae6c05994bd68
-packages/archil-mcp/src/contracts.ts#L246-L246 rk64:ea7ade16d47e1f7a
-packages/archil-mcp/src/execution-manager.ts#L103-L190 rk64:3edf6a73b5a3dc48
+packages/archil-mcp/src/contracts.ts#L248-L248 rk64:356ae6c05994bd68
+packages/archil-mcp/src/contracts.ts#L275-L275 rk64:ea7ade16d47e1f7a
+packages/archil-mcp/src/execution-manager.ts#L186-L273 rk64:3edf6a73b5a3dc48
 packages/archil-mcp/src/runtime.ts#L274-L332 rk64:1d29486a12168ffd
 
 buildBootstrap in runtime.ts is authoritative for how a command runs (non-login Bash with -o pipefail and without -e, the Bash body and the source carried in the launch environment behind a fixed launcher stub so no argv holds the command, working directory or tools paths, a caller SHELLOPTS staying exported, the wrapper's job report discarded), and signalNameOf, signalExitReason and signalledExitReason in execution-manager.ts are authoritative for which 128+N statuses name a terminating signal and for the 128+N, -1, SIGPIPE and self-kill texts, the self-kill hint never following SIGPIPE. The bundled skill's Exit codes section, the README's Bash options and Signals bullets, the exec_command guide paragraph, the exec_command, command and env descriptions and the results.md signal rows and paragraph restate that behavior by hand; tests/docs.test.ts pins only the quoted reason strings, never the rest of the prose against the runtime.
