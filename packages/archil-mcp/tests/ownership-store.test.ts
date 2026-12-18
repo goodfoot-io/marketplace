@@ -192,7 +192,7 @@ describe("OwnershipStore", () => {
     expect(readdirSync(join(state, "ledgers")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
-  it.skip("round-trips release evidence and deadline through an adopted ledger", () => {
+  it("round-trips release evidence and deadline through an adopted ledger", () => {
     const store = OwnershipStore.open(state, "srv-1", TARGET);
     store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z", {
       route: "serverless",
@@ -219,17 +219,18 @@ describe("OwnershipStore", () => {
     next.release();
   });
 
-  it.skip.each([
+  it.each([
     ["ownedClientIds", { ownedClientIds: [42] }],
     ["releaseReason", { releaseReason: 7 }],
     ["releaseCheckUntil", { releaseCheckUntil: ["2026-12-09"] }],
+    ["releaseCheckUntil", { releaseCheckUntil: "soon" }],
   ])("rejects a leftover ledger whose %s is malformed", (_field, patch) => {
     const file = leaveLedger(deadPid(), "srv-old", [{ ...entry("exe-1"), ...patch }]);
     expect(() => OwnershipStore.open(state, "srv-1", TARGET)).toThrow(/invalid ledger entry/u);
     expect(existsSync(file)).toBe(true);
   });
 
-  it.skip("reads an entry without the release fields as no evidence and no deadline", () => {
+  it("reads an entry without the release fields as no evidence and no deadline", () => {
     leaveLedger(deadPid(), "srv-old", [entry("exe-1")]);
     const store = OwnershipStore.open(state, "srv-1", TARGET);
     const [adopted] = store.entries();

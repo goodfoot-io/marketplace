@@ -193,6 +193,7 @@ export class OwnershipStore {
       cleanupAttempts: 0,
       lastCleanupError: null,
       updatedAt: new Date().toISOString(),
+      ...(options.releaseCheckUntil === undefined ? {} : { releaseCheckUntil: options.releaseCheckUntil }),
     });
     this.persist();
   }
@@ -212,10 +213,13 @@ export class OwnershipStore {
    *
    * @param executionId - Execution whose entry is updated; an unknown ID is ignored
    * @param release - Owned client IDs, the enrolling ending and the checking deadline
-   * @throws {Error} Always, until release persistence is implemented
    */
   recordRelease(executionId: string, release: LedgerRelease): void {
-    throw new Error(`Not implemented: recordRelease(${executionId}, ${release.releaseReason})`);
+    this.update(executionId, {
+      ownedClientIds: [...release.ownedClientIds],
+      releaseReason: release.releaseReason,
+      releaseCheckUntil: release.releaseCheckUntil,
+    });
   }
 
   recordRetiring(executionId: string): void {
@@ -406,8 +410,23 @@ function isLedgerEntry(value: unknown): value is LedgerEntry {
     typeof entry.deadlineAt === "string" &&
     typeof entry.cleanupAttempts === "number" &&
     (entry.lastCleanupError === null || typeof entry.lastCleanupError === "string") &&
-    typeof entry.updatedAt === "string"
+    typeof entry.updatedAt === "string" &&
+    (entry.ownedClientIds === undefined ||
+      (Array.isArray(entry.ownedClientIds) && entry.ownedClientIds.every((id) => typeof id === "string"))) &&
+    optionalText(entry.releaseReason) &&
+    optionalText(entry.releaseCheckUntil) &&
+    (typeof entry.releaseCheckUntil !== "string" || Number.isFinite(Date.parse(entry.releaseCheckUntil)))
   );
+}
+
+/**
+ * Whether an optional ledger field holds what it may: nothing, null or a string.
+ *
+ * @param value - The field's value as read
+ * @returns True when absent, null or a string
+ */
+function optionalText(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === "string";
 }
 
 function isLedgerDelegation(value: unknown): value is LedgerDelegation {
