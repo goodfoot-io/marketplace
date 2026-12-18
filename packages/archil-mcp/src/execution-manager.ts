@@ -31,7 +31,15 @@ import {
   type SandboxSnapshot,
   type ServerlessBackend,
 } from "./adapters/types.js";
-import { CHECKOUT_QUEUE_MS, delegationWorkspacePath, normalizeCheckoutPaths } from "./checkout.js";
+import {
+  CHECKOUT_QUEUE_MS,
+  type CheckoutHolder,
+  delegationWorkspacePath,
+  type HolderReport,
+  normalizeCheckoutPaths,
+  overlaps,
+  renderHolders,
+} from "./checkout.js";
 import {
   CHECKOUTS_SHOWN,
   CheckoutReleaseMonitor,
@@ -48,9 +56,9 @@ import {
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type {
   CheckoutHold,
-  CheckoutHolder,
   CheckoutListing,
   ExecInput,
+  ListedCheckoutHolder,
   ListInput,
   ReadInput,
   SERVER_LIMIT_NAMES,
@@ -63,7 +71,7 @@ import {
   delegationState,
   releaseOrphanedDelegations,
 } from "./delegation-cleanup.js";
-import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
+import { boundErrorDetail, DomainError, ERROR_DETAIL_BYTES, errorMessage } from "./errors.js";
 import { editDistance, type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
 import {
   EARLIER_INSTANCE_EXIT_REASON,
@@ -133,8 +141,11 @@ const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
 /** Longest wait for the delegation listing that explains a checkout conflict. */
 const CONFLICT_LISTING_MS = 3_000;
-/** Most blocking checkouts one conflict message names. */
+/** Most blocking checkouts, and most holders, one conflict message names. */
 const CONFLICT_BLOCKERS_SHOWN = 5;
+/** What a command start blocked by another checkout can do; only actions some tool performs. */
+const CHECKOUT_CONFLICT_RECOVERY =
+  "Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it.";
 /**
  * What each tool that takes an output cursor tells a caller whose cursor is unusable. Restarting
  * from the earliest retained output would replay it all, so each points at the latest cursor.
@@ -400,6 +411,8 @@ interface ExecutionRecord {
   checkoutPaths: string[];
   /** Disk-root-relative checkout paths for the serverless mount. */
   checkoutRelative: string[];
+  /** Each checkout path as the caller spelled it, in the order of {@link checkoutPaths}, for messages. */
+  checkoutRequested: string[];
   /** Delegation IDs recorded for this execution when the provider exposed them, or observed at its start. */
   delegationIds: LedgerDelegation[];
   /** The requester `ClientIdV1(…)` a definitive start failure named, evidence of this execution's client. */
@@ -1064,6 +1077,7 @@ export class ExecutionManager {
       cleanupSentinel: bootstrap.cleanupSentinel,
       checkoutPaths: checkoutPaths.map((path) => path.absolute),
       checkoutRelative: checkoutPaths.map((path) => path.relative),
+      checkoutRequested: checkoutPaths.map((path) => path.requested),
       delegationIds: [],
       requesterClientId: null,
       hold: null,
@@ -1229,10 +1243,11 @@ export class ExecutionManager {
         return;
       }
       const code = serverlessStartErrorCode(record, failure);
-      const conflict = code === "DELEGATION_CONFLICT" ? await this.describeCheckoutConflict(record) : "";
-      const message = serverlessStartErrorMessage(record, failure);
-      const joined = conflict === "" || /[.!?]$/u.test(message) ? `${message}${conflict}` : `${message}.${conflict}`;
-      this.failStart(record, code, joined);
+      const message =
+        code === "DELEGATION_CONFLICT"
+          ? await this.describeCheckoutConflict(record, failure.message)
+          : serverlessStartErrorMessage(record, failure);
+      this.failStart(record, code, message);
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       record.requesterClientId = failure.requesterClientId ?? null;
       if (checkout) await this.enrolCheckout(record, "start_failure");
@@ -1311,74 +1326,180 @@ export class ExecutionManager {
   }
 
   /**
-   * Name the checkouts that block a failed acquisition, so the caller can
-   * wait, choose other paths, or see that a path beneath its request is held.
-   * Best effort: a listing that fails or is slow adds nothing.
+   * Who holds checkouts overlapping some workspace paths: this server's
+   * executions whose checkout overlaps them (active, or ended with the
+   * release not yet confirmed), executions Archil's delegation listing
+   * credits by client, and a count of the clients it cannot map. Records
+   * read from another instance's registry carry no checkout paths, so their
+   * holds are never mapped and count as other clients. Best effort: a
+   * listing that fails or is slow leaves only what the records show.
    *
-   * @param record - Execution whose checkout failed with a conflict
-   * @returns Text to append to the error message, starting with a space, or empty
+   * @param absolutePaths - Canonical paths under /mnt/archil
+   * @returns The holders in agent terms; both fields empty when no holder could be identified
    */
-  private async describeCheckoutConflict(record: ExecutionRecord): Promise<string> {
-    const backend = this.deps.delegations;
-    if (backend === undefined) return "";
-    let listed: Delegation[];
-    try {
-      listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
-    } catch (error) {
-      this.deps.logger.event("checkout.conflict_listing_failed", {
-        executionId: record.executionId,
-        reason: errorMessage(error),
-      });
-      return "";
-    }
-    const blockers = new Map<string, { orphaned: boolean; pending: boolean }>();
-    for (const delegation of listed) {
-      const path = delegationWorkspacePath(delegation.path);
-      if (path === undefined) continue;
-      if (!record.checkoutPaths.some((requested) => overlaps(requested, path))) continue;
-      const seen = blockers.get(path);
-      blockers.set(path, {
-        orphaned: (seen?.orphaned ?? true) && delegation.isOrphaned,
-        pending: (seen?.pending ?? false) || delegation.isPending,
-      });
-    }
-    const ours: { path: string; holder: ExecutionRecord }[] = [];
+  async describeHolders(absolutePaths: readonly string[]): Promise<HolderReport> {
+    return (await this.findHolders(absolutePaths, null)).report;
+  }
+
+  private async findHolders(
+    paths: readonly string[],
+    requester: ExecutionRecord | null,
+  ): Promise<{
+    report: HolderReport;
+    /** The requested paths something was found to overlap. */
+    blocked: Set<string>;
+    /** Listed overlapping checkouts by canonical path. */
+    checkouts: Map<string, { orphaned: boolean; pending: boolean }>;
+  }> {
+    const now = Date.now();
+    const holders = new Map<string, CheckoutHolder>();
+    const blocked = new Set<string>();
+    const heldPaths: string[] = [];
     for (const other of this.records.values()) {
-      if (other === record || this.ended(other)) continue;
-      for (const path of other.checkoutPaths) ours.push({ path, holder: other });
+      if (other === requester || other.origin !== null || !this.holdsCheckout(other)) continue;
+      const hit = paths.filter((path) => other.checkoutPaths.some((held) => overlaps(path, held)));
+      if (hit.length === 0) continue;
+      for (const path of hit) blocked.add(path);
+      holders.set(other.executionId, this.holderOf(other, now));
+      heldPaths.push(...other.checkoutPaths);
     }
-    const described = [...blockers.entries()]
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .slice(0, CONFLICT_BLOCKERS_SHOWN)
-      .map(([path, state]) => {
-        const notes = [
-          ...(state.orphaned ? ["orphaned"] : []),
-          ...(state.pending ? ["pending"] : []),
-          ...ours.filter((held) => overlaps(held.path, path)).map(({ holder }) => `held by ${this.holderText(holder)}`),
-        ];
-        return notes.length === 0 ? path : `${path} (${notes.join(", ")})`;
-      });
-    this.deps.logger.event("checkout.conflict", {
-      executionId: record.executionId,
-      requested: JSON.stringify(record.checkoutPaths),
-      blockers: JSON.stringify([...blockers.keys()].slice(0, CONFLICT_BLOCKERS_SHOWN)),
-    });
-    if (described.length === 0) return "";
-    const more = blockers.size > described.length ? ` and ${blockers.size - described.length} more` : "";
-    return ` Checked-out paths overlapping the request: ${described.join("; ")}${more}. Check out paths that avoid them, or pass a longer checkoutWaitSeconds to queue behind the holder.`;
+    const checkouts = new Map<string, { orphaned: boolean; pending: boolean }>();
+    const others = new Set<string>();
+    const backend = this.deps.delegations;
+    if (backend !== undefined) {
+      let listed: Delegation[] = [];
+      try {
+        listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
+      } catch (error) {
+        this.deps.logger.event("checkout.conflict_listing_failed", {
+          ...(requester === null ? {} : { executionId: requester.executionId }),
+          reason: errorMessage(error),
+        });
+      }
+      const owners = this.attributeClients(listed);
+      for (const delegation of listed) {
+        const path = delegationWorkspacePath(delegation.path);
+        if (path === undefined) continue;
+        const hit = paths.filter((requested) => overlaps(requested, path));
+        if (hit.length === 0) continue;
+        const owner = owners.get(delegation.clientId);
+        // The requester's own queued request is not a holder.
+        if (requester !== null && owner?.executionId === requester.executionId) continue;
+        for (const requested of hit) blocked.add(requested);
+        const seen = checkouts.get(path);
+        checkouts.set(path, {
+          orphaned: (seen?.orphaned ?? true) && delegation.isOrphaned,
+          pending: (seen?.pending ?? false) || delegation.isPending,
+        });
+        if (owner !== undefined) {
+          if (!holders.has(owner.executionId)) holders.set(owner.executionId, this.creditedHolder(owner, now));
+          continue;
+        }
+        // An unattributed entry within a checkout a named holder has is most likely that holder's.
+        if (heldPaths.some((held) => overlaps(held, path))) continue;
+        others.add(delegation.clientId);
+      }
+    }
+    return { report: { holders: [...holders.values()], otherClients: others.size }, blocked, checkouts };
   }
 
   /**
-   * Name an execution of this server that holds a checkout, so a caller can
-   * wait for it, read it or stop it.
+   * Whether an execution of this server may still hold its checkout: it has
+   * not ended, or it ran and ended and Archil has not yet confirmed the
+   * release. A failed start never held one.
    *
-   * @param holder - Active execution holding an overlapping checkout
-   * @returns Its ID, label when set, and how long it has run
+   * @param record - Execution of this instance
+   * @returns True when its checkout paths may still be held
    */
-  private holderText(holder: ExecutionRecord): string {
-    const label = holder.label === null ? "" : ` "${holder.label}"`;
-    const since = holder.startedAt ?? holder.createdAt;
-    return `${holder.executionId}${label}, ${holder.status} for ${Math.round((Date.now() - since) / 1000)} s`;
+  private holdsCheckout(record: ExecutionRecord): boolean {
+    if (record.checkoutPaths.length === 0) return false;
+    if (!this.ended(record)) return true;
+    if (record.status === "failedToStart") return false;
+    return record.hold === null || record.hold.state === "held" || record.hold.state === "releasing";
+  }
+
+  private holderOf(record: ExecutionRecord, now: number): CheckoutHolder {
+    const since = this.ended(record)
+      ? (record.exitedAt ?? record.startedAt ?? record.createdAt)
+      : (record.startedAt ?? record.createdAt);
+    return {
+      executionId: record.executionId,
+      ...(record.label === null ? {} : { label: record.label }),
+      status: record.status,
+      runningSeconds: Math.max(0, Math.round((now - since) / 1000)),
+      own: record.origin === null,
+    };
+  }
+
+  /**
+   * A holder the delegation listing credits by client: from its record when
+   * one is retained, otherwise from its release check, which exists only
+   * once it has ended.
+   *
+   * @param owner - The execution the listing's client is credited to
+   * @param owner.executionId - Its execution ID
+   * @param owner.label - Its label, or null
+   * @param now - Epoch milliseconds the report is made at
+   * @returns The holder in agent terms, never marked as started through this server
+   */
+  private creditedHolder(owner: { executionId: string; label: string | null }, now: number): CheckoutHolder {
+    const record = this.records.get(owner.executionId);
+    if (record !== undefined) return this.holderOf(record, now);
+    const descriptor = this.releases?.descriptors().find((entry) => entry.executionId === owner.executionId);
+    const reason = descriptor?.reason;
+    return {
+      executionId: owner.executionId,
+      ...(owner.label === null ? {} : { label: owner.label }),
+      status:
+        reason === "outcome_unknown" || reason === "abandoned"
+          ? "unknown"
+          : reason === "start_failure"
+            ? "failedToStart"
+            : "exited",
+      runningSeconds: descriptor === undefined ? 0 : Math.max(0, Math.round((now - descriptor.endedAt) / 1000)),
+      own: false,
+    };
+  }
+
+  /**
+   * The start error of a checkout that could not be acquired: the requested
+   * paths as the caller spelled them, who holds the overlapping checkouts,
+   * what the caller can do, then the overlapping checkout paths. The
+   * provider's or guest's own text names raw inode and client IDs, so it goes
+   * to the `checkout.conflict` event only.
+   *
+   * @param record - Execution whose checkout failed with a conflict
+   * @param detail - The provider's or guest's failure text, for the operator log
+   * @returns The message for `startError`
+   */
+  private async describeCheckoutConflict(record: ExecutionRecord, detail: string): Promise<string> {
+    const { report, blocked, checkouts } = await this.findHolders(record.checkoutPaths, record);
+    const listed = [...checkouts.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    this.deps.logger.event("checkout.conflict", {
+      executionId: record.executionId,
+      requested: JSON.stringify(record.checkoutPaths),
+      blockers: JSON.stringify(listed.slice(0, CONFLICT_BLOCKERS_SHOWN)),
+      detail: boundErrorDetail(detail),
+    });
+    const named = record.checkoutPaths
+      .map((path, index) => ({ path, requested: record.checkoutRequested[index] ?? path }))
+      .filter(({ path }) => blocked.size === 0 || blocked.has(path))
+      .map(({ requested }) => JSON.stringify(requested));
+    const subject = `${named.length === 1 ? "Checkout path" : "Checkout paths"} ${named.join(", ")}`;
+    const shown = listed.slice(0, CONFLICT_BLOCKERS_SHOWN).map((path) => {
+      const state = checkouts.get(path);
+      const notes = [...(state?.orphaned ? ["orphaned"] : []), ...(state?.pending ? ["pending"] : [])];
+      return notes.length === 0 ? path : `${path} (${notes.join(", ")})`;
+    });
+    const more = listed.length > shown.length ? ` and ${listed.length - shown.length} more` : "";
+    const tail = shown.length === 0 ? "" : ` Overlapping checkouts: ${shown.join("; ")}${more}.`;
+    let message = "";
+    for (let limit = CONFLICT_BLOCKERS_SHOWN; limit >= 0; limit--) {
+      const { text, terminate } = renderHolders(report, limit);
+      message = `${subject} ${named.length === 1 ? "overlaps" : "overlap"} a checkout held by ${text}. ${CHECKOUT_CONFLICT_RECOVERY}${terminate}`;
+      if (Buffer.byteLength(message, "utf8") <= ERROR_DETAIL_BYTES) break;
+    }
+    return `${message}${tail}`;
   }
 
   private recordServerlessIntent(record: ExecutionRecord): void {
@@ -1792,9 +1913,16 @@ export class ExecutionManager {
         });
       }
     }
+    // A checkout the guest could not acquire is described before the failure is
+    // recorded, so the first result that reports it already names the holders.
+    const failure = exit === null ? null : this.bootstrapFailure(record);
+    const conflict =
+      failure?.code === "DELEGATION_CONFLICT"
+        ? await this.describeCheckoutConflict(record, failure.message)
+        : undefined;
     this.closeOutput(record);
     record.resolveProcessDone();
-    if (exit !== null) this.recordExit(record, exit);
+    if (exit !== null) this.recordExit(record, exit, conflict);
     else if (record.status !== "exited") {
       this.markUnknown(record, "The connection to the command was lost before its exit was observed.");
       record.stopReason ??= record.stopRequested ?? "interrupted";
@@ -2119,7 +2247,36 @@ export class ExecutionManager {
     record.head = head;
   }
 
-  private recordExit(record: ExecutionRecord, exit: RemoteExit): void {
+  /**
+   * The bootstrap failure the guest reported at the head of its output, if any.
+   *
+   * @param record - Execution whose head output has been captured
+   * @returns The tagged code and its text, BOOTSTRAP_FAILED for an untagged line, or null when the command started
+   */
+  private bootstrapFailure(record: ExecutionRecord): { code: string; message: string } | null {
+    const head = Buffer.from(record.head).toString("utf8");
+    if (!head.startsWith(record.sentinel)) return null;
+    const line = head.slice(record.sentinel.length).split("\n", 1)[0]?.trim() ?? "";
+    const tagged = /^\[([A-Z_]+)\](?:\s+(.*))?$/u.exec(line);
+    const candidate = tagged?.[1];
+    const knownCode =
+      candidate === "NOT_FOUND" ||
+      candidate === "DELEGATION_CONFLICT" ||
+      candidate === "INVALID_ARGUMENT" ||
+      candidate === "BOOTSTRAP_FAILED";
+    const code = knownCode ? candidate : "BOOTSTRAP_FAILED";
+    const message = knownCode ? (tagged?.[2] ?? "").trim() : line;
+    return { code, message: message || "The guest bootstrap failed." };
+  }
+
+  /**
+   * Record the observed exit: a bootstrap failure as failedToStart, otherwise the command's exit.
+   *
+   * @param record - Execution whose exit frame arrived
+   * @param exit - The exit the provider reported
+   * @param conflictMessage - The rebuilt message for a checkout conflict the guest reported, replacing its text
+   */
+  private recordExit(record: ExecutionRecord, exit: RemoteExit, conflictMessage?: string): void {
     if (record.headState !== "bootstrap") this.releaseHeldOutput(record);
     record.exitedAt = Date.now();
     record.lastContactAt = record.exitedAt;
@@ -2128,20 +2285,13 @@ export class ExecutionManager {
     this.removeExitStatus(record);
     this.consumeCheckinMarker(record);
     record.stdinClosed = true;
-    const head = Buffer.from(record.head).toString("utf8");
-    if (head.startsWith(record.sentinel)) {
-      const line = head.slice(record.sentinel.length).split("\n", 1)[0]?.trim() ?? "";
-      const tagged = /^\[([A-Z_]+)\](?:\s+(.*))?$/u.exec(line);
-      const candidate = tagged?.[1];
-      const knownCode =
-        candidate === "NOT_FOUND" ||
-        candidate === "DELEGATION_CONFLICT" ||
-        candidate === "INVALID_ARGUMENT" ||
-        candidate === "BOOTSTRAP_FAILED";
-      const code = knownCode ? candidate : "BOOTSTRAP_FAILED";
-      const message = knownCode ? (tagged?.[2] ?? "").trim() : line;
+    const failure = this.bootstrapFailure(record);
+    if (failure !== null) {
+      const code = failure.code;
+      const message =
+        code === "DELEGATION_CONFLICT" && conflictMessage !== undefined ? conflictMessage : failure.message;
       record.status = "failedToStart";
-      record.startError = { code, message: message || "The guest bootstrap failed." };
+      record.startError = { code, message: boundErrorDetail(message) };
       record.exitCode = null;
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       this.deps.logger.event("execution.exited", {
@@ -3262,7 +3412,7 @@ export class ExecutionManager {
       const path = delegationDisplayPath(delegation);
       const state = delegationState(delegation);
       const owner = owners.get(delegation.clientId);
-      let holder: CheckoutHolder = "another client";
+      let holder: ListedCheckoutHolder = "another client";
       if (owner !== undefined)
         holder = { executionId: owner.executionId, ...(owner.label === null ? {} : { label: owner.label }) };
       else if (delegationWorkspacePath(delegation.path) === WORKSPACE_ROOT)
@@ -4203,6 +4353,7 @@ export class ExecutionManager {
       cleanupSentinel: "",
       checkoutPaths: [],
       checkoutRelative: [],
+      checkoutRequested: [],
       delegationIds: [],
       requesterClientId: null,
       hold: null,
@@ -4816,17 +4967,6 @@ export function collapseRedraws(events: readonly OutputEvent[]): OutputEvent[] {
       return { ...event, data };
     })
     .filter((event) => event.data !== "");
-}
-
-/**
- * Whether one of two workspace paths contains the other or they are equal.
- *
- * @param a - Absolute path under /mnt/archil
- * @param b - Absolute path under /mnt/archil
- * @returns True when either path is the other or beneath it
- */
-function overlaps(a: string, b: string): boolean {
-  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
 /**

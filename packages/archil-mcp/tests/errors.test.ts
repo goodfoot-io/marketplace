@@ -7,7 +7,8 @@
 
 import { describe, expect, it } from "vitest";
 import { classify } from "../src/adapters/archil.js";
-import { boundErrorDetail, DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
+import { TOOL_NAMES } from "../src/contracts.js";
+import { boundErrorDetail, DEFAULT_RECOVERY, DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 
 describe("error detail bounds", () => {
   it("leaves short details unchanged", () => {
@@ -54,5 +55,30 @@ describe("error detail bounds", () => {
     const secretFirst = boundErrorDetail(`${secret} ${"é".repeat(1000)}`);
     expect(secretFirst).not.toContain(secret);
     expect(secretFirst).toContain("key-<redacted>");
+  });
+});
+
+describe("default recovery", () => {
+  const entries = Object.entries(DEFAULT_RECOVERY);
+
+  it("never names an action no tool performs or tells a caller to drop expectedEtag", () => {
+    for (const [code, recovery] of entries) {
+      expect(recovery, code).not.toContain("exec_command in the holding execution");
+      expect(recovery, code).not.toContain("without expectedEtag");
+      expect(recovery, code).not.toMatch(/(drop|omit|remove)\b[^.]*expectedEtag/iu);
+    }
+  });
+
+  it("names only tools this server has", () => {
+    const tools = new Set<string>(TOOL_NAMES);
+    for (const [code, recovery] of entries)
+      for (const name of recovery.match(/\b[a-z]+(?:_[a-z]+)+\b/gu) ?? [])
+        expect(tools.has(name), `${code}: ${name}`).toBe(true);
+  });
+
+  it("offers a checkout conflict only waiting, a longer checkoutWaitSeconds or other paths", () => {
+    expect(DEFAULT_RECOVERY.DELEGATION_CONFLICT).toBe(
+      "Retry after the holder finishes, pass a longer checkoutWaitSeconds, or use paths outside its checkout.",
+    );
   });
 });

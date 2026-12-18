@@ -68,7 +68,7 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   RESOURCE_UNAVAILABLE: "Check the account, region, image and requested size, then retry.",
   PROVIDER_REJECTED: "Check the account permissions, region, image and requested size.",
   DELEGATION_CONFLICT:
-    "Retry after the other client releases its checkout or finishes, or use exec_command in the holding execution.",
+    "Retry after the holder finishes, pass a longer checkoutWaitSeconds, or use paths outside its checkout.",
   FILE_OPERATION_TIMEOUT: "Retry, narrow the request, or use the returned continuation token.",
   WRITE_NOT_APPLIED: "Nothing was written: retry the call after waitSeconds.",
   OUTCOME_UNKNOWN: "Inspect the current state before retrying.",

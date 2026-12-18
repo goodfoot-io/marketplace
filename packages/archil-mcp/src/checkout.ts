@@ -12,6 +12,7 @@
 
 import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
+import type { ExecutionStatus } from "./execution-manager.js";
 
 /** Default time serverless and dedicated checkout acquisition waits for a delegation. */
 export const CHECKOUT_QUEUE_MS = 5000;
@@ -29,6 +30,8 @@ export interface CheckoutPath {
   relative: string;
   /** Normalized path segments below the disk root. */
   segments: readonly string[];
+  /** The entry as the caller spelled it, abbreviated past 200 characters, for messages. */
+  requested: string;
 }
 
 /**
@@ -67,7 +70,7 @@ export function normalizeCheckoutPaths(raw: readonly string[] | undefined): Chec
         `checkoutPaths contains duplicate path ${JSON.stringify(`/mnt/archil/${relative}`)}.`,
       );
     seen.add(relative);
-    paths.push({ absolute: `${WORKSPACE_ROOT}/${relative}`, relative, segments });
+    paths.push({ absolute: `${WORKSPACE_ROOT}/${relative}`, relative, segments, requested: abbreviate(entry) });
   }
   for (const path of paths) {
     for (const other of paths) {
@@ -81,6 +84,103 @@ export function normalizeCheckoutPaths(raw: readonly string[] | undefined): Chec
   }
   paths.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0));
   return paths;
+}
+
+/**
+ * Whether one of two workspace paths contains the other or they are equal.
+ *
+ * @param a - Absolute path under /mnt/archil
+ * @param b - Absolute path under /mnt/archil
+ * @returns True when either path is the other or beneath it
+ */
+export function overlaps(a: string, b: string): boolean {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * An execution that holds a checkout overlapping some requested paths, in
+ * the terms an agent can act on.
+ */
+export interface CheckoutHolder {
+  executionId: string;
+  label?: string;
+  status: ExecutionStatus;
+  /** Whole seconds in its current status: since it started while starting or running, since it ended once ended. */
+  runningSeconds: number;
+  /** Started through this server instance; the only ownership the server can claim. */
+  own: boolean;
+}
+
+/**
+ * Who holds checkouts overlapping some paths: the executions this server can
+ * name, and how many other clients hold one it cannot map to an execution.
+ * Both empty means the holder could not be identified.
+ */
+export interface HolderReport {
+  holders: CheckoutHolder[];
+  otherClients: number;
+}
+
+/** Agent-facing wording of a {@link HolderReport}. */
+export interface RenderedHolders {
+  /** Who holds the checkout, as the object of "held by …"; never empty. */
+  text: string;
+  /**
+   * What to do about holders started through this server, starting with a
+   * space, or empty: stop a running one with terminate_process only if it is
+   * no longer needed, and wait for an ended or unknown one whose cleanup is
+   * still being confirmed, which no stop can hurry.
+   */
+  terminate: string;
+}
+
+/**
+ * Word a holder report for an error message: each named holder as
+ * `<id> "<label>" (<status> for <n> s; started through this server)` up to
+ * `limit`, then "and N more", then the clients the server cannot map as
+ * "another client" or "N other clients". Raw client and inode IDs never
+ * appear.
+ *
+ * @param report - Holders from {@link ExecutionManager.describeHolders} or an empty report when none is available
+ * @param limit - Most holders named; the rest are counted
+ * @returns The holder text and the terminate clause
+ */
+export function renderHolders(report: HolderReport, limit: number): RenderedHolders {
+  const shown = report.holders.slice(0, Math.max(0, limit));
+  const parts = shown.map(holderPhrase);
+  const hidden = report.holders.length - shown.length;
+  if (hidden > 0) parts.push(`${hidden} more execution${hidden === 1 ? "" : "s"}`);
+  if (report.otherClients === 1) parts.push("another client");
+  else if (report.otherClients > 1) parts.push(`${report.otherClients} other clients`);
+  const text = parts.length === 0 ? "another client" : joinAnd(parts);
+  const own = report.holders.filter((holder) => holder.own);
+  const live = own.filter((holder) => holder.status === "starting" || holder.status === "running");
+  const settling = own.filter((holder) => holder.status !== "starting" && holder.status !== "running");
+  let terminate = "";
+  if (live.length > 0)
+    terminate += ` If you no longer need ${idList(live)}, stop ${live.length === 1 ? "it" : "them"} with terminate_process.`;
+  if (settling.length > 0)
+    terminate += ` For ${idList(settling)}, wait; ${settling.length === 1 ? "its" : "their"} cleanup is still being confirmed.`;
+  return { text, terminate };
+}
+
+function holderPhrase(holder: CheckoutHolder): string {
+  const label = holder.label === undefined ? "" : ` "${holder.label}"`;
+  const notes = [`${holder.status} for ${holder.runningSeconds} s`];
+  if (holder.status === "exited" || holder.status === "failedToStart") notes[0] += ", cleanup not yet confirmed";
+  if (holder.status === "unknown") notes[0] += ", outcome unknown";
+  if (holder.own) notes.push("started through this server");
+  return `${holder.executionId}${label} (${notes.join("; ")})`;
+}
+
+function idList(holders: readonly CheckoutHolder[]): string {
+  const ids = holders.map((holder) => holder.executionId);
+  return ids.length > 3 ? `${ids.slice(0, 3).join(", ")} and the others` : joinAnd(ids);
+}
+
+function joinAnd(parts: readonly string[]): string {
+  if (parts.length <= 1) return parts.join("");
+  return `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`;
 }
 
 /**

@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ProviderError } from "../src/adapters/types.js";
 import type { ReadInput } from "../src/contracts.js";
-import { DomainError } from "../src/errors.js";
+import { DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 import { COMMIT_FAILURE_NOTICE, reconcileLedger } from "../src/execution-manager.js";
 import type { LedgerEntry } from "../src/ownership-store.js";
 import {
@@ -270,7 +270,7 @@ describe("checkout waiting and conflicts", () => {
     expect(h.serverless.starts).toHaveLength(0);
   });
 
-  it("names the checked-out paths that block a conflicting request", async () => {
+  it("names the requested path as passed, counts unmapped holders as other clients and keeps raw IDs out", async () => {
     const h = harness();
     h.delegations.delegations.push(
       { clientId: "other", inodeId: 7, path: "repo/.worktrees/feature", isPending: false, isOrphaned: false },
@@ -278,19 +278,28 @@ describe("checkout waiting and conflicts", () => {
       { clientId: "other", inodeId: 9, path: "elsewhere", isPending: false, isOrphaned: false },
     );
     h.serverless.onStart = () => {
-      throw new ProviderError("conflict", "delegation held by another client");
+      throw new ProviderError(
+        "conflict",
+        "invalid_request: Exec failed: Delegation checkout timed out. Server details: target inode InodeId(0xffedc002) is delegated to client ClientIdV1(3420008345729305296)",
+      );
     };
-    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"] }));
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["./repo/", "unrelated"] }));
     expect(result).toMatchObject({ status: "failedToStart", startError: { code: "DELEGATION_CONFLICT" } });
     const message = (result.startError as { message: string }).message;
-    expect(message).toMatch(/^delegation held by another client\. Checked-out paths overlapping the request: /u);
-    expect(message).toContain("/mnt/archil/repo/.worktrees/feature");
-    expect(message).toContain("/mnt/archil/repo/node_modules (orphaned)");
-    expect(message).not.toContain("elsewhere");
-    expect(message).toContain("checkoutWaitSeconds");
+    expect(message).toBe(
+      'Checkout path "./repo/" overlaps a checkout held by 2 other clients. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it. Overlapping checkouts: /mnt/archil/repo/.worktrees/feature; /mnt/archil/repo/node_modules (orphaned).',
+    );
+    expect(message).not.toMatch(/InodeId|ClientIdV1|elsewhere|unrelated|terminate_process/u);
+    const event = h.logger.events.find((entry) => entry.name === "checkout.conflict");
+    expect(event?.fields).toMatchObject({
+      executionId: (result as { executionId: string }).executionId,
+      requested: JSON.stringify(["/mnt/archil/repo", "/mnt/archil/unrelated"]),
+      blockers: JSON.stringify(["/mnt/archil/repo/.worktrees/feature", "/mnt/archil/repo/node_modules"]),
+    });
+    expect(event?.fields.detail).toContain("ClientIdV1(3420008345729305296)");
   });
 
-  it("names the execution of this server that holds a blocking checkout", async () => {
+  it("marks a running holder started through this server and offers terminate_process for it", async () => {
     const h = harness({ limits: { initialObservationSeconds: 0 } });
     const holding = new FakeProcess();
     h.serverless.onStart = () => holding;
@@ -310,12 +319,51 @@ describe("checkout waiting and conflicts", () => {
     const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"], waitSeconds: 5 }));
     const message = (result.startError as { message: string }).message;
     expect(message).toMatch(
-      new RegExp(`/mnt/archil/repo/held \\(held by ${holder.executionId} "long tests", running for \\d+ s\\)`, "u"),
+      new RegExp(
+        `^Checkout path "repo" overlaps a checkout held by ${holder.executionId} "long tests" \\(running for \\d+ s; started through this server\\)\\. `,
+        "u",
+      ),
     );
+    expect(message).toContain(`If you no longer need ${holder.executionId}, stop it with terminate_process.`);
+    expect(message).not.toContain("another client");
+    expect(await h.manager.describeHolders(["/mnt/archil/repo/held/file.txt"])).toEqual({
+      holders: [
+        {
+          executionId: holder.executionId,
+          label: "long tests",
+          status: "running",
+          runningSeconds: expect.any(Number),
+          own: true,
+        },
+      ],
+      otherClients: 0,
+    });
     holding.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it("keeps the provider message when the delegation listing fails", async () => {
+  it("does not offer terminate_process for a holder whose outcome is unknown", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "stream reset");
+    };
+    const holder = (await h.manager.execCommand(execInput({ checkoutPaths: ["repo/held"] }))) as {
+      executionId: string;
+      status: string;
+    };
+    expect(holder.status).toBe("unknown");
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"], waitSeconds: 5 }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).toContain(
+      `held by ${holder.executionId} (unknown for 0 s, outcome unknown; started through this server).`,
+    );
+    expect(message).toContain(`For ${holder.executionId}, wait; its cleanup is still being confirmed.`);
+    expect(message).not.toContain("terminate_process");
+  });
+
+  it("says another client, with the same recovery, when the delegation listing fails", async () => {
     const h = harness();
     h.delegations.listFailure = new Error("listing unavailable");
     h.serverless.onStart = () => {
@@ -324,8 +372,37 @@ describe("checkout waiting and conflicts", () => {
     const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"] }));
     expect(result).toMatchObject({
       status: "failedToStart",
-      startError: { code: "DELEGATION_CONFLICT", message: "delegation held by another client" },
+      startError: {
+        code: "DELEGATION_CONFLICT",
+        message:
+          'Checkout path "repo" overlaps a checkout held by another client. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it.',
+      },
     });
+  });
+
+  it("keeps the recovery and terminate clause within the error bound with five long-labelled holders", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const holding: FakeProcess[] = [];
+    h.serverless.onStart = () => {
+      const process = new FakeProcess();
+      holding.push(process);
+      return process;
+    };
+    for (const name of ["a", "b", "c", "d", "e"])
+      await h.manager.execCommand(
+        execInput({ command: "sleep 60", label: `${name}${"x".repeat(127)}`, checkoutPaths: [`repo/${name}`] }),
+      );
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["repo"], waitSeconds: 5 }));
+    const message = (result.startError as { message: string }).message;
+    expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(message).not.toContain("(truncated)");
+    expect(message).toMatch(/ and \d+ more executions\. Retry after the holder finishes/u);
+    expect(message).toContain("check out paths that avoid it.");
+    expect(message).toMatch(/If you no longer need .* and the others, stop them with terminate_process\.$/u);
+    for (const process of holding) process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 });
 
@@ -517,10 +594,14 @@ describe("dedicated checkout ownership", () => {
     const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }));
     expect(result).toMatchObject({
       status: "failedToStart",
-      startError: { code: "DELEGATION_CONFLICT" },
+      startError: {
+        code: "DELEGATION_CONFLICT",
+        message:
+          'Checkout path "project" overlaps a checkout held by another client. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it.',
+      },
     });
-    // Only the release confirmation lists; host fallback revokes nothing.
-    expect(h.delegations.listCalls).toBe(1);
+    // The holder description and the release confirmation list; host fallback revokes nothing.
+    expect(h.delegations.listCalls).toBe(2);
     expect(h.delegations.revokes).toEqual([]);
     expect(h.ledger.entries.size).toBe(0);
   });

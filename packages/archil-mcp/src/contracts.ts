@@ -727,7 +727,7 @@ const CHECKOUT_HOLDER = z.union([
   z.literal("implicit mount-root delegation"),
   z.literal("another client"),
 ]);
-export type CheckoutHolder = z.output<typeof CHECKOUT_HOLDER>;
+export type ListedCheckoutHolder = z.output<typeof CHECKOUT_HOLDER>;
 export const CHECKOUT_LISTING = z.discriminatedUnion("status", [
   z
     .object({

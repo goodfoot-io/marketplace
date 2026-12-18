@@ -4,7 +4,13 @@
  * @summary Unit tests for checkout path policy
  */
 import { describe, expect, it } from "vitest";
-import { delegationWorkspacePath, MAX_CHECKOUT_PATHS, normalizeCheckoutPaths } from "../src/checkout.js";
+import {
+  type CheckoutHolder,
+  delegationWorkspacePath,
+  MAX_CHECKOUT_PATHS,
+  normalizeCheckoutPaths,
+  renderHolders,
+} from "../src/checkout.js";
 import { DomainError } from "../src/errors.js";
 
 describe("normalizeCheckoutPaths", () => {
@@ -15,10 +21,15 @@ describe("normalizeCheckoutPaths", () => {
 
   it("normalizes relative and absolute paths and sorts them by disk-relative path", () => {
     expect(normalizeCheckoutPaths(["z", "/mnt/archil/b/../a", "./z/../c//d", "path with space"])).toEqual([
-      { absolute: "/mnt/archil/a", relative: "a", segments: ["a"] },
-      { absolute: "/mnt/archil/c/d", relative: "c/d", segments: ["c", "d"] },
-      { absolute: "/mnt/archil/path with space", relative: "path with space", segments: ["path with space"] },
-      { absolute: "/mnt/archil/z", relative: "z", segments: ["z"] },
+      { absolute: "/mnt/archil/a", relative: "a", segments: ["a"], requested: "/mnt/archil/b/../a" },
+      { absolute: "/mnt/archil/c/d", relative: "c/d", segments: ["c", "d"], requested: "./z/../c//d" },
+      {
+        absolute: "/mnt/archil/path with space",
+        relative: "path with space",
+        segments: ["path with space"],
+        requested: "path with space",
+      },
+      { absolute: "/mnt/archil/z", relative: "z", segments: ["z"], requested: "z" },
     ]);
   });
 
@@ -81,5 +92,61 @@ describe("delegationWorkspacePath", () => {
     expect(delegationWorkspacePath("/mnt/archil/../other")).toBeUndefined();
     expect(delegationWorkspacePath("../other")).toBeUndefined();
     expect(delegationWorkspacePath(undefined)).toBeUndefined();
+  });
+});
+
+describe("renderHolders", () => {
+  const running: CheckoutHolder = {
+    executionId: "exe-a",
+    label: "tests",
+    status: "running",
+    runningSeconds: 12,
+    own: true,
+  };
+
+  it("marks an own running holder and offers terminate_process for it", () => {
+    expect(renderHolders({ holders: [running], otherClients: 0 }, 5)).toEqual({
+      text: 'exe-a "tests" (running for 12 s; started through this server)',
+      terminate: " If you no longer need exe-a, stop it with terminate_process.",
+    });
+  });
+
+  it("asks to wait, never to terminate, for an own holder that ended or whose outcome is unknown", () => {
+    const rendered = renderHolders(
+      {
+        holders: [
+          { executionId: "exe-b", status: "exited", runningSeconds: 3, own: true },
+          { executionId: "exe-c", status: "unknown", runningSeconds: 40, own: true },
+        ],
+        otherClients: 0,
+      },
+      5,
+    );
+    expect(rendered.text).toBe(
+      "exe-b (exited for 3 s, cleanup not yet confirmed; started through this server) and exe-c (unknown for 40 s, outcome unknown; started through this server)",
+    );
+    expect(rendered.terminate).toBe(" For exe-b and exe-c, wait; their cleanup is still being confirmed.");
+  });
+
+  it("does not offer terminate_process for a holder not started through this server", () => {
+    const rendered = renderHolders({ holders: [{ ...running, own: false }], otherClients: 0 }, 5);
+    expect(rendered).toEqual({ text: 'exe-a "tests" (running for 12 s)', terminate: "" });
+  });
+
+  it("counts holders past the limit and clients it cannot map", () => {
+    const holders: CheckoutHolder[] = ["exe-a", "exe-1", "exe-2", "exe-3"].map((executionId) => ({
+      executionId,
+      status: "running",
+      runningSeconds: 12,
+      own: true,
+    }));
+    expect(renderHolders({ holders, otherClients: 2 }, 1).text).toBe(
+      "exe-a (running for 12 s; started through this server), 3 more executions and 2 other clients",
+    );
+    expect(renderHolders({ holders: [], otherClients: 1 }, 5).text).toBe("another client");
+  });
+
+  it("says another client when no holder could be identified", () => {
+    expect(renderHolders({ holders: [], otherClients: 0 }, 5)).toEqual({ text: "another client", terminate: "" });
   });
 });
