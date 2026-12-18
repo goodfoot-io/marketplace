@@ -121,26 +121,31 @@ describe("grep", () => {
         "printf 'needle in a dependency\\n' > tree/node_modules/x/i.js",
         "printf 'needle behind a link\\n' > tree/real/c.txt",
         ": > tree/src/empty.ts",
-        "head -c 2000000 /dev/zero | tr '\\0' 'n' > tree/src/big.txt",
+        "seq 1 300000 > tree/src/big.log && echo 'needle at the end' >> tree/src/big.log",
+        "head -c 1100000 /dev/zero | tr '\\0' 'n' > tree/src/wide.js",
         "printf 'needle\\0binary' > tree/src/blob.bin",
         "ln -s real tree/link",
       ].join(" && "),
     );
   });
 
-  it("finds matches without compute, skipping build output, and says what it skipped", async () => {
+  it("finds matches without compute, in logs over 1 MiB too, skipping build output, and says what it skipped", async () => {
     const result = await call("grep", { pattern: "needle", directory: "tree" });
     expect(result.isError).toBe(false);
     expect(result.text.split("\n")).toEqual([
       'Search: "needle" (literal) in /mnt/archil/tree',
       expect.stringMatching(
-        /^Scanned: 2 files, \d+ bytes read; skipped 1 binary, 1 over 1 MiB, 2 empty files, symlinks or special files$/u,
+        /^Scanned: 4 files, \d+ bytes read; skipped 1 binary, 2 empty files, symlinks or special files$/u,
       ),
       "Excluded 2 directories: /mnt/archil/tree/dist, /mnt/archil/tree/node_modules",
-      "Search complete",
+      'Not searched in full: 1 file; search it with grep -n in exec_command, or read the end with read_file from "end"',
+      "- /mnt/archil/tree/src/wide.js: a line over 1 MiB was not searched; the lines around it were",
+      "Search finished, except for the file not searched in full",
       "/mnt/archil/tree/real/c.txt:1:needle behind a link",
       "/mnt/archil/tree/src/a.ts:1:needle one",
       "/mnt/archil/tree/src/a.ts:3:needle two",
+      // A log over 1 MiB is searched in ranges, its lines numbered across them.
+      "/mnt/archil/tree/src/big.log:300001:needle at the end",
     ]);
   });
 
