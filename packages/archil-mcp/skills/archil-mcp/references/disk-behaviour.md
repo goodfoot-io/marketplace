@@ -28,7 +28,7 @@ Workaround: do not trust mtime comparisons to decide whether a file changed. Too
 
 ## Databases must not be shared between executions
 
-SQLite, LMDB and other stores that rely on memory-mapped files or locks lose commits, corrupt their files or die with a bus error (`SIGBUS`, exit 135) when two executions open them at once, even with `fsync`.
+SQLite, LMDB and other stores that rely on memory-mapped files or locks lose commits, corrupt their files or die with a bus error (`Killed by SIGBUS (signal 7), reported as exit code 135`) when two executions open them at once, even with `fsync`.
 
 Workaround: open such a store from one execution at a time. For a cache that every command opens, keep a private copy in the sandbox (`/tmp`) for the run and copy results back, or give each job its own store path.
 

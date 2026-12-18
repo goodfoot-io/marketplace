@@ -19,7 +19,7 @@
 When `exec_command` returns `Running for …` with an execution ID, follow it:
 
 ```text
-→ exec_command {"command": "set -o pipefail; cd /mnt/archil/repo && yarn test", "operationId": "test-7", "label": "unit tests", "timeoutSeconds": 1200}
+→ exec_command {"command": "cd /mnt/archil/repo && yarn test", "operationId": "test-7", "label": "unit tests", "timeoutSeconds": 1200}
 ← Execution: exe-…
   Running for 10.0s
   Next cursor: c1
@@ -63,7 +63,6 @@ Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A resu
 The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and read the log's end with `tail` in a short `exec_command`:
 
 ```bash
-set -o pipefail
 cd /mnt/archil/repo
 yarn build > /mnt/archil/logs/build.log 2>&1; status=$?
 tail -n 40 /mnt/archil/logs/build.log
@@ -75,14 +74,13 @@ exit "$status"
 Output sent to a file never reaches `read_process`. When a command must write a log, end the command by printing what you need and keep its exit code:
 
 ```bash
-set -o pipefail
 cd /mnt/archil/repo
 yarn test > /mnt/archil/logs/test.log 2>&1; status=$?
 tail -n 40 /mnt/archil/logs/test.log
 exit "$status"
 ```
 
-Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log` under `set -o pipefail`.
+Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log`. Commands run with pipefail on, so the pipeline still exits with `yarn test`'s failure.
 
 ## After a lost reply from exec_command
 
@@ -91,7 +89,7 @@ Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log` under `se
 ```text
 → list_processes {"operationId": "test-7", "includeCompleted": true}
 ← Operation test-7: found
-  - exe-… (unit tests): set -o pipefail; cd /mnt/archil/repo && yarn test
+  - exe-… (unit tests): cd /mnt/archil/repo && yarn test
     running for 42.0s, 9120 bytes output
 ```
 

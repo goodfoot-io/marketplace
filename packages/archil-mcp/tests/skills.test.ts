@@ -430,12 +430,12 @@ const REQUIRED = {
 
 /**
  * Behaviour sibling cards will ship and the manual must not claim before they
- * land: main-24 (pipefail by default), main-25 (a read_file tail mode and a
- * grep tool) and main-27 (write_file expectedEtag). When one lands, its
- * contract check below fails: delete its entry and reword the manual.
+ * land: main-25 (a read_file tail mode and a grep tool) and main-27
+ * (write_file expectedEtag). When one lands, its contract check below fails:
+ * delete its entry and reword the manual. main-24 (pipefail by default, named
+ * signals, the PATH refusal) has landed, and its behaviour is pinned as shipped.
  */
 const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [
-  { card: "main-24", claim: /pipefail (?:is )?(?:on|set|enabled) by default|pipefail is on\b/iu },
   { card: "main-25", claim: /`read_file`[^.\n]*\btail\b|\btail mode\b/iu },
   { card: "main-25", claim: /`grep`|mcp__archil__grep\b/u },
   { card: "main-27", claim: /`write_file`[^.\n]*`expectedEtag`|write_file \{[^}\n]*"expectedEtag"/u },
@@ -543,7 +543,7 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     // A long test run followed without a task, then its whole output read back.
     const run = new FakeProcess().emit("stdout", "RUN v3\n");
     h.serverless.onStart = () => run;
-    const command = "set -o pipefail; cd /mnt/archil/repo && yarn test";
+    const command = "cd /mnt/archil/repo && yarn test";
     const started = await h.manager.execCommand(
       execInput({ command, operationId: "test-7", label: "unit tests", ...compact, maxOutputBytes: 4096 }),
     );
@@ -557,10 +557,22 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     await readAs(read(executionId, { from: "start" }));
     await readAs(read(executionId, { from: "end" }));
 
-    // A command a signal ended, and one whose connection was lost.
-    h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: -1, reason: null });
-    const signalled = String((await h.manager.execCommand(execInput(compact))).executionId);
-    await readAs(read(signalled, { until: "exit", waitSeconds: 5 }));
+    // Signal deaths: unnamed (-1), and 128+N named, with and without the self-kill hint, and a SIGPIPE.
+    for (const [signalCommand, exitCode] of [
+      ["yarn build", -1],
+      ["yarn build", 137],
+      ["sqlite3 cache.db .tables", 135],
+      ["pkill -f worker; wait", 143],
+      ["sleep 5 & kill $!; wait", 137],
+      ["git log | head -n 1", 141],
+    ] as const) {
+      h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode, reason: null });
+      const signalled = String(
+        (await h.manager.execCommand(execInput({ ...compact, command: signalCommand }))).executionId,
+      );
+      await readAs(read(signalled, { until: "exit", waitSeconds: 5 }));
+    }
+    // A command whose connection was lost.
     const lost = new FakeProcess();
     h.serverless.onStart = () => lost;
     const unknown = String((await h.manager.execCommand(execInput(compact))).executionId);
@@ -738,6 +750,13 @@ describe("the manual", () => {
 
   it("quotes only result text the server renders, with the cursor lines it renders", async () => {
     const rendered = await renderedResults();
+    // The PATH refusal is an argument error, so it is rendered by the server around the manager.
+    const { client } = await connect();
+    const refused = (await client.callTool({
+      name: "exec_command",
+      arguments: { command: "make", env: { PATH: "/mnt/archil/bin" } },
+    })) as { content: { type: string; text: string }[] };
+    rendered.push({ kind: "exec_command", text: refused.content.map((part) => part.text).join("\n") });
     for (const { kind, reply } of files.flatMap(({ text }) => quotedReplies(text))) {
       const pattern = new RegExp(`^${resultPattern(reply)}$`, "u");
       const headers = rendered
@@ -749,7 +768,7 @@ describe("the manual", () => {
       ).toBe(true);
     }
     const resultText =
-      /^(?:Execution:|Running for|Exited|Ended by signal|Outcome unknown|Failed to start|Output loss|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier))/u;
+      /^(?:Execution:|Running for|Exited|Ended by signal|Killed by|\(the command ran|Outcome unknown|Failed to start|Output loss|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier)|Error [A-Z_]+:|Extend PATH)/u;
     for (const token of inline.filter((token) => resultText.test(token))) {
       const pattern = new RegExp(resultPattern(token), "u");
       expect(
@@ -770,8 +789,11 @@ describe("the manual", () => {
       ["continuationToken", "encoding", "limit", "lineCharOffset", "lineNumbers", "offset", "path"].sort(),
     );
     expect(keys("write_file")).toEqual(["content", "encoding", "mode", "path"]);
-    expect(Object.values(TOOL_DESCRIPTIONS).join(" ")).not.toMatch(/pipefail/u);
-    // main-24 turns pipefail on in the guest bootstrap; the script every command runs in must not set it yet.
+  });
+
+  it("states main-24's shipped shell behaviour, which the server still has", () => {
+    // pipefail is on for every command: the description says so and the launch runs Bash with it.
+    expect(TOOL_DESCRIPTIONS.exec_command).toMatch(/pipefail on/u);
     const bootstrap = buildBootstrap({
       executionId: "exe-manual",
       command: "true",
@@ -782,7 +804,11 @@ describe("the manual", () => {
       toolsDir: "/mnt/archil/.tools",
       mountRoot: "/mnt/archil",
     });
-    expect(bootstrap.script).not.toMatch(/pipefail/u);
+    expect(JSON.stringify(bootstrap)).toMatch(/-o pipefail/u);
+    expect(all).toMatch(/`pipefail` on and `errexit` off/u);
+    expect(all).toContain("`set +o pipefail`");
+    // PATH in a call's env is refused before anything starts.
+    expect(SCHEMAS.exec_command.safeParse({ command: "true", env: { PATH: "/x" } }).success).toBe(false);
   });
 
   it("carries no disk IDs, host paths or project names", () => {

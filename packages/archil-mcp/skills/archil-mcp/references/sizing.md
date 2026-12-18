@@ -15,7 +15,7 @@ Do not copy a large size onto every call: a `tail` does not need 8 vCPU.
 
 ## Signs of too little memory
 
-- `Ended by signal (exit code -1)` with little or no output from a build, compiler or test run.
+- `Killed by SIGKILL (signal 9), reported as exit code 137`, or `Ended by signal (exit code -1)`, with little or no output from a build, compiler or test run.
 - `RangeError: Array buffer allocation failed`, or a compiler or test worker that dies without an error message.
 
 Run it again once with more `memSizeMib` before looking for other causes.
