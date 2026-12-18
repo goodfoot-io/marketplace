@@ -85,36 +85,102 @@ function identifierKey(delegation: DelegationIdentifier): string {
 }
 
 /**
- * Decide which orphaned delegations may be revoked for one execution.
+ * The lifecycle stage of a listed delegation.
  *
- * @param input - Route, checked-out paths, provider delegations and ownership hints
- * @returns Exact `(clientId, inodeId)` targets that are safe to revoke, plus reasons cleanup cannot be confirmed
+ * @param delegation - A listing entry
+ * @returns `orphaned` once its client is gone, else `pending` while queued, else `active`
+ */
+export function delegationState(delegation: Delegation): DelegationState {
+  if (delegation.isOrphaned) return "orphaned";
+  return delegation.isPending ? "pending" : "active";
+}
+
+/**
+ * How a listing entry's path is shown: its canonical workspace path, or its
+ * inode when Archil resolved no path within the workspace.
+ *
+ * @param delegation - A listing entry
+ * @returns The canonical path, or `inode <n> (path unresolved)`
+ */
+export function delegationDisplayPath(delegation: Delegation): string {
+  return delegationWorkspacePath(delegation.path) ?? `inode ${String(delegation.inodeId)} (path unresolved)`;
+}
+
+/**
+ * Decide which orphaned delegations may be revoked for one execution, and
+ * which listed entries still keep its checkout from being released.
+ *
+ * Evidence comes first. Every entry of a definitive start failure's requester
+ * is revoked. An owned client's orphaned entries are revoked and its other
+ * entries are held by the execution. Exact recorded IDs follow the same rule.
+ * Without recorded IDs, the remaining clients are matched by path as before:
+ * an orphaned entry at a requested path is revoked with its client's
+ * siblings. An active or pending entry of an unidentified client at a
+ * requested path is someone else's later hold once any owned client is known;
+ * without one it blocks release and is never revoked.
+ *
+ * @param input - Route, checked-out paths, provider delegations and ownership evidence
+ * @returns Exact `(clientId, inodeId)` targets that are safe to revoke, reasons cleanup cannot be confirmed, and the entries that block release
  */
 export function selectOrphanedDelegations(input: DelegationSelectionInput): DelegationSelection {
   const targets = new Map<string, DelegationIdentifier>();
   const unresolved = new Set<string>();
+  const held = new Map<string, HeldDelegation>();
   const addTarget = (delegation: Delegation): void => {
     targets.set(identifierKey(delegation), { clientId: delegation.clientId, inodeId: delegation.inodeId });
   };
+  const addHeld = (delegation: Delegation, holder: HeldDelegation["holder"]): void => {
+    held.set(identifierKey(delegation), {
+      path: delegationDisplayPath(delegation),
+      state: delegationState(delegation),
+      holder,
+    });
+  };
+  const result = (): DelegationSelection => ({
+    targets: [...targets.values()],
+    unresolved: [...unresolved],
+    held: [...held.values()],
+  });
+
+  const requester = input.requesterClientId;
+  const owned = new Set(input.ownedClientIds ?? []);
+  if (requester !== undefined) owned.add(requester);
+  for (const entry of input.delegations) {
+    if (entry.clientId === requester) {
+      // The requester's start failed definitively; nothing it holds serves a running command.
+      addTarget(entry);
+      continue;
+    }
+    if (!owned.has(entry.clientId)) continue;
+    if (entry.isOrphaned) {
+      addTarget(entry);
+      continue;
+    }
+    addHeld(entry, "execution");
+    unresolved.add(`delegation for ${delegationDisplayPath(entry)} is still held by this execution`);
+  }
 
   if (input.recordedIds.length > 0) {
     const byId = new Map(input.delegations.map((delegation) => [identifierKey(delegation), delegation]));
     for (const id of input.recordedIds) {
       const entry = byId.get(identifierKey(id));
-      if (entry === undefined) continue;
+      if (entry === undefined || owned.has(entry.clientId)) continue;
       if (!entry.isOrphaned) {
         unresolved.add(`delegation ${id.clientId}/${String(id.inodeId)} is not orphaned yet`);
+        addHeld(entry, "execution");
         continue;
       }
       addTarget(entry);
     }
-    return { targets: [...targets.values()], unresolved: [...unresolved], held: [] };
+    return result();
   }
 
   const baseline = new Set(input.baselineClientIds ?? []);
   const ignoreActive = input.ignoreActive === true;
+  const ownedKnown = owned.size > 0;
   const candidates = input.delegations.filter(
-    (delegation) => !baseline.has(delegation.clientId) && (!ignoreActive || delegation.isOrphaned),
+    (delegation) =>
+      !owned.has(delegation.clientId) && !baseline.has(delegation.clientId) && (!ignoreActive || delegation.isOrphaned),
   );
   const requestedPaths = new Set(input.checkoutPaths);
   const matchedClients = new Set<string>();
@@ -126,7 +192,10 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     if (canonical === undefined || !requestedPaths.has(canonical)) continue;
     matchedPathEntry = true;
     if (!entry.isOrphaned) {
+      // With an owned client known, an unidentified holder here took the path after the execution.
+      if (ownedKnown) continue;
       unresolved.add(`delegation for ${canonical} is not orphaned yet`);
+      addHeld(entry, "unidentified");
       continue;
     }
     addTarget(entry);
@@ -152,6 +221,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     if (!matchedClients.has(entry.clientId)) continue;
     if (!entry.isOrphaned) {
       unresolved.add(`client ${entry.clientId} still has a delegation that is not orphaned`);
+      addHeld(entry, "execution");
       continue;
     }
     addTarget(entry);
@@ -165,7 +235,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     }
   }
 
-  return { targets: [...targets.values()], unresolved: [...unresolved], held: [] };
+  return result();
 }
 
 /**

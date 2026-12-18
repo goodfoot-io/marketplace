@@ -100,7 +100,7 @@ describe("selectOrphanedDelegations", () => {
 });
 
 describe("selection with owned clients", () => {
-  it.skip("revokes an orphaned entry of an owned client wherever it is", () => {
+  it("revokes an orphaned entry of an owned client wherever it is", () => {
     const selection = selectOrphanedDelegations({
       route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
@@ -119,7 +119,7 @@ describe("selection with owned clients", () => {
     expect(selection.held).toEqual([]);
   });
 
-  it.skip("revokes every entry of a definitive start failure's requester, active or pending", () => {
+  it("revokes every entry of a definitive start failure's requester, active or pending", () => {
     const selection = selectOrphanedDelegations({
       route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
@@ -140,7 +140,7 @@ describe("selection with owned clients", () => {
     expect(selection.held).toEqual([]);
   });
 
-  it.skip("treats an owned client's active entry as held by the execution and never revokes it", () => {
+  it("treats an owned client's active entry as held by the execution and never revokes it", () => {
     const selection = selectOrphanedDelegations({
       route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
@@ -152,7 +152,7 @@ describe("selection with owned clients", () => {
     expect(selection.held).toEqual([{ path: "/mnt/archil/project", state: "active", holder: "execution" }]);
   });
 
-  it.skip("lets an unknown client's active entry block release only when no owned client is known", () => {
+  it("lets an unknown client's active entry block release only when no owned client is known", () => {
     const later = delegation({ clientId: "later", inodeId: 9, isOrphaned: false });
     const known = selectOrphanedDelegations({
       route: "serverless",
