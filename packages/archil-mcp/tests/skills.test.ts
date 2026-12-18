@@ -23,13 +23,21 @@ import { SkillCatalogError } from "@modelcontextprotocol/server/ext/skills";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { parseConfig } from "../src/config.js";
-import { buildInputSchemas, TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
+import {
+  buildInputSchemas,
+  type ListInput,
+  type ReadInput,
+  TOOL_DESCRIPTIONS,
+  TOOL_NAMES,
+  type ToolName,
+} from "../src/contracts.js";
 import { DEFAULT_RECOVERY, DomainError } from "../src/errors.js";
+import { renderResult } from "../src/response-text.js";
 import { startServer } from "../src/serve.js";
 import type { ServerEra } from "../src/server.js";
 import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills, skillsRootFor } from "../src/skills.js";
 import { StartupError } from "../src/startup.js";
-import { SilentLogger } from "./support/fakes.js";
+import { createHarness, execInput, FakeProcess, SilentLogger, until } from "./support/fakes.js";
 import {
   type Connection,
   closeConnections,
@@ -434,6 +442,179 @@ const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [
 /** Lowercase snake-case names the manual may use that are not tools: folders it tells commands to skip. */
 const NOT_TOOLS = ["node_modules"];
 
+/** camelCase names the manual may use that are not parameters, such as a config key; none today. */
+const NOT_PARAMETERS: readonly string[] = [];
+
+/** The schemas every example call is checked against, with the package's default sizes. */
+const SCHEMAS = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 });
+
+/**
+ * Every `<tool> {…}` call written in the manual, with where its JSON sits.
+ *
+ * @param text - Manual text
+ * @returns Each call's tool, its JSON text and the JSON's start and end offsets
+ */
+function exampleCalls(text: string): { tool: string; json: string; start: number; end: number }[] {
+  const calls: { tool: string; json: string; start: number; end: number }[] = [];
+  for (const match of text.matchAll(/\b([a-z]+(?:_[a-z]+)+) \{/gu)) {
+    const start = (match.index ?? 0) + (match[1]?.length ?? 0) + 1;
+    let depth = 0;
+    let quoted = false;
+    let end = start;
+    for (; end < text.length; end++) {
+      const char = text[end];
+      if (quoted) {
+        if (char === "\\") end++;
+        else if (char === '"') quoted = false;
+      } else if (char === '"') quoted = true;
+      else if (char === "{") depth++;
+      else if (char === "}" && --depth === 0) break;
+    }
+    calls.push({ tool: match[1] ?? "", json: text.slice(start, end + 1), start, end: end + 1 });
+  }
+  return calls;
+}
+
+/**
+ * A pattern for result text quoted in the manual: digits stand for any number,
+ * `exe-…` for any execution ID, a cursor for any cursor, `<n>`, `<t>` and
+ * `<id>` and `<reason>` for any value, and any other `…` for any text.
+ *
+ * @param quoted - Result text as the manual quotes it
+ * @returns The source of a regular expression matching what the server could print
+ */
+function resultPattern(quoted: string): string {
+  return quoted
+    .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
+    .replace(/exe-…/gu, "exe-\\S+")
+    .replace(/(Next cursor: )\S+/gu, "$1\\S+")
+    .replace(/<(?:n|t|id|reason)>/gu, ".+?")
+    .replace(/…/gu, ".*")
+    .replace(/\d+(?:\\\.\d+)?/gu, "\\d+(?:\\.\\d+)?");
+}
+
+/**
+ * What kind of call a result answers: the tool, and for `read_process` the
+ * position it reads from, since each position renders a different state line.
+ *
+ * @param tool - The tool called
+ * @param args - Its arguments
+ * @returns A key such as `read_process until:exit`
+ */
+function callKind(tool: string, args: Record<string, unknown>): string {
+  if (tool !== "read_process") return tool;
+  if (args.cursor !== undefined) return "read_process cursor";
+  if (args.from !== undefined) return `read_process from:${String(args.from)}`;
+  if (args.until === "exit") return "read_process until:exit";
+  return "read_process";
+}
+
+/**
+ * Drive the real execution manager over the provider fakes through every
+ * situation the manual quotes a result for, and render each compact result
+ * with the real renderer.
+ *
+ * @returns Each rendered result, as the model would read it, with the kind of call that produced it
+ */
+async function renderedResults(): Promise<{ kind: string; text: string }[]> {
+  const h = createHarness({ limits: { initialObservationSeconds: 0 }, outputQuietMs: 20 });
+  const compact = { verbose: false, maxOutputBytes: 64, raw: false } as const;
+  const read = (executionId: string, overrides: Partial<ReadInput>): ReadInput => ({
+    executionId,
+    waitSeconds: 0,
+    ...compact,
+    ...overrides,
+  });
+  const list = (overrides: Partial<ListInput>): ListInput => ({
+    includeCompleted: true,
+    includeServerInfo: false,
+    limit: 100,
+    verbose: false,
+    ...overrides,
+  });
+  const rendered: { kind: string; text: string }[] = [];
+  const add = (tool: string, args: Record<string, unknown>, result: Record<string, unknown>) =>
+    rendered.push({ kind: callKind(tool, args), text: renderResult(result) });
+  const readAs = async (input: ReadInput) => add("read_process", input, await h.manager.readProcess(input));
+  const listAs = async (input: ListInput) => add("list_processes", input, await h.manager.listProcesses(input));
+  try {
+    // A long test run followed without a task, then its whole output read back.
+    const run = new FakeProcess().emit("stdout", "RUN v3\n");
+    h.serverless.onStart = () => run;
+    const command = "set -o pipefail; cd /mnt/archil/repo && yarn test";
+    const started = await h.manager.execCommand(
+      execInput({ command, operationId: "test-7", label: "unit tests", ...compact, maxOutputBytes: 4096 }),
+    );
+    add("exec_command", {}, started);
+    const executionId = String(started.executionId);
+    run.emit("stdout", "test output line\n".repeat(20));
+    await listAs(list({ operationId: "test-7" }));
+    await readAs(read(executionId, { until: "exit", waitSeconds: 1 }));
+    run.emit("stdout", "1 failed\n").finish({ status: "completed", exitCode: 1, reason: null });
+    await readAs(read(executionId, { until: "exit", waitSeconds: 5 }));
+    await readAs(read(executionId, { from: "start" }));
+    await readAs(read(executionId, { from: "end" }));
+
+    // A command a signal ended, and one whose connection was lost.
+    h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: -1, reason: null });
+    const signalled = String((await h.manager.execCommand(execInput(compact))).executionId);
+    await readAs(read(signalled, { until: "exit", waitSeconds: 5 }));
+    const lost = new FakeProcess();
+    h.serverless.onStart = () => lost;
+    const unknown = String((await h.manager.execCommand(execInput(compact))).executionId);
+    lost.emit("stdout", "partial\n").breakStream();
+    await until(async () => (await h.manager.readProcess(read(unknown, {}))).status === "unknown");
+    await readAs(read(unknown, { until: "exit" }));
+
+    // Lookups that find nothing: never seen, and evicted after 64 newer completed executions.
+    await listAs(list({ operationId: "never-seen" }));
+    h.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    for (let index = 0; index < 64; index++) {
+      const done = String((await h.manager.execCommand(execInput(compact))).executionId);
+      await until(async () => (await h.manager.readProcess(read(done, {}))).status === "exited");
+    }
+    await listAs(list({ operationId: "test-7" }));
+  } finally {
+    await h.manager.shutdown(2000);
+    h.dispose();
+  }
+  return rendered;
+}
+
+/**
+ * The replies in the manual's transcripts: each `←` reply up to its
+ * `Output:` line, with the transcript's indentation removed, and the kind of
+ * the `→` call it answers.
+ *
+ * @param text - Manual text
+ * @returns Each reply's lines before its output, with its call's kind
+ */
+function quotedReplies(text: string): { kind: string; reply: string }[] {
+  const replies: { kind: string; reply: string }[] = [];
+  for (const block of text.matchAll(/```text\n([\s\S]*?)```/gu)) {
+    let kind = "";
+    let current: string[] | undefined;
+    const close = () => {
+      if (current !== undefined) replies.push({ kind, reply: current.join("\n") });
+      current = undefined;
+    };
+    for (const line of (block[1] ?? "").split("\n")) {
+      if (line.startsWith("→ ")) {
+        close();
+        const [call] = exampleCalls(line);
+        kind = call === undefined ? "" : callKind(call.tool, JSON.parse(call.json) as Record<string, unknown>);
+      } else if (line.startsWith("← ")) {
+        close();
+        current = [line.slice(2)];
+      } else if (current !== undefined && line.startsWith("  ") && !line.startsWith("  Output:")) {
+        current.push(line.slice(2));
+      } else close();
+    }
+    close();
+  }
+  return replies;
+}
+
 /**
  * Every parameter name the published tools accept, nested edit keys included.
  *
@@ -500,17 +681,64 @@ describe("the manual", () => {
       if (tool !== undefined && tool !== "") expect(TOOL_NAMES, token).toContain(tool);
     }
     for (const match of all.matchAll(/"(\w+)":/gu)) expect(parameters, match[1]).toContain(match[1]);
+    for (const token of inline)
+      if (/^[a-z]+[A-Z][A-Za-z]*$/u.test(token) && !NOT_PARAMETERS.includes(token))
+        expect(parameters, token).toContain(token);
+  });
+
+  it("writes every example call so that its tool's published schema accepts it", () => {
+    for (const { file, text } of files) {
+      const calls = exampleCalls(text);
+      for (const call of calls) {
+        expect(TOOL_NAMES, `${file}: ${call.tool}`).toContain(call.tool);
+        const parsed = SCHEMAS[call.tool as ToolName].safeParse(JSON.parse(call.json));
+        expect(parsed.success, `${file}: ${call.tool} ${call.json}: ${parsed.error?.message ?? ""}`).toBe(true);
+      }
+      // Every JSON object in the manual is an example call, so none escapes this check.
+      for (const match of text.matchAll(/\{"/gu)) {
+        const at = match.index ?? 0;
+        expect(
+          calls.some((call) => call.start <= at && at < call.end),
+          `${file}: JSON at ${at} is not a <tool> {…} call`,
+        ).toBe(true);
+      }
+    }
+  });
+
+  it("quotes only result text the server renders, with the cursor lines it renders", async () => {
+    const rendered = await renderedResults();
+    for (const { kind, reply } of files.flatMap(({ text }) => quotedReplies(text))) {
+      const pattern = new RegExp(`^${resultPattern(reply)}$`, "u");
+      const headers = rendered
+        .filter((result) => result.kind === kind)
+        .map((result) => result.text.split("\nOutput:")[0] ?? "");
+      expect(
+        headers.some((header) => pattern.test(header)),
+        `no rendered ${kind} result matches\n${reply}\nrendered:\n${headers.join("\n---\n")}`,
+      ).toBe(true);
+    }
+    const resultText =
+      /^(?:Execution:|Running for|Exited|Ended by signal|Outcome unknown|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier))/u;
+    for (const token of inline.filter((token) => resultText.test(token))) {
+      const pattern = new RegExp(resultPattern(token), "u");
+      expect(
+        rendered.some((result) => pattern.test(result.text)),
+        `no rendered result contains ${token}`,
+      ).toBe(true);
+    }
   });
 
   it("claims no behaviour that has not shipped", () => {
     for (const { card, claim } of UNSHIPPED) expect(all, `${card}: ${claim.source}`).not.toMatch(claim);
     // The contract still lacks each feature; when a card lands, the matching check fails and its entry goes.
+    // A new read_file or write_file parameter of any name, or a grep tool, means a sibling card landed.
+    const keys = (tool: ToolName) =>
+      Object.keys((z.toJSONSchema(SCHEMAS[tool], { io: "input" }) as { properties?: object }).properties ?? {}).sort();
     expect(TOOL_NAMES).not.toContain("grep");
-    expect(parameterNames()).not.toContain("tail");
-    const writeFile = z.toJSONSchema(
-      buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 }).write_file,
-    ) as { properties?: Record<string, unknown> };
-    expect(Object.keys(writeFile.properties ?? {})).not.toContain("expectedEtag");
+    expect(keys("read_file")).toEqual(
+      ["continuationToken", "encoding", "limit", "lineCharOffset", "lineNumbers", "offset", "path"].sort(),
+    );
+    expect(keys("write_file")).toEqual(["content", "encoding", "mode", "path"]);
     expect(Object.values(TOOL_DESCRIPTIONS).join(" ")).not.toMatch(/pipefail/u);
   });
 
