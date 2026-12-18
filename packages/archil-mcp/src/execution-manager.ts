@@ -388,6 +388,13 @@ interface ExecutionRecord {
   waiters: Set<() => void>;
   /** When output last arrived from the provider, or 0 before any has. */
   lastOutputAt: number;
+  /**
+   * When the server last heard from the execution, in epoch milliseconds:
+   * acceptance, then output, the start, the exit frame, an accepted kill, an
+   * acknowledged input or a dedicated reattach. An `unknown` record's elapsed
+   * time stops here.
+   */
+  lastContactAt: number;
   /** When the record last changed state, in epoch milliseconds. */
   changedAt: number;
   /** The task following this execution, or null when none was returned. */
@@ -1008,6 +1015,7 @@ export class ExecutionManager {
       watchdog: null,
       waiters: new Set(),
       lastOutputAt: 0,
+      lastContactAt: now,
       changedAt: now,
       task: null,
     };
@@ -1707,6 +1715,7 @@ export class ExecutionManager {
         await sleep(500 * 2 ** attempt);
         current = await sandbox.attach(process.id, this.providerOffset(record));
         record.process = current;
+        record.lastContactAt = Date.now();
         this.deps.logger.event("execution.reattached", { executionId: record.executionId, attempt: attempt + 1 });
       } catch (error) {
         this.deps.logger.event("execution.reattach_failed", {
@@ -1953,6 +1962,7 @@ export class ExecutionManager {
         this.captureHead(record, data);
         if (record.terminal || chunk.stream === "stderr") record.errorTail = keepTail(record.errorTail, data);
         record.lastOutputAt = Date.now();
+        record.lastContactAt = record.lastOutputAt;
         this.appendOutput(record, stream, data);
         this.providerOffsets.set(record.executionId, Math.max(expected, chunk.offset + chunk.data.byteLength));
         this.notify(record);
@@ -2027,6 +2037,7 @@ export class ExecutionManager {
   private recordExit(record: ExecutionRecord, exit: RemoteExit): void {
     if (record.headState !== "bootstrap") this.releaseHeldOutput(record);
     record.exitedAt = Date.now();
+    record.lastContactAt = record.exitedAt;
     record.providerExitStatus = exit.status;
     this.consumeCheckinMarker(record);
     record.stdinClosed = true;
@@ -2165,6 +2176,7 @@ export class ExecutionManager {
   private markRunning(record: ExecutionRecord): void {
     record.status = "running";
     record.startedAt = Date.now();
+    record.lastContactAt = record.startedAt;
     this.deps.logger.event("execution.running", {
       executionId: record.executionId,
       route: record.route,
@@ -2360,7 +2372,10 @@ export class ExecutionManager {
     const process = record.process;
     if (process === null || record.status !== "running") return;
     record.kill ??= process.kill().then(
-      () => true,
+      () => {
+        record.lastContactAt = Date.now();
+        return true;
+      },
       (error: unknown) => {
         this.deps.logger.event("execution.kill_failed", {
           executionId: record.executionId,
@@ -2415,6 +2430,7 @@ export class ExecutionManager {
     if (process !== null && (record.status === "running" || record.status === "unknown")) {
       try {
         await process.kill();
+        record.lastContactAt = Date.now();
       } catch (error) {
         this.deps.logger.event("execution.kill_failed", {
           executionId: record.executionId,
@@ -2614,6 +2630,7 @@ export class ExecutionManager {
         try {
           if (write.bytes.byteLength > 0) await process.sendInput(write.bytes);
           if (write.closeStdin) await process.closeStdin();
+          record.lastContactAt = Date.now();
           this.settleWrite(
             record,
             write,
@@ -3336,6 +3353,7 @@ export class ExecutionManager {
       ...(record.status === "unknown" ? { operationId: record.operationId } : {}),
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
       elapsedSeconds: this.elapsedSeconds(record),
+      ...this.contactGap(record),
       ...(record.status === "running"
         ? { quietSeconds: tenths(Date.now() - quietSince), outputSeen: record.lastOutputAt > 0 }
         : {}),
@@ -3415,7 +3433,9 @@ export class ExecutionManager {
       startedAt: iso(record.startedAt),
       exitedAt: iso(record.exitedAt),
       deadlineAt: iso(record.deadlineAt),
+      lastContactAt: iso(record.lastContactAt),
       elapsedSeconds: this.elapsedSeconds(record),
+      ...this.contactGap(record),
       ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
       timeoutSeconds: record.timeoutSeconds,
       timeoutReached: this.timeoutReached(record),
@@ -3463,16 +3483,31 @@ export class ExecutionManager {
 
   /**
    * Seconds from acceptance to the command's end, or to now while it is still
-   * active, to a tenth of a second.
+   * active, to a tenth of a second. An `unknown` record is measured to its
+   * last contact: what happened after it is not known, so it is not counted.
    *
    * @param record - Execution being reported
    * @returns Elapsed seconds, rounded to one decimal place
    */
   private elapsedSeconds(record: ExecutionRecord): number {
     const end =
-      record.exitedAt ??
-      (record.status === "starting" || record.status === "running" ? Date.now() : (record.completedAt ?? Date.now()));
+      record.status === "unknown"
+        ? record.lastContactAt
+        : (record.exitedAt ??
+          (record.status === "starting" || record.status === "running"
+            ? Date.now()
+            : (record.completedAt ?? Date.now())));
     return Math.round(Math.max(0, end - record.createdAt) / 100) / 10;
+  }
+
+  /**
+   * How long ago the server last heard from an execution whose outcome is unknown.
+   *
+   * @param record - Execution being reported
+   * @returns `sinceContactSeconds` for an `unknown` record; nothing otherwise
+   */
+  private contactGap(record: ExecutionRecord): { sinceContactSeconds?: number } {
+    return record.status === "unknown" ? { sinceContactSeconds: tenths(Date.now() - record.lastContactAt) } : {};
   }
 
   /**
@@ -3560,6 +3595,8 @@ export class ExecutionManager {
     if (record.stopReason === "timeout") return true;
     // A command that never started has no run for the deadline to end.
     if (record.status === "failedToStart") return false;
+    // A lost run is known to have reached its deadline only if the server heard from it that late.
+    if (record.status === "unknown") return record.lastContactAt >= record.deadlineAt;
     return Date.now() >= record.deadlineAt && (record.exitedAt === null || record.exitedAt >= record.deadlineAt);
   }
 

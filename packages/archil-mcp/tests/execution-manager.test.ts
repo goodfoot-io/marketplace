@@ -3372,3 +3372,70 @@ describe("execution handles", () => {
     running.finish({ status: "completed", exitCode: 0, reason: null });
   });
 });
+
+describe("contact time", () => {
+  it("freezes elapsed time at the last contact once the connection is lost, and reports the gap", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", "working\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "sleep 600", timeoutSeconds: 600, stdin: true, verbose: false }),
+    )) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).totalOutputBytes === 8);
+    const contact = Date.parse(
+      String((await h.manager.readProcess(read(started.executionId, { from: "start" }))).lastContactAt),
+    );
+    process.breakStream();
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "unknown");
+    const lostAt = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(lostAt + 120_000);
+    try {
+      const compact = await h.manager.readProcess(read(started.executionId, { verbose: false }));
+      expect(compact).toMatchObject({ status: "unknown" });
+      expect(compact.elapsedSeconds).toBeLessThan(5);
+      expect(compact.sinceContactSeconds).toBeGreaterThanOrEqual(120);
+      expect(compact).not.toHaveProperty("timeoutReached");
+      expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
+      const verbose = await h.manager.readProcess(read(started.executionId));
+      expect(Date.parse(String(verbose.lastContactAt))).toBe(contact);
+      expect(verbose.elapsedSeconds).toBe(compact.elapsedSeconds);
+      expect(verbose.sinceContactSeconds).toBe(compact.sinceContactSeconds);
+      expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+
+      // A run lost well before its deadline is not reported as timed out once the deadline passes.
+      clock.mockReturnValue(lostAt + 700_000);
+      const past = await h.manager.readProcess(read(started.executionId));
+      expect(past).toMatchObject({ status: "unknown", timeoutReached: false });
+      expect(past.elapsedSeconds).toBe(compact.elapsedSeconds);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("reports no contact gap while the command runs, and advances contact on acknowledged input", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "cat", stdin: true }))) as Execution;
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "running");
+    const before = await h.manager.readProcess(read(started.executionId));
+    expect(before).not.toHaveProperty("sinceContactSeconds");
+    expect(await h.manager.readProcess(read(started.executionId, { verbose: false }))).not.toHaveProperty(
+      "sinceContactSeconds",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await h.manager.writeStdin(write(started.executionId, { data: "x\n" }));
+    const after = await h.manager.readProcess(read(started.executionId));
+    expect(Date.parse(String(after.lastContactAt))).toBeGreaterThan(Date.parse(String(before.lastContactAt)));
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("counts an unknown start from acceptance, the only contact it had", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    expect(started).toMatchObject({ status: "unknown", lastContactAt: started.createdAt, elapsedSeconds: 0 });
+  });
+});

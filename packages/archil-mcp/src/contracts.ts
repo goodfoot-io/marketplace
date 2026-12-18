@@ -752,6 +752,13 @@ const startingForSeconds = z
   .describe(
     "Present while status is starting and the start has taken 30 seconds or more: seconds since the execution was accepted. Archil has not confirmed that the command started.",
   );
+const sinceContactSeconds = z
+  .number()
+  .min(0)
+  .optional()
+  .describe(
+    "Present while status is unknown: seconds since the server last heard from the execution. elapsedSeconds stops at that last contact.",
+  );
 /**
  * State fields of the default, compact execution page and listing entry, in
  * the order they are returned. Optional fields
@@ -775,6 +782,7 @@ const compactState = {
   exitReason: z.string().optional(),
   stdinOpen: z.boolean().optional(),
   elapsedSeconds: z.number().min(0),
+  sinceContactSeconds,
   startingForSeconds,
   cleanup: cleanupState.optional(),
   durability: durabilityState.optional(),
@@ -861,7 +869,13 @@ const executionSummary = {
   startedAt: z.string().nullable(),
   exitedAt: z.string().nullable(),
   deadlineAt: z.string(),
+  lastContactAt: z
+    .string()
+    .describe(
+      "When the server last heard from the execution: its acceptance, output, start, exit, an accepted stop or acknowledged input.",
+    ),
   elapsedSeconds: z.number().min(0),
+  sinceContactSeconds,
   startingForSeconds,
   timeoutSeconds: z.number().int(),
   timeoutReached: z.boolean(),
