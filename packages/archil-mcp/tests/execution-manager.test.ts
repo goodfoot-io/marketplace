@@ -3005,6 +3005,78 @@ describe("result header review findings", () => {
       `${unread} bytes after are unread (the last ${String(next.unreadShownBefore)} of them were shown as an earlier result's tail)`,
     );
     expect(OUTPUT_SCHEMAS.read_process.safeParse(next).success).toBe(true);
+    // The mark travels on: the page after that still neither repeats the tail nor forgets it was shown.
+    const third = await h.manager.readProcess(
+      read(id, { verbose: false, cursor: String(next.nextCursor), maxOutputBytes: 4096 }),
+    );
+    expect(third).not.toHaveProperty("tail");
+    expect(third.unreadShownBefore).toBe(Number(third.outputEnd) - tail.from);
+  });
+
+  it("gives the tail to a cursor read after a write_stdin result that saw the run end without one", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = await h.manager.execCommand(execInput({ verbose: false, stdin: true }));
+    const id = String(started.executionId);
+    await until(async () => (await h.manager.readProcess(read(id))).status === "running");
+    // The program answers the input with 60 KB and exits. The write's page is not full at 64 KiB, so it waits
+    // and sees the end; the 40,000-byte result budget then shrinks it, leaving bytes unread.
+    const answer = `${"x".repeat(59_000)}\nERROR at end\n`;
+    process.sendInput = async () => {
+      process.emit("stdout", answer).finish({ status: "completed", exitCode: 3, reason: null });
+    };
+    const written = await h.manager.writeStdin(
+      write(id, { data: "quit\n", verbose: false, waitSeconds: 2, maxOutputBytes: 65_536 }),
+    );
+    expect(written.status).toBe("exited");
+    expect(written).not.toHaveProperty("tail");
+    expect(Number(written.unreadBytes)).toBeGreaterThan(0);
+    const next = await h.manager.readProcess(
+      read(id, { verbose: false, cursor: String(written.nextCursor), until: "exit", maxOutputBytes: 4096 }),
+    );
+    expect(next.tail).toBeDefined();
+    expect(next).not.toHaveProperty("unreadShownBefore");
+    expect(renderResult(next)).toContain("ERROR at end");
+  });
+
+  it("gives the tail to every caller that reads with the same unmarked cursor, concurrently", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", "start\n");
+    h.serverless.onStart = () => process;
+    const started = await h.manager.execCommand(execInput({ verbose: false, waitSeconds: 0 }));
+    const id = String(started.executionId);
+    await until(async () => outputText(await h.manager.readProcess(read(id, { from: "start" }))) === "start\n");
+    const running = await h.manager.readProcess(read(id, { verbose: false, from: "start" }));
+    const cursor = String(running.nextCursor);
+    const reads = [1, 2].map(() =>
+      h.manager.readProcess(
+        read(id, { verbose: false, cursor, until: "exit", waitSeconds: 2, maxOutputBytes: 24_576 }),
+      ),
+    );
+    setTimeout(() => process.emit("stdout", body).finish({ status: "completed", exitCode: 3, reason: null }), 20);
+    for (const result of await Promise.all(reads)) {
+      expect(result.tail).toBeDefined();
+      expect(result).not.toHaveProperty("unreadShownBefore");
+      expect(renderResult(result)).not.toContain("earlier result's tail");
+    }
+  });
+
+  it("gives the tail to the cursor read after a page the result budget shrank below a tail", async () => {
+    // At 1600 bytes the first page's long Run line leaves no room for a 256-byte tail; the next page has room.
+    const h = harness({ limits: { resultBytes: 1600 } });
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", body).finishLater({ status: "completed", exitCode: 3, reason: null });
+    const first = await h.manager.execCommand(
+      execInput({ verbose: false, maxOutputBytes: 65_536, operationId: "o".repeat(120) }),
+    );
+    expect(first.status).toBe("exited");
+    expect(first).not.toHaveProperty("tail");
+    const next = await h.manager.readProcess(
+      read(String(first.executionId), { verbose: false, cursor: String(first.nextCursor), maxOutputBytes: 65_536 }),
+    );
+    expect(next.tail).toBeDefined();
+    expect(renderedBytes(next)).toBeLessThanOrEqual(1600);
   });
 
   it("points a verbose caller with a foreign cursor at the Page: line's next cursor", async () => {

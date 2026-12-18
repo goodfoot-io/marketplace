@@ -76,6 +76,28 @@ describe("cursor codec", () => {
     expect(() => codec.sealCursor(0, 1)).toThrow(RangeError);
     expect(() => codec.sealCursor(7, -1)).toThrow(RangeError);
     expect(() => codec.sealCursor(7, 1.5)).toThrow(RangeError);
+    expect(() => codec.sealCursor(7, 1, -1)).toThrow(RangeError);
+  });
+
+  it("carries a tail-shown mark under the MAC, so it cannot be added, stripped or moved", () => {
+    const codec = new TokenCodec();
+    const marked = codec.sealCursor(7, 42, 30_000);
+    expect(codec.openCursor(marked)).toEqual({ execution: 7, position: 42, tailShownFrom: 30_000 });
+    expect(codec.openCursor(codec.sealCursor(7, 42))).toEqual({ execution: 7, position: 42 });
+    expect(codec.sealCursor(0xffff_ffff, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER).length).toBeLessThanOrEqual(
+      42,
+    );
+    const bytes = Buffer.from(marked, "base64url");
+    // Version 1 with the mark's bytes still attached, then the mark bytes dropped under version 2.
+    const downgraded = Buffer.from(bytes);
+    downgraded[0] = 1;
+    expect(codec.openCursor(downgraded.toString("base64url"))).toBeUndefined();
+    const stripped = Buffer.concat([bytes.subarray(0, 6), bytes.subarray(bytes.length - 8)]);
+    expect(codec.openCursor(stripped.toString("base64url"))).toBeUndefined();
+    const moved = Buffer.from(bytes);
+    moved[7] = (moved[7] ?? 0) ^ 1;
+    expect(codec.openCursor(moved.toString("base64url"))).toBeUndefined();
+    expect(new TokenCodec().openCursor(marked)).toBeUndefined();
   });
 });
 

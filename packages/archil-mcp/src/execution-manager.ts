@@ -357,10 +357,6 @@ interface ExecutionRecord {
   changedAt: number;
   /** The task following this execution, or null when none was returned. */
   task: TaskBinding | null;
-  /** Whether a result has already reported the execution as ended, so a later page is not a first look. */
-  endReported: boolean;
-  /** Where the tail preview an earlier result carried began, or null when none was carried. */
-  tailShownFrom: number | null;
 }
 
 /** Which part of the output a result carries and in what form. */
@@ -390,6 +386,13 @@ interface PageRequest {
    * tail preview; false for write_stdin, whose page answers one input.
    */
   tailPreview: boolean;
+  /** Whether the page starts at a cursor the caller passed. */
+  viaCursor: boolean;
+  /**
+   * Where a tail preview begins that the caller's cursor says it has already
+   * seen; undefined when the cursor carries no such mark or none was passed.
+   */
+  tailShownFrom: number | undefined;
 }
 
 /** Where a response's output page begins, captured when the call starts. */
@@ -925,8 +928,6 @@ export class ExecutionManager {
       lastOutputAt: 0,
       changedAt: now,
       task: null,
-      endReported: false,
-      tailShownFrom: null,
     };
     this.records.set(executionId, record);
     this.orderOf(record);
@@ -994,6 +995,8 @@ export class ExecutionManager {
       calledAt,
       runFacts: true,
       tailPreview: true,
+      viaCursor: false,
+      tailShownFrom: undefined,
     };
   }
 
@@ -2191,10 +2194,8 @@ export class ExecutionManager {
     // The page starts where the response to this input can begin, unless the caller names an earlier position;
     // it waits for output past the current end either way.
     const transcript = record.transcript;
-    const position =
-      input.cursor === undefined
-        ? transcript.latestPageStart(record.terminal)
-        : this.position(record, input.cursor, "write");
+    const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "write");
+    const position = opened === undefined ? transcript.latestPageStart(record.terminal) : opened.position;
     const start: PageOrigin = {
       position,
       wakeAt: input.cursor === undefined ? transcript.latest : position,
@@ -2207,7 +2208,14 @@ export class ExecutionManager {
           throw new DomainError("WRITE_CONFLICT", `writeId ${input.writeId} was used with different input.`, {
             context: { executionId: record.executionId },
           });
-        return this.respondToWrite(record, existing, true, input, { ...start, calledAt }, signal);
+        return this.respondToWrite(
+          record,
+          existing,
+          true,
+          input,
+          { ...start, calledAt, tailShownFrom: opened?.tailShownFrom },
+          signal,
+        );
       }
     }
     if (!record.stdinRequested)
@@ -2255,7 +2263,14 @@ export class ExecutionManager {
     while (!write.settled && Date.now() < deadline)
       await this.waitFor(record, deadline - Date.now(), undefined, () => write.settled);
     this.trimWrites(record);
-    return this.respondToWrite(record, write, false, input, { ...start, calledAt }, signal);
+    return this.respondToWrite(
+      record,
+      write,
+      false,
+      input,
+      { ...start, calledAt, tailShownFrom: opened?.tailShownFrom },
+      signal,
+    );
   }
 
   /**
@@ -2266,7 +2281,7 @@ export class ExecutionManager {
    * @param write - The write being reported, new or replayed
    * @param replayed - Whether a repeated writeId matched this write
    * @param input - The write_stdin arguments
-   * @param start - Transcript position the page starts at, and when the call began
+   * @param start - Transcript position the page starts at, when the call began, and the cursor's tail mark
    * @param signal - Request abort signal; aborting ends only the wait
    * @returns The input result
    */
@@ -2275,7 +2290,7 @@ export class ExecutionManager {
     write: WriteRecord,
     replayed: boolean,
     input: WriteInput,
-    start: PageOrigin & { calledAt: number },
+    start: PageOrigin & { calledAt: number; tailShownFrom: number | undefined },
     signal: AbortSignal | undefined,
   ): Promise<Record<string, unknown>> {
     const waitSeconds = write.deliveryStatus === "handedOff" ? this.cappedWait(input.waitSeconds) : 0;
@@ -2301,6 +2316,8 @@ export class ExecutionManager {
       calledAt: start.calledAt,
       runFacts: false,
       tailPreview: false,
+      viaCursor: input.cursor !== undefined,
+      tailShownFrom: start.tailShownFrom,
     };
     return this.fittedPage(record, page, (fields) =>
       input.verbose
@@ -2409,9 +2426,10 @@ export class ExecutionManager {
     // A tail read waits for output beyond what exists now, then reads the end as it stands on return;
     // a read from the start replays from the earliest retained byte; a read from now starts before any
     // character or terminal escape sequence the output has only begun.
+    const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "read");
     const start =
-      input.cursor !== undefined
-        ? this.position(record, input.cursor, "read")
+      opened !== undefined
+        ? opened.position
         : input.from === "start"
           ? record.transcript.earliest
           : tail
@@ -2445,6 +2463,8 @@ export class ExecutionManager {
       calledAt,
       runFacts: options.runFacts === true,
       tailPreview: true,
+      viaCursor: opened !== undefined,
+      tailShownFrom: opened?.tailShownFrom,
     });
   }
 
@@ -2453,8 +2473,8 @@ export class ExecutionManager {
     const record = this.lookup(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
-    const start =
-      input.cursor === undefined ? record.transcript.earliest : this.position(record, input.cursor, "terminate");
+    const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "terminate");
+    const start = opened === undefined ? record.transcript.earliest : opened.position;
     const waitSeconds = this.cappedWait(input.waitSeconds);
     const finished = record.status === "exited" || record.status === "failedToStart";
     const awaitsCleanup = record.cleanup.status !== "confirmed";
@@ -2482,6 +2502,8 @@ export class ExecutionManager {
       calledAt,
       runFacts: false,
       tailPreview: true,
+      viaCursor: opened !== undefined,
+      tailShownFrom: opened?.tailShownFrom,
     });
   }
 
@@ -2702,28 +2724,6 @@ export class ExecutionManager {
     request: PageRequest,
     assemble: (fields: Record<string, unknown>) => Record<string, unknown>,
   ): Record<string, unknown> {
-    const result = this.fitPage(record, request, assemble);
-    // Recorded only for the result returned, never for the candidates measured on the way.
-    if (this.ended(record)) record.endReported = true;
-    const tail = result.tail as { from?: unknown } | undefined;
-    if (typeof tail?.from === "number") record.tailShownFrom = tail.from;
-    return result;
-  }
-
-  /**
-   * Find the largest page that fits, as {@link fittedPage} describes.
-   *
-   * @param record - Execution being reported
-   * @param request - Requested page and form
-   * @param assemble - Wraps the page fields in the result's other fixed fields
-   * @returns The largest page that fits the result budget
-   * @throws {DomainError} RESOURCE_UNAVAILABLE when even the fixed metadata exceeds the budget
-   */
-  private fitPage(
-    record: ExecutionRecord,
-    request: PageRequest,
-    assemble: (fields: Record<string, unknown>) => Record<string, unknown>,
-  ): Record<string, unknown> {
     const limit = this.deps.config.limits.resultBytes;
     const build = (maxOutputBytes: number): Record<string, unknown> =>
       assemble(
@@ -2789,7 +2789,7 @@ export class ExecutionManager {
       const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};
       return {
         readFromCursor: this.cursor(record, position),
-        nextCursor: this.cursor(record, page.next),
+        nextCursor: this.cursor(record, page.next, request.tailShownFrom),
         earliestCursor: this.cursor(record, transcript.earliest),
         latestCursor: this.cursor(record, transcript.latest),
         outputBytes: page.bytes,
@@ -2804,11 +2804,13 @@ export class ExecutionManager {
     const preview = this.tailPreview(record, request, position, page);
     const head = preview?.head ?? page;
     const live = record.status === "starting" || record.status === "running";
-    // Bytes after this page that an earlier result already showed as its tail preview.
+    // Bytes after this page that the tail preview the caller's cursor names already showed.
     const shownBefore =
-      preview === undefined && record.tailShownFrom !== null && transcript.latest > head.next
-        ? transcript.latest - Math.max(head.next, record.tailShownFrom)
+      preview === undefined && request.tailShownFrom !== undefined && transcript.latest > head.next
+        ? Math.max(0, transcript.latest - Math.max(head.next, request.tailShownFrom))
         : 0;
+    // The next cursor remembers a tail this result carried, or one an earlier result on the way carried.
+    const tailMark = preview === undefined ? request.tailShownFrom : Number(preview.tail.from);
     return {
       ...this.compactState(record),
       ...(request.runFacts
@@ -2826,7 +2828,7 @@ export class ExecutionManager {
       outputEnd: transcript.latest,
       outputStart: transcript.earliest,
       hasMoreOutput: transcript.latest > head.next,
-      nextCursor: this.cursor(record, head.next),
+      nextCursor: this.cursor(record, head.next, tailMark),
       output: mergeEvents(head.events),
       ...(preview === undefined ? {} : { tail: preview.tail }),
     };
@@ -2835,10 +2837,11 @@ export class ExecutionManager {
   /**
    * Split a first look at an ended run's output into a shorter head page and
    * the end of the output, when the full page leaves bytes unread. A first
-   * look is a page from the earliest retained byte (exec_command's first
-   * page, `from: "start"`) or the first result of any kind to report the run
-   * as ended, such as a cursor read that waited for the exit; later cursor
-   * pages of a run already reported ended carry no tail. The tail
+   * look is a cursor read whose cursor carries no tail mark (no result on
+   * the caller's way to it showed a tail), or, without a cursor, a page from
+   * the earliest retained byte (exec_command's first page, `from: "start"`).
+   * The mark lives in the cursor, not the record, so concurrent callers never
+   * share it. The tail
    * starts at a whole line after the head, and is carried only when it
    * reaches the end of the output with a gap before it; otherwise the full
    * page is returned as it is. The cursor stays with the head.
@@ -2857,7 +2860,7 @@ export class ExecutionManager {
   ): { head: TranscriptPage; tail: Record<string, unknown> } | undefined {
     const transcript = record.transcript;
     if (request.tail || request.reportSkipped || !request.tailPreview || !this.ended(record)) return undefined;
-    const firstLook = position <= transcript.earliest || !record.endReported;
+    const firstLook = request.viaCursor ? request.tailShownFrom === undefined : position <= transcript.earliest;
     if (!firstLook || full.next >= transcript.latest) return undefined;
     const tailBytes = Math.min(TAIL_MAX_BYTES, Math.floor(request.maxOutputBytes / 4));
     if (tailBytes < TAIL_MIN_BYTES) return undefined;
@@ -3077,8 +3080,8 @@ export class ExecutionManager {
     return Math.round(elapsedMs / 100) / 10;
   }
 
-  private cursor(record: ExecutionRecord, position: number): string {
-    return this.deps.codec.sealCursor(record.cursorHandle, position);
+  private cursor(record: ExecutionRecord, position: number, tailShownFrom?: number): string {
+    return this.deps.codec.sealCursor(record.cursorHandle, position, tailShownFrom);
   }
 
   /**
@@ -3087,10 +3090,14 @@ export class ExecutionManager {
    * @param record - Execution the cursor must belong to
    * @param cursor - Sealed cursor the caller passed
    * @param tool - Which tool is asking, which decides the recovery for an unusable cursor
-   * @returns The position the cursor names
+   * @returns The position the cursor names, and where a tail preview the caller has seen begins when it carries that mark
    * @throws {DomainError} `CURSOR_INVALID` for a cursor not issued for this execution or beyond the retained output; `CURSOR_EXPIRED` for one before the earliest retained output
    */
-  private position(record: ExecutionRecord, cursor: string, tool: keyof typeof CURSOR_INVALID_RECOVERY): number {
+  private openCursor(
+    record: ExecutionRecord,
+    cursor: string,
+    tool: keyof typeof CURSOR_INVALID_RECOVERY,
+  ): { position: number; tailShownFrom: number | undefined } {
     const payload = this.deps.codec.openCursor(cursor);
     if (payload === undefined || payload.execution !== record.cursorHandle)
       throw new DomainError("CURSOR_INVALID", "The cursor was not issued for this execution by this server instance.", {
@@ -3110,7 +3117,7 @@ export class ExecutionManager {
           outputLoss: record.transcript.loss,
         },
       });
-    return payload.position;
+    return { position: payload.position, tailShownFrom: payload.tailShownFrom };
   }
 
   private cleanupConfirmed(record: ExecutionRecord): boolean {

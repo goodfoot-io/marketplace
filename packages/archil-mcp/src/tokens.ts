@@ -15,11 +15,27 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { DomainError } from "./errors.js";
 
 const MAC_BYTES = 16;
+/** A cursor naming only a position. */
 const CURSOR_VERSION = 1;
+/** A cursor naming a position and where a tail preview its caller has already seen begins. */
+const CURSOR_VERSION_TAIL_SHOWN = 2;
 const CURSOR_MAC_BYTES = 8;
 const CURSOR_DOMAIN = Buffer.from("archil-mcp:cursor:v1\0", "utf8");
-/** Version byte, 32-bit execution handle, up to eight varint bytes for a safe integer, and the MAC. */
-const CURSOR_MAX_BYTES = 1 + 4 + 8 + CURSOR_MAC_BYTES;
+/** Version byte, 32-bit execution handle, up to two varints of eight bytes for safe integers, and the MAC. */
+const CURSOR_MAX_BYTES = 1 + 4 + 8 + 8 + CURSOR_MAC_BYTES;
+
+/** What an output cursor names. */
+export interface CursorPayload {
+  /** Positive 32-bit execution handle assigned by this server. */
+  execution: number;
+  /** Nonnegative transcript byte position the cursor points at. */
+  position: number;
+  /**
+   * Where the tail preview begins that a result on the way to this cursor
+   * already showed its caller; absent when none did.
+   */
+  tailShownFrom?: number;
+}
 const MAX_EXECUTION_HANDLE = 0xffff_ffff;
 const BASE64URL = /^[A-Za-z0-9_-]+$/u;
 
@@ -37,18 +53,28 @@ export class TokenCodec {
    * server-internal handle, not the execution ID, so concurrent executions never
    * share a cursor.
    *
+   * A cursor that carries `tailShownFrom` uses a second version byte and a
+   * second varint, both covered by the MAC, so the mark cannot be added,
+   * removed or moved without the cursor being rejected.
+   *
    * @param execution - Positive 32-bit execution handle assigned by this server
    * @param position - Nonnegative transcript byte position the cursor points at
+   * @param tailShownFrom - Where a tail preview the caller has seen begins; omit when none
    * @returns A short opaque cursor string
-   * @throws {RangeError} When the execution handle or position is outside its allowed range
+   * @throws {RangeError} When the execution handle or a position is outside its allowed range
    */
-  sealCursor(execution: number, position: number): string {
+  sealCursor(execution: number, position: number, tailShownFrom?: number): string {
     if (!Number.isInteger(execution) || execution < 1 || execution > MAX_EXECUTION_HANDLE)
       throw new RangeError("Cursor execution handle is out of range.");
     if (!Number.isSafeInteger(position) || position < 0) throw new RangeError("Cursor position is out of range.");
-    const positionBytes = encodeVarint(position);
+    if (tailShownFrom !== undefined && (!Number.isSafeInteger(tailShownFrom) || tailShownFrom < 0))
+      throw new RangeError("Cursor tail position is out of range.");
+    const positionBytes = Buffer.concat([
+      encodeVarint(position),
+      ...(tailShownFrom === undefined ? [] : [encodeVarint(tailShownFrom)]),
+    ]);
     const payload = Buffer.alloc(1 + 4 + positionBytes.length);
-    payload[0] = CURSOR_VERSION;
+    payload[0] = tailShownFrom === undefined ? CURSOR_VERSION : CURSOR_VERSION_TAIL_SHOWN;
     payload.writeUInt32LE(execution, 1);
     positionBytes.copy(payload, 5);
     const mac = this.cursorMac(payload);
@@ -59,9 +85,9 @@ export class TokenCodec {
    * Open an output cursor this codec sealed.
    *
    * @param token - Opaque cursor string presented by the client
-   * @returns The execution handle and transcript position, or undefined when the token is malformed, forged, from another instance or has a noncanonical encoding
+   * @returns The execution handle, transcript position and any tail mark, or undefined when the token is malformed, forged, from another instance or has a noncanonical encoding
    */
-  openCursor(token: string): { execution: number; position: number } | undefined {
+  openCursor(token: string): CursorPayload | undefined {
     if (!BASE64URL.test(token)) return undefined;
     const bytes = Buffer.from(token, "base64url");
     if (bytes.toString("base64url") !== token) return undefined;
@@ -69,14 +95,24 @@ export class TokenCodec {
     const payload = bytes.subarray(0, bytes.length - CURSOR_MAC_BYTES);
     const mac = bytes.subarray(bytes.length - CURSOR_MAC_BYTES);
     if (!timingSafeEqual(mac, this.cursorMac(payload))) return undefined;
-    if (payload[0] !== CURSOR_VERSION) return undefined;
+    const version = payload[0];
+    if (version !== CURSOR_VERSION && version !== CURSOR_VERSION_TAIL_SHOWN) return undefined;
     const execution = payload.readUInt32LE(1);
     if (execution === 0) return undefined;
     const decoded = decodeVarint(payload, 5);
-    if (decoded === undefined || decoded.end !== payload.length) return undefined;
-    // Reject noncanonical varints so each position has one accepted encoding.
-    if (!payload.subarray(5).equals(encodeVarint(decoded.value))) return undefined;
-    return { execution, position: decoded.value };
+    if (decoded === undefined) return undefined;
+    const mark = version === CURSOR_VERSION_TAIL_SHOWN ? decodeVarint(payload, decoded.end) : undefined;
+    if (version === CURSOR_VERSION_TAIL_SHOWN && mark === undefined) return undefined;
+    if ((mark?.end ?? decoded.end) !== payload.length) return undefined;
+    // Reject noncanonical varints so each payload has one accepted encoding.
+    const canonical = Buffer.concat([
+      encodeVarint(decoded.value),
+      ...(mark === undefined ? [] : [encodeVarint(mark.value)]),
+    ]);
+    if (!payload.subarray(5).equals(canonical)) return undefined;
+    return mark === undefined
+      ? { execution, position: decoded.value }
+      : { execution, position: decoded.value, tailShownFrom: mark.value };
   }
 
   /**
