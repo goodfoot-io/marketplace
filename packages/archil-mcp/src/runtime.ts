@@ -61,6 +61,7 @@ import { randomBytes } from "node:crypto";
 import { CHECKOUT_QUEUE_MS } from "./checkout.js";
 import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
+import type { exitStatusPath } from "./exit-status.js";
 
 /** Names beginning with this are reserved for the server. */
 export const RESERVED_ENV_PREFIX = "ARCHIL_MCP_INTERNAL_";
@@ -120,6 +121,12 @@ export interface BootstrapInput {
   checkoutPaths?: readonly string[];
   /** Shared checkout wait budget in milliseconds; defaults to {@link CHECKOUT_QUEUE_MS}. */
   checkoutQueueMs?: number;
+  /**
+   * Server instance that starts the execution. When set, the bootstrap writes
+   * the command's exit-status file at {@link exitStatusPath} after the
+   * command; when undefined, no file is written.
+   */
+  serverInstanceId?: string;
 }
 
 export interface Bootstrap {

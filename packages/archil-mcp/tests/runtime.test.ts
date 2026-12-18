@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -20,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
+import { exitStatusPath } from "../src/exit-status.js";
 import {
   BOOTSTRAP_ENV_NAME,
   type BootstrapInput,
@@ -831,6 +833,155 @@ describe("buildBootstrap", () => {
     });
     expect(first.sentinel).not.toBe(second.sentinel);
     expect(first.sentinel).toMatch(/^__ARCHIL_MCP_BOOTSTRAP_[0-9a-f]{32}__$/u);
+  });
+});
+
+describe("buildBootstrap exit-status file", () => {
+  const instance = "srv-0123456789abcdef";
+  const statusFile = (): string => exitStatusPath(`${mount}/.tools`, instance, "exe-test");
+  /** A command that writes to both streams and exits non-zero. */
+  const noisy = "printf 'out\\n'; printf 'err\\n' >&2; exit 3";
+
+  it.skip("writes the exit code and end time to the execution's file after the command", () => {
+    const before = Math.floor(Date.now() / 1000);
+    const result = run("echo out; exit 7", { serverInstanceId: instance });
+    const after = Math.ceil(Date.now() / 1000);
+    expect(result.status).toBe(7);
+    expect(result.stdout).toBe("out\n");
+    expect(result.stderr).toBe("");
+    const match = /^7 (\d+)\n$/u.exec(readFileSync(statusFile(), "utf8"));
+    expect(match).not.toBeNull();
+    const end = Number(match?.[1]);
+    expect(end).toBeGreaterThanOrEqual(before);
+    expect(end).toBeLessThanOrEqual(after);
+    // Written through a temporary name and a rename: nothing else is left behind.
+    expect(readdirSync(join(mount, ".tools/.archil-mcp/exit", instance))).toEqual(["exe-test"]);
+  });
+
+  it.skip("records a signal death by its shell status", () => {
+    const result = run("kill -BUS $$", { serverInstanceId: instance });
+    expect(result.status).toBe(135);
+    expect(readFileSync(statusFile(), "utf8")).toMatch(/^135 \d+\n$/u);
+  });
+
+  it.skip("writes nothing without an instance ID", () => {
+    const result = run("exit 0");
+    expect(result.status).toBe(0);
+    expect(existsSync(join(mount, ".tools/.archil-mcp"))).toBe(false);
+  });
+
+  it.skip("keeps the exit code, stdout and stderr byte-identical when the file cannot be written", () => {
+    const baseline = run(noisy);
+    expect(baseline).toMatchObject({ status: 3, stdout: "out\n", stderr: "err\n" });
+    // A file where the directory belongs makes every write step fail.
+    mkdirSync(join(mount, ".tools"), { recursive: true });
+    writeFileSync(join(mount, ".tools/.archil-mcp"), "not a directory");
+    const blocked = run(noisy, { serverInstanceId: instance });
+    expect({ status: blocked.status, stdout: blocked.stdout, stderr: blocked.stderr }).toEqual({
+      status: baseline.status,
+      stdout: baseline.stdout,
+      stderr: baseline.stderr,
+    });
+    expect(readFileSync(join(mount, ".tools/.archil-mcp"), "utf8")).toBe("not a directory");
+  });
+
+  it.skip("never writes through a planted symbolic link", () => {
+    mkdirSync(join(mount, ".tools/.archil-mcp"), { recursive: true });
+    symlinkSync(outside, join(mount, ".tools/.archil-mcp/exit"));
+    const result = run(noisy, { serverInstanceId: instance });
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 3,
+      stdout: "out\n",
+      stderr: "err\n",
+    });
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it.skip("leaves a directory planted at the file's name untouched", () => {
+    mkdirSync(statusFile(), { recursive: true });
+    const result = run(noisy, { serverInstanceId: instance });
+    expect(result.status).toBe(3);
+    expect(readdirSync(statusFile())).toEqual([]);
+    expect(readdirSync(join(mount, ".tools/.archil-mcp/exit", instance))).toEqual(["exe-test"]);
+  });
+
+  it.skip("records the end time without date in the image", () => {
+    const bin = join(outside, "bin");
+    mkdirSync(bin);
+    for (const name of ["bash", "cat", "env", "mkdir", "chmod", "mv", "rm"]) {
+      const found = spawnSync("/usr/bin/dash", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+      symlinkSync(found, join(bin, name));
+    }
+    const result = run("exit 5", { serverInstanceId: instance }, undefined, { PATH: bin });
+    expect(result.status).toBe(5);
+    expect(result.stderr).toBe("");
+    expect(readFileSync(statusFile(), "utf8")).toMatch(/^5( \d+)?\n$/u);
+  });
+
+  it.skip("writes with the image's utilities, not the writable shared tool directories", () => {
+    const plantedLog = join(outside, "planted.log");
+    const toolBin = join(mount, ".tools", "npm", "bin");
+    mkdirSync(toolBin, { recursive: true });
+    for (const name of ["date", "mkdir", "mv", "rm"])
+      writeExecutable(toolBin, name, `printf '${name}\\n' >> ${shellQuote(plantedLog)}\nexit 1`);
+    const result = run("exit 2", { serverInstanceId: instance });
+    expect(result.status).toBe(2);
+    expect(existsSync(plantedLog)).toBe(false);
+    expect(readFileSync(statusFile(), "utf8")).toMatch(/^2 \d+\n$/u);
+  });
+
+  it.skip("writes the file after the command and before check-in on the checkout path", () => {
+    const bin = join(outside, "bin");
+    const project = join(mount, "project");
+    const log = join(outside, "archil.log");
+    mkdirSync(bin);
+    mkdirSync(project);
+    writeExecutable(
+      bin,
+      "archil",
+      [
+        'for arg in "$@"; do case "$arg" in --quiet) ;; checkout|checkin) cmd="$arg" ;; esac; done',
+        `if [ -e ${shellQuote(statusFile())} ]; then seen="status $(cat ${shellQuote(statusFile())} | cut -d' ' -f1)"; else seen="no status"; fi`,
+        `printf '%s %s\\n' "$cmd" "$seen" >> ${shellQuote(log)}`,
+        'if [ "$cmd" = checkin ]; then echo "checkin exploded" >&2; exit 1; fi',
+        "exit 0",
+      ].join("\n"),
+    );
+    const result = run(
+      `echo command >> ${shellQuote(log)}; echo out; exit 5`,
+      { checkoutPaths: [project], serverInstanceId: instance },
+      undefined,
+      { PATH: `${bin}:${HOST_PATH}` },
+    );
+    expect(result.status).toBe(5);
+    expect(result.stdout).toBe("out\n");
+    // Check-in's own failure report is unchanged by the write before it.
+    expect(result.stderr).toBe(`${result.cleanupSentinel} checkin ${project} failed: checkin exploded\n`);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["checkout no status", "command", "checkin status 5"]);
+  });
+
+  it.skip("writes no file when bootstrap fails before the command", () => {
+    const result = run("echo ran", { serverInstanceId: instance, cwd: join(mount, "missing") });
+    expect(result.status).toBe(125);
+    expect(result.stdout).toBe("");
+    expect(existsSync(statusFile())).toBe(false);
+  });
+
+  it.skip("keeps the file's path out of the launcher's argument list", () => {
+    const bootstrap = buildBootstrap({
+      executionId: "exe-test",
+      command: "true",
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      serverInstanceId: instance,
+    });
+    expect(bootstrap.script).not.toContain(".archil-mcp");
+    expect(bootstrap.env[BOOTSTRAP_ENV_NAME]).toContain(
+      shellQuote(exitStatusPath("/mnt/archil/.tools", instance, "exe-test")),
+    );
   });
 });
 
