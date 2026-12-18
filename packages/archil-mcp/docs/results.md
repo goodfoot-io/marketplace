@@ -150,7 +150,7 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 | `Flags: …` | Present facts only: `terminal output`, `output closed`, `completion confirmed`, `invalid UTF-8 observed`. |
 | `Cleanup <status>: <detail>` | Cleanup state and detail (always present in verbose results). See [Cleanup and durability](#cleanup-and-durability). |
 | `Durability <status>: <detail>` | Durability state and detail (always present in verbose results), with the same action as compact results for `unverified` and `failed`; `pending` says `read again with the next cursor on the latest Page: line`. |
-| `Checkout: <paths> — <hold>` | Present when the execution requested `checkoutPaths`: the canonical paths and whether Archil confirms them released. See [Checkout paths](#checkout-paths). |
+| `Checkout: <paths> — <hold>` | Present when the execution requested `checkoutPaths`: the canonical paths and whether Archil confirms them released. Paths beyond about 1,024 characters are counted rather than named (`<first paths> and <n> more paths`); the first is always named, and the `checkout` field lists them all. See [Checkout paths](#checkout-paths). |
 | `Output loss: [~]<n> bytes dropped (<reason>)` | Present only when output was discarded. |
 | `Retention: <n>s; expires <time>` | The retention target, expiry once completed, and `expired` if it has expired. |
 | `Page: …` | Total and page bytes, the read-from, next, earliest and latest cursors, skipped or unread bytes when nonzero, `wait up to <n>s` when nonzero, and `observation complete` when true. |

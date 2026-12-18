@@ -44,6 +44,8 @@ const GHOST_PENDING_ACTION = "the instance that ran it confirms it; read_process
 /** Where a line is rendered, which decides how a pending durability tells the caller to read again. */
 type LineContext = "result" | "verbose" | "listing";
 /** Hint on a running result's quiet time: output sent to a file never reaches the transcript. */
+/** Most characters of checkout paths one `Checkout` line names before it counts the rest; the first path is always named. */
+const CHECKOUT_LINE_PATH_CHARS = 1024;
 const REDIRECT_HINT = "(output redirected to a file is not shown here: read it with read_file)";
 
 /**
@@ -529,7 +531,7 @@ function statusParts(result: Result, options: StatusOptions): string[] {
  */
 function checkoutLine(checkout: unknown): string | undefined {
   if (!isObj(checkout) || !Array.isArray(checkout.paths)) return undefined;
-  const paths = checkout.paths.filter((path): path is string => typeof path === "string").join(", ");
+  const paths = checkoutPathsText(checkout.paths.filter((path): path is string => typeof path === "string"));
   const hold = isObj(checkout.hold) ? checkout.hold : undefined;
   const state = hold === undefined ? undefined : str(hold, "state");
   let text: string | undefined;
@@ -538,6 +540,30 @@ function checkoutLine(checkout: unknown): string | undefined {
   else if (state === "releasing") text = `releasing (checking until ${str(hold ?? {}, "checkingUntil") ?? "unknown"})`;
   else if (state === "releaseUnconfirmed") text = `release unconfirmed: ${str(hold ?? {}, "reason") ?? "unknown"}`;
   return text === undefined ? `Checkout: ${paths}` : `Checkout: ${paths} — ${text}`;
+}
+
+/**
+ * The paths of a `Checkout` line: every path while they fit
+ * {@link CHECKOUT_LINE_PATH_CHARS}, otherwise the first ones that do (always
+ * the first) and a count of the rest. Sixteen paths of nearly 4 KB, which a
+ * call may name, would otherwise make one line larger than a whole result.
+ *
+ * @param paths - The execution's checkout paths, in order
+ * @returns The paths joined with commas, and `and N more paths` when some are left out
+ */
+function checkoutPathsText(paths: readonly string[]): string {
+  const shown: string[] = [];
+  let length = 0;
+  for (const path of paths) {
+    const next = length + (shown.length === 0 ? 0 : 2) + path.length;
+    if (shown.length > 0 && next > CHECKOUT_LINE_PATH_CHARS) break;
+    shown.push(path);
+    length = next;
+  }
+  const rest = paths.length - shown.length;
+  return rest === 0
+    ? shown.join(", ")
+    : `${shown.join(", ")} and ${String(rest)} more ${rest === 1 ? "path" : "paths"}`;
 }
 
 /**

@@ -970,6 +970,21 @@ describe("checkout holds", () => {
     expect(rendered).toContain(`Checkout: /mnt/archil/a, /mnt/archil/b — ${text}`);
   });
 
+  it("names the first paths of a long checkout and counts the rest, so the line stays within a result", () => {
+    // Sixteen paths of about 3.9 KB each, the most a call may name, would make a 63 KB line.
+    const long = Array.from({ length: 16 }, (_, index) => `/mnt/archil/near-${String(index)}/${"s".repeat(3900)}`);
+    const rendered = renderResult(execution({ checkout: { paths: long, hold: { state: "released" } } }));
+    const line = rendered.split("\n").find((text) => text.startsWith("Checkout: ")) ?? "";
+    expect(line).toBe(`Checkout: ${long[0] ?? ""} and 15 more paths — released`);
+    const short = Array.from({ length: 20 }, (_, index) => `/mnt/archil/p${String(index)}/${"d".repeat(60)}`);
+    const shortLine =
+      renderResult(execution({ checkout: { paths: short } }))
+        .split("\n")
+        .find((text) => text.startsWith("Checkout: ")) ?? "";
+    expect(shortLine).toMatch(/^Checkout: \/mnt\/archil\/p0\/d+, .+ and \d+ more paths$/u);
+    expect(shortLine.length).toBeLessThan(1200);
+  });
+
   it("renders a starting execution's checkout with its paths only", () => {
     const rendered = renderResult(execution({ status: "starting", exitCode: null, checkout: { paths: PATHS } }));
     expect(rendered).toContain("Checkout: /mnt/archil/a, /mnt/archil/b");
