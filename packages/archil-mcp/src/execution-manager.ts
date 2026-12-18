@@ -157,6 +157,17 @@ const CURSOR_INVALID_RECOVERY = {
   terminate:
     "The stop was not requested. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
 } as const;
+/**
+ * The same, when the error carries `lastCursor`: the cursor at the newest output, which an
+ * execution of this instance always has. It skips output the caller has not yet seen.
+ */
+const CURSOR_INVALID_LAST_RECOVERY = {
+  read: "Continue with lastCursor from this error, which reads from the newest output and skips anything not yet seen; or pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or read with from.",
+  write:
+    "The input was not sent. Retry with lastCursor from this error, the newest output position, or with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or omit cursor.",
+  terminate:
+    "The stop was not requested. Retry with lastCursor from this error, the newest output position, or with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
+} as const;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
 /** The exit code Archil reports for a command that a signal ended. */
@@ -4052,16 +4063,26 @@ export class ExecutionManager {
     tool: keyof typeof CURSOR_INVALID_RECOVERY,
   ): { position: number; tailShownFrom: number | undefined } {
     const payload = this.deps.codec.openCursor(cursor);
+    // Another instance's record has no output here, so it has no cursor to resume from.
+    const resume =
+      record.origin === null
+        ? {
+            context: { executionId: record.executionId, lastCursor: this.cursor(record, record.transcript.latest) },
+            recovery: CURSOR_INVALID_LAST_RECOVERY[tool],
+          }
+        : { context: { executionId: record.executionId }, recovery: CURSOR_INVALID_RECOVERY[tool] };
     if (payload === undefined || payload.execution !== record.cursorHandle)
-      throw new DomainError("CURSOR_INVALID", "The cursor was not issued for this execution by this server instance.", {
-        context: { executionId: record.executionId },
-        recovery: CURSOR_INVALID_RECOVERY[tool],
-      });
+      throw new DomainError(
+        "CURSOR_INVALID",
+        "The cursor was not issued for this execution by this server instance.",
+        resume,
+      );
     if (payload.position > record.transcript.latest)
-      throw new DomainError("CURSOR_INVALID", "The cursor is beyond the retained output.", {
-        context: { executionId: record.executionId },
-        recovery: CURSOR_INVALID_RECOVERY[tool],
-      });
+      throw new DomainError(
+        "CURSOR_INVALID",
+        `The cursor is beyond the retained output (latest ${record.transcript.latest} bytes).`,
+        resume,
+      );
     if (payload.position < record.transcript.earliest)
       throw new DomainError("CURSOR_EXPIRED", "Output before the earliest retained position is no longer available.", {
         context: {

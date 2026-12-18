@@ -1195,8 +1195,9 @@ describe("observation", () => {
     expect(written.code).toBe("CURSOR_INVALID");
     expect(written.context.restartCursor).toBeUndefined();
     expect(written.recovery).toBe(
-      "The input was not sent. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or omit cursor.",
+      "The input was not sent. Retry with lastCursor from this error, the newest output position, or with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or omit cursor.",
     );
+    expect(written.context.lastCursor).toEqual(expect.any(String));
     expect(process.inputs).toEqual([]);
 
     const stopped = await rejection(
@@ -1212,7 +1213,7 @@ describe("observation", () => {
     expect(stopped.code).toBe("CURSOR_INVALID");
     expect(stopped.context.restartCursor).toBeUndefined();
     expect(stopped.recovery).toBe(
-      "The stop was not requested. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
+      "The stop was not requested. Retry with lastCursor from this error, the newest output position, or with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
     );
     expect(process.killed).toBe(0);
     const after = await h.manager.readProcess(read(started.executionId, { from: "start" }));
@@ -1235,9 +1236,15 @@ describe("observation", () => {
     // Restarting from the earliest retained output would replay it all; the error points at the latest cursor instead.
     expect(crossed.context.restartCursor).toBeUndefined();
     expect(crossed.context.executionId).toBe(a.executionId);
+    expect(crossed.message).toBe("The cursor was not issued for this execution by this server instance.");
     expect(crossed.recovery).toBe(
-      "Pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or read with from.",
+      "Continue with lastCursor from this error, which reads from the newest output and skips anything not yet seen; or pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or read with from.",
     );
+    // lastCursor resumes at the newest output: a read from it returns nothing already shown.
+    const resumed = await h.manager.readProcess(read(a.executionId, { cursor: String(crossed.context.lastCursor) }));
+    expect(resumed.status).toBe("exited");
+    expect(resumed.nextCursor).toBe(crossed.context.lastCursor);
+    expect(outputText(resumed)).toBe("");
     expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: "forged.token" })))).code).toBe(
       "CURSOR_INVALID",
     );
@@ -4000,9 +4007,14 @@ describe("earlier and other instances", () => {
       status: "found",
       execution: { executionId: done.executionId, exitCode: 3, earlierInstance: true },
     });
-    expect(
-      (await rejection(later.manager.readProcess(read(done.executionId, { cursor: String(done.nextCursor) })))).code,
-    ).toBe("CURSOR_INVALID");
+    const peerCursor = await rejection(
+      later.manager.readProcess(read(done.executionId, { cursor: String(done.nextCursor) })),
+    );
+    expect(peerCursor.code).toBe("CURSOR_INVALID");
+    // Another instance's record has no output here, so no cursor to resume from is offered.
+    expect(peerCursor.context.lastCursor).toBeUndefined();
+    expect(peerCursor.context.restartCursor).toBeUndefined();
+    expect(peerCursor.recovery).not.toContain("lastCursor");
     expect((await rejection(later.manager.writeStdin(write(long.executionId, { data: "x\n" })))).code).toBe(
       "STDIN_CLOSED",
     );
