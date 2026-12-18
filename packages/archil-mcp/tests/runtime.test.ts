@@ -33,6 +33,7 @@ import {
   PATH_OVERRIDE_RECOVERY,
   PATH_OVERRIDE_REFUSAL,
   SOURCE_ENV_NAME,
+  STATUS_WRITE_LIMIT_SECONDS,
   shellQuote,
   TOOL_ENVIRONMENT,
 } from "../src/runtime.js";
@@ -905,6 +906,46 @@ describe("buildBootstrap exit-status file", () => {
     expect(readdirSync(join(mount, ".tools/.archil-mcp/exit", instance))).toEqual(["exe-test"]);
   });
 
+  it("keeps writing into the directory it checked when that directory is swapped for a link mid-write", () => {
+    const bin = join(outside, "bin");
+    const elsewhere = join(outside, "elsewhere");
+    mkdirSync(bin);
+    mkdirSync(elsewhere);
+    const instanceDir = join(mount, ".tools/.archil-mcp/exit", instance);
+    // The write's first rm runs after every check: it moves the checked directory away and plants a link in its place.
+    writeExecutable(
+      bin,
+      "rm",
+      [
+        `if [ -d ${shellQuote(instanceDir)} ] && [ ! -L ${shellQuote(instanceDir)} ]; then /usr/bin/mv ${shellQuote(instanceDir)} ${shellQuote(`${instanceDir}.moved`)} && /usr/bin/ln -s ${shellQuote(elsewhere)} ${shellQuote(instanceDir)}; fi`,
+        'exec /usr/bin/rm "$@"',
+      ].join("\n"),
+    );
+    const result = run(noisy, { serverInstanceId: instance }, undefined, { PATH: `${bin}:${HOST_PATH}` });
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 3,
+      stdout: "out\n",
+      stderr: "err\n",
+    });
+    expect(readdirSync(elsewhere)).toEqual([]);
+    expect(readdirSync(`${instanceDir}.moved`)).toEqual(["exe-test"]);
+  });
+
+  it("gives up on a write that hangs, keeping the command's exit code and output", () => {
+    const bin = join(outside, "bin");
+    mkdirSync(bin);
+    // Only the exit-status rename hangs, as on an unresponsive mount.
+    writeExecutable(bin, "mv", 'case "$*" in *exe-test*) exec /usr/bin/sleep 60;; esac\nexec /usr/bin/mv "$@"');
+    const started = Date.now();
+    const result = run(noisy, { serverInstanceId: instance }, undefined, { PATH: `${bin}:${HOST_PATH}` });
+    expect(Date.now() - started).toBeLessThan(STATUS_WRITE_LIMIT_SECONDS * 1000 + 3000);
+    expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
+      status: 3,
+      stdout: "out\n",
+      stderr: "err\n",
+    });
+  }, 30_000);
+
   it("records the end time without date in the image", () => {
     const bin = join(outside, "bin");
     mkdirSync(bin);
@@ -979,9 +1020,9 @@ describe("buildBootstrap exit-status file", () => {
       serverInstanceId: instance,
     });
     expect(bootstrap.script).not.toContain(".archil-mcp");
-    expect(bootstrap.env[BOOTSTRAP_ENV_NAME]).toContain(
-      shellQuote(exitStatusPath("/mnt/archil/.tools", instance, "exe-test")),
-    );
+    // The writer walks down to the file by name from the tools directory.
+    expect(bootstrap.env[BOOTSTRAP_ENV_NAME]).toContain(shellQuote(instance));
+    expect(bootstrap.env[BOOTSTRAP_ENV_NAME]).toContain(shellQuote("exe-test"));
   });
 });
 

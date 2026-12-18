@@ -88,6 +88,12 @@ export const BOOTSTRAP_ENV_NAME = `${RESERVED_ENV_PREFIX}BOOTSTRAP`;
  * limit on one environment string (MAX_ARG_STRLEN), with room for the name.
  */
 export const BOOTSTRAP_ENV_BYTES = 100 * 1024;
+/**
+ * Longest the bootstrap waits for the write of a command's exit-status file.
+ * A write still running then is abandoned, so a hung mount cannot hold back
+ * the command's own exit.
+ */
+export const STATUS_WRITE_LIMIT_SECONDS = 5;
 /** Why a caller override of PATH is refused; the `path` setting owns PATH. */
 export const PATH_REFUSAL_REASON = "cannot set PATH, which would hide the shared tool directories.";
 /** Refusal for a caller override of PATH, as an `env` argument error. */
@@ -330,7 +336,7 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
           `PATH=$__amcp_system_path`,
           ...(input.serverInstanceId === undefined
             ? []
-            : statusWrite(exitStatusPath(tools, input.serverInstanceId, input.executionId))),
+            : statusWrite(tools, input.serverInstanceId, input.executionId)),
           ...(checkoutPaths.length === 0
             ? []
             : [
@@ -360,35 +366,52 @@ export function buildBootstrap(input: BootstrapInput, nonce: string = randomByte
  *
  * The write is best-effort and silent: every output goes to /dev/null, a
  * failure leaves no file, and `__amcp_status` is only read. Because the
- * bootstrap is root and the user's command may not be, the three directories
- * below the tools directory are created one at a time and must each be a
- * real directory owned by the bootstrap's account, the temporary file is
- * created exclusively, and the final name must be neither a link nor a
- * directory, so a planted link can never redirect the write.
+ * bootstrap is root and the user's command may not be, the write walks down
+ * from the tools directory one directory at a time: each step must be a real
+ * directory owned by the bootstrap's account (created with mode 755 when
+ * missing), and the walk changes into it and checks that the physical working
+ * directory is where that directory should be. The temporary file and the
+ * rename then use names relative to the directory the walk is in, so a link
+ * planted or swapped in after a check cannot redirect them; the temporary
+ * file is created exclusively, and the final name must be neither a link nor
+ * a directory.
  *
- * @param file - Guest path of the execution's exit-status file, from {@link exitStatusPath}
+ * The write runs in a process substitution the bootstrap waits on for at
+ * most {@link STATUS_WRITE_LIMIT_SECONDS}: on a hung mount it is abandoned,
+ * and the command's exit code and output are reported as they are.
+ *
+ * @param tools - Guest path of the tools directory
+ * @param instanceId - Server instance whose directory holds the file
+ * @param executionId - Execution the file is named after
  * @returns Bash lines for the bootstrap body, run after `__amcp_status` is captured
  */
-function statusWrite(file: string): string[] {
-  const instanceDir = file.slice(0, file.lastIndexOf("/"));
-  const exitDir = instanceDir.slice(0, instanceDir.lastIndexOf("/"));
-  const rootDir = exitDir.slice(0, exitDir.lastIndexOf("/"));
-  const temporary = `${instanceDir}/.${file.slice(file.lastIndexOf("/") + 1)}.tmp`;
-  const target = shellQuote(file);
-  const scratch = shellQuote(temporary);
+function statusWrite(tools: string, instanceId: string, executionId: string): string[] {
+  const file = exitStatusPath(tools, instanceId, executionId);
+  const relative = file.slice(tools.replace(/\/+$/u, "").length + 1).split("/");
+  const name = relative.pop() ?? executionId;
+  const target = shellQuote(name);
+  const scratch = shellQuote(`.${name}.tmp`);
+  // Run by a fresh Bash, with the status and end time as $1 and $2.
+  const writer = [
+    `cd -P -- ${shellQuote(tools)} >/dev/null || exit`,
+    `for dir in ${relative.map(shellQuote).join(" ")}; do`,
+    `  [ ! -L "$dir" ] || exit`,
+    `  [ -d "$dir" ] || mkdir -m 755 -- "$dir" >/dev/null || exit`,
+    `  parent=\${PWD%/}`,
+    `  cd -P -- "$dir" >/dev/null && [ "$PWD" = "$parent/$dir" ] && [ -O . ] || exit`,
+    `done`,
+    `rm -f -- ${scratch} >/dev/null`,
+    `if (set -C; printf '%s\\n' "$1\${2:+ $2}" > ${scratch}) && [ ! -L ${target} ] && [ ! -d ${target} ] && mv -f -- ${scratch} ${target} >/dev/null; then :; else rm -f -- ${scratch} >/dev/null; fi`,
+  ].join("\n");
   return [
     `{`,
     `  __amcp_end=\${EPOCHSECONDS:-}`,
     `  [ -n "$__amcp_end" ] || __amcp_end=$(date +%s)`,
     `  case "$__amcp_end" in ''|*[!0-9]*) __amcp_end="";; esac`,
-    `  __amcp_exit_ok=1`,
-    `  for __amcp_dir in ${[rootDir, exitDir, instanceDir].map(shellQuote).join(" ")}; do`,
-    `    if [ ! -L "$__amcp_dir" ] && { [ -d "$__amcp_dir" ] || mkdir -- "$__amcp_dir"; } && [ -d "$__amcp_dir" ] && [ ! -L "$__amcp_dir" ] && [ -O "$__amcp_dir" ]; then :; else __amcp_exit_ok=0; break; fi`,
-    `  done`,
-    `  if [ "$__amcp_exit_ok" = 1 ]; then`,
-    `    rm -f -- ${scratch}`,
-    `    if (set -C; printf '%s\\n' "$__amcp_status\${__amcp_end:+ $__amcp_end}" > ${scratch}) && [ ! -L ${target} ] && [ ! -d ${target} ] && mv -f -- ${scratch} ${target}; then :; else rm -f -- ${scratch}; fi`,
-    `  fi`,
+    // The writer's only tie to this shell is the substitution's pipe: exec leaves none of the saved output descriptors
+    // open in it, so an abandoned writer holds neither the command's output nor its exit.
+    // The writer's text travels in its environment, so the file's path stays out of every argument list.
+    `  read -r -t ${STATUS_WRITE_LIMIT_SECONDS} __amcp_written < <(__amcp_writer=${shellQuote(writer)} exec "$__amcp_bash" --noprofile --norc -c 'eval "$__amcp_writer"' archil-mcp "$__amcp_status" "$__amcp_end" </dev/null 2>/dev/null)`,
     `} </dev/null >/dev/null 2>&1`,
   ];
 }
