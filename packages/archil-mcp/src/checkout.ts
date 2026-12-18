@@ -199,6 +199,20 @@ export function delegationWorkspacePath(path: string | undefined): string | unde
   return workspacePath(normalizeKnownPath(path));
 }
 
+/**
+ * Whether a listed delegation is the disk root's. Every writing mount takes
+ * this delegation implicitly and it blocks nothing beneath it, while the
+ * mount root can never be a checkout path, so no holder report counts it as
+ * holding a checkout: not attribution by path, not a conflict's holders and
+ * not another client.
+ *
+ * @param path - Best-effort path reported by `listDelegations`
+ * @returns True when the path resolves to /mnt/archil itself
+ */
+export function isDiskRootDelegation(path: string | undefined): boolean {
+  return delegationWorkspacePath(path) === WORKSPACE_ROOT;
+}
+
 function workspacePath(relative: string | undefined): string | undefined {
   if (relative === undefined) return undefined;
   return relative === "" ? WORKSPACE_ROOT : `${WORKSPACE_ROOT}/${relative}`;

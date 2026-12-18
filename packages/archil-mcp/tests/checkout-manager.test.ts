@@ -1287,3 +1287,52 @@ describe("path attribution needs a granted checkout at the exact path", () => {
     holder.finish({ status: "completed", exitCode: 0, reason: null });
   });
 });
+
+describe("holder naming boundaries", () => {
+  it("never names a holder of an unrelated path for its disk-root delegation", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const holding = new FakeProcess();
+    h.serverless.onStart = () => holding;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 60", checkoutPaths: ["project"] }))) as {
+      executionId: string;
+    };
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { waitSeconds: 0 }))).status === "running",
+    );
+    h.delegations.delegations = [
+      { clientId: "mine", inodeId: 2, path: "project", isPending: false, isOrphaned: false },
+      { clientId: "mine", inodeId: 1, path: "/", isPending: false, isOrphaned: false },
+    ];
+    expect(await h.manager.describeHolders(["/mnt/archil/unrelated/notes.txt"])).toEqual({
+      holders: [],
+      otherClients: 0,
+    });
+    holding.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("counts no other client for a disk-root delegation alone", async () => {
+    const h = harness();
+    h.delegations.delegations = [{ clientId: "stranger", inodeId: 1, path: "/", isPending: false, isOrphaned: false }];
+    expect(await h.manager.describeHolders(["/mnt/archil/unrelated/notes.txt"])).toEqual({
+      holders: [],
+      otherClients: 0,
+    });
+  });
+
+  it("does not count the requester's own queued request as another client", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [
+        { clientId: "holder", inodeId: 7, path: "project", isPending: false, isOrphaned: false },
+        { clientId: "4242", inodeId: 7, path: "project", isPending: true, isOrphaned: false },
+      ];
+      throw new ProviderError("conflict", "invalid_request: Delegation checkout timed out", null, {
+        requesterClientId: "4242",
+      });
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).toMatch(/^Checkout path "project" overlaps a checkout held by another client\. /u);
+    expect(message).not.toContain("other clients");
+  });
+});

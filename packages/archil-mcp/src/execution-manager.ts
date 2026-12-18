@@ -36,6 +36,7 @@ import {
   type CheckoutHolder,
   delegationWorkspacePath,
   type HolderReport,
+  isDiskRootDelegation,
   normalizeCheckoutPaths,
   overlaps,
   renderHolders,
@@ -1275,6 +1276,8 @@ export class ExecutionManager {
         this.releaseUnknownAtDeadline(record);
         return;
       }
+      // Recorded first, so the conflict description credits the requester's own queued entry to this execution.
+      record.requesterClientId = failure.requesterClientId ?? null;
       const code = serverlessStartErrorCode(record, failure);
       if (code === "DELEGATION_CONFLICT")
         this.failStart(record, code, await this.describeCheckoutConflict(record, failure.message));
@@ -1283,7 +1286,6 @@ export class ExecutionManager {
         this.failStart(record, code, missing.message, missing.path);
       } else this.failStart(record, code, failure.message);
       record.durability = { status: "notApplicable", detail: "The command never ran." };
-      record.requesterClientId = failure.requesterClientId ?? null;
       if (checkout) await this.enrolCheckout(record, "start_failure");
       this.finalize(record);
       return;
@@ -1445,7 +1447,7 @@ export class ExecutionManager {
       const owners = this.attributeClients(listed);
       for (const delegation of listed) {
         const path = delegationWorkspacePath(delegation.path);
-        if (path === undefined) continue;
+        if (path === undefined || isDiskRootDelegation(delegation.path)) continue;
         const hit = paths.filter((requested) => overlaps(requested, path));
         if (hit.length === 0) continue;
         const owner = owners.get(delegation.clientId);
@@ -1827,7 +1829,7 @@ export class ExecutionManager {
       const path = delegationWorkspacePath(delegation.path);
       if (path === undefined) continue;
       // A writing mount's implicit root delegation does not block writes beneath it; it is named only when alone.
-      if (path === WORKSPACE_ROOT) root = true;
+      if (isDiskRootDelegation(delegation.path)) root = true;
       else paths.add(path);
     }
     let sentence: string;
@@ -3560,7 +3562,7 @@ export class ExecutionManager {
       let holder: ListedCheckoutHolder = "another client";
       if (owner !== undefined)
         holder = { executionId: owner.executionId, ...(owner.label === null ? {} : { label: owner.label }) };
-      else if (delegationWorkspacePath(delegation.path) === WORKSPACE_ROOT)
+      else if (isDiskRootDelegation(delegation.path))
         holder = writing ? "this server's running executions" : "implicit mount-root delegation";
       return { path, state, holder };
     });
@@ -3601,7 +3603,7 @@ export class ExecutionManager {
     for (const delegation of listed) {
       if (owners.has(delegation.clientId) || delegation.isPending || delegation.isOrphaned) continue;
       const canonical = delegationWorkspacePath(delegation.path);
-      if (canonical === undefined || canonical === WORKSPACE_ROOT) continue;
+      if (canonical === undefined || isDiskRootDelegation(delegation.path)) continue;
       const runner = running.find((record) => record.checkoutPaths.includes(canonical));
       if (runner !== undefined)
         owners.set(delegation.clientId, { executionId: runner.executionId, label: runner.label });
