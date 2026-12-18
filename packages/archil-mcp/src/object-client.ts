@@ -356,7 +356,8 @@ export class ObjectClient {
    * size comes from `Content-Range`, so no HEAD is needed. A 416 reads as an
    * empty object. A 200 is accepted only when its whole body fits the
    * requested span; a longer one means the range was ignored and is refused
-   * with PROVIDER_REJECTED, its body cancelled. Transient failures retry.
+   * with PROVIDER_REJECTED, its body cancelled, as is a 206 that does not end
+   * at the object's last byte. Transient failures retry.
    *
    * @param key - Object key relative to the disk root, without a leading slash
    * @param bytes - Most bytes to return from the end, at least 1
@@ -458,14 +459,10 @@ export class ObjectClient {
       const last = Number(content?.[2] ?? Number.NaN);
       const totalBytes = Number(content?.[3] ?? Number.NaN);
       const expectedFirst = range.start ?? Math.max(0, totalBytes - range.span);
-      if (
-        response.status !== 206 ||
-        content === null ||
-        first !== expectedFirst ||
-        last < first ||
-        last >= totalBytes ||
-        last - first + 1 > range.span
-      ) {
+      // A satisfiable range is answered in full: through the end for a suffix, to the range's end or the
+      // object's for a slice. Callers rely on it, so a tail window always holds every byte asked for.
+      const expectedLast = Math.min(expectedFirst + range.span, totalBytes) - 1;
+      if (response.status !== 206 || content === null || first !== expectedFirst || last !== expectedLast) {
         await discard(response);
         throw ignoredRange(key);
       }

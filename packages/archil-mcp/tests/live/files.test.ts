@@ -149,6 +149,22 @@ describe("grep", () => {
     ]);
   });
 
+  it("searches a log a running command is appending to up to the size it first saw, and says it grew", async () => {
+    await run("mkdir -p live && { echo 'FAIL early'; seq 1 2000000 | sed 's/^/row /'; } > live/job.log");
+    const writer: Result = await server.call("exec_command", {
+      command: 'for i in $(seq 1 600); do echo "tick $i" >> live/job.log; sleep 0.05; done',
+      waitSeconds: 0,
+      label: "append to job log",
+    });
+    await sleep(3000);
+    const result = await call("grep", { pattern: "FAIL", directory: "live" });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain("\n/mnt/archil/live/job.log:1:FAIL early");
+    expect(result.text).toMatch(/\n- \/mnt\/archil\/live\/job\.log: grew from \d+ to \d+ bytes during the search;/u);
+    expect(result.text).not.toContain("Search complete");
+    await server.complete(writer, 600_000);
+  });
+
   it("searches build output with exclude [], matches a regular expression and pages with a token", async () => {
     const everything = await call("grep", { pattern: "needle in", directory: "tree", exclude: [] });
     expect(everything.text).toContain("\n/mnt/archil/tree/dist/b.js:1:needle in dist");

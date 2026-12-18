@@ -1219,10 +1219,12 @@ describe("native read results", () => {
         ...page,
         matches: [],
         unsearched: {
-          count: 3,
+          count: 5,
+          earlier: 1,
           files: [
             { path: "/mnt/archil/packages/min.js", reason: "longLine" },
             { path: "/mnt/archil/logs/run.log", reason: "changed" },
+            { path: "/mnt/archil/logs/job.log", reason: "grew", searchedBytes: 2097152, sizeBytes: 2100000 },
           ],
         },
         excluded: undefined,
@@ -1233,9 +1235,10 @@ describe("native read results", () => {
       [
         'Search: "OperationBudget" (literal) in /mnt/archil/packages',
         "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 5 empty files, symlinks or special files",
-        'Not searched in full: 3 files (2 listed); search them with grep -n in exec_command, or read the end with read_file from "end"',
+        'Not searched in full: 5 files (1 named on an earlier page, 1 not listed); search them with grep -n in exec_command, or read the end with read_file from "end"',
         "- /mnt/archil/packages/min.js: a line over 1 MiB was not searched; the lines around it were",
         "- /mnt/archil/logs/run.log: it changed on every read, so it was not searched",
+        '- /mnt/archil/logs/job.log: grew from 2097152 to 2100000 bytes during the search; it was searched up to byte 2097152, so read what was appended with read_file from "end"',
         "Search finished, except for the files not searched in full",
         "No matches",
       ].join("\n"),

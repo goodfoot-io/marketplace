@@ -915,9 +915,18 @@ const UNSEARCHED_REASONS: Readonly<Record<string, string>> = Object.freeze({
  * @param file - A file the search could not cover in full
  * @param file.path - The file's absolute path
  * @param file.reason - Why part or all of it was not searched
+ * @param file.searchedBytes - For a file that grew, the size it was searched up to
+ * @param file.sizeBytes - For a file that grew, the largest size the search saw
  * @returns The line, naming the file and what was left out
  */
-export function renderUnsearchedFile(file: { path: string; reason: string }): string {
+export function renderUnsearchedFile(file: {
+  path: string;
+  reason: string;
+  searchedBytes?: number;
+  sizeBytes?: number;
+}): string {
+  if (file.reason === "grew")
+    return `- ${file.path}: grew from ${file.searchedBytes ?? 0} to ${file.sizeBytes ?? 0} bytes during the search; it was searched up to byte ${file.searchedBytes ?? 0}, so read what was appended with read_file from "end"`;
   return `- ${file.path}: ${UNSEARCHED_REASONS[file.reason] ?? file.reason}`;
 }
 
@@ -954,12 +963,27 @@ function renderMatches(result: Result): string {
   const unsearchedCount = unsearched === undefined ? 0 : (num(unsearched, "count") ?? 0);
   if (unsearched !== undefined && unsearchedCount > 0) {
     const named = Array.isArray(unsearched.files) ? unsearched.files.filter(isObj) : [];
-    const listed = named.length < unsearchedCount ? ` (${named.length} listed)` : "";
+    const earlier = num(unsearched, "earlier") ?? 0;
+    const unlisted = unsearchedCount - named.length - earlier;
+    const notes = [
+      ...(earlier > 0 ? [`${earlier} named on ${plural(earlier, "an earlier page", "earlier pages")}`] : []),
+      ...(unlisted > 0 ? [`${unlisted} not listed`] : []),
+    ];
     lines.push(
-      `Not searched in full: ${unsearchedCount} ${plural(unsearchedCount, "file", "files")}${listed}; search ${plural(unsearchedCount, "it", "them")} with grep -n in exec_command, or read the end with read_file from "end"`,
+      `Not searched in full: ${unsearchedCount} ${plural(unsearchedCount, "file", "files")}${notes.length > 0 ? ` (${notes.join(", ")})` : ""}; search ${plural(unsearchedCount, "it", "them")} with grep -n in exec_command, or read the end with read_file from "end"`,
     );
-    for (const file of named)
-      lines.push(renderUnsearchedFile({ path: str(file, "path") ?? "", reason: str(file, "reason") ?? "" }));
+    for (const file of named) {
+      const searchedBytes = num(file, "searchedBytes");
+      const sizeBytes = num(file, "sizeBytes");
+      lines.push(
+        renderUnsearchedFile({
+          path: str(file, "path") ?? "",
+          reason: str(file, "reason") ?? "",
+          ...(searchedBytes === undefined || searchedBytes === null ? {} : { searchedBytes }),
+          ...(sizeBytes === undefined || sizeBytes === null ? {} : { sizeBytes }),
+        }),
+      );
+    }
   }
   const stoppedBy = str(result, "stoppedBy");
   lines.push(

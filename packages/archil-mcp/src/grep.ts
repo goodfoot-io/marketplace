@@ -101,6 +101,8 @@ export interface GrepState {
   etag: string | null;
   /** Where a large file searched in ranges resumes reading; null to read the file from its start. */
   offset: RangeOffset | null;
+  /** Files named as not searched in full on this and earlier pages, so no later page reads as complete. */
+  unsearched: number;
 }
 
 /** A resume position inside a file searched in ranges. */
@@ -111,10 +113,20 @@ export interface RangeOffset {
   line: number;
   /** `byte` is inside a line over {@link GREP_LINE_BYTES}, whose rest is dropped. */
   skipping: boolean;
+  /** The file's size when its search began: the search ends there, and growth past it is an append. */
+  sizeBytes: number | null;
+  /** The largest size seen past `sizeBytes`, or null when the file has not grown. */
+  grownTo: number | null;
 }
 
-/** Why a file was not searched in full. */
-export type UnsearchedReason = "longLine" | "changed";
+/**
+ * A file not searched in full: a line over {@link GREP_LINE_BYTES} was
+ * skipped, the file changed in place on every read, or it grew during the
+ * search and was searched up to the size first seen.
+ */
+export type UnsearchedFile =
+  | { path: string; reason: "longLine" | "changed" }
+  | { path: string; reason: "grew"; searchedBytes: number; sizeBytes: number };
 
 /** Arguments of one grep call after schema validation. */
 export interface GrepQuery {
@@ -222,6 +234,7 @@ interface Resume {
 type RangedEnd = { kind: "finished" } | { kind: "stopped" | "stoppedAtEnd"; resume: Resume };
 
 const FRESH: Resume = Object.freeze({ line: 1, etag: null, offset: null });
+const START: RangeOffset = Object.freeze({ byte: 0, line: 1, skipping: false, sizeBytes: null, grownTo: null });
 
 /** What one page has done so far, shared by its listing, fetching and matching steps. */
 interface PageRun {
@@ -276,7 +289,7 @@ export class Grep {
       resumed === undefined ? startScan(`${base}${literalPrefix}`) : structuredClone(resumed.scan),
     );
     const matcher = pattern.kind === "regex" && pattern.worker ? new WorkerMatcher(pattern) : new LocalMatcher(pattern);
-    const page = new GrepPage(query, directory, this.limits.resultBytes);
+    const page = new GrepPage(query, directory, this.limits.resultBytes, resumed?.unsearched ?? 0);
     // A fresh search of a subdirectory proves its root once: any key beneath it is proof.
     let rootProven = resumed !== undefined || directory.key === "";
     const queue: QueueItem[] = (resumed?.pending ?? []).map(classify);
@@ -454,6 +467,7 @@ export class Grep {
             resumeLine: resume.line,
             etag: resume.etag,
             offset: resume.offset,
+            unsearched: page.unsearchedTotal,
           };
     return { result: page.result(this.host.excludedReport(scan.excluded)), state };
   }
@@ -526,9 +540,12 @@ export class Grep {
     const { page, matcher, budget, run, mayRequest } = context;
     const path = absoluteFromKey(entry.key);
     const mark = page.mark();
-    let from: RangeOffset = resumed.offset ?? { byte: 0, line: 1, skipping: false };
+    let from: RangeOffset = resumed.offset ?? START;
     // Lines before this one were reported by an earlier page.
     let reportFrom = resumed.offset === null ? 1 : resumed.line;
+    // A file read whole on an earlier page and stopped in has grown past the whole-file limit: its lines are
+    // searched again from line 1, and the page says so rather than repeat them silently.
+    if (resumed.offset === null && resumed.line > 1) page.restarted(path);
     let expected = resumed.offset === null ? null : resumed.etag;
     let changes = 0;
     let longLine = false;
@@ -538,21 +555,35 @@ export class Grep {
       let skipping = from.skipping;
       let carry: Uint8Array = new Uint8Array();
       let etag = expected;
-      let total: number | null = null;
+      let total: number | null = from.sizeBytes;
+      let grownTo = from.grownTo;
       let first = true;
+      /**
+       * Name the file as grown once its search reaches the size first seen, if it grew meanwhile.
+       *
+       * @param searched - The size first seen, where the search ended
+       */
+      const reportGrowth = (searched: number): void => {
+        if (grownTo !== null) page.unsearched({ path, reason: "grew", searchedBytes: searched, sizeBytes: grownTo });
+      };
       const stopped = (kind: "stopped" | "stoppedAtEnd" = "stopped", at = Math.max(reportFrom, line)) => ({
         kind,
         resume: {
           line: at,
           etag,
-          offset: skipping
-            ? { byte: position, line, skipping: true }
-            : { byte: position - carry.byteLength, line, skipping: false },
+          offset: {
+            byte: skipping ? position : position - carry.byteLength,
+            line,
+            skipping,
+            sizeBytes: total,
+            grownTo,
+          },
         },
       });
       for (;;) {
         if (total !== null && position >= total) {
           page.filesScanned++;
+          reportGrowth(total);
           return { kind: "finished" };
         }
         if (run.startedBytes >= GREP_BYTES_PER_CALL) {
@@ -586,26 +617,33 @@ export class Grep {
           return { kind: "finished" };
         }
         page.read(read.bytes.byteLength);
+        // Growth past the size first seen is an append, as in a log a command is writing: the search ends at
+        // that size, with ranges bounded by it, and names the file as grown. A file that shrank, or changed
+        // without growing, has no such reading.
+        const grew = total !== null && read.totalBytes > total && read.bytes.byteLength === end - position;
+        if (grew) grownTo = Math.max(grownTo ?? 0, read.totalBytes);
         const moved =
-          (etag !== null && read.metadata.etag !== etag) ||
-          (total !== null && read.totalBytes !== total) ||
-          (read.bytes.byteLength === 0 && position < read.totalBytes) ||
-          read.totalBytes < position;
+          !grew &&
+          ((etag !== null && read.metadata.etag !== etag) ||
+            (total !== null && read.totalBytes !== total) ||
+            (read.bytes.byteLength === 0 && position < read.totalBytes) ||
+            read.totalBytes < position);
         if (moved) {
           page.rollback(mark);
           // A change since an earlier page restarts the file; a change within this page counts against it.
           if (!(first && expected !== null) && ++changes > 1) {
-            page.unsearched(path, "changed");
+            page.unsearched({ path, reason: "changed" });
             return { kind: "finished" };
           }
           page.restarted(path);
-          from = { byte: 0, line: 1, skipping: false };
+          from = START;
           reportFrom = 1;
           expected = null;
           continue pass;
         }
-        etag = read.metadata.etag;
-        total = read.totalBytes;
+        const size = grew && total !== null ? total : read.totalBytes;
+        if (!grew) etag = read.metadata.etag;
+        total = size;
         position += read.bytes.byteLength;
         let bytes = read.bytes;
         if (first && from.byte === 0 && bytes.subarray(0, GREP_SNIFF_BYTES).includes(0)) {
@@ -618,7 +656,7 @@ export class Grep {
           // The line carried over is too long once it reaches past the limit in this range.
           const newline = bytes.indexOf(NEWLINE);
           if (carry.byteLength + (newline === -1 ? bytes.byteLength : newline) > GREP_LINE_BYTES) {
-            if (!longLine) page.unsearched(path, "longLine");
+            if (!longLine) page.unsearched({ path, reason: "longLine" });
             longLine = true;
             carry = new Uint8Array();
             skipping = true;
@@ -632,12 +670,12 @@ export class Grep {
           skipping = false;
         }
         const buffer = concat(carry, bytes);
-        const final = position >= total;
+        const final = position >= size;
         const cut = final ? buffer.byteLength : buffer.lastIndexOf(NEWLINE) + 1;
         if (cut === 0) {
           carry = buffer;
           if (carry.byteLength > GREP_LINE_BYTES) {
-            if (!longLine) page.unsearched(path, "longLine");
+            if (!longLine) page.unsearched({ path, reason: "longLine" });
             longLine = true;
             carry = new Uint8Array();
             skipping = true;
@@ -665,7 +703,10 @@ export class Grep {
         const found: Found[] = local.map(([at, index, length]) => [at + portionStart - 1, index, length]);
         const stoppedAt = page.add(path, lines, found, portionStart);
         if (stoppedAt !== null) {
-          if (stoppedAt > portionEnd && final) return stopped("stoppedAtEnd", stoppedAt);
+          if (stoppedAt > portionEnd && final) {
+            reportGrowth(size);
+            return stopped("stoppedAtEnd", stoppedAt);
+          }
           if (stoppedAt > portionEnd) {
             line = portionEnd + 1;
             return stopped("stopped", stoppedAt);
@@ -779,7 +820,7 @@ class GrepPage {
   readonly matches: GrepMatch[] = [];
   readonly skipped = { binary: 0, empty: 0 };
   private unsearchedCount = 0;
-  private readonly unsearchedFiles: { path: string; reason: UnsearchedReason }[] = [];
+  private readonly unsearchedFiles: UnsearchedFile[] = [];
   filesScanned = 0;
   bytesRead = 0;
   stoppedBy: "matchLimit" | "resultBytes" | "budget" | "bytesLimit" | null = null;
@@ -791,6 +832,8 @@ class GrepPage {
     private readonly query: GrepQuery,
     private readonly directory: WorkspacePath,
     private readonly resultBytes: number,
+    /** Files earlier pages named as not searched in full. */
+    private readonly unsearchedEarlier: number,
   ) {
     this.budgetBytes = this.matchBudget();
   }
@@ -816,16 +859,24 @@ class GrepPage {
   /**
    * Name a file that was not searched in full, while its line fits; the count covers every one.
    *
-   * @param path - The file's absolute path
-   * @param reason - Why part or all of it was not searched
+   * @param file - The file and why part or all of it was not searched
    */
-  unsearched(path: string, reason: UnsearchedReason): void {
+  unsearched(file: UnsearchedFile): void {
     this.unsearchedCount++;
     if (this.unsearchedFiles.length >= GREP_UNSEARCHED_LISTED) return;
-    const cost = textBytes(renderUnsearchedFile({ path, reason })) + 1;
+    const cost = textBytes(renderUnsearchedFile(file)) + 1;
     if (this.usedBytes + cost > this.budgetBytes) return;
-    this.unsearchedFiles.push({ path, reason });
+    this.unsearchedFiles.push(file);
     this.budgetBytes -= cost;
+  }
+
+  /**
+   * Files named as not searched in full on this page and every earlier one.
+   *
+   * @returns The count a continuation token carries forward
+   */
+  get unsearchedTotal(): number {
+    return this.unsearchedEarlier + this.unsearchedCount;
   }
 
   /**
@@ -888,9 +939,15 @@ class GrepPage {
       filesScanned: this.filesScanned,
       bytesRead: this.bytesRead,
       skipped: { ...this.skipped },
-      ...(this.unsearchedCount === 0
+      ...(this.unsearchedTotal === 0
         ? {}
-        : { unsearched: { count: this.unsearchedCount, files: this.unsearchedFiles.map((file) => ({ ...file })) } }),
+        : {
+            unsearched: {
+              count: this.unsearchedTotal,
+              earlier: this.unsearchedEarlier,
+              files: this.unsearchedFiles.map((file) => ({ ...file })),
+            },
+          }),
       ...excluded,
       ...(this.restartedFile === null ? {} : { restartedFile: this.restartedFile }),
       stoppedBy: this.stoppedBy,
@@ -924,7 +981,7 @@ class GrepPage {
           filesScanned: placeholder,
           bytesRead: placeholder,
           skipped: { binary: placeholder, empty: placeholder },
-          unsearched: { count: placeholder, files: [] },
+          unsearched: { count: placeholder, earlier: placeholder, files: [] },
           excluded: { count: placeholder, directories: [] },
           stoppedBy,
           continuationToken: TOKEN_PLACEHOLDER,

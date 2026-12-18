@@ -1843,3 +1843,119 @@ describe("read_file tail consistency", () => {
     expect(consistent, JSON.stringify({ ...page, content: page.content })).toBe(true);
   });
 });
+
+describe("grep across pages of changing and partly searched files", () => {
+  const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 });
+  const grep = (args: Record<string, unknown>, tool = files) => tool.grep(schemas.grep.parse(args));
+  type Match = { path: string; line: number; text: string };
+  const lines = (result: Record<string, unknown>) => (result.matches as Match[]).map((match) => match.line);
+
+  it("announces a restart when a file grows past the whole-file limit between pages, never silently repeating lines", async () => {
+    const text = Array.from({ length: 80_000 }, (_, index) => `hit ${String(index + 1).padStart(6, "0")}\n`).join("");
+    expect(Buffer.byteLength(text)).toBeLessThan(1_048_576);
+    s3.put("grow/f.txt", text);
+    const first = await grep({ pattern: "hit", directory: "grow", limit: 2 });
+    expect(lines(first)).toEqual([1, 2]);
+    s3.put("grow/f.txt", `${text}${"more hit\n".repeat(30_000)}`);
+    const second = await grep({
+      pattern: "hit",
+      directory: "grow",
+      limit: 2,
+      continuationToken: first.continuationToken,
+    });
+    const repeated = lines(second).some((line) => line < 3);
+    if (repeated) expect(second.restartedFile).toBe("/mnt/archil/grow/f.txt");
+    else expect(lines(second)).toEqual([3, 4]);
+  });
+
+  it("never says Search complete on a later page once an earlier page named an unsearched file", async () => {
+    s3.put("wide/a.js", `hit\n${"z".repeat(1_100_000)}\nhit\n`);
+    s3.put("wide/b.txt", "hit\nhit\nhit\n");
+    const pages: Record<string, unknown>[] = [];
+    let token: string | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = await grep({
+        pattern: "hit",
+        directory: "wide",
+        limit: 2,
+        ...(token === undefined ? {} : { continuationToken: token }),
+      });
+      pages.push(page);
+      token = page.continuationToken as string | undefined;
+      if (token === undefined) break;
+    }
+    expect(pages.length).toBeGreaterThan(1);
+    expect(pages[0]).toHaveProperty("unsearched");
+    for (const page of pages) expect(renderResult(page)).not.toContain("Search complete");
+    expect(pages.at(-1)).toMatchObject({ stoppedBy: null, unsearched: { count: 1 } });
+    expect(renderResult(pages.at(-1) ?? {})).toContain("Search finished, except for the file not searched in full");
+  });
+
+  it("searches a log that grows during the search up to the size it first saw, and says the rest was not searched", async () => {
+    const filler = "x".repeat(99);
+    const body = `hit early\n${`${filler}\n`.repeat(21_000)}`;
+    expect(Buffer.byteLength(body)).toBeGreaterThan(2 * 1_048_576);
+    s3.put("live/run.log", body);
+    let gets = 0;
+    s3.intercept = (request) => {
+      if (request.method === "GET" && request.url?.endsWith("/live/run.log")) {
+        gets++;
+        if (gets === 2) s3.put("live/run.log", `${body}late hit\n`.repeat(1));
+      }
+      return false;
+    };
+    const result = await grep({ pattern: "hit", directory: "live" });
+    expect(result.matches).toEqual([{ path: "/mnt/archil/live/run.log", line: 1, text: "hit early" }]);
+    expect(result).toMatchObject({
+      stoppedBy: null,
+      unsearched: {
+        count: 1,
+        files: [
+          {
+            path: "/mnt/archil/live/run.log",
+            reason: "grew",
+            searchedBytes: Buffer.byteLength(body),
+            sizeBytes: Buffer.byteLength(body) + Buffer.byteLength("late hit\n"),
+          },
+        ],
+      },
+    });
+    const text = renderResult(result);
+    expect(text).not.toContain("Search complete");
+    expect(text).toContain('read_file from "end"');
+
+    // Growth between pages continues the search where it stopped instead of restarting it.
+    s3.intercept = undefined;
+    s3.put("live/run.log", `${body}hit at the end\n`);
+    const first = await grep({ pattern: "hit", directory: "live", limit: 1 });
+    expect(lines(first)).toEqual([1]);
+    s3.put("live/run.log", `${body}hit at the end\nhit after the first page\n`);
+    const second = await grep({
+      pattern: "hit",
+      directory: "live",
+      limit: 1,
+      continuationToken: first.continuationToken,
+    });
+    expect(second).not.toHaveProperty("restartedFile");
+    expect(lines(second)).toEqual([21_002]);
+    expect(second).toMatchObject({ stoppedBy: null, unsearched: { files: [{ reason: "grew" }] } });
+
+    // A rewrite of the same size is still a change, not growth.
+    s3.put("live/run.log", body, null, "etag-0");
+    let rewrites = 0;
+    s3.intercept = (request) => {
+      if (
+        request.method === "GET" &&
+        request.url?.endsWith("/live/run.log") &&
+        !/^bytes=0-/u.test(request.headers.range ?? "")
+      ) {
+        rewrites++;
+        s3.put("live/run.log", body.replace("hit early", "hit EARLY"), null, `etag-${rewrites}`);
+      }
+      return false;
+    };
+    expect(await grep({ pattern: "absent", directory: "live" })).toMatchObject({
+      unsearched: { files: [{ reason: "changed" }] },
+    });
+  });
+});

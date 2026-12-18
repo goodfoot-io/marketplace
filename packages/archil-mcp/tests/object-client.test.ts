@@ -531,6 +531,25 @@ describe("ranged tail reads", () => {
     expect(await client.readSlice("small", 0, 3, budget())).toMatchObject({ kind: "ok", start: 0, totalBytes: 3 });
   });
 
+  it("refuses a 206 that covers less than the range asked of a larger object", async () => {
+    s3.put("big", Buffer.alloc(100, 0x61));
+    s3.intercept = (request, response) => {
+      if (request.headers.range === undefined) return false;
+      // Bytes 10-14 of 100, whichever range was asked.
+      response.writeHead(206, { "content-length": "5", "content-range": "bytes 10-14/100", etag: '"e"' });
+      response.end("aaaaa");
+      return true;
+    };
+    expect((await failure(client.readSlice("big", 10, 20, budget()))).code).toBe("PROVIDER_REJECTED");
+    s3.intercept = (request, response) => {
+      if (request.headers.range === undefined) return false;
+      response.writeHead(206, { "content-length": "5", "content-range": "bytes 90-94/100", etag: '"e"' });
+      response.end("aaaaa");
+      return true;
+    };
+    expect((await failure(client.readTail("big", 10, budget()))).code).toBe("PROVIDER_REJECTED");
+  });
+
   it("retries a transient failure", async () => {
     s3.put("log", "0123456789");
     let failures = 2;

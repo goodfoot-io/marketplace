@@ -1017,13 +1017,21 @@ const grepMatches = z
       })
       .strict(),
     /**
-     * Files this page could not search in full: a line over 1 MiB (the rest of the file was searched), or
-     * a file that changed on every read. Present only when there are any; the first few are named.
+     * Files the search could not cover in full, on this page and earlier ones: a line over 1 MiB (the rest
+     * of the file was searched), a file that changed in place on every read, or one that grew during the
+     * search and was searched up to the size first seen. Present only when there are any; this page's
+     * first few are named, and `earlier` counts those named on earlier pages.
      */
     unsearched: z
       .object({
         count: z.number().int().min(1),
-        files: z.array(z.object({ path: z.string(), reason: z.enum(["longLine", "changed"]) }).strict()),
+        earlier: count,
+        files: z.array(
+          z.union([
+            z.object({ path: z.string(), reason: z.enum(["longLine", "changed"]) }).strict(),
+            z.object({ path: z.string(), reason: z.literal("grew"), searchedBytes: count, sizeBytes: count }).strict(),
+          ]),
+        ),
       })
       .strict()
       .optional(),

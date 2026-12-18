@@ -456,10 +456,16 @@ Continue with continuationToken <token>
   - /mnt/archil/logs/run.log: it changed on every read, so it was not searched
   ```
 
-  The count covers every such file, with `(N listed)` when fewer are named. A file over 1 MiB whose ETag changes between its ranges is searched again from line 1 once; one that changes again is named here.
+  A log that grows during the search, as a running command's log does, is searched up to the size it had when its search began, and named with that size and the latest one seen:
+
+  ```text
+  - /mnt/archil/logs/job.log: grew from 2097152 to 2100000 bytes during the search; it was searched up to byte 2097152, so read what was appended with read_file from "end"
+  ```
+
+  The count covers every such file on this page and earlier pages of the same search, noting those `named on earlier pages` and any `not listed`, so a later page never says `Search complete`. Growth is read as an append; a file over 1 MiB that shrinks or gets a new ETag at the same size between its ranges is searched again from line 1 once, and one that changes again is named as changed.
 - The next line says why the page ended: `Search complete` when every text file was searched in full, `Search finished, except for the files not searched in full` when one was not, or `Stopped:` with the match limit, the result byte limit, the time budget, or the call's 64 MiB read limit. A continuation token is present exactly when the page stopped with something left, so a capped search never reads as complete. A listing counts as progress, so a slow listing ends the page at the time reserve with a token rather than `FILE_OPERATION_TIMEOUT`.
 - Matches are `path:line:text` in path order and line order. A line longer than 240 characters is cut to a window around its first match, with `…` at each cut end. A `\r` before the newline is not shown. With no matches the page prints `No matches`.
-- A file that changed between pages, or between the ranges of one page, is searched again from its first line, any matches this page found in its old version are withdrawn, and the page prints `Restarted: <path> changed during the search and was searched again from line 1`.
+- A file that changed between pages, or between the ranges of one page, without growing is searched again from its first line, as is a file read whole on an earlier page that has since grown past 1 MiB; any matches this page found in its old version are withdrawn, and the page prints `Restarted: <path> changed during the search and was searched again from line 1`.
 - A regular expression runs in a worker thread that is stopped when the call's budget runs out: the page ends with `Stopped: the time budget ran out`, or the call fails with `INVALID_PATTERN` when the pattern ran for half the budget on the page's first file without finishing, so time spent listing is never blamed on the pattern. A literal search cannot stall.
 - A `directory` that is a file returns `NOT_DIRECTORY` with a recovery naming its parent directory and an `include` that searches just that file.
 

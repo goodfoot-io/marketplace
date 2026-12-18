@@ -584,22 +584,9 @@ export class FileTools {
       // A file that grew past the limit meanwhile keeps the first read, uncounted.
     }
     const counted = totalLines !== null;
-    let page = tailPage(window, pageOptions);
-    if (page.needsEarlierBytes && window.start > 0) {
-      const earlier = await this.objects.readSlice(
-        path.key,
-        Math.max(0, window.start - windowBytes),
-        window.start,
-        budget,
-      );
-      if (earlier.kind === "notFound") throw shrankDuringTail(path, "was removed");
-      if (earlier.totalBytes < size) throw shrankDuringTail(path, `is now ${earlier.totalBytes} bytes`);
-      // Earlier bytes of another version would join two files into one page.
-      if (earlier.metadata.etag !== metadata.etag) throw changedDuringRead(path);
-      const start = earlier.start;
-      window = { bytes: concatBytes(earlier.bytes, window.bytes), start, firstLine: start === 0 ? 1 : null };
-      page = tailPage(window, pageOptions);
-    }
+    // A mid-file window holds every byte of the budget-plus-one range asked for (the object client refuses a
+    // short 206, and beforeByte never exceeds the size read), so no line that starts before it can fit.
+    const page = tailPage(window, pageOptions);
     const startLine = counted ? page.startLine : null;
     const previous =
       page.startByte === 0
@@ -1244,7 +1231,7 @@ function countLines(bytes: Uint8Array): number {
   return count + (bytes.byteLength > 0 && bytes[bytes.byteLength - 1] !== 10 ? 1 : 0);
 }
 
-function concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
+function _concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
   if (left.byteLength === 0) return right;
   if (right.byteLength === 0) return left;
   const joined = new Uint8Array(left.byteLength + right.byteLength);

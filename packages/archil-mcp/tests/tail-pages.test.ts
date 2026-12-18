@@ -37,7 +37,6 @@ describe("tailPage", () => {
       lines: 2,
       startLine: 2,
       cutLine: false,
-      needsEarlierBytes: false,
     });
     expect(tailPage(whole("a\nb\nc"), options({ limit: 2 }))).toMatchObject({
       content: "b\nc",
@@ -72,7 +71,6 @@ describe("tailPage", () => {
       lines: 2,
       startLine: 2,
       cutLine: false,
-      needsEarlierBytes: false,
     });
   });
 
@@ -85,24 +83,20 @@ describe("tailPage", () => {
     });
   });
 
-  it("leaves line numbers unknown and asks for earlier bytes when the window starts mid-file", () => {
+  it("leaves line numbers unknown when the window starts mid-file, never starting a page at an unseen line start", () => {
     const window: TailWindow = { bytes: Buffer.from("xx\nb\nc\n"), start: 100, firstLine: null };
-    expect(tailPage(window, options())).toEqual({
+    // The window holds one byte more than the budget, so a line starting before it could never fit.
+    expect(tailPage(window, options({ budgetBytes: 6 }))).toEqual({
       content: "b\nc\n",
       startByte: 103,
       endByte: 107,
       lines: 2,
       startLine: null,
       cutLine: false,
-      needsEarlierBytes: true,
     });
-    // An unknown line start that could not fit the budget anyway needs nothing earlier.
-    expect(tailPage(window, options({ budgetBytes: 6 }))).toMatchObject({
-      content: "b\nc\n",
-      needsEarlierBytes: false,
-    });
-    // Nor does a page that already has its lines.
-    expect(tailPage(window, options({ limit: 2 }))).toMatchObject({ needsEarlierBytes: false });
+    expect(tailPage(window, options({ limit: 1, budgetBytes: 6 }))).toMatchObject({ content: "c\n" });
+    // A mid-file window no larger than the budget breaks that guarantee and is refused.
+    expect(() => tailPage(window, options({ budgetBytes: 7 }))).toThrow(/budget/u);
   });
 
   it("cuts a line longer than the budget at a character boundary and continues losslessly", () => {
@@ -148,7 +142,6 @@ describe("tailPage", () => {
       lines: 0,
       startLine: 1,
       cutLine: false,
-      needsEarlierBytes: false,
     });
   });
 

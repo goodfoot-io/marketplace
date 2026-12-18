@@ -12,8 +12,9 @@
  * the line cut; a page that ends before that start continues inside the same
  * line, so paging backwards is lossless.
  *
- * The function is pure: the caller fetches the window and decides what to do
- * when it holds too few lines.
+ * The function is pure. A window that starts mid-file must hold more bytes
+ * than the budget: then a line that starts before the window can never fit
+ * the page, so the page never needs earlier bytes.
  *
  * @summary Pure backward line paging over a byte window for read_file tail reads
  */
@@ -55,12 +56,6 @@ export interface TailPage {
   startLine: number | null;
   /** The page starts inside a line whose earlier bytes precede `startByte`. */
   cutLine: boolean;
-  /**
-   * The window ran out before the page reached `limit` lines or the budget:
-   * its start is not a known line boundary and more bytes before it could
-   * still fit. The caller should fetch an earlier, larger window.
-   */
-  needsEarlierBytes: boolean;
 }
 
 /**
@@ -70,9 +65,14 @@ export interface TailPage {
  * @param options - Line limit, budget, numbering and the subject for errors
  * @returns The page and where it starts
  * @throws {DomainError} INVALID_ENCODING naming the byte range when the returned bytes are not valid UTF-8; RESOURCE_UNAVAILABLE when the budget cannot fit one character
+ * @throws {Error} When a window that starts mid-file holds no more bytes than the budget, a caller defect
  */
 export function tailPage(window: TailWindow, options: TailPageOptions): TailPage {
   const { bytes, start } = window;
+  if (start > 0 && bytes.byteLength <= options.budgetBytes)
+    throw new Error(
+      `A tail window starting mid-file must hold more than the ${options.budgetBytes}-byte budget; it holds ${bytes.byteLength}.`,
+    );
   const end = start + bytes.byteLength;
   const numbered = window.firstLine !== null;
   // Line number of the line starting at `end`; each accepted line moves it back by one.
@@ -84,7 +84,6 @@ export function tailPage(window: TailWindow, options: TailPageOptions): TailPage
   const accepted: [number, number, number][] = [];
   let used = 0;
   let lineEnd = end;
-  let needsEarlierBytes = false;
   while (accepted.length < options.limit && lineEnd > start) {
     // The byte before lineEnd ends the line when it is a newline; its start follows the newline before that.
     let index = lineEnd - 1 - (at(lineEnd - 1) === NEWLINE ? 1 : 0);
@@ -95,11 +94,8 @@ export function tailPage(window: TailWindow, options: TailPageOptions): TailPage
     const lineNumber = endsWithNewline(lineEnd) ? nextLine - 1 : nextLine;
     const cost = lineEnd - lineStart + prefixBytes(lineNumber);
     if (!known) {
-      // The line may begin before the window: fetch more only if it could still fit whole.
-      if (used + cost <= options.budgetBytes) {
-        needsEarlierBytes = true;
-        break;
-      }
+      // The line begins before a mid-file window. The accepted lines and this one's bytes span the whole
+      // window, which holds more than the budget, so it cannot fit whole: end before it, or cut it.
       if (accepted.length > 0) break;
       return cutPage(window, options, lineEnd, lineNumber);
     }
@@ -126,7 +122,6 @@ export function tailPage(window: TailWindow, options: TailPageOptions): TailPage
     lines: lines.length,
     startLine: numbered ? (lines[0]?.[2] ?? nextLine) : null,
     cutLine: false,
-    needsEarlierBytes,
   };
 
   function endsWithNewline(position: number): boolean {
@@ -162,7 +157,6 @@ function cutPage(window: TailWindow, options: TailPageOptions, lineEnd: number, 
     lines: 1,
     startLine: numbered ? lineNumber : null,
     cutLine: true,
-    needsEarlierBytes: false,
   };
 }
 
