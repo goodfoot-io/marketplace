@@ -490,7 +490,7 @@ function resultPattern(quoted: string): string {
   return quoted
     .replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")
     .replace(/exe-…/gu, "exe-\\S+")
-    .replace(/(Next cursor: )\S+/gu, "$1\\S+")
+    .replace(/(cursor=)\S+/gu, "$1\\S+")
     .replace(/<(?:n|t|id|reason)>/gu, ".+?")
     .replace(/…/gu, ".*")
     .replace(/\d+(?:\\\.\d+)?/gu, "\\d+(?:\\.\\d+)?");
@@ -550,12 +550,15 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     );
     add("exec_command", {}, started);
     const executionId = String(started.executionId);
-    run.emit("stdout", "test output line\n".repeat(20));
+    run.emit("stdout", "test output line\n".repeat(400));
     await listAs(list({ operationId: "test-7" }));
     await readAs(read(executionId, { until: "exit", waitSeconds: 1 }));
     run.emit("stdout", "1 failed\n").finish({ status: "completed", exitCode: 1, reason: null });
     await readAs(read(executionId, { until: "exit", waitSeconds: 5 }));
-    await readAs(read(executionId, { from: "start" }));
+    // The first look from the start carries the end of the output; the cursor continues from the head.
+    const first = await h.manager.readProcess(read(executionId, { from: "start", maxOutputBytes: 4096 }));
+    add("read_process", { from: "start" }, first);
+    await readAs(read(executionId, { cursor: String(first.nextCursor), maxOutputBytes: 2048 }));
     await readAs(read(executionId, { from: "end" }));
 
     // Signal deaths: unnamed (-1), and 128+N named, with and without the self-kill hint, and a SIGPIPE.
@@ -576,7 +579,9 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     // A command whose connection was lost.
     const lost = new FakeProcess();
     h.serverless.onStart = () => lost;
-    const unknown = String((await h.manager.execCommand(execInput(compact))).executionId);
+    const unknown = String(
+      (await h.manager.execCommand(execInput({ ...compact, operationId: "build-42" }))).executionId,
+    );
     lost.emit("stdout", "partial\n").breakStream();
     await until(async () => (await h.manager.readProcess(read(unknown, {}))).status === "unknown");
     await readAs(read(unknown, { until: "exit" }));
@@ -589,21 +594,29 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
       await until(async () => (await h.manager.readProcess(read(done, {}))).status === "exited");
     }
     await listAs(list({ operationId: "test-7" }));
+    // A listing that leaves finished runs out says how many it hides.
+    await listAs(list({ includeCompleted: false }));
   } finally {
     await h.manager.shutdown(2000);
     h.dispose();
   }
 
   // Output past the per-execution limit: the newest bytes are dropped and the result says so.
-  const small = createHarness({ limits: { initialObservationSeconds: 0, transcriptBytesPerExecution: 32 } });
+  // Three of its eight lines are kept, more than the 16-byte page that reads their end.
+  const small = createHarness({ limits: { initialObservationSeconds: 0, transcriptBytesPerExecution: 64 } });
   try {
-    small.serverless.onStart = () =>
-      new FakeProcess()
-        .emit("stdout", "build output line\n".repeat(8))
-        .finishLater({ status: "completed", exitCode: 2, reason: null });
+    small.serverless.onStart = () => {
+      const build = new FakeProcess();
+      for (let line = 0; line < 8; line++) build.emit("stdout", "build output line\n");
+      return build.finishLater({ status: "completed", exitCode: 2, reason: null });
+    };
     const flooded = String((await small.manager.execCommand(execInput(compact))).executionId);
     await until(async () => (await small.manager.readProcess(read(flooded, {}))).status === "exited");
-    add("read_process", { until: "exit" }, await small.manager.readProcess(read(flooded, { until: "exit" })));
+    add(
+      "read_process",
+      { until: "exit" },
+      await small.manager.readProcess(read(flooded, { until: "exit", maxOutputBytes: 16 })),
+    );
   } finally {
     await small.manager.shutdown(2000);
     small.dispose();
@@ -749,7 +762,7 @@ describe("the manual", () => {
     }
   });
 
-  it("quotes only result text the server renders, with the cursor lines it renders", async () => {
+  it("quotes only result text the server renders, with the handle lines and cursors it renders", async () => {
     const rendered = await renderedResults();
     // The PATH refusal is an argument error, so it is rendered by the server around the manager.
     const { client } = await connect();
@@ -769,7 +782,7 @@ describe("the manual", () => {
       ).toBe(true);
     }
     const resultText =
-      /^(?:Execution:|Running for|Exited|Ended by signal|Killed by|\(the command ran|Outcome unknown|Failed to start|Output loss|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier)|Error [A-Z_]+:|Extend PATH)/u;
+      /^(?:Execution exe-|next: |final result|Running for|Exited|Ended by signal|Killed by|\(the command ran|Outcome unknown|Failed to start|Durability|Output loss|Stopped|Operation |Executions on this server|Shown:|Run:|\[… |(?:expired|not found) on this server instance \(|<n> bytes after|the <n> earlier|quiet for|Error [A-Z_]+:|Extend PATH)/u;
     for (const token of inline.filter((token) => resultText.test(token))) {
       const pattern = new RegExp(resultPattern(token), "u");
       expect(

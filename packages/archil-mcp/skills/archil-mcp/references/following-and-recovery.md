@@ -6,13 +6,15 @@
 
 | You pass | The page starts at | Use it to |
 |---|---|---|
-| `cursor` (the previous `Next cursor`) | exactly where the last page stopped | read everything in order |
+| `cursor` (from the call on the latest result's first line) | exactly where the last page stopped | read everything in order |
 | `from: "start"` | the earliest retained byte | replay from the beginning |
 | `from: "end"` | the last `maxOutputBytes` of output | read failures and summaries |
 | `until: "exit"` alone | the end of the retained output, once the command ends or `waitSeconds` passes | wait for the result; a task's result is this page |
 | nothing | the current end; only output new to this call | watch live progress |
 
-`cursor` cannot be combined with `from`. A read that skips earlier output says `<n> earlier bytes skipped (from: "start" reads them)`, so an ended command read with no position shows an empty page and that count.
+`cursor` cannot be combined with `from`. A read that skips earlier output says so on its `Shown:` line, `the <n> earlier bytes are not shown (from: "start" reads them)`, so an ended command read with no position shows an empty page and that count.
+
+Each result's first line names the execution and the call to make next, cursor included: `next: read_process …` while the command can still change, `final result; the rest: read_process …` once it cannot but output after the page is unread, and `final result; nothing after this page` when there is nothing left to read after it.
 
 ## Waiting for a long command without a task
 
@@ -20,47 +22,67 @@ When `exec_command` returns `Running for …` with an execution ID, follow it:
 
 ```text
 → exec_command {"command": "cd /mnt/archil/repo && yarn test", "operationId": "test-7", "label": "unit tests", "timeoutSeconds": 1200}
-← Execution: exe-…
-  Running for 10.0s
-  Next cursor: c1
+← Execution exe-… (label: unit tests) is the handle for this run; next: read_process executionId=exe-… cursor=c1 (until: "exit" waits for the end)
+  Running for 10.0s; waited 10.0s; quiet for 0.4s (output redirected to a file is not shown here: read it with read_file)
+  Run: 2 vCPU, 4096 MiB; operationId test-7
   Output:
   …
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
-← Execution: exe-…
-  Running for 60.3s; 18211 earlier bytes skipped (from: "start" reads them)
-  Next cursor: c2
+← Execution exe-… (label: unit tests) is the handle for this run; next: read_process executionId=exe-… cursor=c2 (until: "exit" waits for the end)
+  Running for 60.3s; waited 50.0s; quiet for 1.2s (output redirected to a file is not shown here: read it with read_file)
+  Shown: bytes 18211–42787 of 42787; the 18211 earlier bytes are not shown (from: "start" reads them)
   Output:
   …
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
-← Execution: exe-…
-  Exited with code 1 in 95.1s; 120333 earlier bytes skipped (from: "start" reads them)
+← Execution exe-… (label: unit tests) is the handle for this run; final result; nothing after this page
+  Exited with code 1 in 95.1s
+  Shown: bytes 99853–124429 of 124429; the 99853 earlier bytes are not shown (from: "start" reads them)
   Output:
   …the end of the output: the failures and the summary
 ```
 
-Each `until: "exit"` call waits up to 50 seconds. Keep calling until the state line says the command ended. Do not put `sleep` loops inside another `exec_command` to wait.
+Each `until: "exit"` call waits up to 50 seconds. Keep calling until the first line says `final result`. Do not put `sleep` loops inside another `exec_command` to wait. `waited` is how long the call waited; `quiet for` is how long since the command last wrote to stdout or stderr, so a command that writes only to a log looks quiet here.
 
 A client waiting on an MCP task does this waiting itself. The task's result is the same `until: "exit"` page, and cancelling the task stops the command as `terminate_process` does.
 
 ## Reading the rest of the output
 
-The `until: "exit"` page is the end of the retained output. `<n> earlier bytes skipped` and `<n> bytes unread` both mean more output is retained than the page shows. Read it instead of running the command again:
+The `until: "exit"` page is the end of the retained output. A `Shown:` line means more output is retained than the page shows. Read it instead of running the command again:
 
 ```text
 → read_process {"executionId": "exe-…", "from": "start"}
-← Execution: exe-…
-  Exited with code 1 in 95.1s; 103949 bytes unread
-  Next cursor: c3
+← Execution exe-… (label: unit tests) is the handle for this run; final result; the rest: read_process executionId=exe-… cursor=c3
+  Exited with code 1 in 95.1s
+  Shown: bytes 0–18432 of 124429, then the last 6120 bytes (118309–124429) after the "[… 99877 bytes not shown; line break added …]" marker; rest: the call on line 1; end: read_process executionId=exe-… from: "end"
   Output:
   …the first page
+  [… 99877 bytes not shown; line break added …]
+  …the end of the output
 → read_process {"executionId": "exe-…", "cursor": "c3"}
+← Execution exe-… (label: unit tests) is the handle for this run; final result; the rest: read_process executionId=exe-… cursor=c4
+  Exited with code 1 in 95.1s
+  Shown: bytes 18432–43008 of 124429; 81421 bytes after are unread (the last 6120 of them were shown as an earlier result's tail); rest: the call on line 1; end: read_process executionId=exe-… from: "end"
+  Output:
+  …the next page
 ```
 
-Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`, and has no `Output loss` line.
+The first page of an ended run whose output does not fit, whether from `exec_command` or `from: "start"`, gives up to a quarter of its space to the end of the output, after a marker line the `Shown:` line names; the marker is the server's, not the command's. The cursor still continues from the first part, so paging on reaches those last bytes again. Make the call on each result's first line in turn until it says `nothing after this page`. `from: "end"` reads the last page again. A result is whole only when it has no `Shown:` line and no `Output loss` line.
 
 ## When output was dropped
 
-The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and end the command with the log's last lines (afterwards, `read_file` with `from: "end"` reads the log's end and `grep` searches it, without starting compute):
+The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`:
+
+```text
+→ read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
+← Execution exe-… is the handle for this run; final result; nothing after this page
+  Exited with code 2 in 41.0s
+  Shown: bytes 268410880–268435456 of 268435456; the 268410880 earlier bytes are not shown (from: "start" reads them)
+  Output loss: 1048576 bytes dropped (transcript limit)
+  Output:
+  …the end of what was kept, not the end of the output
+```
+
+`nothing after this page` means nothing more was kept, not that nothing was lost. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and end the command with the log's last lines (afterwards, `read_file` with `from: "end"` reads the log's end and `grep` searches it, without starting compute):
 
 ```bash
 cd /mnt/archil/repo
@@ -88,24 +110,46 @@ Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log`. Commands
 
 ```text
 → list_processes {"operationId": "test-7", "includeCompleted": true}
-← Operation test-7: found
+← Operation test-7: found on this server instance
   - exe-… (unit tests): cd /mnt/archil/repo && yarn test
-    running for 42.0s, 9120 bytes output
+    running for 42.0s, quiet for 3.1s, 9120 bytes output
+    Run: 2 vCPU, 4096 MiB; operationId test-7
 ```
 
 The server keeps operations in memory, so what the lookup says depends on what it still holds:
 
 - `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs. That includes a record that shows `Failed to start`, even `Failed to start: OUTCOME_UNKNOWN`: sending it again returns the same failure. Check its effects on disk, then retry with a new `operationId`.
-- `expired (its record was discarded; this does not prove the command never ran)`: the command ran long enough ago that its record is gone. Check its effects on disk (the files it writes, `git log`, its log under `/mnt/archil`) before running it again.
-- `not found (a missing record does not prove the command never ran)`: the server never saw it, has restarted since, or discarded the record so long ago that it no longer remembers the ID (it remembers the last 1,024 discarded operations). Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
+- `expired on this server instance (its record was discarded; this does not prove the command never ran)`: the command ran long enough ago that its record is gone. Check its effects on disk (the files it writes, `git log`, its log under `/mnt/archil`) before running it again.
+- `not found on this server instance (a missing record does not prove the command never ran)`: the server never saw it, has restarted since, or discarded the record so long ago that it no longer remembers the ID (it remembers the last 1,024 discarded operations). Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
 
-The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line.
+A replayed failed start looks like this; `the command did not run` is why a new `operationId` is safe once its effects are checked:
+
+```text
+→ exec_command {"command": "./deploy.sh", "operationId": "deploy-3", "timeoutSeconds": 3600}
+← Execution exe-… (replayed) is the handle for this run; final result; nothing after this page
+  Failed to start: OUTCOME_UNKNOWN — Sandbox creation had an unknown outcome: socket closed; the command did not run
+  Run: 2 vCPU, 4096 MiB; operationId deploy-3
+  Cleanup unverified: a sandbox may have been created; ownership reconciliation continues.
+```
+
+The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line. Without `includeCompleted`, the listing leaves out finished runs and says how many, as in `Executions on this server instance (srv-…): <n> listed; <n> completed hidden (includeCompleted: true)`.
 
 `EXECUTION_NOT_FOUND` means the record was discarded or the ID is wrong. `STALE_HANDLE` means the handle came from another server instance, so this server has no record of it. In both cases use `list_processes` and check effects on disk; do not restart the command automatically.
 
 ## Outcome unknown
 
-A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to the command, means the server lost track of it. It may have run to the end. `read_process` will show nothing more for it. Check its effects on disk before running it again.
+A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to the command, means the server lost track of it. It may have run to the end, and its writes are unconfirmed:
+
+```text
+→ read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
+← Execution exe-… is the handle for this run; final result; nothing after this page
+  Outcome unknown after 31.0s: The connection to the execution was lost before its exit was observed; the command may have run — look it up with list_processes operationId=build-42 before running it again
+  Durability unverified: the execution's writes could not be confirmed — files this command wrote may be incomplete; check them with stat_file or read_file before relying on them
+  Output:
+  …
+```
+
+`read_process` will show nothing more for it. Check its effects on disk before running it again.
 
 ## After an uncertain file write
 

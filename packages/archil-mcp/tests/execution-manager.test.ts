@@ -2940,7 +2940,7 @@ describe("result headers", () => {
     const h = harness();
     const runners: FakeProcess[] = [];
     h.serverless.onStart = (spec) => {
-      if (!spec.script.includes("sleep"))
+      if (!(spec.env[SOURCE_ENV_NAME] ?? "").includes("sleep"))
         return new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
       const runner = new FakeProcess();
       runners.push(runner);

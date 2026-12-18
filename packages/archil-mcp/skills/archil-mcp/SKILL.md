@@ -27,13 +27,14 @@ Read this once per session. Tables and rarer detail are in the files under `refe
 
 - Set `waitSeconds` (up to 50) on `exec_command` for a command that finishes within 50 seconds.
 - If your client is waiting on an MCP task for the command, wait for the task's result.
-- If `exec_command` returned `Running for …` with an execution ID, follow it with `read_process`:
-  `read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}`, repeated until the state line says the command ended.
-- That `until: "exit"` page, like a task's result, is the end of the retained output. It says `<n> earlier bytes skipped (from: "start" reads them)` when there was more: read the earlier output with `from: "start"`, then each `Next cursor`.
+- Every execution result opens with its handle and what to call next: `Execution exe-… (label: …) is the handle for this run; next: read_process executionId=exe-… cursor=… (until: "exit" waits for the end)` while the command can still change, or `final result` once it cannot. Copy that call; the cursor appears only there.
+- If `exec_command` returned `Running for …`, follow it with `read_process`:
+  `read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}`, repeated until the first line says `final result`.
+- That `until: "exit"` page, like a task's result, is the end of the retained output. Its `Shown:` line says `the <n> earlier bytes are not shown (from: "start" reads them)` when there was more: read the earlier output with `from: "start"`, then the call each result's first line names.
 - A read with no `cursor`, `from` or `until` starts at the current end and returns only new output.
-- `<n> bytes unread` on an exited result is not truncation. Page it with the `Next cursor`, or read the summary with `read_process {"executionId": "exe-…", "from": "end"}`. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`, and has no `Output loss: <n> bytes dropped (<reason>)` line.
+- `<n> bytes after are unread` on a `Shown:` line is not truncation. Make the call the first line names (`final result; the rest: read_process executionId=exe-… cursor=…`), or read the summary with `read_process {"executionId": "exe-…", "from": "end"}`. The first page of an ended run whose output does not fit shows the start, a marker line such as `[… <n> bytes not shown; line break added …]`, then the end; the `Shown:` line names that marker. A result is whole only when it has no `Shown:` line and no `Output loss: <n> bytes dropped (<reason>)` line.
 - `Output loss` means the server stopped keeping output (past 256 MiB for one command, or 2 GiB across commands) and dropped the newest, so the end, where failures and summaries are, was never kept. Run the command again with its output sent to a log under `/mnt/archil` (`> log 2>&1`, or `| tee log`) and read the log's end with `tail`.
-- `read_process` sees only the command's own stdout and stderr. Output redirected to a file is invisible to it. Print the summary lines to stdout at the end, or `tee` the log.
+- `read_process` sees only the command's own stdout and stderr. Output redirected to a file is invisible to it, so a running result's `quiet for <t>` says nothing about a command that writes only to a log. Print the summary lines to stdout at the end, or `tee` the log.
 - To watch a job whose output goes to a log under `/mnt/archil` (`cmd > /mnt/archil/logs/run.log 2>&1`), check progress with `read_file {"path": "logs/run.log", "from": "end", "limit": 50}` and find failures with `grep {"pattern": "FAIL", "directory": "logs"}`, not `sleep N; tail log` in another `exec_command`: neither starts compute. A tail page names the call that reads the lines before it. `grep` searches a log that is still growing up to its size when the search reached it and says so; read what was appended since with `read_file` `from: "end"`. Keep such a log outside any checkout.
 
 Worked sequences: [references/following-and-recovery.md](references/following-and-recovery.md).
@@ -67,8 +68,9 @@ Git worktrees, logs and holders: [references/checkouts-and-git.md](references/ch
   - `expired`: its record is gone. Check its effects on disk (files, `git log`, its log under `/mnt/archil`) before running it again.
   - `not found`: the server never saw it, has restarted since, or discarded it so long ago that it no longer remembers the ID. Running it again starts a new execution, so check its effects first.
 - Calling `exec_command` again with the same `operationId` and arguments returns the original execution only while `list_processes` still finds it.
-- A state line `Outcome unknown after <t>` means the command may have run to the end. `read_process` will show nothing more: check its effects before running it again.
-- Copy execution IDs and cursors exactly. A guessed ID gives `EXECUTION_NOT_FOUND`.
+- A state line `Outcome unknown after <t>` means the command may have run to the end, and it names the `list_processes` lookup to make. `read_process` will show nothing more: check its effects before running it again.
+- `Failed to start` ends with `the command did not run`. A `Durability` line for unverified or failed writes ends with what to check: the files the command wrote may be incomplete, so `stat_file` or `read_file` them before relying on them.
+- Copy execution IDs and cursors exactly from a result's first line. A guessed ID gives `EXECUTION_NOT_FOUND`.
 - After `OUTCOME_UNKNOWN` from `edit_file`, call `stat_file` and compare its ETag with the one you read before. Unchanged: retry with `expectedEtag`. Changed: `read_file` to see whether your edit landed.
 - After `OUTCOME_UNKNOWN` from `write_file`, `read_file` the path and compare it with what you meant to write. Write again only if it differs.
 
