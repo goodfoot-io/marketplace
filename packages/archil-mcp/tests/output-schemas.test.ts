@@ -12,11 +12,13 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ProviderError } from "../src/adapters/types.js";
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { buildInputSchemas, OUTPUT_SCHEMAS, TOOL_NAMES, type ToolName } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import { FileTools } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
+import { pathExists } from "../src/startup.js";
 import { TokenCodec } from "../src/tokens.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 import { createHarness, FakeProcess, type Harness } from "./support/fakes.js";
@@ -148,6 +150,19 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
     { label: "a finished command", args: { command: "echo ok" }, expect: "execution" },
     { label: "a verbose record", args: { command: "echo ok", verbose: true }, expect: "execution" },
     { label: "invalid arguments", args: { command: "" }, expect: "error:INVALID_ARGUMENT" },
+    {
+      label: "a start failure naming a missing checkout path",
+      args: async ({ harness }) => {
+        const previous = harness.serverless.onStart;
+        harness.serverless.onStart = () => {
+          harness.serverless.onStart = previous;
+          throw new ProviderError("invalid", "container_failed: Exec failed: initialization failed");
+        };
+        return { command: "true", checkoutPaths: ["doc", "no-such-dir"] };
+      },
+      expect: "execution",
+      has: ["startError"],
+    },
   ],
   read_process: [
     {
@@ -226,7 +241,8 @@ beforeAll(async () => {
   s3.put("node_modules/dep/index.js", "x");
   s3.put(".git/HEAD", "x");
   s3.special.add("doc/fifo");
-  harness = createHarness();
+  // The disk check startup wires, against the fake object API.
+  harness = createHarness({ pathExists: (path) => pathExists(files, path) });
   const objects = new ObjectClient({ baseUrl: s3.baseUrl, diskId: s3.diskId, apiKey: "key-test" });
   files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
   const { client } = await connectServer({
@@ -430,6 +446,23 @@ describe("internal output schemas", () => {
       const parsed = OUTPUT_SCHEMAS.list_processes.safeParse(listing);
       expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
     }
+  });
+
+  it("names the missing checkout path in startError, telling a directory that exists from one that does not", async () => {
+    expect(await pathExists(files, "/mnt/archil/doc")).toBe(true);
+    expect(await pathExists(files, "/mnt/archil/doc/a.txt")).toBe(true);
+    expect(await pathExists(files, "/mnt/archil/no-such-dir")).toBe(false);
+    const previous = harness.serverless.onStart;
+    harness.serverless.onStart = () => {
+      harness.serverless.onStart = previous;
+      throw new ProviderError("invalid", "container_failed: Exec failed: initialization failed");
+    };
+    const { isError: _isError, ...result } = await call("exec_command", {
+      command: "true",
+      checkoutPaths: ["doc", "no-such-dir"],
+    });
+    expect(result.startError).toMatchObject({ code: "INVALID_ARGUMENT", missingCheckoutPath: "no-such-dir" });
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(result).success).toBe(true);
   });
 
   it("rejects a result with a field outside the contract", () => {

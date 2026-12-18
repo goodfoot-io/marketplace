@@ -206,6 +206,8 @@ export async function openRuntime(
       // Serverless checkouts whose release checking had not ended are monitored again, not tried once.
       inheritedReleases: inherited,
       ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
+      // Called only after a failed start, by which time the file tools below exist.
+      pathExists: (absolutePath) => pathExists(files, absolutePath),
     });
     // A write refused by a checkout names its holders in the same terms as a refused command start.
     const files = new FileTools(objects, config.limits, codec, {
@@ -377,5 +379,25 @@ async function verifyObjects(objects: ObjectClient, config: ArchilConnection): P
       `the Archil object service denied access to ${config.diskId} in ${config.region}. Check the disk ID, region and key permissions.${detail}`,
       definitive,
     );
+  }
+}
+
+/**
+ * Whether a path exists on the disk, by the file tools' `stat_file`, which
+ * answers for files and directories alike.
+ *
+ * @param files - The file tools of this backend
+ * @param absolutePath - Path under /mnt/archil
+ * @returns True when it exists, false when stat_file reports NOT_FOUND, undefined for any other failure
+ */
+export async function pathExists(
+  files: Pick<FileTools, "statFile">,
+  absolutePath: string,
+): Promise<boolean | undefined> {
+  try {
+    await files.statFile({ path: absolutePath });
+    return true;
+  } catch (error) {
+    return error instanceof DomainError && error.code === "NOT_FOUND" ? false : undefined;
   }
 }

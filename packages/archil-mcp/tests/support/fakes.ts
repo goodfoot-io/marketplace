@@ -513,6 +513,7 @@ export interface Harness {
  * @param options.releaseTiming - Release monitor timing overrides; inline rechecks default to 5 ms apart
  * @param options.stateDir - State directory for the persisted registry; defaults to one inside the harness's temporary directory. Two harnesses over one directory model a restart
  * @param options.instanceId - The server instance ID (default `srv-0123456789abcdef`)
+ * @param options.pathExists - Disk existence probe for naming a missing checkout path; absent by default
  * @returns The manager with its fakes, including an in-memory exit-status store; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -532,6 +533,7 @@ export function createHarness(
     releaseTiming?: Partial<ReleaseTiming>;
     stateDir?: string;
     instanceId?: string;
+    pathExists?: (absolutePath: string) => Promise<boolean | undefined>;
   } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
@@ -586,6 +588,7 @@ export function createHarness(
     ...(options.inheritedReleases === undefined ? {} : { inheritedReleases: options.inheritedReleases }),
     // Inline rechecks 5 ms apart instead of 250 ms keep tests whose holds linger fast.
     releaseTiming: { recheckMs: 5, ...options.releaseTiming },
+    ...(options.pathExists === undefined ? {} : { pathExists: options.pathExists }),
   });
   return {
     manager,

@@ -165,10 +165,62 @@ describe("serverless checkout ownership", () => {
       status: "failedToStart",
       startError: { code: "INVALID_ARGUMENT" },
     });
-    expect((result.startError as { message: string }).message).toContain("initialization failed");
+    expect((result.startError as { message: string }).message).toBe(
+      'Archil could not set up the checkout of "missing"; it did not name a path, and whether "missing" exists could not be checked; check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
+    );
+    expect(result.startError).not.toHaveProperty("missingCheckoutPath");
     expect(h.delegations.revokes).toEqual([{ clientId: "failed-client", inodeId: 12 }]);
     expect((result.cleanup as { status: string }).status).toBe("confirmed");
     expect(h.ledger.entries.size).toBe(0);
+  });
+
+  it.each<[string, Record<string, boolean | undefined>, string[], string, string | undefined]>([
+    [
+      "names the one missing path as passed",
+      { "/mnt/archil/docs": true, "/mnt/archil/src/app": false },
+      ["./src/app/", "docs"],
+      'Archil could not set up the checkout: "./src/app/" does not exist on the disk. Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
+      "./src/app/",
+    ],
+    [
+      "names the first of two missing paths and counts the other",
+      { "/mnt/archil/a": false, "/mnt/archil/b": false },
+      ["b", "a"],
+      'Archil could not set up the checkout: "a" does not exist on the disk (1 more requested path is missing too). Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
+      "a",
+    ],
+    [
+      "says the provider named no path when every path exists",
+      { "/mnt/archil/a": true, "/mnt/archil/b": true },
+      ["a", "b"],
+      'Archil could not set up the checkout of "a", "b"; it did not name a path, and every requested path exists on the disk. Archil said: container_failed: Exec failed: initialization failed',
+      undefined,
+    ],
+    [
+      "never claims a path missing that could not be checked",
+      { "/mnt/archil/a": true },
+      ["a", "b"],
+      'Archil could not set up the checkout of "a", "b"; it did not name a path, and whether "b" exists could not be checked; check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
+      undefined,
+    ],
+  ])("%s after a serverless checkout cannot be set up", async (_name, disk, checkoutPaths, message, missing) => {
+    const probed: string[] = [];
+    const h = harness({
+      pathExists: async (path) => {
+        probed.push(path);
+        if (path === "/mnt/archil/b" && disk[path] === undefined) throw new Error("stat failed");
+        return disk[path];
+      },
+    });
+    h.serverless.onStart = () => {
+      throw new ProviderError("invalid", "container_failed: Exec failed: initialization failed");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths }));
+    expect(result).toMatchObject({ status: "failedToStart", startError: { code: "INVALID_ARGUMENT", message } });
+    expect((result.startError as { missingCheckoutPath?: string }).missingCheckoutPath).toBe(missing);
+    // Every requested path is checked, in its canonical form.
+    expect(probed).toHaveLength(checkoutPaths.length);
+    expect(probed.every((path) => path.startsWith("/mnt/archil/"))).toBe(true);
   });
 
   it("revokes orphaned checkout delegations after an abnormal serverless exit", async () => {
@@ -567,12 +619,18 @@ describe("dedicated checkout ownership", () => {
     h.delegations.delegations = [
       { clientId: "c-fail", inodeId: 9, path: "/mnt/archil/first", isPending: false, isOrphaned: true },
     ];
-    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["first", "missing"] }));
+    const result = await h.manager.execCommand(
+      execInput({ timeoutSeconds: 600, checkoutPaths: ["first", "/mnt/archil/./missing"] }),
+    );
     expect(result).toMatchObject({
       status: "failedToStart",
-      startError: { code: "NOT_FOUND" },
+      startError: {
+        code: "NOT_FOUND",
+        message:
+          "checkout /mnt/archil/missing failed: does not exist. Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.",
+        missingCheckoutPath: "/mnt/archil/./missing",
+      },
     });
-    expect((result.startError as { message: string }).message).toContain("does not exist");
     expect(h.delegations.revokes).toEqual([{ clientId: "c-fail", inodeId: 9 }]);
     expect((result.cleanup as { status: string }).status).toBe("confirmed");
     expect(h.ledger.entries.size).toBe(0);

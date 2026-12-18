@@ -141,6 +141,11 @@ const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
 /** Longest wait for the delegation listing that explains a checkout conflict. */
 const CONFLICT_LISTING_MS = 3_000;
+/** Longest wait for the disk checks that name a missing checkout path. */
+const MISSING_PATH_PROBE_MS = 3_000;
+/** What a caller whose checkout path is missing does next; only actions some tool performs. */
+const MISSING_CHECKOUT_RECOVERY =
+  "Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.";
 /** How long after its deadline a serverless execution with an unknown outcome keeps its slot. */
 const UNKNOWN_SLOT_GRACE_MS = 60_000;
 /** Most slot holders a capacity refusal names in its message, and lists in its context. */
@@ -394,7 +399,7 @@ interface ExecutionRecord {
   stopReason: StopReason | null;
   exitCode: number | null;
   exitReason: string | null;
-  startError: { code: string; message: string } | null;
+  startError: { code: string; message: string; missingCheckoutPath?: string } | null;
   stdinRequested: boolean;
   terminal: boolean;
   stdinClosed: boolean;
@@ -628,6 +633,13 @@ export interface ManagerDependencies {
   inheritedReleases?: readonly LedgerEntry[];
   /** Release monitor timing overrides, for tests; production uses the defaults in `checkout-release.ts`. */
   releaseTiming?: Partial<ReleaseTiming>;
+  /**
+   * Whether a path exists on the disk: false only when it definitely does
+   * not, undefined when that could not be told. Used after a serverless
+   * checkout fails to set up, to name the requested path that is missing;
+   * without it no path is named.
+   */
+  pathExists?: (absolutePath: string) => Promise<boolean | undefined>;
 }
 
 export const OWNER_LABEL = "goodfoot-archil-mcp-owner";
@@ -1258,11 +1270,12 @@ export class ExecutionManager {
         return;
       }
       const code = serverlessStartErrorCode(record, failure);
-      const message =
-        code === "DELEGATION_CONFLICT"
-          ? await this.describeCheckoutConflict(record, failure.message)
-          : serverlessStartErrorMessage(record, failure);
-      this.failStart(record, code, message);
+      if (code === "DELEGATION_CONFLICT")
+        this.failStart(record, code, await this.describeCheckoutConflict(record, failure.message));
+      else if (failure.kind === "invalid" && checkout) {
+        const missing = await this.describeMissingCheckout(record, failure.message);
+        this.failStart(record, code, missing.message, missing.path);
+      } else this.failStart(record, code, failure.message);
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       record.requesterClientId = failure.requesterClientId ?? null;
       if (checkout) await this.enrolCheckout(record, "start_failure");
@@ -1505,6 +1518,56 @@ export class ExecutionManager {
             : "exited",
       runningSeconds: descriptor === undefined ? 0 : Math.max(0, Math.round((now - descriptor.endedAt) / 1000)),
       own: false,
+    };
+  }
+
+  /**
+   * The start error of a serverless checkout Archil could not set up. The
+   * provider does not say which path failed, so each requested path is
+   * checked on the disk in parallel, briefly; only a path found definitely
+   * missing is named, and a path that could not be checked is never
+   * claimed missing.
+   *
+   * @param record - Serverless execution whose mount initialization failed with checkout paths
+   * @param detail - The provider's failure text, kept at the end of the message
+   * @returns The message, and the first missing path as the caller spelled it when one was found
+   */
+  private async describeMissingCheckout(
+    record: ExecutionRecord,
+    detail: string,
+  ): Promise<{ message: string; path?: string }> {
+    const probe = this.deps.pathExists;
+    const found = await Promise.all(
+      record.checkoutPaths.map((path) =>
+        probe === undefined
+          ? Promise.resolve(undefined)
+          : withinBudget(
+              probe(path).catch(() => undefined),
+              MISSING_PATH_PROBE_MS,
+            ),
+      ),
+    );
+    const spelled = (index: number): string =>
+      JSON.stringify(record.checkoutRequested[index] ?? record.checkoutPaths[index]);
+    const missing = found.flatMap((exists, index) => (exists === false ? [index] : []));
+    const unchecked = found.flatMap((exists, index) => (exists === undefined ? [index] : []));
+    const provider = ` Archil said: ${detail}`;
+    const [first] = missing;
+    if (first !== undefined) {
+      const rest = missing.length - 1;
+      const others = rest === 0 ? "" : ` (${rest} more requested path${rest === 1 ? " is" : "s are"} missing too)`;
+      return {
+        message: `Archil could not set up the checkout: ${spelled(first)} does not exist on the disk${others}. ${MISSING_CHECKOUT_RECOVERY}${provider}`,
+        path: record.checkoutRequested[first] ?? record.checkoutPaths[first] ?? "",
+      };
+    }
+    const all = record.checkoutPaths.map((_, index) => spelled(index)).join(", ");
+    const check =
+      unchecked.length === 0
+        ? "and every requested path exists on the disk"
+        : `and whether ${unchecked.map(spelled).join(", ")} ${unchecked.length === 1 ? "exists" : "exist"} could not be checked; check with stat_file, and if one is missing, ${MISSING_CHECKOUT_RECOVERY.charAt(0).toLowerCase()}${MISSING_CHECKOUT_RECOVERY.slice(1)}`;
+    return {
+      message: `Archil could not set up the checkout of ${all}; it did not name a path, ${check}${unchecked.length === 0 ? "." : ""}${provider}`,
     };
   }
 
@@ -2317,6 +2380,22 @@ export class ExecutionManager {
   }
 
   /**
+   * The requested checkout path a guest `NOT_FOUND` names, which the bootstrap words as `checkout <path> failed`.
+   *
+   * @param record - Dedicated execution whose bootstrap failed
+   * @param message - The guest's failure text
+   * @returns The path as the caller spelled it, or undefined when the text names no requested path
+   */
+  private missingCheckoutIn(record: ExecutionRecord, message: string): string | undefined {
+    let best: number | undefined;
+    record.checkoutPaths.forEach((path, index) => {
+      if (!message.startsWith(`checkout ${path} `)) return;
+      if (best === undefined || path.length > (record.checkoutPaths[best] ?? "").length) best = index;
+    });
+    return best === undefined ? undefined : (record.checkoutRequested[best] ?? record.checkoutPaths[best]);
+  }
+
+  /**
    * Record the observed exit: a bootstrap failure as failedToStart, otherwise the command's exit.
    *
    * @param record - Execution whose exit frame arrived
@@ -2335,10 +2414,19 @@ export class ExecutionManager {
     const failure = this.bootstrapFailure(record);
     if (failure !== null) {
       const code = failure.code;
+      const missing = code === "NOT_FOUND" ? this.missingCheckoutIn(record, failure.message) : undefined;
       const message =
-        code === "DELEGATION_CONFLICT" && conflictMessage !== undefined ? conflictMessage : failure.message;
+        code === "DELEGATION_CONFLICT" && conflictMessage !== undefined
+          ? conflictMessage
+          : missing === undefined
+            ? failure.message
+            : `${failure.message.replace(/[.\s]*$/u, ".")} ${MISSING_CHECKOUT_RECOVERY}`;
       record.status = "failedToStart";
-      record.startError = { code, message: boundErrorDetail(message) };
+      record.startError = {
+        code,
+        message: boundErrorDetail(message),
+        ...(missing === undefined ? {} : { missingCheckoutPath: missing }),
+      };
       record.exitCode = null;
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       this.deps.logger.event("execution.exited", {
@@ -2482,9 +2570,13 @@ export class ExecutionManager {
     this.touch(record);
   }
 
-  private failStart(record: ExecutionRecord, code: string, message: string): void {
+  private failStart(record: ExecutionRecord, code: string, message: string, missingCheckoutPath?: string): void {
     record.status = "failedToStart";
-    record.startError = { code, message: boundErrorDetail(message) };
+    record.startError = {
+      code,
+      message: boundErrorDetail(message),
+      ...(missingCheckoutPath === undefined ? {} : { missingCheckoutPath }),
+    };
     record.stdinClosed = true;
     this.closeOutput(record);
     record.resolveProcessDone();
@@ -4998,12 +5090,6 @@ function slotReason(record: ExecutionRecord): SlotReason {
   if (record.status === "unknown")
     return record.route === "serverless" ? "unknownUntilDeadline" : "unknownUntilDeleted";
   return "cleanupPending";
-}
-
-function serverlessStartErrorMessage(record: ExecutionRecord, failure: ProviderError): string {
-  if (failure.kind === "invalid" && record.checkoutPaths.length > 0)
-    return `Archil could not initialize the workspace mount with the requested checkoutPaths; a requested path may not exist on the disk. ${failure.message}`;
-  return failure.message;
 }
 
 /**

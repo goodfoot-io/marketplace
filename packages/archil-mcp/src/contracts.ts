@@ -694,7 +694,18 @@ const outputLoss = z
     exact: z.boolean(),
   })
   .strict();
-const startError = z.object({ code: z.string(), message: z.string() }).strict();
+const startError = z
+  .object({
+    code: z.string(),
+    message: z.string(),
+    missingCheckoutPath: z
+      .string()
+      .optional()
+      .describe(
+        "The requested checkoutPaths entry, as passed, that does not exist on the disk, when a start failed because of it; create it in an earlier call.",
+      ),
+  })
+  .strict();
 /**
  * Whether Archil's listing has confirmed an execution's checkout released:
  * `releasing` while the server checks (until `checkingUntil`), `released`
