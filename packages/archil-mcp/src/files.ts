@@ -109,6 +109,8 @@ const CONFLICT_FIRST_PAUSE_MS = 1_000;
 const CONFLICT_MAX_PAUSE_MS = 4_000;
 /** A retry starts only with at least this long left before the call's deadline. */
 const CONFLICT_RETRY_RESERVE_MS = 10_000;
+/** The longest a waiting write runs in total, the `checkoutWaitSeconds` maximum; past 40 s of wait the reserve caps it. */
+const CONFLICT_WAIT_LIMIT_MS = 50_000;
 
 /** A write attempt's PUT met a checkout (`DELEGATION_CONFLICT`), so nothing landed and the attempt may run again. */
 class PutConflict extends Error {
@@ -436,9 +438,10 @@ export class FileTools {
    * `DELEGATION_CONFLICT` from the PUT is retried: nothing landed then. Waits
    * start at 1 s and double up to 4 s. A retry starts only within `waitSeconds`
    * of the start and with at least 10 s left before the overall deadline,
-   * `start + max(budget, wait)`, and each attempt's budget ends by that
-   * deadline, so a 50 s wait cannot pass 50 s. With a wait of 0 this is one
-   * attempt with the usual budget.
+   * `start + max(budget, min(wait + 10 s, 50 s))`, and each attempt's budget
+   * ends by that deadline. So a wait of up to 40 s is retried in full, a
+   * longer one stops at 40 s, and a 50 s wait cannot pass 50 s. A 1 s wait
+   * never retries. With a wait of 0 this is one attempt with the usual budget.
    *
    * @param tool - The tool writing, for the diagnostic event
    * @param path - File being written
@@ -458,7 +461,8 @@ export class FileTools {
     const waitMs = waitSeconds * 1000;
     const budgetMs = this.objects.operationBudgetMs;
     const start = this.now();
-    const deadline = start + Math.max(budgetMs, waitMs);
+    // Room for the wait plus one last attempt's reserve, within the 50 s total; never shorter than one operation.
+    const deadline = start + Math.max(budgetMs, Math.min(waitMs + CONFLICT_RETRY_RESERVE_MS, CONFLICT_WAIT_LIMIT_MS));
     let attempts = 0;
     let pauseMs = CONFLICT_FIRST_PAUSE_MS;
     let conflicted = false;

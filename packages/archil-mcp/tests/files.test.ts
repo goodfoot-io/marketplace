@@ -2442,6 +2442,29 @@ describe("waiting behind a checkout", () => {
     expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("gamma\nbeta\n");
   });
 
+  it("keeps retrying for the whole wait up to 40 s, past the operation budget's own reserve", async () => {
+    holdWrites({ value: true });
+    const { waiting, clock } = waitingTools();
+    const start = clock.now;
+    const error = await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 30 }),
+    );
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    // Retries resume at 1, 3, 7, 11, ... 27 s; the next would start at 31 s, past the 30 s wait.
+    expect(clock.now - start).toBeGreaterThan(20_000);
+    expect(clock.now - start).toBeLessThanOrEqual(30_000);
+  });
+
+  it("never retries a 1 s wait, since the first retry comes 1 s after the conflict", async () => {
+    holdWrites({ value: true });
+    const { waiting, slept } = waitingTools();
+    await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 1 }),
+    );
+    expect(slept).toEqual([]);
+    expect(puts()).toBe(1);
+  });
+
   it("never starts a retry with less than 10 s left, so 50 s of waiting cannot pass 50 s", async () => {
     holdWrites({ value: true });
     const { waiting, clock, slept, logger } = waitingTools();

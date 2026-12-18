@@ -29,20 +29,20 @@ Reads and writes outside the checked-out paths are unaffected, and a command wit
 
 `checkoutWaitSeconds` counts against `timeoutSeconds`.
 
-`list_processes {"includeCheckouts": true}` lists every hold Archil has on the disk: path, state (`active`, `pending` or `orphaned`) and holder. The holder is an execution of this server with its label, or `another client`. `listing unavailable` means the server could not ask Archil. It does not mean there are no holds.
+`list_processes {"includeCheckouts": true}` lists every hold Archil has on the disk: path, state (`active`, `pending` or `orphaned`) and holder. The holder is an execution of this server with its label, or `another client`. A pending entry is shown as `queued by` its holder. The disk root `/mnt/archil` is the implicit hold a writing command takes. It does not block the file tools, and it is shown as this server's running executions or as the implicit mount-root delegation. `listing unavailable` means the server could not ask Archil. It does not mean there are no holds.
 
 ## Release after the command
 
 Every result of a run with `checkoutPaths` has a `Checkout:` line:
 
 - `held`: the command is running.
-- `releasing (checking until …)`: the command ended, and Archil still lists its hold or could not be asked. The server checks again every 5 seconds for up to 20 minutes.
-- `released`: Archil's listing confirms nothing is left. Another command can now take the paths.
+- `releasing (checking until …)`: Archil still lists the run's hold or could not be asked. The run has ended, or its connection was lost and the command may still be running. The server checks again every 5 seconds until the time shown.
+- `released`: Archil's listing confirms nothing of this run is left. Another holder may still have the paths; `includeCheckouts` shows who.
 - `release unconfirmed: …`: checking stopped. The reason names the path still held and by whom, or why Archil could not be asked.
 
 ## Writing beneath a hold
 
-`write_file` and `edit_file` take `checkoutWaitSeconds` (default 0, at most 50) to retry while a checkout refuses them with `DELEGATION_CONFLICT`. Each retry reads the file again:
+`write_file` and `edit_file` take `checkoutWaitSeconds` (default 0, at most 50) to retry while a checkout refuses them with `DELEGATION_CONFLICT`. The first retry comes 1 second after the conflict, so 1 never retries. Retrying stops 10 seconds before the 50-second limit, so values above 40 wait no longer than 40. Each retry reads the file again:
 
 - An edit is applied to what the holder left.
 - With `expectedEtag`, a holder's change is refused with `FILE_CHANGED`.

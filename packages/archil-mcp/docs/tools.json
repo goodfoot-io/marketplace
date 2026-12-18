@@ -608,7 +608,7 @@
           },
           "checkoutWaitSeconds": {
             "default": 0,
-            "description": "Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. Each retry reads the file again, so expectedEtag is checked against the content the holder left. Without expectedEtag a write that waits overwrites whatever the holder wrote; pass expectedEtag to keep it.",
+            "description": "Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. The first retry comes 1 s after the conflict and pauses then double up to 4 s, so 1 never retries; retrying stops with 10 s of the 50 s total left, so values above 40 wait no longer than 40. Each retry reads the file again, so expectedEtag is checked against the content the holder left. Without expectedEtag a write that waits overwrites whatever the holder wrote; pass expectedEtag to keep it.",
             "type": "integer",
             "minimum": 0,
             "maximum": 50
@@ -687,7 +687,7 @@
           },
           "checkoutWaitSeconds": {
             "default": 0,
-            "description": "Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. Each retry reads the file again, so expectedEtag and the edits are checked against the content the holder left. Pass expectedEtag to refuse if the holder changed the file.",
+            "description": "Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. The first retry comes 1 s after the conflict and pauses then double up to 4 s, so 1 never retries; retrying stops with 10 s of the 50 s total left, so values above 40 wait no longer than 40. Each retry reads the file again, so expectedEtag and the edits are checked against the content the holder left. Pass expectedEtag to refuse if the holder changed the file.",
             "type": "integer",
             "minimum": 0,
             "maximum": 50

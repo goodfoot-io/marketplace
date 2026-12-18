@@ -149,7 +149,7 @@ const fileCheckoutWait = (tool: "write_file" | "edit_file") =>
     .max(MAX_WAIT_SECONDS)
     .default(0)
     .describe(
-      `Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most ${MAX_WAIT_SECONDS}. Each retry reads the file again, so ${
+      `Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most ${MAX_WAIT_SECONDS}. The first retry comes 1 s after the conflict and pauses then double up to 4 s, so 1 never retries; retrying stops with 10 s of the ${MAX_WAIT_SECONDS} s total left, so values above ${MAX_WAIT_SECONDS - 10} wait no longer than ${MAX_WAIT_SECONDS - 10}. Each retry reads the file again, so ${
         tool === "write_file" ? "expectedEtag is" : "expectedEtag and the edits are"
       } checked against the content the holder left. ${
         tool === "write_file"
