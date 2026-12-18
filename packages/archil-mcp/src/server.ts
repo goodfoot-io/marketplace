@@ -181,13 +181,13 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
       const parsed = schemas.read_file.parse(input);
       return (await files()).readFile(parsed);
     },
-    write_file: async (input) => {
+    write_file: async (input, ctx) => {
       const parsed = schemas.write_file.parse(input);
-      return (await files()).writeFile(parsed);
+      return (await files()).writeFile(parsed, ctx.mcpReq.signal);
     },
-    edit_file: async (input) => {
+    edit_file: async (input, ctx) => {
       const parsed = schemas.edit_file.parse(input);
-      return (await files()).editFile(parsed);
+      return (await files()).editFile(parsed, ctx.mcpReq.signal);
     },
     list_files: async (input) => {
       const parsed = schemas.list_files.parse(input);

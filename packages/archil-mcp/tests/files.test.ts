@@ -2346,7 +2346,7 @@ describe("waiting behind a checkout", () => {
 
   const puts = () => s3.requests.filter((request) => request.method === "PUT").length;
 
-  it.skip("fails at once without retrying when checkoutWaitSeconds is 0", async () => {
+  it("fails at once without retrying when checkoutWaitSeconds is 0", async () => {
     holdWrites({ value: true });
     const { waiting, slept } = waitingTools();
     const error = await failure(
@@ -2358,7 +2358,7 @@ describe("waiting behind a checkout", () => {
     expect(error.context).not.toHaveProperty("attempts");
   });
 
-  it.skip("writes once the hold clears, backing off from 1 s", async () => {
+  it("writes once the hold clears, backing off from 1 s", async () => {
     const held = { value: true };
     holdWrites(held);
     const { waiting, slept, logger } = waitingTools((_ms, sleeps) => {
@@ -2382,7 +2382,7 @@ describe("waiting behind a checkout", () => {
     });
   });
 
-  it.skip("re-reads after the wait, so a guarded write refuses the holder's change with FILE_CHANGED", async () => {
+  it("re-reads after the wait, so a guarded write refuses the holder's change with FILE_CHANGED", async () => {
     s3.put("proj/a.txt", "before\n");
     const held = { value: true };
     holdWrites(held);
@@ -2407,7 +2407,7 @@ describe("waiting behind a checkout", () => {
     });
   });
 
-  it.skip("re-reads after the wait, so an edit whose text the holder removed fails with EDIT_NO_MATCH", async () => {
+  it("re-reads after the wait, so an edit whose text the holder removed fails with EDIT_NO_MATCH", async () => {
     s3.put("proj/a.txt", "alpha\n");
     const held = { value: true };
     holdWrites(held);
@@ -2426,7 +2426,7 @@ describe("waiting behind a checkout", () => {
     expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("beta\n");
   });
 
-  it.skip("applies an edit to the content the holder left", async () => {
+  it("applies an edit to the content the holder left", async () => {
     s3.put("proj/a.txt", "alpha\n");
     const held = { value: true };
     holdWrites(held);
@@ -2442,7 +2442,7 @@ describe("waiting behind a checkout", () => {
     expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("gamma\nbeta\n");
   });
 
-  it.skip("never starts a retry with less than 10 s left, so 50 s of waiting cannot pass 50 s", async () => {
+  it("never starts a retry with less than 10 s left, so 50 s of waiting cannot pass 50 s", async () => {
     holdWrites({ value: true });
     const { waiting, clock, slept, logger } = waitingTools();
     const start = clock.now;
@@ -2460,7 +2460,7 @@ describe("waiting behind a checkout", () => {
     });
   });
 
-  it.skip("stops waiting when the request is cancelled and returns the last conflict", async () => {
+  it("stops waiting when the request is cancelled and returns the last conflict", async () => {
     holdWrites({ value: true });
     const logger = new SilentLogger();
     const waiting = tools({}, { logger });
@@ -2480,7 +2480,7 @@ describe("waiting behind a checkout", () => {
     });
   });
 
-  it.skip("does not retry an error other than a delegation conflict", async () => {
+  it("does not retry an error other than a delegation conflict", async () => {
     s3.intercept = (_request, response, recorded) => {
       if (recorded.method !== "PUT") return false;
       response.writeHead(403, { "content-type": "application/xml" });

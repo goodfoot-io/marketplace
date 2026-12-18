@@ -103,6 +103,66 @@ export const SPECIAL_PROBES_PER_PAGE = 64;
  */
 const PAGE_RESERVE_MS = 5_000;
 
+/** The first pause before retrying a write that met a checkout; later pauses double. */
+const CONFLICT_FIRST_PAUSE_MS = 1_000;
+/** The longest pause between retries of a write that met a checkout. */
+const CONFLICT_MAX_PAUSE_MS = 4_000;
+/** A retry starts only with at least this long left before the call's deadline. */
+const CONFLICT_RETRY_RESERVE_MS = 10_000;
+
+/** A write attempt's PUT met a checkout (`DELEGATION_CONFLICT`), so nothing landed and the attempt may run again. */
+class PutConflict extends Error {
+  override readonly name = "PutConflict";
+
+  constructor(readonly conflict: DomainError) {
+    super(conflict.message);
+  }
+}
+
+/**
+ * Await a PUT, marking a checkout conflict as retryable. A conflict from a
+ * read is not marked, so only the write's refusal is waited out.
+ *
+ * @param put - The PUT in flight
+ * @returns Its result
+ * @throws {PutConflict} When the PUT failed with DELEGATION_CONFLICT
+ * @throws {unknown} Any other failure, unchanged
+ */
+async function putOrConflict<T>(put: Promise<T>): Promise<T> {
+  try {
+    return await put;
+  } catch (error) {
+    if (error instanceof DomainError && error.code === "DELEGATION_CONFLICT") throw new PutConflict(error);
+    throw error;
+  }
+}
+
+/**
+ * Wait, stopping early when `signal` aborts.
+ *
+ * @param ms - Milliseconds to wait
+ * @param signal - Cancellation that ends the wait early
+ * @returns Resolves after the wait
+ * @throws {Error} When the signal aborts, before or during the wait
+ */
+function abortableSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(new Error("cancelled"));
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(new Error("cancelled"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /** Mode an edited file gets when the caller gives none and it is not a script: 0644. */
 const DEFAULT_MODE = 0o644;
 /** Mode an edited file gets when the caller gives none and its text begins with `#!`: 0755. */
@@ -120,6 +180,9 @@ export interface FileToolOptions {
 export class FileTools {
   /** One store for both tools, so they share the token, byte and idle bounds. */
   private readonly continuations: ContinuationStore<ContinuationState>;
+  private readonly now: () => number;
+  private readonly sleep: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
+  private readonly logger: Logger | undefined;
 
   constructor(
     private readonly objects: ObjectClient,
@@ -131,6 +194,9 @@ export class FileTools {
       ...(options.continuation ?? CONTINUATION_LIMITS),
       ...(options.now === undefined ? {} : { now: options.now }),
     });
+    this.now = options.now ?? Date.now;
+    this.sleep = options.sleep ?? abortableSleep;
+    this.logger = options.logger;
   }
 
   async readFile(input: {
@@ -227,7 +293,7 @@ export class FileTools {
    * @param input.mode - Permission bits for the written file
    * @param input.expectedEtag - Content MD5 the file must still have; omitted writes unguarded
    * @param input.checkoutWaitSeconds - How long to retry while a checkout holds the path; 0 or omitted fails at once
-   * @param _signal - The request's cancellation, which will stop a conflict wait; not used yet
+   * @param signal - The request's cancellation, which stops a conflict wait
    * @returns The written file's path, size, mode, ETag and content MD5
    * @throws {DomainError} FILE_CHANGED, FILE_TOO_LARGE, INVALID_ARGUMENT, INVALID_ENCODING, IS_DIRECTORY, or a write failure
    */
@@ -240,7 +306,7 @@ export class FileTools {
       expectedEtag?: string | undefined;
       checkoutWaitSeconds?: number | undefined;
     },
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const bytes = decodeContent(input.content, input.encoding);
@@ -250,21 +316,24 @@ export class FileTools {
         `The decoded content is ${bytes.byteLength} bytes; writes are limited to ${this.limits.fileBytes} bytes.`,
       );
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
-    const budget = this.objects.budget();
-    const prior = expected === undefined ? undefined : await this.guardedRead(path, expected, budget);
-    const { etag } = await this.objects.put(path.key, bytes, input.mode, budget, {
-      tool: "write_file",
-      guarded: prior !== undefined,
-      ...(prior === undefined ? {} : { prior }),
+    return this.withConflictWait("write_file", path, input.checkoutWaitSeconds ?? 0, signal, async (budget) => {
+      const prior = expected === undefined ? undefined : await this.guardedRead(path, expected, budget);
+      const { etag } = await putOrConflict(
+        this.objects.put(path.key, bytes, input.mode, budget, {
+          tool: "write_file",
+          guarded: prior !== undefined,
+          ...(prior === undefined ? {} : { prior }),
+        }),
+      );
+      return {
+        resultKind: "file",
+        path: path.absolute,
+        sizeBytes: bytes.byteLength,
+        mode: input.mode,
+        etag,
+        contentMd5: md5Hex(bytes),
+      };
     });
-    return {
-      resultKind: "file",
-      path: path.absolute,
-      sizeBytes: bytes.byteLength,
-      mode: input.mode,
-      etag,
-      contentMd5: md5Hex(bytes),
-    };
   }
 
   /**
@@ -276,7 +345,7 @@ export class FileTools {
    * @param input.expectedEtag - Content MD5 the file must still have; omitted edits unguarded
    * @param input.mode - Permission bits for the rewritten file
    * @param input.checkoutWaitSeconds - How long to retry while a checkout holds the path; 0 or omitted fails at once
-   * @param _signal - The request's cancellation, which will stop a conflict wait; not used yet
+   * @param signal - The request's cancellation, which stops a conflict wait
    * @returns The written file's path, size, mode, ETag and content MD5, the replacement count and the changed line ranges
    * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ARGUMENT, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
    */
@@ -288,11 +357,34 @@ export class FileTools {
       mode?: number | undefined;
       checkoutWaitSeconds?: number | undefined;
     },
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
-    const budget = this.objects.budget();
+    return this.withConflictWait("edit_file", path, input.checkoutWaitSeconds ?? 0, signal, (budget) =>
+      this.editOnce(path, input.edits, expected, input.mode, budget),
+    );
+  }
+
+  /**
+   * One attempt of an edit: read the file, apply the edits and PUT the result.
+   *
+   * @param path - File to edit
+   * @param edits - Replacements applied in order, all or nothing
+   * @param expected - Normalised content MD5 the file must still have, or undefined for an unguarded edit
+   * @param requestedMode - Permission bits the caller asked for, if any
+   * @param budget - This attempt's operation budget
+   * @returns The edit_file result
+   * @throws {PutConflict} When the PUT met a checkout, so the caller may retry from the read
+   * @throws {DomainError} Any other failure of the attempt
+   */
+  private async editOnce(
+    path: WorkspacePath,
+    edits: readonly TextEdit[],
+    expected: string | undefined,
+    requestedMode: number | undefined,
+    budget: OperationBudget,
+  ): Promise<Record<string, unknown>> {
     let prior: Uint8Array;
     if (expected !== undefined) prior = await this.guardedRead(path, expected, budget);
     else {
@@ -309,7 +401,7 @@ export class FileTools {
         recovery: "edit_file changes text files only; replace a binary file whole with write_file and encoding base64.",
       });
     }
-    const outcome = applyEdits(text, input.edits, path.absolute);
+    const outcome = applyEdits(text, edits, path.absolute);
     const bytes = Buffer.from(outcome.text, "utf8");
     if (bytes.byteLength > this.limits.fileBytes)
       throw new DomainError(
@@ -317,12 +409,14 @@ export class FileTools {
         `The edited file would be ${bytes.byteLength} bytes; files are limited to ${this.limits.fileBytes} bytes. Nothing was written.`,
       );
     // The current mode cannot be read back, so a script is recognised by its first line and kept executable.
-    const mode = input.mode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
-    const { etag } = await this.objects.put(path.key, bytes, mode, budget, {
-      prior,
-      tool: "edit_file",
-      guarded: expected !== undefined,
-    });
+    const mode = requestedMode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
+    const { etag } = await putOrConflict(
+      this.objects.put(path.key, bytes, mode, budget, {
+        prior,
+        tool: "edit_file",
+        guarded: expected !== undefined,
+      }),
+    );
     return {
       resultKind: "file",
       path: path.absolute,
@@ -333,6 +427,86 @@ export class FileTools {
       replacements: outcome.replacements,
       changedLines: outcome.changedLines,
     };
+  }
+
+  /**
+   * Run a whole write attempt (read, guard, edits, PUT) and, while a checkout
+   * holds the path, run it again from the read. Each retry reads afresh, so
+   * the guard and the edits are checked against what the holder left. Only a
+   * `DELEGATION_CONFLICT` from the PUT is retried: nothing landed then. Waits
+   * start at 1 s and double up to 4 s. A retry starts only within `waitSeconds`
+   * of the start and with at least 10 s left before the overall deadline,
+   * `start + max(budget, wait)`, and each attempt's budget ends by that
+   * deadline, so a 50 s wait cannot pass 50 s. With a wait of 0 this is one
+   * attempt with the usual budget.
+   *
+   * @param tool - The tool writing, for the diagnostic event
+   * @param path - File being written
+   * @param waitSeconds - How long the caller lets conflicts be retried
+   * @param signal - The request's cancellation; it stops a wait and returns the last conflict
+   * @param attempt - One whole attempt with its operation budget
+   * @returns The attempt's result
+   * @throws {DomainError} The last DELEGATION_CONFLICT, with `waitedSeconds` and `attempts` once a wait ran, or any other failure at once
+   */
+  private async withConflictWait(
+    tool: "write_file" | "edit_file",
+    path: WorkspacePath,
+    waitSeconds: number,
+    signal: AbortSignal | undefined,
+    attempt: (budget: OperationBudget) => Promise<Record<string, unknown>>,
+  ): Promise<Record<string, unknown>> {
+    const waitMs = waitSeconds * 1000;
+    const budgetMs = this.objects.operationBudgetMs;
+    const start = this.now();
+    const deadline = start + Math.max(budgetMs, waitMs);
+    let attempts = 0;
+    let pauseMs = CONFLICT_FIRST_PAUSE_MS;
+    let conflicted = false;
+    const report = (outcome: "written" | "conflict" | "changed" | "cancelled" | "error"): void => {
+      if (!conflicted) return;
+      this.logger?.event("file.conflict_wait", {
+        tool,
+        path: path.absolute,
+        waitSeconds,
+        attempts,
+        waitedMs: this.now() - start,
+        outcome,
+      });
+    };
+    for (;;) {
+      attempts++;
+      let conflict: DomainError;
+      try {
+        const result = await attempt(this.objects.budget(Math.min(budgetMs, Math.max(1, deadline - this.now()))));
+        report("written");
+        return result;
+      } catch (error) {
+        if (!(error instanceof PutConflict)) {
+          report(error instanceof DomainError && error.code === "FILE_CHANGED" ? "changed" : "error");
+          throw error;
+        }
+        conflict = error.conflict;
+      }
+      if (waitMs === 0) throw conflict;
+      conflicted = true;
+      const resumeAt = this.now() + pauseMs;
+      const waited = (): DomainError =>
+        new DomainError(conflict.code, conflict.message, {
+          recovery: conflict.recovery,
+          context: { ...conflict.context, waitedSeconds: (this.now() - start) / 1000, attempts },
+        });
+      if (resumeAt >= start + waitMs || deadline - resumeAt < CONFLICT_RETRY_RESERVE_MS) {
+        report("conflict");
+        throw waited();
+      }
+      try {
+        await this.sleep(pauseMs, signal);
+      } catch {
+        report("cancelled");
+        throw waited();
+      }
+      pauseMs = Math.min(pauseMs * 2, CONFLICT_MAX_PAUSE_MS);
+    }
   }
 
   /**

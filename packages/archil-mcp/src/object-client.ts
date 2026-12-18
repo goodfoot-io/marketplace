@@ -277,8 +277,23 @@ export class ObjectClient {
    *
    * @returns Fresh budget whose deadline is the configured operation budget from now
    */
-  budget(): OperationBudget {
-    return new OperationBudget(this.budgetMs);
+  /**
+   * A fresh operation budget.
+   *
+   * @param totalMs - A shorter budget for this operation; the configured one is the ceiling
+   * @returns The budget, starting now
+   */
+  budget(totalMs = this.budgetMs): OperationBudget {
+    return new OperationBudget(Math.min(this.budgetMs, totalMs));
+  }
+
+  /**
+   * The configured budget of one operation.
+   *
+   * @returns Milliseconds
+   */
+  get operationBudgetMs(): number {
+    return this.budgetMs;
   }
 
   /**
