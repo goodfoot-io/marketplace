@@ -413,7 +413,7 @@ describe("internal output schemas", () => {
     expect(execution({ paths: ["/mnt/archil/a"], hold: { state: "free" } })).toBe(false);
   });
 
-  it.skip("accepts real results that carry a checkout and a holder listing", async () => {
+  it("accepts real results that carry a checkout and a holder listing", async () => {
     harness.serverless.onStart = () =>
       new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
     const executed = await call("exec_command", { command: "true", checkoutPaths: ["schema-checkout"] });

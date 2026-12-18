@@ -482,6 +482,58 @@ function statusParts(result: Result, options: StatusOptions): string[] {
   return parts;
 }
 
+/**
+ * The `Checkout` line: the paths an execution checked out and, once it has
+ * one, whether Archil's listing confirms them released.
+ *
+ * @param checkout - The result's `checkout` field
+ * @returns The line, or undefined when the execution requested no checkout
+ */
+function checkoutLine(checkout: unknown): string | undefined {
+  if (!isObj(checkout) || !Array.isArray(checkout.paths)) return undefined;
+  const paths = checkout.paths.filter((path): path is string => typeof path === "string").join(", ");
+  const hold = isObj(checkout.hold) ? checkout.hold : undefined;
+  const state = hold === undefined ? undefined : str(hold, "state");
+  let text: string | undefined;
+  if (state === "held") text = "held";
+  else if (state === "released") text = "released";
+  else if (state === "releasing") text = `releasing (checking until ${str(hold ?? {}, "checkingUntil") ?? "unknown"})`;
+  else if (state === "releaseUnconfirmed") text = `release unconfirmed: ${str(hold ?? {}, "reason") ?? "unknown"}`;
+  return text === undefined ? `Checkout: ${paths}` : `Checkout: ${paths} — ${text}`;
+}
+
+/**
+ * The `Checkouts` block of a listing with `includeCheckouts`: every hold
+ * Archil lists, or why the listing is unavailable, never "none" for a failure.
+ *
+ * @param checkouts - The listing's `checkouts` field
+ * @returns The block's lines; empty when the listing has no such field
+ */
+function renderCheckouts(checkouts: unknown): string[] {
+  if (!isObj(checkouts)) return [];
+  if (str(checkouts, "status") !== "listed")
+    return [`Checkouts: listing unavailable (${str(checkouts, "reason") ?? "unknown reason"})`];
+  const entries = Array.isArray(checkouts.entries) ? checkouts.entries.filter(isObj) : [];
+  const more = num(checkouts, "more") ?? 0;
+  if (entries.length === 0 && more === 0) return ["Checkouts: none"];
+  const lines = [`Checkouts: ${entries.length} listed${more > 0 ? `, ${more} more not shown` : ""}`];
+  for (const entry of entries) lines.push(renderCheckoutEntry(entry));
+  return lines;
+}
+
+/**
+ * One line of the `Checkouts` block.
+ *
+ * @param entry - A listed hold: path, state and holder
+ * @returns `- <path> (<state>, held by <holder>)`
+ */
+function renderCheckoutEntry(entry: Result): string {
+  const holder = isObj(entry.holder)
+    ? `${str(entry.holder, "executionId") ?? "unknown"}${str(entry.holder, "label") === undefined ? "" : ` "${str(entry.holder, "label")}"`}`
+    : (str(entry, "holder") ?? "another client");
+  return `- ${str(entry, "path") ?? "unknown"} (${str(entry, "state") ?? "unknown"}, held by ${holder})`;
+}
+
 function stateDetailLines(result: Result, indent: string, context: LineContext): string[] {
   const lines: string[] = [];
   if (isObj(result.cleanup)) {
@@ -490,6 +542,8 @@ function stateDetailLines(result: Result, indent: string, context: LineContext):
     lines.push(`${indent}Cleanup ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
   }
   if (isObj(result.durability)) lines.push(`${indent}${durabilityLine(result.durability, context)}`);
+  const checkout = checkoutLine(result.checkout);
+  if (checkout !== undefined) lines.push(`${indent}${checkout}`);
   if (isObj(result.outputLoss)) {
     const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
     const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
@@ -675,6 +729,8 @@ function verboseLines(result: Result, indent: string, context: LineContext): str
   }
   if (result.durability !== undefined && isObj(result.durability))
     lines.push(`${indent}${durabilityLine(result.durability, context)}`);
+  const checkout = checkoutLine(result.checkout);
+  if (checkout !== undefined) lines.push(`${indent}${checkout}`);
   if (isObj(result.outputLoss)) {
     const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
     const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
@@ -831,6 +887,7 @@ function renderListing(result: Result): string {
     );
     for (const execution of executions) lines.push(...renderListEntry(execution));
   }
+  lines.push(...renderCheckouts(result.checkouts));
   const continuation = str(result, "continuationToken");
   if (continuation !== undefined) lines.push(renderContinuationToken(continuation));
   return lines.join("\n");

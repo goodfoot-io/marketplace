@@ -33,6 +33,7 @@ import {
 } from "./adapters/types.js";
 import { CHECKOUT_QUEUE_MS, delegationWorkspacePath, normalizeCheckoutPaths } from "./checkout.js";
 import {
+  CHECKOUTS_SHOWN,
   CheckoutReleaseMonitor,
   inheritedDescriptor,
   intentReleaseCheckUntil,
@@ -47,6 +48,7 @@ import {
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type {
   CheckoutHold,
+  CheckoutListing,
   ExecInput,
   ListInput,
   ReadInput,
@@ -54,7 +56,12 @@ import type {
   TerminateInput,
   WriteInput,
 } from "./contracts.js";
-import { type DelegationReleaseResult, releaseOrphanedDelegations } from "./delegation-cleanup.js";
+import {
+  type DelegationReleaseResult,
+  delegationDisplayPath,
+  delegationState,
+  releaseOrphanedDelegations,
+} from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
@@ -2771,6 +2778,7 @@ export class ExecutionManager {
   async listProcesses(input: ListInput): Promise<Record<string, unknown>> {
     // Loaded on demand: the contract hash needs zod and the contracts, which the shell never uses.
     const contract = input.includeServerInfo ? (await import("./contract-version.js")).contractVersion() : undefined;
+    const holds = input.includeCheckouts ? await this.listCheckouts() : undefined;
     this.expireRecords();
     let operation: Record<string, unknown> | null = null;
     const executions: Record<string, unknown>[] = [];
@@ -2793,7 +2801,7 @@ export class ExecutionManager {
               operationId: input.operationId,
               status: this.tombstones.has(input.operationId) ? "expired" : "notFound",
             };
-      const result = { ...fixed, executions, operation };
+      const result = this.withCheckouts({ ...fixed, executions, operation }, holds);
       if (renderedBytes(result) > limit)
         throw new DomainError("RESOURCE_UNAVAILABLE", `The operation result exceeds the ${limit}-byte result limit.`, {
           recovery: "Raise resultBytes, or request a non-verbose result.",
@@ -2823,6 +2831,8 @@ export class ExecutionManager {
       ...fixed,
       ...hidden,
       executions: [],
+      // Holder entries are trimmed to fit after the executions, so only their empty block is reserved.
+      ...(holds === undefined ? {} : { checkouts: emptiedCheckouts(holds) }),
       continuationToken: TOKEN_PLACEHOLDER,
     };
     const baseBytes = renderedBytes(skeleton);
@@ -2848,17 +2858,106 @@ export class ExecutionManager {
     const last = candidates[executions.length - 1];
     if (candidates.length > executions.length && last !== undefined)
       continuationToken = this.listings.issue("list_processes", query, last.order);
-    const result = {
-      ...fixed,
-      ...hidden,
-      executions,
-      ...(continuationToken === null ? {} : { continuationToken }),
-    };
+    const result = this.withCheckouts(
+      {
+        ...fixed,
+        ...hidden,
+        executions,
+        ...(continuationToken === null ? {} : { continuationToken }),
+      },
+      holds,
+    );
     if (renderedBytes(result) > limit)
       throw new DomainError("RESOURCE_UNAVAILABLE", `The listing exceeds the ${limit}-byte result limit.`, {
         recovery: "Raise resultBytes, or request a non-verbose result.",
       });
     return result;
+  }
+
+  /**
+   * Every checkout hold Archil lists on the disk, sorted by path, each with
+   * its holder: an execution of this server when evidence ties the entry's
+   * client to it, or when a non-pending entry lies at or beneath the checkout
+   * of a running execution (a granted checkout is exclusive); otherwise
+   * another client. One listing, bounded like the conflict listing.
+   *
+   * @returns The listed holds before the cap, or why the listing is unavailable
+   */
+  private async listCheckouts(): Promise<CheckoutListing> {
+    const backend = this.deps.delegations;
+    if (backend === undefined)
+      return { status: "unavailable", reason: "the host delegation listing is unavailable to this server" };
+    let listed: Delegation[];
+    try {
+      listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
+    } catch (error) {
+      return { status: "unavailable", reason: boundErrorDetail(errorMessage(error)) };
+    }
+    const owners = new Map<string, { executionId: string; label: string | null }>();
+    for (const descriptor of this.releases?.descriptors() ?? [])
+      for (const clientId of descriptor.ownedClientIds)
+        owners.set(clientId, { executionId: descriptor.executionId, label: descriptor.label });
+    const running: ExecutionRecord[] = [];
+    for (const record of this.records.values()) {
+      const owned = new Set(record.delegationIds.map((delegation) => delegation.clientId));
+      if (record.requesterClientId !== null) owned.add(record.requesterClientId);
+      for (const clientId of owned) owners.set(clientId, { executionId: record.executionId, label: record.label });
+      if (record.status === "running" && record.checkoutPaths.length > 0) running.push(record);
+    }
+    const holderOf = (owner: { executionId: string; label: string | null }) => ({
+      executionId: owner.executionId,
+      ...(owner.label === null ? {} : { label: owner.label }),
+    });
+    const entries = listed.map((delegation) => {
+      const path = delegationDisplayPath(delegation);
+      const state = delegationState(delegation);
+      const owner = owners.get(delegation.clientId);
+      let holder: { executionId: string; label?: string } | "another client" = "another client";
+      if (owner !== undefined) holder = holderOf(owner);
+      else if (state !== "pending") {
+        const canonical = delegationWorkspacePath(delegation.path);
+        const runner =
+          canonical === undefined
+            ? undefined
+            : running.find((record) =>
+                record.checkoutPaths.some((held) => canonical === held || canonical.startsWith(`${held}/`)),
+              );
+        if (runner !== undefined) holder = holderOf(runner);
+      }
+      return { path, state, holder };
+    });
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const shown = entries.slice(0, CHECKOUTS_SHOWN);
+    return { status: "listed", entries: shown, more: entries.length - shown.length };
+  }
+
+  /**
+   * Add the holder listing to a `list_processes` result, trimming its entries
+   * (and counting them in `more`) until the result fits its byte budget; the
+   * object itself is never dropped.
+   *
+   * @param result - The listing without holds
+   * @param holds - The holds to add, or undefined without `includeCheckouts`
+   * @returns The result with `checkouts` when requested
+   */
+  private withCheckouts(result: Record<string, unknown>, holds: CheckoutListing | undefined): Record<string, unknown> {
+    if (holds === undefined) return result;
+    if (holds.status !== "listed") return { ...result, checkouts: holds };
+    const limit = this.deps.config.limits.resultBytes;
+    const entries = [...holds.entries];
+    let fitted = { ...result, checkouts: { ...holds, entries } };
+    while (entries.length > 0 && renderedBytes(fitted) > limit) {
+      entries.pop();
+      fitted = {
+        ...result,
+        checkouts: {
+          status: "listed",
+          entries: [...entries],
+          more: holds.more + holds.entries.length - entries.length,
+        },
+      };
+    }
+    return fitted;
   }
 
   /**
@@ -3773,6 +3872,17 @@ export class ExecutionManager {
     for (const record of this.records.values()) if (record.watchdog !== null) clearTimeout(record.watchdog);
     return { unresolved };
   }
+}
+
+/**
+ * A holder listing with its entries moved into `more`, the least it can render as.
+ *
+ * @param holds - The listing to empty
+ * @returns The same listing with no entries; an unavailable listing unchanged
+ */
+function emptiedCheckouts(holds: CheckoutListing): CheckoutListing {
+  if (holds.status !== "listed") return holds;
+  return { status: "listed", entries: [], more: holds.more + holds.entries.length };
 }
 
 /**

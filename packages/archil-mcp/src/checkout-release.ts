@@ -44,6 +44,8 @@ export const INLINE_RECHECKS = 2;
 export const INLINE_RECHECK_MS = 250;
 /** How long past its deadline a command with an unknown outcome may still be running. */
 export const OUTCOME_RETRY_MS = 60_000;
+/** The most holds `list_processes includeCheckouts` returns; `more` counts the rest. */
+export const CHECKOUTS_SHOWN = 50;
 
 /** The endings that enrol an execution, as `checkout.release` events and the ledger name them. */
 export const RELEASE_REASONS = [

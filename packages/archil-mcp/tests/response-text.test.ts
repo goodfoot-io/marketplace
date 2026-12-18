@@ -919,7 +919,7 @@ describe("list_processes states", () => {
 describe("checkout holds", () => {
   const PATHS = ["/mnt/archil/a", "/mnt/archil/b"];
 
-  it.skip.each([
+  it.each([
     [{ state: "held" }, "held"],
     [
       { state: "releasing", checkingUntil: "2026-12-18T00:20:00.000Z" },
@@ -935,13 +935,13 @@ describe("checkout holds", () => {
     expect(rendered).toContain(`Checkout: /mnt/archil/a, /mnt/archil/b — ${text}`);
   });
 
-  it.skip("renders a starting execution's checkout with its paths only", () => {
+  it("renders a starting execution's checkout with its paths only", () => {
     const rendered = renderResult(execution({ status: "starting", exitCode: null, checkout: { paths: PATHS } }));
     expect(rendered).toContain("Checkout: /mnt/archil/a, /mnt/archil/b");
     expect(rendered).not.toContain("Checkout: /mnt/archil/a, /mnt/archil/b —");
   });
 
-  it.skip("renders the Checkout line on listing entries", () => {
+  it("renders the Checkout line on listing entries", () => {
     const rendered = renderResult({
       resultKind: "listing",
       serverInstanceId: "srv",
@@ -956,7 +956,7 @@ describe("checkout holds", () => {
     expect(rendered).toContain("  Checkout: /mnt/archil/a, /mnt/archil/b — held");
   });
 
-  it.skip("renders listed holds with their state and holder", () => {
+  it("renders listed holds with their state and holder", () => {
     const rendered = renderResult({
       resultKind: "listing",
       serverInstanceId: "srv",
@@ -978,7 +978,7 @@ describe("checkout holds", () => {
     expect(rendered).toContain("3 more");
   });
 
-  it.skip("says an empty listing has no holds and a failed one is unavailable, never none", () => {
+  it("says an empty listing has no holds and a failed one is unavailable, never none", () => {
     const listing = (checkouts: Record<string, unknown>) =>
       renderResult({ resultKind: "listing", serverInstanceId: "srv", executions: [], checkouts });
     expect(listing({ status: "listed", entries: [], more: 0 })).toContain("Checkouts: none");

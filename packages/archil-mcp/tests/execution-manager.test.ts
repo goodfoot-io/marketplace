@@ -1461,7 +1461,7 @@ describe("checkout hold and holders in listings", () => {
     return { executionId: started.executionId, process };
   }
 
-  it.skip("adds checkout with paths and hold to compact and verbose entries and results", async () => {
+  it("adds checkout with paths and hold to compact and verbose entries and results", async () => {
     const h = harness({ limits: { initialObservationSeconds: 0 } });
     const { executionId, process } = await holding(h, ["project", "docs"]);
     const compact = await h.manager.listProcesses(list({ verbose: false }));
@@ -1478,14 +1478,14 @@ describe("checkout hold and holders in listings", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it.skip("leaves checkout out of an execution that requested none", async () => {
+  it("leaves checkout out of an execution that requested none", async () => {
     const h = harness();
     const result = await h.manager.execCommand(execInput({ verbose: false }));
     expect(result).not.toHaveProperty("checkout");
     expect(await h.manager.listProcesses(list({ includeCompleted: true }))).not.toHaveProperty("checkouts");
   });
 
-  it.skip("lists every hold on the disk with includeCheckouts, naming this server's holder", async () => {
+  it("lists every hold on the disk with includeCheckouts, naming this server's holder", async () => {
     const h = harness({ limits: { initialObservationSeconds: 0 } });
     const { executionId, process } = await holding(h, ["repo/held"], "long tests");
     h.delegations.delegations = [
@@ -1509,14 +1509,14 @@ describe("checkout hold and holders in listings", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it.skip("reports an unavailable listing, never an empty one", async () => {
+  it("reports an unavailable listing, never an empty one", async () => {
     const h = harness();
     h.delegations.listFailure = new Error("disk API down");
     const listing = await h.manager.listProcesses(list({ includeCheckouts: true }));
     expect(listing.checkouts).toEqual({ status: "unavailable", reason: expect.stringContaining("disk API down") });
   });
 
-  it.skip("caps the entries at 50 and counts the rest", async () => {
+  it("caps the entries at 50 and counts the rest", async () => {
     const h = harness();
     h.delegations.delegations = Array.from({ length: 60 }, (_, index) => ({
       clientId: "other",
@@ -1532,7 +1532,7 @@ describe("checkout hold and holders in listings", () => {
     expect(checkouts.more).toBe(10);
   });
 
-  it.skip("trims entries, never the object, when the result would exceed its byte budget", async () => {
+  it("trims entries, never the object, when the result would exceed its byte budget", async () => {
     const h = harness({ limits: { resultBytes: 4_000 } });
     h.delegations.delegations = Array.from({ length: 50 }, (_, index) => ({
       clientId: "other",
@@ -1549,7 +1549,7 @@ describe("checkout hold and holders in listings", () => {
     expect(renderedBytes(listing)).toBeLessThanOrEqual(4_000);
   });
 
-  it.skip("combines includeCheckouts with an operationId lookup", async () => {
+  it("combines includeCheckouts with an operationId lookup", async () => {
     const h = harness();
     await h.manager.execCommand(execInput({ operationId: "op-1" }));
     const listing = await h.manager.listProcesses(list({ includeCheckouts: true, operationId: "op-1" }));

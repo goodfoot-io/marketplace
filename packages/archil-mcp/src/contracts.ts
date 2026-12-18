@@ -682,8 +682,6 @@ export const CHECKOUT_HOLD = z.discriminatedUnion("state", [
 export type CheckoutHold = z.output<typeof CHECKOUT_HOLD>;
 /** The checkout an execution requested; `hold` is absent while it is starting. */
 const checkoutState = z.object({ paths: z.array(z.string()), hold: CHECKOUT_HOLD.optional() }).strict();
-/** The most entries `list_processes includeCheckouts` returns; `more` counts the rest. */
-export const CHECKOUTS_SHOWN = 50;
 /**
  * Every checkout hold Archil lists on the disk, as `list_processes
  * includeCheckouts` reports it; `unavailable` when the listing failed, never

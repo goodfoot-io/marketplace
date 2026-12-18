@@ -894,7 +894,7 @@ describe("restart handoff", () => {
     });
   });
 
-  it.skip("attributes a hold to an inherited execution in includeCheckouts", async () => {
+  it("attributes a hold to an inherited execution in includeCheckouts", async () => {
     const entry = inherited({ ownedClientIds: ["old"] });
     const h = harness({ releaseTiming: { ...FAST_RELEASE, tickMs: 3_600_000 }, inheritedReleases: [entry] });
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
