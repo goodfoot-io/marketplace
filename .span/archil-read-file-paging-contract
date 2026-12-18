@@ -1,20 +1,15 @@
-packages/archil-mcp/docs/results.md#L255-L292 rk64:9f3dc9d9fd4baa92
-packages/archil-mcp/docs/results.md#L274-L311 rk64:9f3dc9d9fd4baa92
-packages/archil-mcp/scripts/docs/guide.ts#L47-L51 rk64:c27ce32446d43bff
-packages/archil-mcp/scripts/docs/guide.ts#L51-L55 rk64:c27ce32446d43bff
-packages/archil-mcp/src/contracts.ts#L40-L41 rk64:0b3231d8a0bb36cb
-packages/archil-mcp/src/contracts.ts#L41-L42 rk64:0b3231d8a0bb36cb
-packages/archil-mcp/src/contracts.ts#L293-L327 rk64:0c7e474a844470a1
-packages/archil-mcp/src/contracts.ts#L330-L364 rk64:0c7e474a844470a1
-packages/archil-mcp/src/contracts.ts#L682-L712 rk64:ed525fa16c8fd4c2
-packages/archil-mcp/src/contracts.ts#L719-L749 rk64:ed525fa16c8fd4c2
-packages/archil-mcp/src/files.ts#L111-L177 rk64:d00b39ef4ebf5ba2
-packages/archil-mcp/src/files.ts#L420-L466 rk64:1c2e774fd770a983
-packages/archil-mcp/src/files.ts#L881-L954 rk64:be336f009e6dfc84
-packages/archil-mcp/src/instructions.ts#L18-L18 rk64:d2ce1b45e1c76be2
-packages/archil-mcp/src/instructions.ts#L20-L20 rk64:d2ce1b45e1c76be2
-packages/archil-mcp/src/line-pages.ts rk64:0bd17fe9e1fcd1bc
-packages/archil-mcp/src/response-text.ts#L648-L717 rk64:52148986946035f2
-packages/archil-mcp/src/response-text.ts#L666-L735 rk64:52148986946035f2
+packages/archil-mcp/docs/results.md#L320-L389 rk64:814781d11b57c10c
+packages/archil-mcp/scripts/docs/guide.ts#L51-L57 rk64:0a3d731abdd1f266
+packages/archil-mcp/src/contracts.ts#L43-L43 rk64:4dd7856b3ae68b1d
+packages/archil-mcp/src/contracts.ts#L414-L473 rk64:a04454db3fa0a8c0
+packages/archil-mcp/src/contracts.ts#L899-L957 rk64:3feb5806a1768133
+packages/archil-mcp/src/files.ts#L131-L203 rk64:526023ca1d2f30ec
+packages/archil-mcp/src/files.ts#L542-L614 rk64:bfe055ccde051f5b
+packages/archil-mcp/src/files.ts#L616-L662 rk64:1c2e774fd770a983
+packages/archil-mcp/src/files.ts#L1136-L1171 rk64:57c0e27883911c99
+packages/archil-mcp/src/files.ts#L1248-L1285 rk64:0cf632f45681711a
+packages/archil-mcp/src/line-pages.ts rk64:58f1321777d54a98
+packages/archil-mcp/src/response-text.ts#L868-L993 rk64:4b98e6bb316922f2
+packages/archil-mcp/src/tail-pages.ts rk64:6c2ec2732493ea96
 
-The read_file model-facing contract in response-text.ts, contracts.ts, instructions.ts, docs/results.md and scripts/docs/guide.ts states the plain-text line-page and base64 continuation labels implemented by files.ts and line-pages.ts: Continue with offset/lineCharOffset and cut-line text for lossless text pages sized to the rendered result budget, and Base64 byte ranges with Continue with continuationToken chunks that resume with FILE_CHANGED detection. The implementation is authoritative, and generated-docs freshness tests check only mechanical rendering, so changing a paging label, budget rule or resume semantic without updating these model-facing descriptions leaves callers with the wrong recovery instructions.
+The read_file model-facing contract in the renderer, the tool description and schemas, docs/results.md and the guide states the plain-text forward-page, tail-page and base64 continuation labels implemented by files.ts, line-pages.ts and tail-pages.ts: Continue with offset/lineCharOffset and cut-line text for lossless forward text pages sized to the rendered result budget; End of file or Before byte ranges, Read at stamps and Earlier lines calls (a forward offset and limit, or from "end" with beforeByte past 1 MiB) for tail pages that fail with FILE_CHANGED when the file shrinks; and Base64 byte ranges with Continue with continuationToken chunks that resume with FILE_CHANGED detection. The implementation is authoritative, and generated-docs freshness tests check only mechanical rendering, so changing a paging label, budget rule or resume semantic without updating these model-facing descriptions leaves callers with the wrong recovery instructions.

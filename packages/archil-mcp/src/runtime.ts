@@ -32,8 +32,9 @@
  * 5. when the caller requested checkout paths on a dedicated execution, runs
  *    `archil checkout` for each path as root before the user's shell, installing
  *    the Archil CLI once when it is missing or lacks `checkout`, with one shared
- *    5-second wait budget for conflicts; after the command it runs
- *    `archil checkin` for every acquired path, including on non-zero exits;
+ *    `checkoutWaitSeconds` budget (5 seconds by default) for conflicts; after
+ *    the command it runs `archil checkin` for every acquired path, including
+ *    on non-zero exits;
  * 6. exits with the command's status after check-in (including non-zero
  *    exits). A check-in failure is reported behind a second sentinel and
  *    stripped from the visible output by the execution manager, which then

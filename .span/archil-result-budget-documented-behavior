@@ -1,26 +1,26 @@
 packages/archil-mcp/README.md#L52-L55 rk64:7a19b1ff956ecf0f
-packages/archil-mcp/README.md#L287-L287 rk64:28eab6eb9642f734
+packages/archil-mcp/README.md#L289-L289 rk64:28eab6eb9642f734
 packages/archil-mcp/docs/configuration.md#L476-L484 rk64:fc4c2c94d4331a13
-packages/archil-mcp/docs/results.md#L35-L37 rk64:48e8d01dcdc84721
-packages/archil-mcp/docs/results.md#L196-L196 rk64:fd8b66d857a96874
-packages/archil-mcp/docs/results.md#L253-L262 rk64:3aa68a88f4aa95da
-packages/archil-mcp/docs/results.md#L397-L397 rk64:bbaf1866862a5686
-packages/archil-mcp/scripts/docs/guide.ts#L29-L29 rk64:d0a0524274674286
+packages/archil-mcp/docs/results.md#L35-L37 rk64:ed03f76faa04aa97
+packages/archil-mcp/docs/results.md#L238-L238 rk64:fd8b66d857a96874
+packages/archil-mcp/docs/results.md#L298-L308 rk64:18209b16fdec3991
+packages/archil-mcp/docs/results.md#L522-L522 rk64:bbaf1866862a5686
+packages/archil-mcp/scripts/docs/guide.ts#L29-L29 rk64:b9996a99c681566d
 packages/archil-mcp/scripts/docs/guide.ts#L48-L48 rk64:9edc891d26fdf6d3
-packages/archil-mcp/scripts/docs/guide.ts#L70-L70 rk64:e214be2230347611
-packages/archil-mcp/scripts/docs/guide.ts#L80-L80 rk64:35d47f717b4555c8
+packages/archil-mcp/scripts/docs/guide.ts#L72-L72 rk64:3ae2590ce64dda3e
+packages/archil-mcp/scripts/docs/guide.ts#L82-L82 rk64:43eb16ac40e313a8
 packages/archil-mcp/src/config-file.ts#L223-L234 rk64:eda361d46be197e2
 packages/archil-mcp/src/config.ts#L99-L120 rk64:ab595b81da15519c
-packages/archil-mcp/src/config.ts#L1244-L1279 rk64:20d0cb80125b36e6
-packages/archil-mcp/src/contracts.ts#L464-L482 rk64:4159abc3e67a419a
-packages/archil-mcp/src/execution-manager.ts#L2368-L2443 rk64:b23a712a0540997f
-packages/archil-mcp/src/execution-manager.ts#L2453-L2471 rk64:374b71766becd914
-packages/archil-mcp/src/execution-manager.ts#L2534-L2591 rk64:9df1dd66990e22b7
-packages/archil-mcp/src/files.ts#L466-L480 rk64:6e51a579db7ee143
-packages/archil-mcp/src/files.ts#L625-L678 rk64:dac7ef267aab34d0
+packages/archil-mcp/src/config.ts#L1246-L1281 rk64:20d0cb80125b36e6
+packages/archil-mcp/src/contracts.ts#L603-L621 rk64:4159abc3e67a419a
+packages/archil-mcp/src/execution-manager.ts#L2528-L2619 rk64:542eb3be2ce26911
+packages/archil-mcp/src/execution-manager.ts#L2627-L2669 rk64:7e2c2bf7f71082fc
+packages/archil-mcp/src/execution-manager.ts#L2710-L2767 rk64:9df1dd66990e22b7
+packages/archil-mcp/src/files.ts#L662-L676 rk64:6e51a579db7ee143
+packages/archil-mcp/src/files.ts#L838-L891 rk64:dac7ef267aab34d0
 packages/archil-mcp/src/result-budget.ts rk64:58f6d47e1ed2cd30
-packages/archil-mcp/src/serve.ts#L42-L52 rk64:a854c26793c3abe8
-packages/archil-mcp/src/server.ts#L56-L85 rk64:a11b4dd039a4eff1
-packages/archil-mcp/src/server.ts#L213-L223 rk64:52b886ca7f8030f4
+packages/archil-mcp/src/serve.ts#L148-L162 rk64:05d8fe3c5fcd3854
+packages/archil-mcp/src/server.ts#L58-L89 rk64:8aafe5c836796a22
+packages/archil-mcp/src/tool-result.ts#L38-L75 rk64:47e18aa6dbce1f89
 
-The hand-written result-size prose in README.md, docs/configuration.md, docs/results.md and scripts/docs/guide.ts restates the rendered plain-text result byte budget implemented by config.ts, config-file.ts, result-budget.ts, server.ts, execution-manager.ts and files.ts: the 40,000-byte default and bounds, Codex roughly 48,000-byte truncation rationale, lossless paging of execution output, file content and listings, the fail-closed RESOURCE_UNAVAILABLE guard, results carrying no structuredContent, the limits.resultBytes serverInfo field and the separate 16 MiB transport bound. The implementation is authoritative, and generated-docs freshness checks cover only generated blocks, so changing a budget, paging rule, renderer or guard without revising this hand-written prose leaves model-facing and operator documentation claiming the wrong limit or failure mode.
+The hand-written result-size prose in README.md, docs/configuration.md, docs/results.md and scripts/docs/guide.ts restates the rendered plain-text result byte budget implemented by config.ts, config-file.ts, result-budget.ts, tool-result.ts, server.ts, serve.ts, execution-manager.ts and files.ts: the 40,000-byte default and bounds, Codex roughly 48,000-byte truncation rationale, lossless paging of execution output, file content and listings, the fail-closed RESOURCE_UNAVAILABLE guard at the tool-result boundary and in the listing pager, results carrying no structuredContent, the per-tool maxResultSizeChars hints, the limits.resultBytes serverInfo field and the separate 16 MiB transport bound. The implementation is authoritative, and generated-docs freshness checks cover only generated blocks, so changing a budget, paging rule, renderer or guard without revising this hand-written prose leaves model-facing and operator documentation claiming the wrong limit or failure mode.

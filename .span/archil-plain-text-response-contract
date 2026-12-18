@@ -1,12 +1,12 @@
-packages/archil-mcp/docs/results.md#L20-L37 rk64:f401bb1c04fcec29
-packages/archil-mcp/docs/results.md#L39-L250 rk64:322846c5b1a1a98c
-packages/archil-mcp/docs/results.md#L270-L404 rk64:5df0e31228117912
-packages/archil-mcp/docs/results.md#L457-L505 rk64:84020f1fec01ea9e
-packages/archil-mcp/scripts/docs/guide.ts rk64:f60e20b5468c4af8
-packages/archil-mcp/src/response-text.ts rk64:ed89ca353ad9a59a
-packages/archil-mcp/src/server.ts#L213-L248 rk64:55d0db6e12a695cf
-packages/archil-mcp/tests/live/plain-text.ts rk64:d4837d668a9331f3
-packages/archil-mcp/tests/response-text.test.ts rk64:4e27ff3d9d0ddf23
-packages/archil-mcp/tests/server.test.ts#L73-L82 rk64:5b340457a2b0044c
+packages/archil-mcp/docs/results.md#L20-L37 rk64:feeb105ab0a45068
+packages/archil-mcp/docs/results.md#L39-L314 rk64:cdd1ef8d7fe7552d
+packages/archil-mcp/docs/results.md#L316-L535 rk64:eacb0c092a143d10
+packages/archil-mcp/docs/results.md#L589-L638 rk64:d144704a85c919ee
+packages/archil-mcp/scripts/docs/guide.ts rk64:30321fd0b11f523e
+packages/archil-mcp/src/response-text.ts rk64:d9a88e9d4a796340
+packages/archil-mcp/src/tool-result.ts#L38-L75 rk64:47e18aa6dbce1f89
+packages/archil-mcp/tests/live/plain-text.ts rk64:b71d3622da4689a2
+packages/archil-mcp/tests/response-text.test.ts rk64:c13fb97b0acfc833
+packages/archil-mcp/tests/server.test.ts#L78-L87 rk64:5b340457a2b0044c
 
-The model-facing tool-result format is a plain-text rendering of internal structured results with no structuredContent, produced by the renderer at the server boundary; the server boundary, guide prose and docs explain the same line layout that tests/response-text.test.ts asserts exactly and tests/live/plain-text.ts inverts to verify live responses. The renderer is authoritative and generated-docs freshness checks cover only mechanical fields, so changing labels, omitted filler, paging lines or error layout requires updating the boundary, hand-written prose, examples and both parsers together.
+The model-facing tool-result format is a plain-text rendering of internal structured results with no structuredContent: the renderer writes every line, including the compact handle line that names the next call or says final and the Run and Shown lines, and the tool-result boundary applies it and replaces an over-budget rendering with RESOURCE_UNAVAILABLE; the guide prose and docs explain the same line layout that tests/response-text.test.ts asserts exactly and tests/live/plain-text.ts inverts to verify live responses. The renderer is authoritative and generated-docs freshness checks cover only mechanical fields, so changing labels, omitted filler, paging lines or error layout requires updating the boundary, hand-written prose, examples and both parsers together.

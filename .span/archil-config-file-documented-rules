@@ -1,4 +1,4 @@
-packages/archil-mcp/README.md#L61-L102 rk64:93e18462fcd1be3d
+packages/archil-mcp/README.md#L61-L102 rk64:ea4247fffb4112fc
 packages/archil-mcp/docs/configuration.md#L102-L136 rk64:a2a31eed6f06cd19
 packages/archil-mcp/docs/configuration.md#L243-L272 rk64:74e95afa6b5b099a
 packages/archil-mcp/src/config-file.ts#L69-L84 rk64:3809fa24d47e8c22
@@ -6,10 +6,10 @@ packages/archil-mcp/src/config-file.ts#L341-L349 rk64:76bfb45087864571
 packages/archil-mcp/src/config-file.ts#L407-L469 rk64:4d1372dc5fdda9dc
 packages/archil-mcp/src/config-file.ts#L500-L524 rk64:8499d207d5d38a3f
 packages/archil-mcp/src/config-file.ts#L532-L537 rk64:ec97e0d2e6f2e9e3
-packages/archil-mcp/src/config.ts#L629-L806 rk64:721d36306778dd73
-packages/archil-mcp/src/config.ts#L1464-L1484 rk64:f56cb2a09d884742
+packages/archil-mcp/src/config.ts#L631-L808 rk64:721d36306778dd73
+packages/archil-mcp/src/config.ts#L1466-L1486 rk64:f56cb2a09d884742
 packages/archil-mcp/src/env-file.ts#L33-L33 rk64:f94ab0fbe41efeb7
 packages/archil-mcp/src/env-file.ts#L96-L255 rk64:cb5e54709cc0a66d
-packages/archil-mcp/src/execution-manager.ts#L3514-L3551 rk64:fb96f9d7a189e20b
+packages/archil-mcp/src/execution-manager.ts#L3798-L3835 rk64:fb96f9d7a189e20b
 
 The README's Config file and Env files subsections and the Config file and Env files prose in docs/configuration.md restate by hand the rules config-file.ts, env-file.ts and the Settings lookup enforce: the explicit-file, project and XDG/~/.config user lookup order, project-over-user merging, .env.archil and .env discovery beside the project or the --config file, precedence of option over real environment over .env.archil over .env over project file over user file over default, file-relative path settings, refusal of unknown and credential-like config keys and of key- values everywhere except instructions, the shared .env versus strict .env.archil name rules and env-file syntax, the ban on ARCHIL_MCP_CONFIG in env files, the working-directory ban on endpoint settings, and the world-writable refusal and readable warning. The README also restates the env map (values kept exactly as written, files merged variable by variable, a call's own env winning in withConfiguredEnv) commandUser file-owner needing fileUid and fileGid. The code is authoritative; the generated key table, variable list, help blocks and schema are checked by the docs freshness test and are not part of this coupling.
