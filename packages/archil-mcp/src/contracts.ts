@@ -761,6 +761,13 @@ export const CHECKOUT_LISTING = z.discriminatedUnion("status", [
 ]);
 export type CheckoutListing = z.output<typeof CHECKOUT_LISTING>;
 
+/** Present on an unknown outcome of this instance's execution: whether the caller set its operationId. */
+const operationIdSet = z
+  .boolean()
+  .optional()
+  .describe(
+    "Present when the outcome is unknown: true when the caller set operationId, so exec_command with it rejoins the run; false when the server generated it, so a rerun starts a second command.",
+  );
 const startingForSeconds = z
   .number()
   .min(0)
@@ -831,6 +838,7 @@ const compactState = {
     .describe("Present while running: seconds since output last arrived, or since the start when none has."),
   outputSeen: z.boolean().optional().describe("Present while running: whether any output has arrived."),
   operationId: z.string().optional(),
+  operationIdSet,
 };
 /** What a run got: present on the first result a caller gets for it and on every listing entry. */
 const resources = z.object({ vcpuCount: z.number().int(), memSizeMib: z.number().int() }).strict();
@@ -889,6 +897,7 @@ const executionSummary = {
   resultKind: z.literal("execution"),
   executionId: z.string(),
   operationId: z.string(),
+  operationIdSet,
   serverInstanceId: z.string(),
   accepted: z.literal(true),
   status: executionStatus,

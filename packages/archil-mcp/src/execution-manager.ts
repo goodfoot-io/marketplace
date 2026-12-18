@@ -380,6 +380,11 @@ interface ExecutionRecord {
   /** Server-internal 32-bit handle embedded in cursors instead of the long execution ID. */
   cursorHandle: number;
   operationId: string;
+  /**
+   * Whether the caller set the operationId rather than the server generating
+   * one; null for a record of another instance, where it is not known.
+   */
+  operationIdSet: boolean | null;
   fingerprint: string;
   route: "serverless" | "dedicated";
   label: string | null;
@@ -1055,6 +1060,7 @@ export class ExecutionManager {
       origin: null,
       cursorHandle,
       operationId,
+      operationIdSet: input.operationId !== undefined,
       fingerprint,
       route,
       label: input.label ?? null,
@@ -3936,6 +3942,17 @@ export class ExecutionManager {
   }
 
   /**
+   * Whether the caller set the operationId, which decides whether rejoining
+   * with it or checking side effects is the step before a rerun.
+   *
+   * @param record - Execution being reported
+   * @returns `operationIdSet` for this instance's executions; nothing for another instance's record
+   */
+  private operationIdSetOf(record: ExecutionRecord): { operationIdSet?: boolean } {
+    return record.operationIdSet === null ? {} : { operationIdSet: record.operationIdSet };
+  }
+
+  /**
    * The resources a run got, which a record from another instance does not carry.
    *
    * @param record - Execution being reported
@@ -3997,7 +4014,7 @@ export class ExecutionManager {
         ? { exitReason: record.exitReason }
         : {}),
       // An unknown outcome names the lookup to make before running the command again.
-      ...(record.status === "unknown" ? { operationId: record.operationId } : {}),
+      ...(record.status === "unknown" ? { operationId: record.operationId, ...this.operationIdSetOf(record) } : {}),
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
       elapsedSeconds: this.elapsedSeconds(record),
       ...this.contactGap(record),
@@ -4069,6 +4086,7 @@ export class ExecutionManager {
     const startingFor = this.slowStartSeconds(record);
     return {
       operationId: record.operationId,
+      ...(record.status === "unknown" ? this.operationIdSetOf(record) : {}),
       serverInstanceId: record.serverInstanceId,
       accepted: true,
       status: record.status,
@@ -4457,6 +4475,7 @@ export class ExecutionManager {
       origin,
       cursorHandle: this.nextCursorHandle++,
       operationId: entry.operationId,
+      operationIdSet: null,
       fingerprint: "",
       route: entry.route,
       label: entry.label,

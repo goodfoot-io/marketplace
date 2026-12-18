@@ -3318,6 +3318,40 @@ describe("result header review findings", () => {
     expect(text.match(/unknown/giu)).toHaveLength(1);
     expect(text).toContain("Starting the execution got no clear answer: connection reset");
   });
+
+  it("names the rejoin for a caller-set operationId and the side-effect check for a generated one", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    const rejoinable = await h.manager.execCommand(execInput({ operationId: "op-deploy", verbose: false }));
+    expect(rejoinable).toMatchObject({ status: "unknown", operationId: "op-deploy", operationIdSet: true });
+    expect(renderResult(rejoinable)).toContain(
+      "look it up with list_processes operationId=op-deploy, then call exec_command with the same operationId and arguments to rejoin it rather than start a second run",
+    );
+    // Rejoining with the same operationId returns the original execution, not a second run.
+    const rejoined = await h.manager.execCommand(execInput({ operationId: "op-deploy", verbose: false }));
+    expect(rejoined.executionId).toBe(rejoinable.executionId);
+    expect(h.serverless.starts).toHaveLength(1);
+
+    const generated = (await h.manager.execCommand(execInput({ verbose: false }))) as Execution & {
+      operationId: string;
+    };
+    expect(generated).toMatchObject({ status: "unknown", operationIdSet: false });
+    expect(renderResult(generated)).toContain(
+      `no operationId was set, so a rerun starts a second command: check the command's side effects first (the server generated ${generated.operationId}, which list_processes operationId=${generated.operationId} still finds)`,
+    );
+    const verbose = await h.manager.readProcess(read(generated.executionId, { verbose: true }));
+    expect(verbose).toMatchObject({ operationIdSet: false });
+    expect(renderResult(verbose)).toContain("no operationId was set");
+    // The generated ID does find it.
+    const found = await h.manager.listProcesses(list({ operationId: generated.operationId, verbose: false }));
+    expect(found.operation).toMatchObject({ status: "found", execution: { executionId: generated.executionId } });
+    // A listing is the lookup, so its entries carry no lookup advice.
+    const listing = renderResult(await h.manager.listProcesses(list({ includeCompleted: true, verbose: false })));
+    expect(listing).not.toContain("no operationId was set");
+    expect(listing).not.toContain("rejoin");
+  });
 });
 
 describe("execution handles", () => {

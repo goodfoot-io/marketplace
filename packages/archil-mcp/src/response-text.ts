@@ -425,6 +425,26 @@ const STOP_DELIVERY: Readonly<Record<string, string>> = {
 /** Why a stop of another live server instance's command was not delivered. */
 const PEER_NOT_DELIVERED = "not delivered: another live server instance runs it, and only that instance can stop it";
 
+/**
+ * What to do before running a command whose outcome is unknown again. A
+ * caller-set operationId rejoins the run through exec_command; a generated
+ * one only finds it, since the caller could not have passed it, so a rerun
+ * starts a second command. Not knowing which (another instance's record)
+ * keeps the plain lookup.
+ *
+ * @param operation - The execution's operationId, when the result carries it
+ * @param set - `operationIdSet` from the result: true, false, or absent when unknown
+ * @returns The clause to append after "the command may have run"
+ */
+function unknownNextStep(operation: string | undefined, set: unknown): string {
+  if (operation === undefined) return " — check before running it again";
+  if (set === true)
+    return ` — look it up with list_processes operationId=${operation}, then call exec_command with the same operationId and arguments to rejoin it rather than start a second run`;
+  if (set === false)
+    return ` — no operationId was set, so a rerun starts a second command: check the command's side effects first (the server generated ${operation}, which list_processes operationId=${operation} still finds)`;
+  return ` — look it up with list_processes operationId=${operation} before running it again`;
+}
+
 function statusParts(result: Result, options: StatusOptions): string[] {
   const status = str(result, "status") ?? "unknown";
   const elapsed = seconds(num(result, "elapsedSeconds") ?? 0);
@@ -458,11 +478,7 @@ function statusParts(result: Result, options: StatusOptions): string[] {
   } else if (status === "unknown") {
     const operation = str(result, "operationId");
     let phrase = `Outcome unknown after ${elapsed}${exitReason === undefined ? "" : `: ${withoutFinalStop(exitReason)}`}; the command may have run`;
-    if (options.lookup)
-      phrase +=
-        operation === undefined
-          ? " — check before running it again"
-          : ` — look it up with list_processes operationId=${operation} before running it again`;
+    if (options.lookup) phrase += unknownNextStep(operation, result.operationIdSet);
     parts.push(phrase);
   } else {
     if (stopReason !== undefined) {

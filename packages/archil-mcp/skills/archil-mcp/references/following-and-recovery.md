@@ -163,7 +163,7 @@ A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to
 ```text
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
 ← Execution exe-… is the handle for this run; final result; nothing after this page
-  Outcome unknown after 31.0s: The connection to the execution was lost before its exit was observed; the command may have run — look it up with list_processes operationId=build-42 before running it again; last contact 4.0s ago
+  Outcome unknown after 31.0s: The connection to the execution was lost before its exit was observed; the command may have run — look it up with list_processes operationId=build-42, then call exec_command with the same operationId and arguments to rejoin it rather than start a second run; last contact 4.0s ago
   Durability unverified: the execution's writes could not be confirmed — files this command wrote may be incomplete; check them with stat_file or read_file before relying on them
   Output:
   …

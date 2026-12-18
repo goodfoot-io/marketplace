@@ -1878,6 +1878,19 @@ describe("result headers", () => {
     ).toBe(
       "Outcome unknown after 3s: The connection closed before Archil confirmed the start; the command may have run — look it up with list_processes operationId=op-7 before running it again",
     );
+    const base = {
+      status: "unknown",
+      exitCode: null,
+      elapsedSeconds: 3,
+      exitReason: "The connection closed.",
+      operationId: "op-7",
+    };
+    expect(renderStatusLine({ ...base, operationIdSet: true })).toBe(
+      "Outcome unknown after 3s: The connection closed; the command may have run — look it up with list_processes operationId=op-7, then call exec_command with the same operationId and arguments to rejoin it rather than start a second run",
+    );
+    expect(renderStatusLine({ ...base, operationIdSet: false })).toBe(
+      "Outcome unknown after 3s: The connection closed; the command may have run — no operationId was set, so a rerun starts a second command: check the command's side effects first (the server generated op-7, which list_processes operationId=op-7 still finds)",
+    );
   });
 
   it("appends what to do to each durability state that needs it, in results, listings and verbose records", () => {
