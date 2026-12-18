@@ -29,6 +29,27 @@ Reads and writes outside the checked-out paths are unaffected, and a command wit
 
 `checkoutWaitSeconds` counts against `timeoutSeconds`.
 
+`list_processes {"includeCheckouts": true}` lists every hold Archil has on the disk: path, state (`active`, `pending` or `orphaned`) and holder. The holder is an execution of this server with its label, or `another client`. `listing unavailable` means the server could not ask Archil. It does not mean there are no holds.
+
+## Release after the command
+
+Every result of a run with `checkoutPaths` has a `Checkout:` line:
+
+- `held`: the command is running.
+- `releasing (checking until …)`: the command ended, and Archil still lists its hold or could not be asked. The server checks again every 5 seconds for up to 20 minutes.
+- `released`: Archil's listing confirms nothing is left. Another command can now take the paths.
+- `release unconfirmed: …`: checking stopped. The reason names the path still held and by whom, or why Archil could not be asked.
+
+## Writing beneath a hold
+
+`write_file` and `edit_file` take `checkoutWaitSeconds` (default 0, at most 50) to retry while a checkout refuses them with `DELEGATION_CONFLICT`. Each retry reads the file again:
+
+- An edit is applied to what the holder left.
+- With `expectedEtag`, a holder's change is refused with `FILE_CHANGED`.
+- An unguarded `write_file` replaces whatever the holder wrote.
+
+When the wait runs out, the last `DELEGATION_CONFLICT` is returned, saying how long it waited and how many attempts it made.
+
 ## When writes become visible
 
 - A command that ends on its own has its checkout's writes committed once its result is final, unless its durability line says otherwise. A command stopped by `terminate_process` or its deadline may lose writes it had not flushed.

@@ -129,7 +129,7 @@ describe("checkout release, holders and the file-tool wait", () => {
     expect(section("edit_file")).toContain("| `checkoutWaitSeconds` |");
   });
 
-  it.skip("explains the hold states, the holder listing and the wait in the results guide and the skill", () => {
+  it("explains the hold states, the holder listing and the wait in the results guide and the skill", () => {
     const results = read("docs/results.md");
     for (const token of ["releasing", "released", "release unconfirmed", "includeCheckouts", "listing unavailable"])
       expect(results, token).toContain(token);

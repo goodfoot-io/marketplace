@@ -113,6 +113,7 @@ Shown: bytes 1060000–1073152 of 1073152; the 11424 earlier retained bytes are 
 
 - `Cleanup <status>: <detail>` while cleanup is in progress, unrequested, unverified or failed.
 - `Durability <status>: <detail> — <action>` while durability is pending after the command ended, unverified or failed; see [Cleanup and durability](#cleanup-and-durability) for the actions.
+- `Checkout: <paths> — <hold>` for an execution that requested `checkoutPaths`; see [Checkout paths](#checkout-paths) for the hold states.
 - `Output loss: [~]<n> bytes dropped (<reason>)` when output was discarded; `~` marks an approximate count.
 
 Output follows an `Output:` line as raw text. A single stream appears without a label; when stdout, stderr and terminal output are interleaved, each run of one stream starts with a `[stdout]`, `[stderr]` or `[terminal]` label. Empty output omits the `Output:` line.
@@ -140,6 +141,7 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 | `Flags: …` | Present facts only: `terminal output`, `output closed`, `completion confirmed`, `invalid UTF-8 observed`. |
 | `Cleanup <status>: <detail>` | Cleanup state and detail (always present in verbose results). See [Cleanup and durability](#cleanup-and-durability). |
 | `Durability <status>: <detail>` | Durability state and detail (always present in verbose results), with the same action as compact results for `unverified` and `failed`; `pending` says `read again with the next cursor on the latest Page: line`. |
+| `Checkout: <paths> — <hold>` | Present when the execution requested `checkoutPaths`: the canonical paths and whether Archil confirms them released. See [Checkout paths](#checkout-paths). |
 | `Output loss: [~]<n> bytes dropped (<reason>)` | Present only when output was discarded. |
 | `Retention: <n>s; expires <time>` | The retention target, expiry once completed, and `expired` if it has expired. |
 | `Page: …` | Total and page bytes, the read-from, next, earliest and latest cursors, skipped or unread bytes when nonzero, `wait up to <n>s` when nonzero, and `observation complete` when true. |
@@ -185,7 +187,21 @@ starting ──► running ──► exited
 - A serverless execution (a budget of at most 1800 seconds) passes the paths to Archil's mount setup, which acquires them before the command starts and releases them when the command finishes normally.
 - A dedicated sandbox (a longer budget) runs `archil checkout` for each path as root before the command, including when commands run as another account with `commandUser: file-owner`. If the guest lacks the Archil CLI or it has no `checkout` command, the bootstrap runs the documented installer once and retries; it does not install for conflicts, missing paths or permission failures. After the command finishes, including a non-zero exit, it runs `archil checkin` for every path it acquired. That check-in waits for writes beneath the path and releases the delegation.
 - On a dedicated sandbox, one shared `checkoutWaitSeconds` budget applies to conflicts across all paths. Any paths already acquired are checked in before a failed acquisition returns, and the user command never starts.
-- Cleanup after an abnormal end (forced stop, timeout, sandbox failure or server crash) or a failed guest check-in falls back to host-side delegation revocation. Only orphaned delegations belonging to the execution are revoked, after the sandbox or client is confirmed gone. Revocation is a forced release and can lose unsent writes; a clean stop still flushes the workspace before revocation. If both the guest check-in and the host fallback fail, the result and record show `Cleanup unverified` with the reason, and the server retries cleanup. A successful fallback keeps the command result and logs the original check-in failure.
+- Cleanup after an abnormal end (forced stop, timeout, sandbox failure or server crash) or a failed guest check-in falls back to host-side delegation revocation. Revocation is a forced release and can lose unsent writes; a clean stop still flushes the workspace before revocation. A successful fallback keeps the command result and logs the original check-in failure.
+
+**Release confirmation.** Every execution with checkout paths is checked against Archil's delegation listing when it ends, whatever the ending. Results show it on a `Checkout:` line, and the `checkout` field carries the paths and a `hold`:
+
+| Hold | Line | Meaning |
+|---|---|---|
+| (none) | `Checkout: <paths>` | The execution is still starting. |
+| `held` | `Checkout: <paths> — held` | The command is running and holds its paths. |
+| `releasing` | `Checkout: <paths> — releasing (checking until <time>)` | The command ended, and the listing still shows the execution's entries, or could not be taken. The server checks again every 5 seconds until `<time>`, 20 minutes after the end. |
+| `released` | `Checkout: <paths> — released` | A listing taken after any revocation shows none of the execution's entries. |
+| `releaseUnconfirmed` | `Checkout: <paths> — release unconfirmed: <reason>` | Checking stopped at its deadline. The reason is either `still held: <path> (<state>, this execution)` or `(…, an unidentified client)`, or `the delegation listing was unavailable: <error>`. |
+
+The first check runs before the ending's result is returned and is repeated twice 250 ms apart, so a release that lands just after the end usually shows `released` in that same result. A command whose outcome is unknown, or whose connection was lost, may still be running: checking starts 60 seconds after its deadline. Pending checks survive a restart: the next server start continues them until their deadline.
+
+Only delegations the server can tie to the execution are revoked. These are orphaned entries matched by path (as before), any orphaned entry of a client the server observed holding the execution's paths while it ran, and every entry of the requesting client named in a definitive `DELEGATION_CONFLICT` start failure. An active entry of an unidentified client is never revoked. Once the execution's own client is known, an active entry of another client at the path is a later holder and does not keep the hold from being `released`.
 
 ## Cleanup and durability
 
@@ -193,11 +209,11 @@ starting ──► running ──► exited
 
 | Status | Meaning |
 |---|---|
-| `notRequired` (`not required`) | Serverless execution without an abnormal checkout cleanup, or no environment was created. Archil retires serverless environments and their normal-completion checkouts itself. |
+| `notRequired` (`not required`) | Serverless execution that ended on its own, or no environment was created. Archil retires serverless environments itself; for a checkout, the `Checkout:` line carries the release confirmation. |
 | `notRequested` (`not requested`) | A dedicated sandbox is being prepared or is active |
-| `inProgress` (`in progress`) | The sandbox is being stopped and deleted, or its checkout cleanup is pending |
-| `confirmed` | The server saw the sandbox stopped and deleted, and any checkout delegation was released by guest check-in or confirmed orphaned revocation |
-| `unverified` | Deletion or checkout delegation cleanup could not be confirmed. The execution keeps its concurrency slot, except an unknown serverless outcome, which frees its slot at least 60 seconds after its deadline; cleanup remains pending, and the server retries every 30 seconds and on its next start. |
+| `inProgress` (`in progress`) | The sandbox is being stopped and deleted, or the delegation listing is being checked for the release of a serverless checkout that ended abnormally |
+| `confirmed` | The server saw the sandbox stopped and deleted, and any checkout delegation was released by guest check-in or confirmed orphaned revocation. For a serverless checkout that ended abnormally: `The serverless execution ended abnormally (<reason>); Archil's delegation listing confirms its checkout released`, adding how many orphaned delegations were revoked. |
+| `unverified` | Deletion or checkout delegation cleanup could not be confirmed. The execution keeps its concurrency slot, except an unknown serverless outcome, which frees its slot at least 60 seconds after its deadline. For a serverless checkout that ended abnormally (`<reason>` is `start_failure`, `stopped`, `abnormal_exit`, `commit_failed`, `outcome_unknown` or `abandoned`), the detail is either `…; its checkout is not confirmed released yet: still held: <path> (<state>, <holder>). Checking continues until <time>.` or, once checking stopped, `…; its checkout release is unconfirmed: <reason>.`, and confirmation moves it to `confirmed`. Dedicated cleanup is retried every 30 seconds and on the next start. |
 | `failed` | Deletion failed; the server keeps retrying and reports the failure detail. |
 
 `durability` describes whether the command's writes to `/mnt/archil` are known to be committed; text results print its status on a `Durability` line:
@@ -207,7 +223,7 @@ starting ──► running ──► exited
 | `pending` | Not yet known |
 | `confirmed` | **Serverless:** Archil reported the command completed and its stderr does not end with Archil's commit-failure notice. Archil commits a finished serverless command's writes before it returns the result, so this rests on Archil's documented guarantee; the server makes no check of its own. **Dedicated:** the sandbox stopped cleanly before it was deleted. |
 | `unverified` | No such evidence, for example because the command was stopped or timed out, the sandbox did not stop cleanly, or a failed command's stderr reached Archil's 4 MiB limit, which would hide the notice. Writes may still have landed; check the files you need. |
-| `failed` | **Serverless:** stderr ends with `archil: command output may not have been durably committed`, which Archil prints when committing the command's writes failed; the command then exits nonzero. Some of its writes may be missing. |
+| `failed` | **Serverless:** stderr ends with `archil: command output may not have been durably committed`, which Archil prints when committing the command's writes failed; the command then exits nonzero. Some of its writes may be missing. For a command without `checkoutPaths`, the detail adds `Archil lists write delegations on <paths> held by another client; list_processes includeCheckouts shows them.` when Archil then lists write delegations that no running execution of this server accounts for. |
 | `notApplicable` (`not applicable`) | The command never ran |
 
 Results append what to do after ` — ` on the `Durability` line for the three states that need action:
@@ -308,6 +324,20 @@ With `includeServerInfo: true`, the result starts with labeled lines:
 - `Limits: <name> <value>, …` for concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), result byte budget, input and file limits, retention, and the transcript bytes kept per execution. To check for a tool in the image, run `command -v <tool>`.
 
 With `operationId`, the result has an `Operation <id>: … on this server instance` line instead of the `Executions` header. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
+
+With `includeCheckouts: true`, the result ends with every checkout hold Archil lists on the disk, from one listing bounded at 3 seconds, sorted by path:
+
+```text
+Checkouts: 2 listed
+- /mnt/archil/repo/.worktrees/a (active, held by exe-7f3a1c9e2b4d-9a8b7c6d5e4f3a2b "long tests")
+- inode 6 (path unresolved) (orphaned, held by another client)
+```
+
+- The state is `active`, `pending` (queued behind a holder) or `orphaned` (its client is gone).
+- The holder names an execution of this server, with its label, in two cases. The first is when the server has evidence that the entry's client is that execution's: it observed the client holding the execution's paths, or a failed start named it. The second is when a non-pending entry lies at or beneath the checkout of a running execution, because a granted checkout is exclusive. Otherwise it is `another client`.
+- At most 50 holds are listed; `, <n> more not shown` follows the count for the rest, and for any that did not fit the result byte budget.
+- `Checkouts: none` means the listing succeeded and showed no holds. A failed listing prints `Checkouts: listing unavailable (<reason>)` and never `none`.
+- It combines with every other argument, including `operationId`.
 
 With `verbose: true`, each entry is a bullet followed by indented labeled lines from the full record (`Status:`, `Record:`, `CWD:`, `Resources:`, `Times:`, `Flags:`, `Cleanup …`, `Durability …`, `Retention:`, …), without its output page.
 
@@ -410,6 +440,7 @@ The ETag line is omitted when the service reports none. It does not echo the con
 - UTF-8 content must not contain unpaired surrogates.
 - `expectedEtag` takes a Content MD5 from `read_file` or an earlier write result, quoted or not, in any case; any other value is `INVALID_ARGUMENT`. The server reads the whole current file and compares its MD5. A different MD5, or a file that no longer exists, returns `FILE_CHANGED` with nothing written and the current `contentMd5` and `sizeBytes` as context: read the file again and retry with that value. An existing file over 1 MiB returns `FILE_TOO_LARGE` before anything is sent. The content, not the ETag, is compared, so files written or created through the mount are guarded like any other.
 - A write is settled when its outcome is unclear. If the PUT fails with a 5xx, a transport failure or an exhausted budget, the server reads the file back. It reports success when the new content landed. It resends the identical PUT only while each read proves the previous attempt did not apply: the file still holds the content the guard read, or a new file is still absent. Resends are bounded, back off from half a second (honoring `Retry-After`) and keep time for the next read inside the 30-second budget. A write proven not applied that was not resent returns `WRITE_NOT_APPLIED` with `attempts`, `waitSeconds` and `sentMd5`: nothing was written and a retry after that wait is safe. An attempt the service applies after its read-back can still land later; if a guarded retry is then refused with `FILE_CHANGED` and its `contentMd5` equals that `sentMd5`, the file already holds your write, so do not redo the change. Anything else the read sees returns `OUTCOME_UNKNOWN` (see [Unclear write outcomes](#unclear-write-outcomes)). An unguarded write over an existing file reads none of its content first, so an unclear outcome there can only be compared, not settled; pass `expectedEtag` to make it decidable.
+- `checkoutWaitSeconds` (0 by default, at most 50) retries a write that another execution's checkout refuses with `DELEGATION_CONFLICT`. Each retry repeats the whole call from the read, after a pause of 1 second that doubles up to 4. With `expectedEtag`, a holder's change is refused with `FILE_CHANGED`. An unguarded write that waits overwrites whatever the holder wrote. A retry starts only with at least 10 seconds left, so one call never waits past 50 seconds. When the wait runs out, or the request is cancelled, the last `DELEGATION_CONFLICT` is returned with `waitedSeconds` and `attempts` as context. Any other error returns at once.
 - Archil's object API rejects `If-Match` on writes (HTTP 501), so the guard's check and the write are separate requests: a write by another client landing between them is overwritten. A resend's earlier attempt that the service applies late carries the same bytes, so it never corrupts the file, but it can likewise overwrite a later write by someone else.
 - Ambiguous write errors carry the object service's `status`, `s3Code`, `s3Message` and `retryAfter` as error context lines.
 
@@ -440,6 +471,7 @@ Multiple replacements use `replacements`; changed line ranges are listed as `cha
 - The server reads the file, applies the edits in order in memory and writes the result with one PUT. If that PUT fails ambiguously, the server reads the file back and resends only while the file still holds the content that was read before the edit, as `write_file` does; a missing file, changed content or exhausted budget returns `OUTCOME_UNKNOWN` or `WRITE_NOT_APPLIED` instead of overwriting another change. The file must be valid UTF-8 and at most 1 MiB before and after the edit.
 - `oldText` is matched exactly, with no whitespace, line-ending or Unicode normalization. It must occur once unless `replaceAll` is set. A miss returns `EDIT_NO_MATCH` with `editIndex` and `nearestLines` context (up to eight numbered lines near the closest match of oldText's first line, compared without whitespace, or `none`), and says when only whitespace or CRLF line endings differ. Several matches return `EDIT_AMBIGUOUS` with `editIndex`, `matchCount` and `matchLines` context. Either way nothing is written.
 - `expectedEtag` works as for `write_file`: it is compared with the MD5 of the content being edited, so a file written or created through the mount is guarded like any other, and a difference or a missing file returns `FILE_CHANGED` with the current `contentMd5`. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
+- `checkoutWaitSeconds` waits out a checkout as for `write_file`. Each retry reads the file again, so the edits and `expectedEtag` are checked against what the holder left: removed text returns `EDIT_NO_MATCH`, and a changed file returns `FILE_CHANGED` when guarded.
 - The object API reports neither a file's permissions nor its owner, and a PUT resets both. The edited file is owned by root, or by the configured file owner, and gets `mode`. Without `mode`, a file whose edited text begins with `#!` is written as 493 (octal 0755) and any other as 420 (octal 0644); pass `mode: 493` to keep an executable that is not a script executable.
 - A path that passes through a symbolic link in a parent directory is not followed: the edit returns `SYMLINK_NOT_FOLLOWED` naming the link. Edit the path the link points to, or use a shell command.
 
