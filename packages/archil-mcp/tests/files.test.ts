@@ -1193,8 +1193,12 @@ describe("content-MD5 write guard", () => {
 
   it("refuses any content change with FILE_CHANGED carrying the value to pass, writing nothing", async () => {
     s3.put("c.txt", "theirs\n");
-    for (const attempt of [write("c.txt", "mine", md5("ours\n")), edit("c.txt", "theirs", "mine", md5("ours\n"))]) {
-      const error = await refusal(attempt);
+    // Each call starts only when awaited: a refusal started early would reject unobserved while the other runs.
+    for (const attempt of [
+      () => write("c.txt", "mine", md5("ours\n")),
+      () => edit("c.txt", "theirs", "mine", md5("ours\n")),
+    ]) {
+      const error = await refusal(attempt());
       expect(error.code).toBe("FILE_CHANGED");
       expect(error.result()).toMatchObject({ contentMd5: md5("theirs\n"), sizeBytes: 7 });
       expect(error.recovery).toContain("expectedEtag");
@@ -1206,8 +1210,8 @@ describe("content-MD5 write guard", () => {
   });
 
   it("refuses a guarded write to a file that no longer exists, for both tools", async () => {
-    for (const attempt of [write("gone.txt", "x", md5("x")), edit("gone.txt", "x", "y", md5("x"))]) {
-      const error = await refusal(attempt);
+    for (const attempt of [() => write("gone.txt", "x", md5("x")), () => edit("gone.txt", "x", "y", md5("x"))]) {
+      const error = await refusal(attempt());
       expect(error.code).toBe("FILE_CHANGED");
       expect(error.message).toContain("no longer exists");
       expect(error.recovery).not.toContain("without expectedEtag");
