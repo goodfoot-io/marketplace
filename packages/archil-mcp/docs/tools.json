@@ -557,7 +557,7 @@
     {
       "name": "write_file",
       "title": "Write file",
-      "description": "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. Use edit_file for partial changes.",
+      "description": "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Use edit_file for partial changes.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -596,7 +596,7 @@
             "maximum": 511
           },
           "expectedEtag": {
-            "description": "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
+            "description": "The Content MD5 that read_file, write_file or edit_file last reported for this file, not its ETag, which can be stale. If the content changed since or the file is gone, the call fails with FILE_CHANGED and nothing is written: read it again and retry with the Content MD5 it reports. Retrying with the same value after WRITE_NOT_APPLIED or OUTCOME_UNKNOWN is safe. There is no conditional write, so another client's write landing just before this one, or after a resend whose first attempt lands late, is overwritten.",
             "type": "string",
             "minLength": 1,
             "maxLength": 256
@@ -612,7 +612,7 @@
     {
       "name": "edit_file",
       "title": "Edit file",
-      "description": "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (from read_file or stat_file) refuses with FILE_CHANGED if the file changed since. Symlinks are not followed: use exec_command.",
+      "description": "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Symlinks are not followed: use exec_command.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -662,7 +662,7 @@
             "description": "Replacements applied in order; each matches the text left by the previous."
           },
           "expectedEtag": {
-            "description": "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
+            "description": "The Content MD5 that read_file, write_file or edit_file last reported for this file, not its ETag, which can be stale. If the content changed since or the file is gone, the call fails with FILE_CHANGED and nothing is written: read it again and retry with the Content MD5 it reports. Retrying with the same value after WRITE_NOT_APPLIED or OUTCOME_UNKNOWN is safe. There is no conditional write, so another client's write landing just before this one, or after a resend whose first attempt lands late, is overwritten.",
             "type": "string",
             "minLength": 1,
             "maxLength": 256
@@ -747,7 +747,7 @@
     {
       "name": "stat_file",
       "title": "Inspect file",
-      "description": "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
+      "description": "Return a file's or directory's metadata, including its ETag, without reading it; expectedEtag takes the Content MD5 that read_file reports, not this ETag. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,

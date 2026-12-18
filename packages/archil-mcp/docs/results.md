@@ -325,12 +325,13 @@ With `encoding: "utf8"` (the default), the result prints:
 Path: /mnt/archil/src/app.ts
 Line 1 of 1, 26 bytes
 ETag: 97f9a8791605a8972c69cda67ae11f8e
+Content MD5: 97f9a8791605a8972c69cda67ae11f8e
 Modified: 2026-12-15T17:40:00.000Z
 Content:
 export const answer = 42;
 ```
 
-The second line is the returned line range and byte size: `Line N of M` for one line, `Lines A-B of M` for several, with `of M` omitted when the read stopped before counting the whole file, and `Line N (past end) of M` for an offset past the end (whose content is empty). ETag and Modified lines are omitted when the service does not report them. The `Content:` line is followed by the raw file text, preserving line endings and `\r`.
+The second line is the returned line range and byte size: `Line N of M` for one line, `Lines A-B of M` for several, with `of M` omitted when the read stopped before counting the whole file, and `Line N (past end) of M` for an offset past the end (whose content is empty). ETag and Modified lines are omitted when the service does not report them. `Content MD5` is the MD5 of the whole file, printed only when the read saw all of it, which every page of a file within 1 MiB does; it is the value `write_file` and `edit_file` take as `expectedEtag`. The `Content:` line is followed by the raw file text, preserving line endings and `\r`.
 
 - `offset` is the first line (from 1), `lineCharOffset` the first character within that line (from 0), and `limit` the most lines (default 2,000). A page also ends at a line or character boundary rather than exceed `resultBytes` (default 40,000 bytes of rendered plain text).
 - When more content follows, a `Continue with offset <n>` line gives the line to pass as `offset`. When a page ends inside a long line, it instead prints `Continue with offset <n> and lineCharOffset <m> (line <k> was cut)`; pass `<n>` as `offset` and `<m>` as `lineCharOffset` to resume inside that line, so every byte can be read without truncation.
@@ -346,6 +347,7 @@ With `from: "end"`, `read_file` returns the last `limit` lines (default 2,000) o
 Path: /mnt/archil/logs/app.log
 End of file: lines 1998-2000 of 2000
 Read at: size 48890 bytes, ETag 1f0c…, modified 2026-12-17T22:45:42.000Z
+Content MD5: 5d41…
 Earlier lines: offset 1995 limit 3
 Content:
 …
@@ -363,7 +365,7 @@ Content:
 ```
 
 - The second line names the page's end (`End of file`, or `Before byte <n>` for a page read with `beforeByte`) and the lines it holds (`lines A-B of M`), or its byte range (inclusive, zero-based) when lines are not counted. An empty file prints `End of file: empty`.
-- `Read at:` reports the size, ETag and modification time the read saw. A log that a running command appends to changes all three on every append.
+- `Read at:` reports the size, ETag and modification time the read saw. A log that a running command appends to changes all three on every append. A file within 1 MiB, read whole, also gets a `Content MD5` line; past 1 MiB there is none.
 - `Earlier lines:` is the call that reads the page before this one: an ordinary forward read for a numbered page, or `from: "end"` with `beforeByte` set to the page's first byte. It is omitted when the page starts at the beginning of the file. Byte positions stay valid while a log grows, because appends never move earlier bytes, so paging back through a growing log neither repeats nor skips a line.
 - A line longer than the page is returned in pieces from its end: the page starts inside the line, says `(the first line starts before byte <n>)`, and `beforeByte <n>` continues inside it, so paging back is lossless.
 - A file that shrank under the read, or below the `beforeByte` given, returns `FILE_CHANGED`: paging back assumes earlier bytes do not change, as in a log. Start again from the end.
@@ -384,20 +386,21 @@ Content:
 <base64 text>
 ```
 
-For a complete file the second line is `Base64: <n> bytes`; for a chunk it is `Base64: bytes <first>-<last> of <total>` (inclusive, zero-based). A `Continue with continuationToken <token>` line appears while more remains. Pass that token back with the same path and encoding to continue. Chunk sizes are multiples of three raw bytes, so concatenating the `Content:` strings gives the file's standard padded base64. If the file's ETag or size changes between chunks, the read returns `FILE_CHANGED`. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content, and base64 reads take no line range.
+For a complete file the second line is `Base64: <n> bytes`; for a chunk it is `Base64: bytes <first>-<last> of <total>` (inclusive, zero-based). A `Continue with continuationToken <token>` line appears while more remains. Pass that token back with the same path and encoding to continue. Chunk sizes are multiples of three raw bytes, so concatenating the `Content:` strings gives the file's standard padded base64. If the file's ETag or size changes between chunks, the read returns `FILE_CHANGED`. A file returned whole in one chunk adds a `Content MD5` line after the ETag; a read that takes several chunks has none, because no single response saw the whole file. Files over 1 MiB return `FILE_TOO_LARGE` with no partial content, and base64 reads take no line range.
 
-In both forms, the ETag line is the object API's ETag. Archil does not refresh it after an in-place write through the mount, so `edit_file` checks `expectedEtag` against the content's MD5 as well as the current ETag. A path that is a symbolic link or special file returns `UNSUPPORTED_FILE_TYPE`, and one that passes through a link in a parent directory returns `SYMLINK_NOT_FOLLOWED` naming the link (see [Symbolic links and special files](#symbolic-links-and-special-files)).
+In every form, the ETag line is the object API's ETag. Archil does not refresh it after an in-place write through the mount, and a file created through the mount has an ETag that is not an MD5, so `expectedEtag` takes the `Content MD5` instead. A path that is a symbolic link or special file returns `UNSUPPORTED_FILE_TYPE`, and one that passes through a link in a parent directory returns `SYMLINK_NOT_FOLLOWED` naming the link (see [Symbolic links and special files](#symbolic-links-and-special-files)).
 
 ### `write_file`
 
-`write_file` prints a sentence and the new ETag:
+`write_file` prints a sentence, the new ETag and the MD5 of what was written:
 
 ```text
 Wrote 6 bytes to /mnt/archil/new.txt; mode 420 (0644)
 ETag: b1946ac92492d2347c6235b4d2611184
+Content MD5: b1946ac92492d2347c6235b4d2611184
 ```
 
-The ETag line is omitted when the service reports none. It does not echo the content.
+The ETag line is omitted when the service reports none. It does not echo the content. `Content MD5` is the value to pass as `expectedEtag` on the next write of the same file, so a chain of writes needs no re-read.
 
 - Missing parent directories are created.
 - The file, and any directories the write creates, are owned by root, or by the user and group set with `--file-uid` and `--file-gid` (see [configuration](configuration.md#file-owner)). Replacing a file resets its owner to that user.
@@ -405,7 +408,20 @@ The ETag line is omitted when the service reports none. It does not echo the con
 - Content is limited to 1 MiB after decoding.
 - Base64 must be canonical: padded, with no stray bits.
 - UTF-8 content must not contain unpaired surrogates.
-- A write is settled when its outcome is unclear. If the PUT fails with a 5xx, a transport failure or an exhausted budget, the server reads the file back: it reports success when the new content landed, resends the identical PUT once when the file proves the write did not apply (with a delay honoring `Retry-After`), and returns `WRITE_NOT_APPLIED` when a verification read proves it did not apply but it could not be resent. `OUTCOME_UNKNOWN` is returned only when the file matches neither the new content nor a state that makes a resend safe. Ambiguous write errors carry the object service's `status`, `s3Code`, `s3Message` and `retryAfter` as error context lines.
+- `expectedEtag` takes a Content MD5 from `read_file` or an earlier write result, quoted or not, in any case; any other value is `INVALID_ARGUMENT`. The server reads the whole current file and compares its MD5. A different MD5, or a file that no longer exists, returns `FILE_CHANGED` with nothing written and the current `contentMd5` and `sizeBytes` as context: read the file again and retry with that value. An existing file over 1 MiB returns `FILE_TOO_LARGE` before anything is sent. The content, not the ETag, is compared, so files written or created through the mount are guarded like any other.
+- A write is settled when its outcome is unclear. If the PUT fails with a 5xx, a transport failure or an exhausted budget, the server reads the file back. It reports success when the new content landed. It resends the identical PUT only while each read proves the previous attempt did not apply: the file still holds the content the guard read, or a new file is still absent. Resends are bounded, back off from half a second (honoring `Retry-After`) and keep time for the next read inside the 30-second budget. A write proven not applied that was not resent returns `WRITE_NOT_APPLIED` with `attempts` and `waitSeconds`: nothing was written and a retry after that wait is safe. Anything else the read sees returns `OUTCOME_UNKNOWN` (see [Unclear write outcomes](#unclear-write-outcomes)). An unguarded write over an existing file reads none of its content first, so an unclear outcome there can only be compared, not settled; pass `expectedEtag` to make it decidable.
+- Archil's object API rejects `If-Match` on writes (HTTP 501), so the guard's check and the write are separate requests: a write by another client landing between them is overwritten. A resend's earlier attempt that the service applies late carries the same bytes, so it never corrupts the file, but it can likewise overwrite a later write by someone else.
+- Ambiguous write errors carry the object service's `status`, `s3Code`, `s3Message` and `retryAfter` as error context lines.
+
+### Unclear write outcomes
+
+When the read-back after an ambiguous write cannot settle it, `write_file` and `edit_file` return `OUTCOME_UNKNOWN` with these context lines, alongside the object service's:
+
+- `sentMd5`: the MD5 of the content sent.
+- `beforeMd5`: the MD5 of the content the write replaced, when the server read it (a guarded write or any edit).
+- `observedState`: what the verification read saw: `content` (with `observedMd5` and `observedSizeBytes`), `tooLarge` (longer than both the sent and earlier content, with `observedSizeBytes`), `absent`, or `unreadable` (with `observedReason`).
+
+The recovery says what to compare: `read_file`'s `Content MD5` equal to `sentMd5` means the write landed, and equal to `beforeMd5` means it did not. A guarded call can simply be retried with the same `expectedEtag`, which is refused with `FILE_CHANGED` if the first attempt landed. When `sentMd5` equals `beforeMd5`, the file holds that content either way. The recovery does not offer `stat_file`'s ETag as the comparison: whether a PUT's ETag is always the MD5 of its bytes is not yet confirmed against the live service, and an ETag reflects only the last write through the object API.
 
 ### `edit_file`
 
@@ -414,13 +430,14 @@ The ETag line is omitted when the service reports none. It does not echo the con
 ```text
 Edited /mnt/archil/src/app.ts: 1 replacement, changed line 1
 26 bytes; mode 420 (0644); ETag: f75c48d41b1e8464d392bb6218dd7885
+Content MD5: f75c48d41b1e8464d392bb6218dd7885
 ```
 
-Multiple replacements use `replacements`; changed line ranges are listed as `changed lines 1, 4-6` (at most 50 ranges). Missing size, mode or ETag facts are omitted from the second line.
+Multiple replacements use `replacements`; changed line ranges are listed as `changed lines 1, 4-6` (at most 50 ranges). Missing size, mode or ETag facts are omitted from the second line. `Content MD5` is the MD5 of the edited file, ready to pass as the next `expectedEtag`.
 
-- The server reads the file, applies the edits in order in memory and writes the result with one PUT. If that PUT fails ambiguously, the server reads the file back and resends once only when the file still matches the content that was read before the edit; a missing file, changed content or exhausted budget returns `OUTCOME_UNKNOWN` or `WRITE_NOT_APPLIED` instead of overwriting another change. The file must be valid UTF-8 and at most 1 MiB before and after the edit.
+- The server reads the file, applies the edits in order in memory and writes the result with one PUT. If that PUT fails ambiguously, the server reads the file back and resends only while the file still holds the content that was read before the edit, as `write_file` does; a missing file, changed content or exhausted budget returns `OUTCOME_UNKNOWN` or `WRITE_NOT_APPLIED` instead of overwriting another change. The file must be valid UTF-8 and at most 1 MiB before and after the edit.
 - `oldText` is matched exactly, with no whitespace, line-ending or Unicode normalization. It must occur once unless `replaceAll` is set. A miss returns `EDIT_NO_MATCH` with `editIndex` and `nearestLines` context (up to eight numbered lines near the closest match of oldText's first line, compared without whitespace, or `none`), and says when only whitespace or CRLF line endings differ. Several matches return `EDIT_AMBIGUOUS` with `editIndex`, `matchCount` and `matchLines` context. Either way nothing is written.
-- `expectedEtag` must be an MD5 content hash. The server checks both that the current ETag equals it and that the MD5 of the content being edited equals it; a difference returns `FILE_CHANGED` with the current `etag` context, and a stale ETag left by an in-place write through the mount is refused, with `contentMd5` context. An ETag that is not an MD5 content hash (as on a file created through the mount) cannot be verified and is refused with `PROVIDER_REJECTED`; omit `expectedEtag` to edit such a file. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
+- `expectedEtag` works as for `write_file`: it is compared with the MD5 of the content being edited, so a file written or created through the mount is guarded like any other, and a difference or a missing file returns `FILE_CHANGED` with the current `contentMd5`. Archil's object API rejects `If-Match` on writes (HTTP 501), so the check and the write cannot be one atomic step: a write that lands between this tool's read and its write, a fraction of a second, is overwritten.
 - The object API reports neither a file's permissions nor its owner, and a PUT resets both. The edited file is owned by root, or by the configured file owner, and gets `mode`. Without `mode`, a file whose edited text begins with `#!` is written as 493 (octal 0755) and any other as 420 (octal 0644); pass `mode: 493` to keep an executable that is not a script executable.
 - A path that passes through a symbolic link in a parent directory is not followed: the edit returns `SYMLINK_NOT_FOLLOWED` naming the link. Edit the path the link points to, or use a shell command.
 
@@ -596,7 +613,7 @@ Recovery: next action
 contextKey: value
 ```
 
-`message` explains what happened and `Recovery:` gives the next action, each kept concise and capped at 900 UTF-8 bytes with a `… (truncated)` marker. Context lines follow only when they help: `executionId: …`, `restartCursor: …`, `outputLoss:` with indented `reason`, `droppedBytes` and `exact`, `editIndex`, `matchLines`, `nearestLines` (indented lines), and so on. A context value that is absent prints `none`. A failed file write that may or may not have applied also reports the object service's `status`, `s3Code`, `s3Message` and `retryAfter` when it sent them. An `OPERATION_CONFLICT` carries `accepted: false`: the earlier execution stands and nothing new was started. Credentials never appear in errors. An unexpected internal failure is reported as `OUTCOME_UNKNOWN`.
+`message` explains what happened and `Recovery:` gives the next action, each kept concise and capped at 900 UTF-8 bytes with a `… (truncated)` marker. Context lines follow only when they help: `executionId: …`, `restartCursor: …`, `outputLoss:` with indented `reason`, `droppedBytes` and `exact`, `editIndex`, `matchLines`, `nearestLines` (indented lines), and so on. A context value that is absent prints `none`. A failed file write that may or may not have applied also reports the object service's `status`, `s3Code`, `s3Message` and `retryAfter` when it sent them, plus `sentMd5`, `beforeMd5` and the `observed…` fields described in [Unclear write outcomes](#unclear-write-outcomes); a write proven not applied reports `attempts` and `waitSeconds`. An `OPERATION_CONFLICT` carries `accepted: false`: the earlier execution stands and nothing new was started. Credentials never appear in errors. An unexpected internal failure is reported as `OUTCOME_UNKNOWN`.
 
 Each code and its default recovery text:
 
@@ -615,7 +632,7 @@ Each code and its default recovery text:
 | `UNSUPPORTED_FILE_TYPE` | The path is a symbolic link or special file, which the object API cannot read. | Use the link's target path, or run readlink or cat in exec_command. |
 | `SYMLINK_NOT_FOLLOWED` | The path is used as a directory but is, or runs through, a symbolic link, which the file tools do not follow. The message names the link; the object API cannot read where it points. | Use the path the link points to; run readlink in exec_command to learn it. |
 | `FILE_TOO_LARGE` | The file or content exceeds 1 MiB for a write, edit or base64 read, or a forward text read asked for lines beyond the first 64 MiB (read the end with `from: "end"` instead). Nothing partial is returned or written. | Use a shell command to read or produce a selected excerpt. |
-| `FILE_CHANGED` | `expectedEtag` did not match the file's current ETag or content MD5 (nothing was written), a file changed between base64 chunks, or a file shrank under a `from: "end"` read or below its `beforeByte`. | Read the file again and redo the edit. |
+| `FILE_CHANGED` | `expectedEtag` did not match the MD5 of the file's current content, or the file no longer exists (nothing was written; `contentMd5` context is the current value), a file changed between base64 chunks, or a file shrank under a `from: "end"` read or below its `beforeByte`. | Read the file again and redo the change against its current content. |
 | `EDIT_NO_MATCH` | An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written. | Copy oldText exactly from the file, including whitespace and line endings. |
 | `EDIT_AMBIGUOUS` | An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written. | Make oldText match once, or set replaceAll. |
 | `EXECUTION_NOT_FOUND` | No retained execution has this handle. It may have been evicted. | Use list_processes; do not restart the command automatically. |
@@ -632,8 +649,8 @@ Each code and its default recovery text:
 | `PROVIDER_REJECTED` | Archil refused the request, for example because of permissions, region, image or size. Only a known refusal is reported this way; an unrecognized provider error at start is treated as an unknown outcome instead. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration. | Check the account permissions, region, image and requested size. |
 | `DELEGATION_CONFLICT` | Another client holds an exclusive checkout or conflicting delegation over the path, so a file write or checkout could not proceed. A checkout may also have timed out waiting for the holder during `exec_command`; the command did not run. | Retry after the other client releases its checkout or finishes, or use exec_command in the holding execution. |
 | `FILE_OPERATION_TIMEOUT` | A file operation ran out of its 30-second budget before completing. Nothing was changed. | Retry, narrow the request, or use the returned continuation token. |
-| `WRITE_NOT_APPLIED` | A file write failed and a verification read confirmed that it did not land, or it could not be resent within the remaining budget. | Retry the call. |
-| `OUTCOME_UNKNOWN` | A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back cannot tell the sent content apart from another state. | Inspect the current state before retrying. |
+| `WRITE_NOT_APPLIED` | A file write failed, verification reads confirmed that it did not land, and it was not resent: the resend bound was reached or the wait would not fit the remaining budget. Context has `attempts` and `waitSeconds`; a retry after that wait is safe. | Nothing was written: retry the call after waitSeconds. |
+| `OUTCOME_UNKNOWN` | A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back finds neither the sent content nor the content it replaced; context has `sentMd5`, `beforeMd5` when known, and `observedState` with what the read saw, to compare with `read_file`'s Content MD5. | Inspect the current state before retrying. |
 
 <!-- END GENERATED: errors -->
 

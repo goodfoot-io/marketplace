@@ -71,8 +71,9 @@ Git worktrees, logs and holders: [references/checkouts-and-git.md](references/ch
 - A state line `Outcome unknown after <t>` means the command may have run to the end, and it names the `list_processes` lookup to make. `read_process` will show nothing more: check its effects before running it again.
 - `Failed to start` ends with `the command did not run`. A `Durability` line for unverified or failed writes ends with what to check: the files the command wrote may be incomplete, so `stat_file` or `read_file` them before relying on them.
 - Copy execution IDs and cursors exactly from a result's first line. A guessed ID gives `EXECUTION_NOT_FOUND`.
-- After `OUTCOME_UNKNOWN` from `edit_file`, call `stat_file` and compare its ETag with the one you read before. Unchanged: retry with `expectedEtag`. Changed: `read_file` to see whether your edit landed.
-- After `OUTCOME_UNKNOWN` from `write_file`, `read_file` the path and compare it with what you meant to write. Write again only if it differs.
+- Pass the `Content MD5` from `read_file`, or from your last `write_file` or `edit_file` result, as `expectedEtag` on `write_file` and `edit_file`. A file that changed since is refused with `FILE_CHANGED` and nothing is written: read it again and retry with the `Content MD5` it reports. Never drop the guard to get past a refusal.
+- `WRITE_NOT_APPLIED` means nothing was written: wait `waitSeconds`, then retry the same call.
+- After `OUTCOME_UNKNOWN` from `write_file` or `edit_file`, `read_file` the path and compare its `Content MD5` with the error's `sentMd5` (it landed) and `beforeMd5` (it did not). A call made with `expectedEtag` can simply be retried with the same value: it is refused if the first attempt landed.
 
 Calls for each step: [references/following-and-recovery.md](references/following-and-recovery.md).
 

@@ -18,7 +18,9 @@ Workaround: treat ` M` with an empty `git diff` on a symlink as clean. `git add 
 
 After a file is written through the object API (`write_file`, `edit_file`) and then changed in place by a command, the object ETag keeps the old value. An ETag comparison can pass while the content differs.
 
-Workaround: rely on `edit_file`'s `expectedEtag`, which also compares the content's MD5 and refuses with `FILE_CHANGED`. To tell whether content changed in any other case, compare the content, not the ETag.
+A file created by a command has an ETag that is not an MD5 at all.
+
+Workaround: guard writes with `expectedEtag` set to the `Content MD5` that `read_file` reports. `write_file` and `edit_file` compare it with the content, not the ETag, and refuse with `FILE_CHANGED` when the content changed. To tell whether content changed in any other case, compare the `Content MD5`, not the ETag.
 
 ## The first read after a write moves mtime
 

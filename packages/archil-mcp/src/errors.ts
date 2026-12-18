@@ -50,7 +50,7 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   UNSUPPORTED_FILE_TYPE: "Use the link's target path, or run readlink or cat in exec_command.",
   SYMLINK_NOT_FOLLOWED: "Use the path the link points to; run readlink in exec_command to learn it.",
   FILE_TOO_LARGE: "Use a shell command to read or produce a selected excerpt.",
-  FILE_CHANGED: "Read the file again and redo the edit.",
+  FILE_CHANGED: "Read the file again and redo the change against its current content.",
   EDIT_NO_MATCH: "Copy oldText exactly from the file, including whitespace and line endings.",
   EDIT_AMBIGUOUS: "Make oldText match once, or set replaceAll.",
   EXECUTION_NOT_FOUND: "Use list_processes; do not restart the command automatically.",
@@ -68,7 +68,7 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   DELEGATION_CONFLICT:
     "Retry after the other client releases its checkout or finishes, or use exec_command in the holding execution.",
   FILE_OPERATION_TIMEOUT: "Retry, narrow the request, or use the returned continuation token.",
-  WRITE_NOT_APPLIED: "Retry the call.",
+  WRITE_NOT_APPLIED: "Nothing was written: retry the call after waitSeconds.",
   OUTCOME_UNKNOWN: "Inspect the current state before retrying.",
 });
 

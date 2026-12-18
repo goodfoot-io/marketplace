@@ -282,7 +282,7 @@ function lineValue(text: string, label: string): string | undefined {
   return new RegExp(`^${label}: (.+)$`, "mu").exec(text)?.[1];
 }
 
-describe.skip("write guard and settlement", () => {
+describe("write guard and settlement", () => {
   it("returns a PUT ETag equal to the MD5 of the bytes sent, at 0 bytes, 1 byte and 1 MiB", async () => {
     for (const size of [0, 1, 1024 * 1024]) {
       const bytes = Buffer.alloc(size, 0x61);

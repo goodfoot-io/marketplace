@@ -25,7 +25,7 @@ const RULES: [rule: string, where: Where, tokens: string[]][] = [
   ["durability", "exec_command", ["unverified"]],
   ["write race", "write_file", ["open", "old file"]],
   ["etag", "edit_file", ["expectedEtag", "FILE_CHANGED"]],
-  ["etag source", "stat_file", ["ETag", "expectedEtag"]],
+  ["etag source", "stat_file", ["ETag", "expectedEtag", "Content MD5", "read_file"]],
   ...(["read_file", "stat_file", "list_files", "glob", "edit_file"] as const).map((tool): [string, Where, string[]] => [
     "symlink route",
     tool,
@@ -58,7 +58,7 @@ describe("pinned rules", () => {
 });
 
 describe("pinned write-guard rules", () => {
-  it.skip("write tools say what expectedEtag compares and that a write between check and PUT is not caught", () => {
+  it("write tools say what expectedEtag compares, and stat_file points to it", () => {
     for (const tool of ["write_file", "edit_file"] as const)
       for (const token of ["expectedEtag", "Content MD5", "FILE_CHANGED"])
         expect(TOOL_DESCRIPTIONS[tool], `${tool} ${token}`).toContain(token);

@@ -32,6 +32,10 @@ export const TOOL_NAMES = [
 
 export type ToolName = (typeof TOOL_NAMES)[number];
 
+/** The write guard both write tools take, compared with the content's MD5 rather than the stored ETag. */
+const EXPECTED_ETAG =
+  "The Content MD5 that read_file, write_file or edit_file last reported for this file, not its ETag, which can be stale. If the content changed since or the file is gone, the call fails with FILE_CHANGED and nothing is written: read it again and retry with the Content MD5 it reports. Retrying with the same value after WRITE_NOT_APPLIED or OUTCOME_UNKNOWN is safe. There is no conditional write, so another client's write landing just before this one, or after a resend whose first attempt lands late, is overwritten.";
+
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
     'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&.',
@@ -43,13 +47,13 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   read_file:
     'Read a UTF-8 text file a page of lines at a time (the result names the call that continues), from the start or, with from: "end", the end (a log tail that pages back), or binary as base64 chunks up to 1 MiB. Symlinks are not followed: a path through a symlinked directory fails with SYMLINK_NOT_FOLLOWED naming the link; use exec_command (readlink, or cat, which follows links).',
   write_file:
-    "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. Use edit_file for partial changes.",
+    "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Use edit_file for partial changes.",
   edit_file:
-    "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (from read_file or stat_file) refuses with FILE_CHANGED if the file changed since. Symlinks are not followed: use exec_command.",
+    "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Symlinks are not followed: use exec_command.",
   list_files:
     "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).",
   stat_file:
-    "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
+    "Return a file's or directory's metadata, including its ETag, without reading it; expectedEtag takes the Content MD5 that read_file reports, not this ETag. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
   glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only, marking symlinks and special files without following them; a symlinked directory fails with SYMLINK_NOT_FOLLOWED: use exec_command.",
   grep: "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, searches large files in ranges, skips build output and binary files, and reports what it scanned, skipped or could not search in full.",
 });
@@ -477,14 +481,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         content: z.string().max(1_398_104).describe("Complete replacement contents in the selected encoding."),
         encoding: encoding("Content encoding."),
         mode: fileMode("existing permissions are not preserved."),
-        expectedEtag: z
-          .string()
-          .min(1)
-          .max(256)
-          .optional()
-          .describe(
-            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
-          ),
+        expectedEtag: z.string().min(1).max(256).optional().describe(EXPECTED_ETAG),
       })
       .strict(),
     edit_file: z
@@ -507,14 +504,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .min(1)
           .max(100)
           .describe("Replacements applied in order; each matches the text left by the previous."),
-        expectedEtag: z
-          .string()
-          .min(1)
-          .max(256)
-          .optional()
-          .describe(
-            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
-          ),
+        expectedEtag: z.string().min(1).max(256).optional().describe(EXPECTED_ETAG),
         mode: z
           .number()
           .int()

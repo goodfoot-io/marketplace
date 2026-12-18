@@ -8,10 +8,11 @@
  * redirects are never followed. Reads retry transient failures. A byte write
  * whose outcome is hidden (5xx, transport failure or budget abort) is settled
  * by reading the object back: success is reported when the bytes landed, the
- * identical PUT is resent once when the read proves it did not apply and a
- * resend is safe, and the outcome is reported as unknown only when neither the
- * new bytes nor the expected prior state is there. Streaming writes and
- * multipart completion are never replayed here.
+ * identical PUT is resent, within a bound and with backoff, only while each
+ * read proves the previous attempt did not apply, and the outcome is reported
+ * as unknown, with the MD5s to compare, only when neither the new bytes nor
+ * the expected prior state is there. Streaming writes and multipart
+ * completion are never replayed here.
  *
  * Every tool call runs within one `OperationBudget` (30 seconds by default)
  * that covers all of its requests, retries, metadata checks and pagination.

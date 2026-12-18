@@ -79,20 +79,6 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   ["exec_command", "operationId", ["list_processes", "changes state", "OPERATION_CONFLICT"]],
   ["exec_command", "label", ["list_processes", "verbose", "first line of compact results"]],
   ["exec_command", "env", ["PATH", "refused", "export PATH", "path setting"]],
-  [
-    "edit_file",
-    "expectedEtag",
-    [
-      "FILE_CHANGED",
-      "read it again",
-      "MD5",
-      "keeps",
-      "through the mount",
-      "ETag matches but",
-      "stale",
-      "without expectedEtag",
-    ],
-  ],
   ["read_file", "lineCharOffset", ["line", "from 0", "not a file offset"]],
 ];
 
@@ -110,18 +96,24 @@ describe("pinned parameter descriptions", () => {
 });
 
 /** The guard both write tools share, pinned once the descriptions name the Content MD5. */
-const GUARD_TOKENS = ["Content MD5", "read_file", "FILE_CHANGED", "nothing is written", "conditional", "overwritten"];
+const GUARD_TOKENS = [
+  "Content MD5",
+  "read_file",
+  "FILE_CHANGED",
+  "nothing is written",
+  "WRITE_NOT_APPLIED",
+  "conditional",
+  "lands late",
+  "overwritten",
+];
 
 describe("pinned guard descriptions", () => {
-  it.skip.each([["write_file"], ["edit_file"]] as const)(
-    "%s expectedEtag names the content MD5 and its limits",
-    (tool) => {
-      const text = description(tool, "expectedEtag");
-      for (const token of GUARD_TOKENS) expect(text, token).toContain(token);
-      expect(text).not.toContain("without expectedEtag");
-      expect(text).not.toMatch(/omit it/u);
-    },
-  );
+  it.each([["write_file"], ["edit_file"]] as const)("%s expectedEtag names the content MD5 and its limits", (tool) => {
+    const text = description(tool, "expectedEtag");
+    for (const token of GUARD_TOKENS) expect(text, token).toContain(token);
+    expect(text).not.toContain("without expectedEtag");
+    expect(text).not.toMatch(/omit it/u);
+  });
 });
 
 describe("description length", () => {

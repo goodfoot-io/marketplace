@@ -430,15 +430,13 @@ const REQUIRED = {
 
 /**
  * Behaviour sibling cards will ship and the manual must not claim before they
- * land: main-27 (write_file expectedEtag). When it lands, its contract check
- * below fails: delete its entry and reword the manual. main-24 (pipefail by
- * default, named signals, the PATH refusal) and main-25 (the read_file tail
- * mode, grep, symlink refusals) have landed, and their behaviour is pinned as
- * shipped.
+ * land; none today. When a card lands, its contract check fails: delete its
+ * entry and reword the manual. main-24 (pipefail by default, named signals,
+ * the PATH refusal), main-25 (the read_file tail mode, grep, symlink
+ * refusals) and main-27 (the content-MD5 write guard on write_file and
+ * edit_file) have landed, and their behaviour is pinned as shipped.
  */
-const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [
-  { card: "main-27", claim: /`write_file`[^.\n]*`expectedEtag`|write_file \{[^}\n]*"expectedEtag"/u },
-];
+const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [];
 
 /** Lowercase snake-case names the manual may use that are not tools: folders it tells commands to skip. */
 const NOT_TOOLS = ["node_modules"];
@@ -803,11 +801,20 @@ describe("the manual", () => {
 
   it("claims no behaviour that has not shipped", () => {
     for (const { card, claim } of UNSHIPPED) expect(all, `${card}: ${claim.source}`).not.toMatch(claim);
-    // The contract still lacks each feature; when a card lands, the matching check fails and its entry goes.
-    // main-27 has published write_file's expectedEtag; the manual claims it once the guard is implemented.
+  });
+
+  it("teaches the shipped write guard: the Content MD5 as expectedEtag on both write tools, kept on refusal", () => {
     const keys = (tool: ToolName) =>
       Object.keys((z.toJSONSchema(SCHEMAS[tool], { io: "input" }) as { properties?: object }).properties ?? {}).sort();
     expect(keys("write_file")).toEqual(["content", "encoding", "expectedEtag", "mode", "path"]);
+    expect(keys("edit_file")).toContain("expectedEtag");
+    expect(all).toMatch(/write_file \{[^}\n]*"expectedEtag"/u);
+    expect(all).toMatch(/edit_file \{[^\n]*"expectedEtag"/u);
+    expect(all).toContain("`Content MD5`");
+    expect(all).toContain("sentMd5");
+    expect(all).toContain("WRITE_NOT_APPLIED");
+    // The manual never tells an agent to drop the guard to get past a refusal.
+    expect(all).not.toMatch(/without `?expectedEtag`?|omit `?expectedEtag`?/u);
   });
 
   it("states main-24's shipped shell behaviour, which the server still has", () => {

@@ -153,18 +153,24 @@ A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to
 
 ## After an uncertain file write
 
-The file tools already read a file back when a write's reply fails, and report `OUTCOME_UNKNOWN` only when they cannot tell what happened. Inspect before retrying.
+The file tools already read a file back when a write's reply fails. They resend only when that read proves the write did not land, and report `OUTCOME_UNKNOWN` only when they cannot tell what happened. `WRITE_NOT_APPLIED` means nothing was written: wait the `waitSeconds` it gives, then send the same call again.
 
-**edit_file:**
+Guard every write of a file you have read. Pass the `Content MD5` from `read_file`, or from your previous `write_file` or `edit_file` result, as `expectedEtag`:
+
+`write_file {"path": "repo/src/app.ts", "content": "…", "expectedEtag": "<Content MD5>"}`
+
+`edit_file {"path": "repo/src/app.ts", "edits": [{"oldText": "…", "newText": "…"}], "expectedEtag": "<Content MD5>"}`
+
+If the file changed since, or no longer exists, the call is refused with `FILE_CHANGED` and nothing is written. The error's `contentMd5` is the current value: read the file again, redo the change against what is there, and retry with that value. Keep the guard on. Do not pass the `ETag` instead: it can be stale (see [disk-behaviour.md](disk-behaviour.md)), and the guard compares content.
+
+**After `OUTCOME_UNKNOWN`:** the error carries `sentMd5`, `beforeMd5` when the server read the file first, and what its read-back saw.
 
 ```text
-→ stat_file {"path": "repo/src/app.ts"}
+→ read_file {"path": "repo/src/app.ts"}
 ```
 
-- ETag equal to the one from your earlier `read_file` or `stat_file`: the edit did not land. Retry it with that ETag:
-  `edit_file {"path": "repo/src/app.ts", "edits": [{"oldText": "…", "newText": "…"}], "expectedEtag": "<earlier ETag>"}`
-- ETag changed: `read_file` the file. If your edit is there, you are done. If something else changed it, redo the edit against the new text.
+- `Content MD5` equal to `sentMd5`: the write landed; you are done.
+- Equal to `beforeMd5`: it did not land. A guarded call can be retried with the same `expectedEtag`, which is refused if the first attempt landed after all.
+- Anything else: something else changed the file. Read it and redo your change against the new text.
 
-`expectedEtag` makes `edit_file` refuse with `FILE_CHANGED`, writing nothing, if the file changed since. It compares the content's MD5 as well as the ETag, because the ETag can be stale (see [disk-behaviour.md](disk-behaviour.md)). A `FILE_CHANGED` that says the ETag matches but the MD5 differs means an earlier write through the mount left the ETag stale: read the file again and edit without `expectedEtag`. An ETag that is not an MD5 is refused, so omit `expectedEtag` for such a file.
-
-**write_file:** it takes no ETag. `read_file` the path and compare it with the content you meant to write. Write again only if it differs. `stat_file` shows whether the file exists, its size and its modification time without reading it.
+An unguarded `write_file` over an existing file reports no `beforeMd5`, because the server read nothing first. Compare with `sentMd5` and write again only if it differs, this time with `expectedEtag`.
