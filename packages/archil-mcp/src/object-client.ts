@@ -20,6 +20,7 @@
  * @summary Bounded, retrying S3-compatible object client for the disk with a shared per-operation time budget
  */
 
+import { createHash } from "node:crypto";
 import { DomainError, errorMessage, sanitize } from "./errors.js";
 import type { Logger } from "./logging.js";
 
@@ -37,8 +38,10 @@ export interface ObjectClientOptions {
   /** Total budget for one file-tool operation, in milliseconds. Defaults to 30 seconds. */
   operationBudgetMs?: number;
   fetch?: typeof fetch;
-  /** Optional diagnostics log for ambiguous mutation failures. */
+  /** Optional diagnostics log for ambiguous mutation failures and write settlement. */
   logger?: Logger;
+  /** Most PUTs one settled byte write may send, the first included. Defaults to {@link WRITE_MAX_ATTEMPTS}. */
+  writeAttempts?: number;
 }
 
 /** Longest one attempt of a metadata request may take before it is abandoned and retried. */
@@ -47,8 +50,66 @@ const ATTEMPT_MS = 10_000;
 /** Budget kept after an ambiguous write abort so one verification read can still settle it. */
 const WRITE_VERIFY_RESERVE_MS = 3_000;
 
-/** Delay before resending a byte PUT whose verification proved it did not apply. */
+/** Delay before the first resend of a byte PUT whose verification proved it did not apply; it doubles per resend. */
 const WRITE_RETRY_BACKOFF_MS = 500;
+
+/**
+ * Most PUTs one settled byte write sends, the first included. Every resend
+ * needs a read-back proving the previous attempt did not apply. It stays at
+ * one resend until measurement shows a single resend leaves proven
+ * not-applied writes unabsorbed.
+ */
+export const WRITE_MAX_ATTEMPTS = 2;
+
+/**
+ * Whether the ETag the object service returns after a single PUT is the MD5
+ * of the bytes sent, so an OUTCOME_UNKNOWN recovery may offer stat_file's
+ * ETag as the comparison. Set true only once the live check in
+ * `tests/live/files.test.ts` has passed against the service.
+ */
+export const STAT_ETAG_EQUALS_PUT_MD5 = false;
+
+/** The file tool a settled write serves, named in its `write.settled` event. */
+export type WriteTool = "write_file" | "edit_file";
+
+/** What one verification read after an ambiguous PUT saw at the key. */
+export type WriteObservation =
+  | { state: "content"; md5: string; sizeBytes: number }
+  | { state: "absent" }
+  | { state: "tooLarge"; sizeBytes: number | null }
+  | { state: "unreadable"; reason: string };
+
+/**
+ * How a write that hit at least one ambiguous failure ended: `applied`
+ * without a resend, `resent` and landed, proven `notApplied`, or `unknown`.
+ */
+export interface Settlement {
+  outcome: "applied" | "resent" | "notApplied" | "unknown";
+  resends: number;
+  /** HTTP status of each ambiguous failure in order; null for a transport failure or abort. */
+  statuses: (number | null)[];
+}
+
+/** Context a byte write carries into settlement. */
+export interface WriteContext {
+  /** Content the file held before this write, read in the same operation; proves a resend safe. */
+  prior?: Uint8Array;
+  /** The file tool making the write. */
+  tool?: WriteTool;
+  /** Whether the caller's expectedEtag guard was checked against `prior`. */
+  guarded?: boolean;
+}
+
+/**
+ * Lowercase hex MD5 of `bytes`: the content fingerprint read_file reports
+ * as `contentMd5` and that expectedEtag is compared with.
+ *
+ * @param bytes - Content to hash
+ * @returns 32 lowercase hex digits
+ */
+export function md5Hex(bytes: Uint8Array): string {
+  return createHash("md5").update(bytes).digest("hex");
+}
 
 /** One deadline shared by every native request a single file-tool call makes. */
 export class OperationBudget {
@@ -550,8 +611,7 @@ export class ObjectClient {
    * @param bytes - Complete new file content
    * @param mode - POSIX permission bits for the file, sent in octal
    * @param budget - Shared deadline; the write is not sent when it is already exhausted
-   * @param options - Write context
-   * @param options.prior - Content the file held before an edit, used to prove a resend is safe
+   * @param options - Write context: the prior content, the tool and whether a guard was checked
    * @returns The ETag of the written object, or null when the service sent none
    */
   async put(
@@ -559,7 +619,7 @@ export class ObjectClient {
     bytes: Uint8Array,
     mode: number,
     budget = this.budget(),
-    options: { prior?: Uint8Array } = {},
+    options: WriteContext = {},
   ): Promise<{ etag: string | null }> {
     if (budget.exhausted)
       throw new DomainError(

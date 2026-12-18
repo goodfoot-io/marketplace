@@ -534,6 +534,7 @@ The object API does not wait for commands that have the file open. A running com
 | `content` | string, up to 1,398,104 chars | **required** | Complete replacement contents in the selected encoding. |
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Content encoding. |
 | `mode` | integer, 0–511 | `420` | Unix permission bits in decimal (420 = 0644, 493 = 0755); existing permissions are not preserved. |
+| `expectedEtag` | string, 1–256 chars | — | ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file. |
 
 ### `edit_file`
 

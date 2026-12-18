@@ -203,11 +203,25 @@ export class FileTools {
     return this.assertFits(result);
   }
 
+  /**
+   * Create or replace a file with one settled PUT, optionally only while its
+   * content is still the content the caller last read.
+   *
+   * @param input - Validated write_file arguments
+   * @param input.path - Destination file
+   * @param input.content - Complete new content in `encoding`
+   * @param input.encoding - How `content` is encoded
+   * @param input.mode - Permission bits for the written file
+   * @param input.expectedEtag - Content MD5 the file must still have; omitted writes unguarded
+   * @returns The written file's path, size, mode, ETag and content MD5
+   * @throws {DomainError} FILE_CHANGED, FILE_TOO_LARGE, INVALID_ARGUMENT, INVALID_ENCODING, IS_DIRECTORY, or a write failure
+   */
   async writeFile(input: {
     path: string;
     content: string;
     encoding: "utf8" | "base64";
     mode: number;
+    expectedEtag?: string | undefined;
   }): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const bytes = decodeContent(input.content, input.encoding);
@@ -216,7 +230,9 @@ export class FileTools {
         "FILE_TOO_LARGE",
         `The decoded content is ${bytes.byteLength} bytes; writes are limited to ${this.limits.fileBytes} bytes.`,
       );
-    const { etag } = await this.objects.put(path.key, bytes, input.mode, this.objects.budget());
+    const budget = this.objects.budget();
+    if (input.expectedEtag !== undefined) await this.guardedRead(path, input.expectedEtag, budget);
+    const { etag } = await this.objects.put(path.key, bytes, input.mode, budget);
     return { resultKind: "file", path: path.absolute, sizeBytes: bytes.byteLength, mode: input.mode, etag };
   }
 
@@ -302,6 +318,24 @@ export class FileTools {
       replacements: outcome.replacements,
       changedLines: outcome.changedLines,
     };
+  }
+
+  /**
+   * Read the whole current file for a guarded write and check that its
+   * content MD5 equals the caller's expectedEtag. The bytes become the
+   * write's prior state, which proves a resend safe.
+   *
+   * @param path - File the write targets
+   * @param expectedEtag - Content MD5 the caller last read, optionally quoted, any case
+   * @param budget - The call's operation budget
+   * @returns The file's current bytes
+   * @throws {DomainError} INVALID_ARGUMENT for a value that is not an MD5; FILE_CHANGED when the file is gone or its content differs; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
+   */
+  private async guardedRead(path: WorkspacePath, expectedEtag: string, budget: OperationBudget): Promise<Uint8Array> {
+    void path;
+    void expectedEtag;
+    void budget;
+    throw new Error("Not Implemented");
   }
 
   async statFile(input: { path: string }): Promise<Record<string, unknown>> {

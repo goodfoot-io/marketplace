@@ -477,6 +477,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         content: z.string().max(1_398_104).describe("Complete replacement contents in the selected encoding."),
         encoding: encoding("Content encoding."),
         mode: fileMode("existing permissions are not preserved."),
+        expectedEtag: z
+          .string()
+          .min(1)
+          .max(256)
+          .optional()
+          .describe(
+            "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
+          ),
       })
       .strict(),
     edit_file: z
@@ -896,6 +904,8 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
 }
 
 const fileStamp = { etag: z.string().nullable(), lastModified: z.string().nullable() };
+/** MD5 of the whole file's content, the value expectedEtag takes; only when the read saw the whole file. */
+const contentMd5 = z.string().regex(/^[0-9a-f]{32}$/u);
 const textPage = z
   .object({
     resultKind: z.literal("file"),
@@ -909,6 +919,7 @@ const textPage = z
     endLine: count,
     totalLines: count.nullable(),
     truncated: z.boolean(),
+    contentMd5: contentMd5.optional(),
     nextOffset: z.number().int().min(1).optional(),
     nextLineCharOffset: z.number().int().min(0).optional(),
     cutLine: z.number().int().min(1).optional(),
@@ -925,6 +936,7 @@ const tailPage = z
     /** The size, ETag and modification time the first request of the read saw. */
     sizeBytes: count,
     ...fileStamp,
+    contentMd5: contentMd5.optional(),
     startByte: count,
     /** Exclusive. */
     endByte: count,
@@ -950,6 +962,7 @@ const wholeFile = z
     content: z.string(),
     sizeBytes: count,
     ...fileStamp,
+    contentMd5: contentMd5.optional(),
     offsetBytes: count,
     truncated: z.boolean(),
     continuationToken: z.string().optional(),
@@ -961,6 +974,8 @@ const writtenFile = {
   sizeBytes: count,
   mode: z.number().int().min(0).max(511),
   etag: z.string().nullable(),
+  /** MD5 of the bytes written: pass it as the next write's expectedEtag. */
+  contentMd5: contentMd5.optional(),
 };
 const statResult = z.union([
   z

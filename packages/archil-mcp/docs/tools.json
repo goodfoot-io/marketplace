@@ -594,6 +594,12 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 511
+          },
+          "expectedEtag": {
+            "description": "ETag from read_file or stat_file. If the file changed since, the edit fails with FILE_CHANGED and nothing is written: read it again and redo the edit. Archil keeps an object's ETag after a write through the mount, so the content's MD5 is compared too. A FILE_CHANGED saying the ETag matches but the MD5 differs can mean only that an earlier mount write left the ETag stale: edit again without expectedEtag. An ETag that is not an MD5 is refused; omit it for such a file.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           }
         },
         "required": [

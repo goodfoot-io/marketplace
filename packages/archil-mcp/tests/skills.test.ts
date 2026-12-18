@@ -804,10 +804,10 @@ describe("the manual", () => {
   it("claims no behaviour that has not shipped", () => {
     for (const { card, claim } of UNSHIPPED) expect(all, `${card}: ${claim.source}`).not.toMatch(claim);
     // The contract still lacks each feature; when a card lands, the matching check fails and its entry goes.
-    // A new write_file parameter of any name means a sibling card landed.
+    // main-27 has published write_file's expectedEtag; the manual claims it once the guard is implemented.
     const keys = (tool: ToolName) =>
       Object.keys((z.toJSONSchema(SCHEMAS[tool], { io: "input" }) as { properties?: object }).properties ?? {}).sort();
-    expect(keys("write_file")).toEqual(["content", "encoding", "mode", "path"]);
+    expect(keys("write_file")).toEqual(["content", "encoding", "expectedEtag", "mode", "path"]);
   });
 
   it("states main-24's shipped shell behaviour, which the server still has", () => {
