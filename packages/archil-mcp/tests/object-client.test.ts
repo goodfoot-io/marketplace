@@ -676,7 +676,8 @@ describe("verified write settlement", () => {
     expect(error.code).toBe("WRITE_NOT_APPLIED");
     expect(error.message).toContain("HTTP 503 SlowDown: busy (Retry-After: 7)");
     expect(error.message).toContain("not applied");
-    expect(error.recovery).toBe("Retry the call.");
+    expect(error.recovery).toBe("Nothing was written, so a retry is safe: wait 7 seconds, then call again.");
+    expect(error.context).toMatchObject({ attempts: 1, waitSeconds: 7 });
     expect(error.context).toMatchObject({
       retryable: true,
       status: 503,
@@ -813,7 +814,7 @@ describe("proof-bounded write settlement", () => {
     return () => puts;
   }
 
-  it.skip("resends a guarded write that its prior proves did not apply, and logs it as resent", async () => {
+  it("resends a guarded write that its prior proves did not apply, and logs it as resent", async () => {
     s3.put("a", "old");
     const { client, settled } = logged();
     const puts = failPuts(1);
@@ -829,7 +830,7 @@ describe("proof-bounded write settlement", () => {
     ]);
   });
 
-  it.skip("reports a 503 whose PUT applied as landed without a resend", async () => {
+  it("reports a 503 whose PUT applied as landed without a resend", async () => {
     const { client, settled } = logged();
     let puts = 0;
     s3.intercept = (_request, response, recorded) => {
@@ -848,7 +849,7 @@ describe("proof-bounded write settlement", () => {
     ]);
   });
 
-  it.skip("keeps resending while each read-back proves the write did not apply, up to the bound", async () => {
+  it("keeps resending while each read-back proves the write did not apply, up to the bound", async () => {
     s3.put("a", "old");
     const { client, settled } = logged({ writeAttempts: 4 });
     const puts = failPuts(3);
@@ -861,7 +862,7 @@ describe("proof-bounded write settlement", () => {
     ]);
   });
 
-  it.skip("returns WRITE_NOT_APPLIED with the attempts made and the wait once the bound is spent", async () => {
+  it("returns WRITE_NOT_APPLIED with the attempts made and the wait once the bound is spent", async () => {
     s3.put("a", "old");
     const { client, settled } = logged({ writeAttempts: 3 });
     const puts = failPuts(Number.POSITIVE_INFINITY);
@@ -887,7 +888,7 @@ describe("proof-bounded write settlement", () => {
     ]);
   });
 
-  it.skip("backs off exponentially between resends when no Retry-After is sent", async () => {
+  it("backs off exponentially between resends when no Retry-After is sent", async () => {
     s3.put("a", "old");
     const { client } = logged({ writeAttempts: 3 });
     const times: number[] = [];
@@ -906,7 +907,7 @@ describe("proof-bounded write settlement", () => {
     expect(third - second).toBeGreaterThanOrEqual(950);
   });
 
-  it.skip("does not resend when Retry-After exceeds the remaining budget, and says how long to wait", async () => {
+  it("does not resend when Retry-After exceeds the remaining budget, and says how long to wait", async () => {
     s3.put("a", "old");
     const { client } = logged();
     const puts = failPuts(1, { retryAfter: "7" });
@@ -917,10 +918,10 @@ describe("proof-bounded write settlement", () => {
     expect(error.recovery).toContain("7 seconds");
   });
 
-  it.skip("never resends an unknown outcome: a third-party change, a failed read-back or a spent budget", async () => {
+  it("never resends an unknown outcome: a third-party change, a failed read-back or a spent budget", async () => {
     s3.put("a", "old");
     const changed = logged();
-    failPuts(1, { during: () => s3.put("a", "theirs") });
+    failPuts(1, { during: () => s3.put("a", "xyz") });
     const third = await failure(
       changed.client.put("a", bytes("new"), 0o644, changed.client.budget(), { prior: bytes("old") }),
     );
@@ -929,13 +930,21 @@ describe("proof-bounded write settlement", () => {
       sentMd5: md5("new"),
       beforeMd5: md5("old"),
       observedState: "content",
-      observedMd5: md5("theirs"),
-      observedSizeBytes: 6,
+      observedMd5: md5("xyz"),
+      observedSizeBytes: 3,
     });
     expect(s3.requestsFor("PUT")).toHaveLength(1);
     expect(changed.settled()).toEqual([
       { tool: null, outcome: "unknown", resends: 0, statuses: "503", guarded: false, hadPrior: true },
     ]);
+
+    // The read-back is bounded by the larger of the sent and prior content, so longer content is only sized.
+    s3.requests.length = 0;
+    failPuts(1, { during: () => s3.put("a", "longer") });
+    const longer = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old") }));
+    expect(longer.context).toMatchObject({ observedState: "tooLarge", observedSizeBytes: 6 });
+    expect(longer.context).not.toHaveProperty("observedMd5");
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
 
     s3.requests.length = 0;
     s3.intercept = (_request, response, recorded) => {
@@ -965,9 +974,9 @@ describe("proof-bounded write settlement", () => {
     expect(s3.requestsFor("PUT")).toHaveLength(1);
   });
 
-  it.skip("gives OUTCOME_UNKNOWN the fingerprints to compare, bounded intact, and a recovery that fits the call", async () => {
+  it("gives OUTCOME_UNKNOWN the fingerprints to compare, bounded intact, and a recovery that fits the call", async () => {
     s3.put("a", "old");
-    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "theirs") });
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "xyz") });
     const guarded = await failure(
       client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), tool: "edit_file", guarded: true }),
     );
@@ -975,7 +984,7 @@ describe("proof-bounded write settlement", () => {
       sentMd5: md5("new"),
       beforeMd5: md5("old"),
       observedState: "content",
-      observedMd5: md5("theirs"),
+      observedMd5: md5("xyz"),
     });
     expect(guarded.recovery).toContain("read_file");
     expect(guarded.recovery).toContain("Content MD5");
@@ -984,7 +993,7 @@ describe("proof-bounded write settlement", () => {
     expect(guarded.recovery).not.toContain("stat_file");
 
     const unguarded = await failure(
-      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("theirs"), tool: "edit_file" }),
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("abc"), tool: "edit_file" }),
     );
     expect(unguarded.recovery).toContain("beforeMd5");
     expect(unguarded.recovery).not.toContain("same expectedEtag");
@@ -995,12 +1004,13 @@ describe("proof-bounded write settlement", () => {
     expect(blind.recovery).toContain("expectedEtag");
 
     const same = await failure(
-      client.put("a", bytes("theirs"), 0o644, client.budget(), { prior: bytes("theirs"), tool: "write_file" }),
+      client.put("a", bytes("qqq"), 0o644, client.budget(), { prior: bytes("qqq"), tool: "write_file" }),
     );
+    expect(same.context).toMatchObject({ sentMd5: md5("qqq"), beforeMd5: md5("qqq") });
     expect(same.recovery).toContain("either way");
   });
 
-  it.skip("logs one write.settled event per ambiguous write, without content, and none for a clean write", async () => {
+  it("logs one write.settled event per ambiguous write, without content, and none for a clean write", async () => {
     const { client, settled, events } = logged();
     await client.put("clean", bytes("secret-content"), 0o644, client.budget(), { tool: "write_file" });
     expect(settled()).toEqual([]);
@@ -1011,7 +1021,7 @@ describe("proof-bounded write settlement", () => {
     expect(JSON.stringify(events)).not.toContain(md5("secret-content"));
   });
 
-  it.skip("never replays a budgetless byte PUT", async () => {
+  it("never replays a budgetless byte PUT", async () => {
     const { client, settled } = logged();
     const puts = failPuts(Number.POSITIVE_INFINITY);
     const error = await failure(client.putObject("a", bytes("x"), { mode: 0o644, signal: AbortSignal.timeout(5000) }));
