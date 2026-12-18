@@ -139,7 +139,7 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 | `Start error: <CODE> — <message>` | A start failure if the status phrase did not already carry it. |
 | `Flags: …` | Present facts only: `terminal output`, `output closed`, `completion confirmed`, `invalid UTF-8 observed`. |
 | `Cleanup <status>: <detail>` | Cleanup state and detail (always present in verbose results). See [Cleanup and durability](#cleanup-and-durability). |
-| `Durability <status>: <detail>` | Durability state and detail (always present in verbose results), with the same action as compact results for `unverified` and `failed`; `pending` says `read again with the latest Next cursor`, meaning the `next` cursor on the latest `Page:` line. |
+| `Durability <status>: <detail>` | Durability state and detail (always present in verbose results), with the same action as compact results for `unverified` and `failed`; `pending` says `read again with the next cursor on the latest Page: line`. |
 | `Output loss: [~]<n> bytes dropped (<reason>)` | Present only when output was discarded. |
 | `Retention: <n>s; expires <time>` | The retention target, expiry once completed, and `expired` if it has expired. |
 | `Page: …` | Total and page bytes, the read-from, next, earliest and latest cursors, skipped or unread bytes when nonzero, `wait up to <n>s` when nonzero, and `observation complete` when true. |
@@ -218,7 +218,7 @@ Results append what to do after ` — ` on the `Durability` line for the three s
 | `unverified` | `files this command wrote may be incomplete; check them with stat_file or read_file before relying on them` |
 | `failed` | `some of its writes are missing; check the files and write them again before relying on them` |
 
-A verbose result's `pending` action says `read again with the latest Next cursor` instead, and a listing entry's says `read it with read_process`; `confirmed` and `notApplicable` carry no action.
+A verbose result's `pending` action says `read again with the next cursor on the latest Page: line` instead, and a listing entry's says `read it with read_process`; `confirmed` and `notApplicable` carry no action.
 
 A stopped or timed-out command reports `Durability unverified` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command. Host-side revocation of orphaned checkout delegations is a forced release; it runs only after the client is gone and after a clean stop has flushed the sandbox, and it cannot recover unsent writes.
 

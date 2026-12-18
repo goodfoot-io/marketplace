@@ -33,7 +33,7 @@ export const DURABILITY_ACTIONS: Readonly<Record<"pending" | "unverified" | "fai
   failed: "some of its writes are missing; check the files and write them again before relying on them",
 });
 /** The `pending` action of a verbose result, whose cursors are on its `Page:` line. */
-const VERBOSE_PENDING_ACTION = 'read again with the latest Next cursor; until: "exit" waits for it';
+const VERBOSE_PENDING_ACTION = 'read again with the next cursor on the latest Page: line; until: "exit" waits for it';
 /** The `pending` action of a listing entry, which carries no cursor. */
 const LISTING_PENDING_ACTION = 'read it with read_process; until: "exit" waits for it';
 /** Where a line is rendered, which decides how a pending durability tells the caller to read again. */

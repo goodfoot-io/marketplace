@@ -750,7 +750,7 @@ describe("verbose results", () => {
     expect(text).toContain("Status: Running for 1s; stdin open");
     expect(text).toContain("Cleanup not requested: the execution environment is active.");
     expect(text).toContain(
-      "Durability pending: Shared-disk finalization is not yet observed — read again with the latest Next cursor",
+      "Durability pending: Shared-disk finalization is not yet observed — read again with the next cursor on the latest Page: line",
     );
     expect(text).toContain(
       "Page: total 4 bytes; page 0 bytes; read from c0; next c1; earliest c0; latest c1; unread 4 bytes; wait up to 2s",
@@ -1698,7 +1698,7 @@ describe("result headers", () => {
         }),
       ),
     ).toContain(
-      'Durability pending: Not yet known — read again with the latest Next cursor; until: "exit" waits for it',
+      'Durability pending: Not yet known — read again with the next cursor on the latest Page: line; until: "exit" waits for it',
     );
     expect(renderResult(execution({ durability: { status: "confirmed", detail: "Confirmed." } }))).not.toContain(" — ");
   });

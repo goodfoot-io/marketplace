@@ -1,12 +1,12 @@
 packages/archil-mcp/docs/results.md#L20-L37 rk64:feeb105ab0a45068
-packages/archil-mcp/docs/results.md#L39-L314 rk64:cdd1ef8d7fe7552d
+packages/archil-mcp/docs/results.md#L39-L314 rk64:118b0f5863179b9e
 packages/archil-mcp/docs/results.md#L316-L535 rk64:eacb0c092a143d10
 packages/archil-mcp/docs/results.md#L589-L638 rk64:d144704a85c919ee
 packages/archil-mcp/scripts/docs/guide.ts rk64:30321fd0b11f523e
-packages/archil-mcp/src/response-text.ts rk64:d9a88e9d4a796340
+packages/archil-mcp/src/response-text.ts rk64:141c790ae443ef91
 packages/archil-mcp/src/tool-result.ts#L38-L75 rk64:47e18aa6dbce1f89
 packages/archil-mcp/tests/live/plain-text.ts rk64:b71d3622da4689a2
-packages/archil-mcp/tests/response-text.test.ts rk64:c13fb97b0acfc833
+packages/archil-mcp/tests/response-text.test.ts rk64:d240d6813b2fefb5
 packages/archil-mcp/tests/server.test.ts#L78-L87 rk64:5b340457a2b0044c
 
 The model-facing tool-result format is a plain-text rendering of internal structured results with no structuredContent: the renderer writes every line, including the compact handle line that names the next call or says final and the Run and Shown lines, and the tool-result boundary applies it and replaces an over-budget rendering with RESOURCE_UNAVAILABLE; the guide prose and docs explain the same line layout that tests/response-text.test.ts asserts exactly and tests/live/plain-text.ts inverts to verify live responses. The renderer is authoritative and generated-docs freshness checks cover only mechanical fields, so changing labels, omitted filler, paging lines or error layout requires updating the boundary, hand-written prose, examples and both parsers together.
