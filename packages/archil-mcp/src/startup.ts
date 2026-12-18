@@ -194,7 +194,7 @@ export async function openRuntime(
       inheritedReleases: inherited,
       ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
     });
-    const files = new FileTools(objects, config.limits, codec);
+    const files = new FileTools(objects, config.limits, codec, { logger });
     return { manager, files, objects };
   };
 
