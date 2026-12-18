@@ -93,11 +93,19 @@ function nearMisses<T>(
   describe: (t: T) => HandleCandidate,
 ): HandleCandidate[] {
   const wanted = randomPart(reference);
+  // A reference that is no full ID may be a mistyped suffix: it is compared with the ends of IDs, one character
+  // shorter to one longer than itself, so a dropped or doubled character still counts as one edit.
+  const asSuffix = wanted === reference && reference.length >= MIN_SUFFIX_LENGTH;
   const scored = new Map<string, { candidate: HandleCandidate; distance: number }>();
   for (const record of records) {
     const candidate = describe(record);
+    const part = randomPart(candidate.executionId);
+    const ends =
+      asSuffix && reference.length < part.length
+        ? [-1, 0, 1].map((delta) => part.slice(-(reference.length + delta)))
+        : [part];
     const distance = Math.min(
-      editDistance(wanted, randomPart(candidate.executionId)),
+      ...ends.map((end) => editDistance(wanted, end)),
       candidate.label === null ? Infinity : editDistance(reference, candidate.label),
     );
     if (distance > NEAR_MISS_DISTANCE || scored.has(candidate.executionId)) continue;
@@ -116,7 +124,7 @@ function nearMisses<T>(
  * @param b - Second string
  * @returns The minimum number of single-character edits turning a into b
  */
-function editDistance(a: string, b: string): number {
+export function editDistance(a: string, b: string): number {
   let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
   for (let i = 1; i <= a.length; i += 1) {
     const row = [i];

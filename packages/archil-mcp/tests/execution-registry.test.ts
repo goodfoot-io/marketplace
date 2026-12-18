@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -157,7 +157,12 @@ describe("ExecutionRegistry", () => {
     // Nothing is written synchronously: the changes wait for the coalesced write.
     expect(saved(process.pid, "srv-1").records).toEqual([]);
     await settle();
-    expect(saved(process.pid, "srv-1")).toEqual({ instanceId: "srv-1", pid: process.pid, records: [finished, other] });
+    expect(saved(process.pid, "srv-1")).toEqual({
+      instanceId: "srv-1",
+      pid: process.pid,
+      processStart: expect.any(String),
+      records: [finished, other],
+    });
     // An upsert that changes no field writes nothing: the file is not replaced.
     const inode = statSync(fileOf(process.pid, "srv-1")).ino;
     registry.upsert({ ...finished });
@@ -203,16 +208,20 @@ describe("ExecutionRegistry", () => {
         exitCode: null,
         exitedAt: null,
         completedAt: null,
+        durability: "pending",
       }),
       record("exe-start", {
         serverInstanceId: "srv-dead",
         status: "starting",
+        durability: "pending",
         exitCode: null,
         startedAt: null,
         exitedAt: null,
         completedAt: null,
       }),
       record("exe-done", { serverInstanceId: "srv-dead", exitCode: 3 }),
+      // Exited, but its cleanup and durability were still pending when its instance ended.
+      record("exe-pending", { serverInstanceId: "srv-dead", durability: "pending", completedAt: null }),
     ]);
     const registry = open("srv-2");
     const byId = new Map(registry.records().map((entry) => [entry.executionId, entry]));
@@ -226,11 +235,15 @@ describe("ExecutionRegistry", () => {
       expect(byId.get(id)?.completedAt).toBeGreaterThanOrEqual(before);
     }
     expect(byId.get("exe-done")).toMatchObject({ status: "exited", exitCode: 3, exitReason: null });
+    // Nothing will confirm what an ended instance left pending, and every adopted record can be pruned.
+    for (const id of ["exe-run", "exe-start", "exe-pending"]) expect(byId.get(id)?.durability).toBe("unverified");
+    expect(byId.get("exe-pending")).toMatchObject({ status: "exited", completedAt: expect.any(Number) });
+    expect(byId.get("exe-pending")?.completedAt).toBeGreaterThanOrEqual(before);
     // The adopted records now live in this instance's file; the exited one's file is gone.
     expect(files()).toEqual([`${process.pid}-srv-2.json`]);
-    expect(saved(process.pid, "srv-2").records).toHaveLength(3);
-    expect(events("registry.loaded")).toEqual([expect.objectContaining({ instanceId: "srv-2", records: 3 })]);
-    expect(String(events("registry.loaded")[0]?.instances)).toContain("srv-dead:3");
+    expect(saved(process.pid, "srv-2").records).toHaveLength(4);
+    expect(events("registry.loaded")).toEqual([expect.objectContaining({ instanceId: "srv-2", records: 4 })]);
+    expect(String(events("registry.loaded")[0]?.instances)).toContain("srv-dead:4");
     // A later instance finds nothing left to adopt.
     expect(open("srv-3").records()).toEqual([]);
   });
@@ -283,6 +296,59 @@ describe("ExecutionRegistry", () => {
     expect(readFileSync(peerFile, "utf8")).toBe(peerBytes);
     expect(saved(process.pid, "srv-1").records.map((entry) => entry.executionId)).toEqual(["exe-1"]);
     expect(first.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-peer"]);
+  });
+
+  it("adopts an instance that exits while this one runs, on its next read of other instances' files", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const first = ExecutionRegistry.open(state, "srv-1", LIMITS, logger);
+    first.upsert(record("exe-1", { serverInstanceId: "srv-1", label: "job" }));
+    first.flush();
+    const second = open("srv-2");
+    expect(second.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-1"]);
+    // The first instance shuts down after the second has started, as on a reconnect.
+    first.release();
+    vi.setSystemTime(Date.now() + 2001);
+    expect(second.liveRecords()).toEqual([]);
+    expect(second.records()).toEqual([expect.objectContaining({ executionId: "exe-1", label: "job" })]);
+    expect(files()).toEqual([`${process.pid}-srv-2.json`]);
+    expect(events("registry.adopted")).toEqual([{ instanceId: "srv-2", files: 1, records: 1 }]);
+  });
+
+  it("adopts the file of an instance whose PID another process now has, and keeps one whose process is its own", async () => {
+    const stranger = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const strangerPid = stranger.pid ?? 0;
+      mkdirSync(executionsDir(), { recursive: true });
+      // The stranger started after the instance that wrote this file: its start time differs.
+      writeFileSync(
+        fileOf(strangerPid, "srv-gone"),
+        JSON.stringify({
+          instanceId: "srv-gone",
+          pid: strangerPid,
+          processStart: "1",
+          records: [record("exe-gone", { serverInstanceId: "srv-gone" })],
+        }),
+      );
+      const parentStart = readFileSync(`/proc/${process.ppid}/stat`, "utf8").split(") ")[1]?.split(" ")[19];
+      writeFileSync(
+        fileOf(process.ppid, "srv-peer"),
+        JSON.stringify({
+          instanceId: "srv-peer",
+          pid: process.ppid,
+          processStart: parentStart,
+          records: [record("exe-peer", { serverInstanceId: "srv-peer" })],
+        }),
+      );
+      const registry = open("srv-2");
+      expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-gone"]);
+      expect(registry.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-peer"]);
+      // Its own file records this process's start, for the instances that come after it.
+      expect(saved(process.pid, "srv-2")).toMatchObject({
+        processStart: readFileSync("/proc/self/stat", "utf8").split(") ")[1]?.split(" ")[19],
+      });
+    } finally {
+      stranger.kill();
+    }
   });
 
   it("caches live instances' records for two seconds", () => {

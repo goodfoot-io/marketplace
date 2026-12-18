@@ -401,6 +401,8 @@ const STOP_DELIVERY: Readonly<Record<string, string>> = {
   notDelivered: "not delivered: no live connection to the command",
   failed: "sending it failed",
 };
+/** Why a stop of another live server instance's command was not delivered. */
+const PEER_NOT_DELIVERED = "not delivered: another live server instance runs it, and only that instance can stop it";
 
 function statusParts(result: Result, options: StatusOptions): string[] {
   const status = str(result, "status") ?? "unknown";
@@ -477,9 +479,11 @@ function statusParts(result: Result, options: StatusOptions): string[] {
   if (result.timeoutReached === true && stopReason !== "timeout") parts.push("timeout reached");
   if (stopRequested !== undefined && (stopReason === undefined || stopRequested !== stopReason)) {
     const delivery = str(result, "stopDelivery");
-    parts.push(
-      `stop requested: ${stopRequested}${delivery === undefined ? "" : ` (${STOP_DELIVERY[delivery] ?? delivery})`}`,
-    );
+    // Another live instance holds the connection to its own command; only that instance can stop it.
+    const peer = result.outputRetained === false && result.earlierInstance !== true;
+    const reason =
+      delivery === "notDelivered" && peer ? PEER_NOT_DELIVERED : delivery && (STOP_DELIVERY[delivery] ?? delivery);
+    parts.push(`stop requested: ${stopRequested}${reason === undefined ? "" : ` (${reason})`}`);
   }
   const stdinOpen = bool(result, "stdinOpen");
   if (stdinOpen === true) parts.push("stdin open");

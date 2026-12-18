@@ -64,7 +64,7 @@ import {
   releaseOrphanedDelegations,
 } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
-import { type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
+import { editDistance, type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
 import {
   EARLIER_INSTANCE_EXIT_REASON,
   type ExecutionRegistry,
@@ -1841,12 +1841,16 @@ export class ExecutionManager {
         this.deps.logger.event("sandbox.stop_failed", { executionId: record.executionId, reason });
         return;
       }
-      if (record.status === "running" || record.status === "unknown") {
+      if (record.status === "running") {
         // The environment is stopped, so the command is gone; its exit status was not observed.
         record.status = "exited";
         record.exitedAt ??= Date.now();
         record.stopReason ??= record.stopRequested ?? "interrupted";
         record.exitCode = null;
+      } else if (record.status === "unknown") {
+        // The connection was lost before the exit: only the exit-status file, final now that the environment
+        // is stopped, can say how the command ended. Without it the outcome stays unknown.
+        await this.settleFromEvidence(record);
       }
       record.stdinClosed = true;
       this.closeOutput(record);
@@ -2319,7 +2323,7 @@ export class ExecutionManager {
       durability: record.durability.status,
       elapsedMs: Date.now() - record.createdAt,
     });
-    if (this.completionConfirmed(record) && record.slotHeld) {
+    if (this.over(record) && record.slotHeld) {
       record.slotHeld = false;
       record.completedAt = Date.now();
     }
@@ -2382,6 +2386,43 @@ export class ExecutionManager {
   private async probeAll(records: readonly ExecutionRecord[]): Promise<void> {
     const unknown = records.filter((record) => record.status === "unknown");
     if (unknown.length > 0) await Promise.all(unknown.map((record) => this.probeEvidence(record)));
+  }
+
+  /**
+   * Read the exit-status file of a dedicated execution whose connection was
+   * lost, once its environment has stopped, and take its exit code when the
+   * file is there. Unlike {@link recordEvidenceExit} it leaves finalization to
+   * the retirement in progress. A missing file, a failed read or one slower
+   * than {@link EVIDENCE_BUDGET_MS} leaves the outcome unknown; a later read
+   * may still settle it.
+   *
+   * @param record - Dedicated execution whose outcome is unknown
+   */
+  private async settleFromEvidence(record: ExecutionRecord): Promise<void> {
+    const store = this.deps.exitStatus;
+    if (store === undefined) return;
+    let evidence: ExitStatus | null | undefined;
+    try {
+      evidence = await withinBudget(store.read(record.serverInstanceId, record.executionId), EVIDENCE_BUDGET_MS);
+    } catch (error) {
+      this.deps.logger.event("execution.evidence_probe_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+      return;
+    }
+    if (evidence === null || evidence === undefined || record.status !== "unknown") return;
+    record.status = "exited";
+    record.exitCode = evidence.exitCode;
+    record.exitedAt = evidence.exitedAt;
+    if (record.stopReason === "interrupted") record.stopReason = null;
+    record.exitReason = signalExitReason(evidence.exitCode, record.commandSendsSignals);
+    this.deps.logger.event("execution.resolved_from_evidence", {
+      executionId: record.executionId,
+      source: "exitStatusFile",
+      exitCode: evidence.exitCode,
+    });
+    void this.removeExitStatus(record);
   }
 
   private async readEvidence(store: ExitStatusStore, record: ExecutionRecord): Promise<void> {
@@ -2958,13 +2999,13 @@ export class ExecutionManager {
     const finished = record.status === "exited" || record.status === "failedToStart";
     const waitSeconds = record.origin === null ? this.cappedWait(input.waitSeconds) : 0;
     const awaitsCleanup = record.cleanup.status !== "confirmed";
-    if (record.origin !== null) {
-      // No provider endpoint cancels a command another instance started, so the stop reaches nothing.
+    // An earlier instance's command lost its connection with that instance, so a stop reaches nothing; it is recorded.
+    if (record.origin === "adopted") {
       if (!finished) {
         record.stopRequested ??= "user";
         record.stopDelivery ??= "notDelivered";
       }
-    } else this.requestStop(record);
+    } else if (record.origin === null) this.requestStop(record);
     if (record.origin !== null) {
       // Nothing to wait for.
     } else if (record.route === "serverless") {
@@ -2977,8 +3018,8 @@ export class ExecutionManager {
           () => this.completionConfirmed(record) || record.status === "unknown",
         );
     } else if (!finished || awaitsCleanup)
-      await this.waitFor(record, waitSeconds * 1000, signal, () => this.completionConfirmed(record));
-    return this.view(record, {
+      await this.waitFor(record, waitSeconds * 1000, signal, () => this.over(record));
+    const page: PageRequest = {
       position: start,
       // A stop reads the end of the output unless told where to read: the caller has usually seen the rest.
       tail: input.cursor === undefined && input.from !== "start",
@@ -2992,7 +3033,29 @@ export class ExecutionManager {
       tailPreview: true,
       viaCursor: opened !== undefined,
       tailShownFrom: opened?.tailShownFrom,
-    });
+    };
+    if (record.origin !== "peer" || finished) return this.view(record, page);
+    // Another live instance runs this command and alone can stop it. This result says the stop was not
+    // delivered, but the record, which mirrors that instance's file, is left as it is for later reads.
+    const kept = { stopRequested: record.stopRequested, stopDelivery: record.stopDelivery };
+    record.stopRequested = "user";
+    record.stopDelivery = "notDelivered";
+    try {
+      return this.view(record, page);
+    } finally {
+      record.stopRequested = kept.stopRequested;
+      record.stopDelivery = kept.stopDelivery;
+    }
+  }
+
+  /**
+   * Whether a record is another live instance's execution that has not ended.
+   *
+   * @param record - Execution to classify
+   * @returns True for a peer's starting or running execution
+   */
+  private peerInProgress(record: ExecutionRecord): boolean {
+    return record.origin === "peer" && (record.status === "starting" || record.status === "running");
   }
 
   /**
@@ -3069,7 +3132,8 @@ export class ExecutionManager {
       // A checkout still releasing is listed whoever ran it, including an earlier instance whose ledger this one inherited.
       this.stillHolding(record);
     // Counted over every retained record the label filter keeps, so each page says what includeCompleted leaves out.
-    const hiddenCompleted = labelled.filter((record) => !listed(record)).length;
+    // Another live instance's run in progress is not completed: it is left out of the count.
+    const hiddenCompleted = labelled.filter((record) => !listed(record) && !this.peerInProgress(record)).length;
     const hidden = hiddenCompleted > 0 ? { hiddenCompleted } : {};
     const candidates = labelled
       .filter(listed)
@@ -3820,6 +3884,25 @@ export class ExecutionManager {
     );
   }
 
+  /**
+   * Whether nothing of an execution remains to wait for: its completion is
+   * confirmed, or it is a dedicated execution whose outcome stays unknown
+   * after its environment was deleted, which ended the command.
+   *
+   * @param record - Execution to check
+   * @returns True when the execution and its cleanup are over
+   */
+  private over(record: ExecutionRecord): boolean {
+    if (this.completionConfirmed(record)) return true;
+    return (
+      record.route === "dedicated" &&
+      record.status === "unknown" &&
+      record.environmentDeleted &&
+      record.transcript.closed &&
+      record.cleanup.status === "confirmed"
+    );
+  }
+
   private settled(record: ExecutionRecord): boolean {
     if (record.status === "unknown") return true;
     // completedAt is set when the driver finalizes, after which the record no longer changes.
@@ -3880,7 +3963,14 @@ export class ExecutionManager {
     } catch (error) {
       if (error instanceof DomainError && error.code === "EXECUTION_NOT_FOUND") {
         const tag = /^exe-([0-9a-z]+)-[0-9a-f]{16}$/u.exec(reference)?.[1];
-        if (tag !== undefined && tag !== this.instanceTag)
+        const candidates = error.context.candidates;
+        // A near miss, or a tag one character off a known instance's, is a typo: it keeps its candidates.
+        if (
+          tag !== undefined &&
+          tag !== this.instanceTag &&
+          (!Array.isArray(candidates) || candidates.length === 0) &&
+          !this.mistypedTag(tag)
+        )
           throw new DomainError("STALE_HANDLE", `${reference} belongs to a different server instance.`, {
             context: { executionId: reference },
           });
@@ -3889,6 +3979,22 @@ export class ExecutionManager {
     }
     this.deps.logger.event("execution.handle_resolved", { executionId: match.target.executionId, kind: match.kind });
     return match.target;
+  }
+
+  /**
+   * Whether an instance tag is one edit away from the tag of this instance or
+   * of an instance whose executions this one knows, without being one of them.
+   *
+   * @param tag - The tag of a full-ID-shaped reference that matched nothing
+   * @returns True when the tag reads as a typo of a known tag
+   */
+  private mistypedTag(tag: string): boolean {
+    const known = new Set([this.instanceTag]);
+    for (const record of [...this.records.values(), ...this.ghosts.values()]) {
+      const recordTag = /^exe-([0-9a-z]+)-/u.exec(record.executionId)?.[1];
+      if (recordTag !== undefined) known.add(recordTag);
+    }
+    return !known.has(tag) && [...known].some((other) => editDistance(tag, other) === 1);
   }
 
   /**
@@ -3966,9 +4072,11 @@ export class ExecutionManager {
     const entries = new Map<string, { entry: PersistedExecution; origin: "adopted" | "peer" }>();
     const foreign = (entry: PersistedExecution): boolean =>
       entry.serverInstanceId !== this.deps.instanceId && !this.records.has(entry.executionId);
+    // Read first: reading other instances' files adopts any whose instance has exited since.
+    const live = registry.liveRecords();
     for (const entry of registry.records())
       if (foreign(entry)) entries.set(entry.executionId, { entry, origin: "adopted" });
-    for (const entry of registry.liveRecords())
+    for (const entry of live)
       if (foreign(entry) && !entries.has(entry.executionId)) entries.set(entry.executionId, { entry, origin: "peer" });
     for (const [id, ghost] of this.ghosts)
       if (!entries.has(id)) {
@@ -4108,8 +4216,9 @@ export class ExecutionManager {
 
   /**
    * Answer `tasks/get` for an ID the registry holds but this instance never
-   * ran: the task is `completed`, its result read as `read_process` reads the
-   * record. Only an exact ID is accepted.
+   * ran: `working` while another live instance still runs it, otherwise
+   * `completed`, its result read as `read_process` reads the record. Only an
+   * exact ID is accepted.
    *
    * @param executionId - The task's ID, which is its execution ID
    * @returns The task, or undefined when this instance runs the ID or the registry does not hold it
@@ -4123,7 +4232,7 @@ export class ExecutionManager {
     const { limits } = this.deps.config;
     return {
       executionId,
-      status: "completed",
+      status: ghost.status === "starting" || ghost.status === "running" ? "working" : "completed",
       createdAt: ghost.createdAt,
       lastUpdatedAt,
       ttlMs: Math.max(0, expiresAt - ghost.createdAt),
@@ -4439,13 +4548,13 @@ export class ExecutionManager {
     }
     const pending: Promise<void>[] = [];
     for (const record of this.records.values()) {
-      if (this.completionConfirmed(record)) continue;
+      if (this.over(record)) continue;
       if (record.route === "dedicated") {
         pending.push(
           (async () => {
             if (record.status === "starting" || record.status === "running" || record.status === "unknown")
               await this.stopDedicated(record, "shutdown");
-            if (!this.completionConfirmed(record)) await this.retire(record);
+            if (!this.over(record)) await this.retire(record);
           })(),
         );
       } else if (record.status === "starting" || record.status === "running") {
@@ -4671,14 +4780,15 @@ function overlaps(a: string, b: string): boolean {
  *
  * @param promise - Work that never rejects
  * @param ms - Longest wait in milliseconds
+ * @returns The promise's value, or undefined when the wait ran out first
  */
-async function withinBudget(promise: Promise<void>, ms: number): Promise<void> {
+async function withinBudget<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
   let timer: NodeJS.Timeout | undefined;
   try {
-    await Promise.race([
+    return await Promise.race([
       promise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, ms);
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms);
         timer.unref();
       }),
     ]);

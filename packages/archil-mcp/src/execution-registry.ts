@@ -9,9 +9,14 @@
  * the files of instances whose process has exited, claiming each with an
  * atomic rename as the ownership store claims ledgers, so records carry
  * forward across any chain of restarts; a record such a file still shows as
- * starting or running becomes `unknown`. Files of other live instances are
- * only ever read. Every registry failure is logged and swallowed: the
- * registry never changes a live execution's outcome.
+ * starting or running becomes `unknown`. It adopts again whenever it reads
+ * other instances' files, so an instance that exits while this one runs, as
+ * on a reconnect during the old server's shutdown grace, is adopted too.
+ * Files of other live instances are only ever read. An instance counts as
+ * live while its process runs and, where `/proc` tells, still has the start
+ * time its file records, so a PID reused by another process does not keep a
+ * file live. Every registry failure is logged and swallowed: the registry
+ * never changes a live execution's outcome.
  *
  * @summary Per-instance atomic execution registry with adopt-by-rename across restarts and read-only peer files
  */
@@ -90,6 +95,8 @@ const DURABILITIES: ReadonlySet<unknown> = new Set<PersistedDurability>([
  * `abandonedLedgers()` applies to ownership ledgers.
  */
 const OPEN_IN_THIS_PROCESS = new Set<string>();
+/** This process's start time as `/proc` reports it, recorded in its files; null where there is no `/proc`. */
+const OWN_START = processStart(process.pid);
 
 export class ExecutionRegistry {
   private readonly entries = new Map<string, PersistedExecution>();
@@ -98,6 +105,8 @@ export class ExecutionRegistry {
   private lastWriteAt = 0;
   private cancelPending: (() => void) | undefined;
   private liveCache: { readAt: number; records: PersistedExecution[] } | undefined;
+  /** Leftover files already found unreadable, so each is logged once. */
+  private readonly unreadable = new Set<string>();
 
   private constructor(
     private readonly directory: string,
@@ -129,15 +138,11 @@ export class ExecutionRegistry {
       registry.writeFailed(error);
       return registry;
     }
-    // Every leftover is read before anything is claimed, so a corrupt one is skipped untouched.
-    const leftovers = registry.abandonedFiles().filter((name) => registry.readable(name));
     // Held open even if the first write fails, so a later successful write is never mistaken for a leftover.
     OPEN_IN_THIS_PROCESS.add(registry.file);
     // Without its own file the registry could not keep what it adopts, so it adopts nothing.
     if (!registry.write()) return registry;
-    let adoptedFiles = 0;
-    for (const name of leftovers)
-      if (registry.adopt(name, join(directory, `${ownName}${CLAIM_MARK}${name}`))) adoptedFiles++;
+    const adoptedFiles = registry.adoptAbandoned();
     const counts = new Map<string, number>();
     for (const entry of registry.entries.values())
       counts.set(entry.serverInstanceId, (counts.get(entry.serverInstanceId) ?? 0) + 1);
@@ -210,6 +215,17 @@ export class ExecutionRegistry {
   liveRecords(): PersistedExecution[] {
     const now = Date.now();
     if (this.liveCache === undefined || now - this.liveCache.readAt >= LIVE_CACHE_MS) {
+      // An instance that has exited since the last read is adopted now, before the live files are read.
+      if (!this.released && this.lastWriteAt > 0) {
+        const before = this.entries.size;
+        const files = this.adoptAbandoned();
+        if (files > 0)
+          this.logger.event("registry.adopted", {
+            instanceId: this.instanceId,
+            files,
+            records: this.entries.size - before,
+          });
+      }
       const records: PersistedExecution[] = [];
       for (const name of this.fileNames()) {
         const path = join(this.directory, name);
@@ -224,6 +240,26 @@ export class ExecutionRegistry {
       this.liveCache = { readAt: now, records };
     }
     return this.liveCache.records.map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * Adopt every readable file left by an exited instance; an unreadable one is logged once and left in place.
+   *
+   * @returns How many files were adopted
+   */
+  private adoptAbandoned(): number {
+    const ownName = `${process.pid}-${this.instanceId}`;
+    let count = 0;
+    for (const name of this.abandonedFiles()) {
+      if (this.unreadable.has(name)) continue;
+      // Read before it is claimed, so a corrupt file is skipped untouched.
+      if (!this.readable(name)) {
+        this.unreadable.add(name);
+        continue;
+      }
+      if (this.adopt(name, join(this.directory, `${ownName}${CLAIM_MARK}${name}`))) count++;
+    }
+    return count;
   }
 
   /**
@@ -253,7 +289,7 @@ export class ExecutionRegistry {
     }
     const now = Date.now();
     for (const entry of adopted)
-      if (!this.entries.has(entry.executionId)) this.entries.set(entry.executionId, interrupted(entry, now));
+      if (!this.entries.has(entry.executionId)) this.entries.set(entry.executionId, asAdopted(entry, now));
     this.prune(now);
     if (!this.write()) return true;
     try {
@@ -345,7 +381,7 @@ export class ExecutionRegistry {
     try {
       writeFileSync(
         temporary,
-        `${JSON.stringify({ instanceId: this.instanceId, pid: process.pid, records: [...this.entries.values()] }, null, 2)}\n`,
+        `${JSON.stringify({ instanceId: this.instanceId, pid: process.pid, processStart: OWN_START, records: [...this.entries.values()] }, null, 2)}\n`,
         { mode: 0o600 },
       );
       renameSync(temporary, this.file);
@@ -376,7 +412,11 @@ export class ExecutionRegistry {
 /**
  * Whether the instance that owns a registry file is still running. A file
  * carrying this process's PID is live only while a registry in this process
- * holds it open.
+ * holds it open. Another PID counts while a process has it, unless the file
+ * records a start time that `/proc` shows the process with that PID now does
+ * not have: then the PID was reused, by a server or anything else, after the
+ * owner exited. Without `/proc` (or without a recorded start) a reused PID
+ * keeps the file live until that process exits too.
  *
  * @param directory - The registry directory
  * @param name - File name, starting with the owner's PID
@@ -385,7 +425,43 @@ export class ExecutionRegistry {
 function fileLive(directory: string, name: string): boolean {
   const pid = Number(FILE_NAME.exec(name)?.[1]);
   if (pid === process.pid) return OPEN_IN_THIS_PROCESS.has(join(directory, name));
-  return processAlive(pid);
+  if (!processAlive(pid)) return false;
+  const recorded = recordedStart(join(directory, name));
+  const current = recorded === null ? null : processStart(pid);
+  return recorded === null || current === null || recorded === current;
+}
+
+/**
+ * The process start time a registry file records.
+ *
+ * @param file - Registry file
+ * @returns The recorded start, or null when the file records none or cannot be read
+ */
+function recordedStart(file: string): string | null {
+  try {
+    const parsed = parseJson(readFileSync(file, "utf8"));
+    if (typeof parsed !== "object" || parsed === null || !("processStart" in parsed)) return null;
+    return typeof parsed.processStart === "string" ? parsed.processStart : null;
+  } catch {
+    // Unreadable now: whoever reads it next reports why.
+    return null;
+  }
+}
+
+/**
+ * A process's start time in clock ticks since boot, field 22 of `/proc/<pid>/stat`.
+ *
+ * @param pid - Process to ask about
+ * @returns The start time as the kernel prints it, or null without `/proc` or such a process
+ */
+function processStart(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The command name (field 2) is parenthesized and may hold spaces; fields from 3 on follow the last ')'.
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 function processAlive(pid: number): boolean {
@@ -454,19 +530,22 @@ function sameRecord(a: PersistedExecution, b: PersistedExecution): boolean {
 }
 
 /**
- * An adopted record as this instance keeps it: one its instance left
- * starting or running ended with that instance, its outcome unknown.
+ * An adopted record as this instance keeps it. Nothing will change it any
+ * more except its exit-status file: one its instance left starting or running
+ * ended with that instance, its outcome unknown; a durability still pending
+ * will never be confirmed, so it is unverified; and every record gets a
+ * completion time, so retention prunes it.
  *
  * @param record - Record read from an exited instance's file
- * @param now - Adoption time, recorded as completion for retention
- * @returns The record, converted when it was still in flight
+ * @param now - Adoption time, recorded as completion for retention when the record has none
+ * @returns The record as adopted
  */
-function interrupted(record: PersistedExecution, now: number): PersistedExecution {
-  if (record.status !== "starting" && record.status !== "running") return record;
+function asAdopted(record: PersistedExecution, now: number): PersistedExecution {
+  const inFlight = record.status === "starting" || record.status === "running";
   return {
     ...record,
-    status: "unknown",
-    exitReason: EARLIER_INSTANCE_EXIT_REASON,
+    ...(inFlight ? { status: "unknown" as const, exitReason: EARLIER_INSTANCE_EXIT_REASON } : {}),
+    durability: record.durability === "pending" ? "unverified" : record.durability,
     completedAt: record.completedAt ?? now,
   };
 }

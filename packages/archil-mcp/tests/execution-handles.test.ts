@@ -110,6 +110,13 @@ describe("resolveHandleReference", () => {
     expect(error.context.candidates).toEqual([a]);
   });
 
+  it("offers the ID whose end a mistyped, shortened or lengthened suffix means", () => {
+    const a = rec("exe-aaa-0123456789abcdef");
+    const other = rec("exe-aaa-fedcba9876543210");
+    for (const typo of ["89abcdff", "89abdef", "89abccdef"])
+      expect(failure(() => resolve(typo, [a, other])).context.candidates, typo).toEqual([a]);
+  });
+
   it("returns an empty candidate list when nothing is close", () => {
     const a = rec("exe-aaa-abcdef123456", "build");
     expect(failure(() => resolve("nothing-like-it", [a])).context.candidates).toEqual([]);

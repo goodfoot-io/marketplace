@@ -3594,6 +3594,34 @@ describe("exit-status evidence", () => {
     ((await h.manager.listProcesses(list({ includeServerInfo: true }))).limits as { activeExecutions: number })
       .activeExecutions;
 
+  it("settles a dedicated execution whose connection was lost from its exit-status file, and otherwise keeps it unknown", async () => {
+    for (const left of [{ exitCode: 3, exitedAt: Date.now() }, null]) {
+      const h = dedicatedHarness();
+      const process = new FakeProcess();
+      h.dedicated.onCreate = (created) => {
+        created.onRun = () => {
+          setTimeout(() => {
+            // The command ends (leaving its file, or not), then the stream drops with the environment stopped.
+            const executionId = String(created.labels[EXECUTION_LABEL]);
+            if (left !== null) h.exitStatus.write(h.instanceId, executionId, left);
+            created.status = "stopped";
+            process.breakStream();
+          }, 20);
+          return process;
+        };
+      };
+      const started = (await h.manager.execCommand(execInput())) as Execution;
+      await until(async () => (await active(h)) === 0);
+      const final = await h.manager.readProcess(read(started.executionId));
+      expect(final).toMatchObject(
+        left === null
+          ? { status: "unknown", exitCode: null, cleanup: { status: "confirmed" } }
+          : { status: "exited", exitCode: 3, stopReason: null, cleanup: { status: "confirmed" } },
+      );
+      expect(h.dedicated.sandboxes[0]?.deletes).toBe(1);
+    }
+  });
+
   it("tells the bootstrap where to leave the exit-status file", async () => {
     const h = harness();
     const done = (await h.manager.execCommand(execInput())) as Execution;
@@ -3850,7 +3878,10 @@ describe("earlier and other instances", () => {
       exitReason: EARLIER_INSTANCE_EXIT_REASON,
       earlierInstance: true,
       outputRetained: false,
+      durability: { status: "unverified" },
     });
+    // Nothing is left to wait for, so the result never sends the caller back to wait.
+    expect(renderResult(found)).not.toContain("waits for it");
     const stopped = await later.manager.terminateProcess(stopInput(running.executionId));
     expect(stopped).toMatchObject({ status: "unknown", stopRequested: "user", stopDelivery: "notDelivered" });
     expect(process.killed).toBe(0);
@@ -3898,12 +3929,73 @@ describe("earlier and other instances", () => {
       expect.objectContaining({ executionId: running.executionId, status: "running", outputRetained: false }),
     ]);
     expect((listing.executions as Record<string, unknown>[])[0]).not.toHaveProperty("earlierInstance");
+    // Its own instance still runs it: the task is working, and a default listing counts nothing as completed.
+    expect(self.manager.persistedTaskView(running.executionId)).toMatchObject({ status: "working" });
+    expect(await self.manager.listProcesses(list({ verbose: false }))).not.toHaveProperty("hiddenCompleted");
     const stopped = await self.manager.terminateProcess(stopInput(running.executionId));
     expect(stopped).toMatchObject({ stopDelivery: "notDelivered" });
+    expect(renderResult(stopped)).toContain("another live server instance runs it, and only that instance can stop it");
+    expect(renderResult(stopped)).not.toContain("no live connection");
+    // The refused stop is this call's answer only; later reads show the record as its instance left it.
+    const after = await self.manager.readProcess(read(running.executionId, { verbose: false }));
+    expect(after).not.toHaveProperty("stopRequested");
     expect(process.killed).toBe(0);
     expect((await peer.manager.readProcess(read(running.executionId))).status).toBe("running");
     expect(self.registry.records().map((entry) => entry.executionId)).not.toContain(running.executionId);
     process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("finds an instance's executions after it exits while this one runs, as on a reconnect", async () => {
+    const stateDir = shared();
+    const first = harness({ stateDir });
+    first.serverless.onStart = () => new FakeProcess().finishLater({ status: "completed", exitCode: 5, reason: null });
+    const done = (await first.manager.execCommand(execInput({ label: "job", operationId: "op-job" }))) as Execution;
+    await until(async () => (await first.manager.readProcess(read(done.executionId))).completionConfirmed === true);
+    first.registry.flush();
+    // The new server starts while the old one is still in its shutdown grace.
+    const later = harness({ stateDir, instanceId: LATER });
+    expect(await later.manager.readProcess(read(done.executionId))).toMatchObject({ status: "exited" });
+    await close(first);
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2001 });
+    try {
+      const listing = await later.manager.listProcesses(list({ includeCompleted: true, verbose: false }));
+      expect(listing.executions).toEqual([
+        expect.objectContaining({ executionId: done.executionId, label: "job", earlierInstance: true }),
+      ]);
+      expect(await later.manager.readProcess(read(done.executionId))).toMatchObject({
+        status: "exited",
+        exitCode: 5,
+        earlierInstance: true,
+      });
+      expect(later.manager.persistedTaskView(done.executionId)).toMatchObject({ status: "completed" });
+      expect(later.registry.records().map((entry) => entry.executionId)).toContain(done.executionId);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("offers the execution a mistyped full ID or suffix means instead of calling it stale", async () => {
+    const flip = (text: string, at: number): string =>
+      `${text.slice(0, at)}${text[at] === "0" ? "1" : "0"}${text.slice(at + 1)}`;
+    const stateDir = shared();
+    const earlier = harness({ stateDir });
+    const done = (await earlier.manager.execCommand(execInput())) as Execution;
+    await close(earlier);
+    const later = harness({ stateDir, instanceId: LATER });
+    const own = (await later.manager.execCommand(execInput())) as Execution;
+    const ownTag = own.executionId.split("-")[1] ?? "";
+    for (const [typo, meant] of [
+      // One wrong character in an earlier instance's ID, after a restart.
+      [flip(done.executionId, done.executionId.length - 3), done.executionId],
+      // One wrong character in this instance's own tag.
+      [own.executionId.replace(ownTag, flip(ownTag, 2)), own.executionId],
+      // One wrong character in an 8-character suffix.
+      [flip(own.executionId.slice(-8), 3), own.executionId],
+    ] as const) {
+      const missed = await rejection(later.manager.readProcess(read(typo)));
+      expect(missed.code, typo).toBe("EXECUTION_NOT_FOUND");
+      expect(missed.context.candidates, typo).toEqual([expect.objectContaining({ executionId: meant })]);
+    }
   });
 
   it("answers STALE_HANDLE only for an ID with another instance's tag found nowhere", async () => {

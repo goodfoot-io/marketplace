@@ -1244,4 +1244,35 @@ describe("tasks across a restart", () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it("answers a live instance's running execution as working, then completed once that instance has exited", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "archil-mcp-state-"));
+    const earlier = createHarness({ stateDir });
+    const process = new FakeProcess();
+    try {
+      earlier.serverless.onStart = () => process;
+      const started = await earlier.manager.execCommand(execInput({ command: "make", verbose: false }));
+      const executionId = String(started.executionId);
+      await until(() => earlier.registry.records().some((entry) => entry.status === "running"));
+      earlier.registry.flush();
+
+      // A reconnect: the new server starts while the old one still runs the command.
+      const { tasks } = await declared({ harnessOptions: { stateDir, instanceId: "srv-fedcba9876543210" } });
+      expect(await tasks.get(executionId)).toMatchObject({ taskId: executionId, status: "working" });
+      // The cancel is acknowledged, but no stop reaches another instance's command: the task keeps working.
+      await tasks.cancel(executionId);
+      expect(process.killed).toBe(0);
+      expect((await tasks.get(executionId)).status).toBe("working");
+
+      process.finish({ status: "completed", exitCode: 0, reason: null });
+      await earlier.manager.shutdown(2000);
+      earlier.registry.release();
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 2001 });
+      expect(await tasks.get(executionId)).toMatchObject({ taskId: executionId, status: "completed" });
+    } finally {
+      vi.useRealTimers();
+      earlier.dispose();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });
