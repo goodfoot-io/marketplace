@@ -42,7 +42,10 @@ export interface ExitStatusStore {
    * Failures to reach the disk reject.
    */
   read(instanceId: string, executionId: string): Promise<ExitStatus | null>;
-  /** Delete one execution's file; succeeds when it is already gone, resolving to whether there was one. */
+  /**
+   * Delete one execution's file; succeeds when it is already gone. Resolves to whether the disk showed a file just
+   * before the delete, for the diagnostic log; the delete is sent either way.
+   */
   remove(instanceId: string, executionId: string): Promise<boolean>;
   /** Delete every exit-status file, of any instance, last modified more than `olderThanMs` ago; resolves to the number deleted. */
   sweep(olderThanMs: number): Promise<number>;
@@ -116,16 +119,18 @@ export class ObjectExitStatusStore implements ExitStatusStore {
    *
    * @param instanceId - Server instance that started the execution; names the directory
    * @param executionId - Execution whose status the file holds; names the file
-   * @returns False when there was no file to delete
-   * @throws {DomainError} When the disk refuses the delete or the budget runs out
+   * @returns False when the disk showed no file just before the delete
+   * @throws {DomainError} When the disk refuses the HEAD or the delete, or the budget runs out
    */
   async remove(instanceId: string, executionId: string): Promise<boolean> {
     const key = this.key(instanceId, executionId);
     const budget = this.budget();
-    // The object service answers a delete of a missing object as a success, so whether there was a file is asked first.
-    if ((await this.objects.head(key, budget)) === null) return false;
+    // The object service answers a delete of a missing object as a success, so whether there was a file is asked
+    // first. The answer only feeds the log: a file the guest wrote through the mount may not show to a HEAD yet,
+    // so the delete is sent regardless rather than leaving that file for the sweep.
+    const existed = (await this.objects.head(key, budget)) !== null;
     await this.objects.delete(key, budget);
-    return true;
+    return existed;
   }
 
   /**

@@ -121,6 +121,20 @@ describe("ObjectExitStatusStore", () => {
     expect(s3.objects.has(`${PREFIX}/srv-a/exe-2`)).toBe(true);
   });
 
+  it("deletes the file even when a HEAD briefly misses it, reporting what the HEAD saw", async () => {
+    s3.put(`${PREFIX}/srv-a/exe-1`, "0 1\n");
+    // A file the guest wrote through the mount may not be visible to a HEAD yet.
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "HEAD") return false;
+      response.statusCode = 404;
+      response.end();
+      return true;
+    };
+    const store = new ObjectExitStatusStore(objects, TOOLS);
+    await expect(store.remove("srv-a", "exe-1")).resolves.toBe(false);
+    expect(s3.objects.has(`${PREFIX}/srv-a/exe-1`)).toBe(false);
+  });
+
   it("sweeps files of every instance, including abandoned temporaries, once they are old enough", async () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "0 1\n");
     s3.put(`${PREFIX}/srv-b/exe-2`, "1\n");
