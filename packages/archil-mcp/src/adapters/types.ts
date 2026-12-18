@@ -152,6 +152,25 @@ export class ProviderError extends Error {
 }
 
 /**
+ * The requesting client of a queue timeout: `checkout of inode … by client
+ * ClientIdV1(<decimal>) timed out`. The same decimal is the `clientId`
+ * `listDelegations()` reports; the blocker named later in the message is not it.
+ */
+const CONFLICT_REQUESTER = /\bby client ClientIdV1\((\d+)\) timed out\b/u;
+
+/**
+ * The client whose checkout request a conflict text says timed out in the
+ * delegation queue, wherever the text came from: the serverless start error,
+ * or the Archil CLI output a dedicated guest's bootstrap passes on.
+ *
+ * @param message - Archil's conflict text
+ * @returns The requester's decimal client ID, or undefined when the text names none
+ */
+export function conflictRequesterClientId(message: string): string | undefined {
+  return CONFLICT_REQUESTER.exec(message)?.[1];
+}
+
+/**
  * Any failure as a classified provider error; unclassified failures have unknown effect.
  *
  * @param error - Caught value of any type

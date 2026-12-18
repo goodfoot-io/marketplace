@@ -1398,4 +1398,30 @@ describe("holder naming boundaries", () => {
       /held by another client\. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it\.$/u,
     );
   });
+
+  it("does not count a dedicated requester's own queued request as another client", async () => {
+    const h = dedicatedHarness();
+    h.dedicated.onCreate = (sandbox) => {
+      sandbox.pendingRefreshes = 0;
+      sandbox.onRun = () => {
+        h.delegations.delegations = [
+          { clientId: "holder", inodeId: 7, path: "project", isPending: false, isOrphaned: false },
+          { clientId: "4242", inodeId: 7, path: "project", isPending: true, isOrphaned: false },
+        ];
+        const process = new FakeProcess();
+        const { sentinel } = sentinels(launchText(sandbox.runs[0]));
+        process
+          .emit(
+            "stderr",
+            `${sentinel} [DELEGATION_CONFLICT] checkout /mnt/archil/project timed out waiting for the current holder: Delegation checkout timed out. Server details: checkout of inode InodeId(0x7) by client ClientIdV1(4242) timed out after 5000 ms in the delegation queue; last observed blocker: target inode InodeId(0x7) is delegated to client ClientIdV1(99)\n`,
+          )
+          .finish({ status: "completed", exitCode: 125, reason: null });
+        return process;
+      };
+    };
+    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).toMatch(/^Checkout path "project" overlaps a checkout held by another client\. /u);
+    expect(message).not.toContain("other clients");
+  });
 });

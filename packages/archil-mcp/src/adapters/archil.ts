@@ -15,6 +15,7 @@ import type { ImageSelection } from "../config.js";
 import { boundErrorDetail } from "../errors.js";
 import {
   type CreateSandboxSpec,
+  conflictRequesterClientId,
   type DedicatedBackend,
   type DedicatedSandbox,
   type Delegation,
@@ -347,13 +348,6 @@ const REFUSAL_RUNTIME_CODES: ReadonlySet<string> = new Set([
 ]);
 const RUNTIME_ERROR = /^([a-z][a-z0-9_]*): /u;
 /**
- * The requesting client of a queue timeout: `checkout of inode … by client
- * ClientIdV1(<decimal>) timed out`. The same decimal is the `clientId`
- * `listDelegations()` reports; the blocker named later in the message is not it.
- */
-const CONFLICT_REQUESTER = /\bby client ClientIdV1\((\d+)\) timed out\b/u;
-
-/**
  * Classify an SDK failure. HTTP errors carry a status. An in-band runtime
  * error arrives as `<code>: <message>`; its code decides whether it is a
  * transient provider condition, a known pre-start refusal or an unknown
@@ -369,7 +363,7 @@ export function classify(error: unknown, options: { checkout?: boolean } = {}): 
   if (error instanceof ProviderError) return error;
   const message = boundErrorDetail(error instanceof Error ? error.message : String(error));
   if (/delegation checkout timed out|delegation\b.*\bconflict|conflicts with the checkout/iu.test(message)) {
-    const requesterClientId = CONFLICT_REQUESTER.exec(message)?.[1];
+    const requesterClientId = conflictRequesterClientId(message);
     return new ProviderError("conflict", message, null, requesterClientId === undefined ? {} : { requesterClientId });
   }
   if (options.checkout === true && /initialization failed/iu.test(message))

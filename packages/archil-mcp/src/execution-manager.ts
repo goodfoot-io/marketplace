@@ -20,6 +20,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   asProviderError,
+  conflictRequesterClientId,
   type DedicatedBackend,
   type DedicatedSandbox,
   type Delegation,
@@ -2042,6 +2043,12 @@ export class ExecutionManager {
     // A checkout the guest could not acquire is described before the failure is
     // recorded, so the first result that reports it already names the holders.
     const failure = exit === null ? null : this.bootstrapFailure(record);
+    // The guest passes on the Archil CLI's text, cut to 400 characters. The requester is recorded, as on the
+    // serverless route, only when that text names it with the same queue-timeout wording; the CLI's wording is not
+    // measured live, so a guest text without it leaves the requester unknown and its queued entry may count as
+    // another client.
+    if (failure?.code === "DELEGATION_CONFLICT")
+      record.requesterClientId = conflictRequesterClientId(failure.message) ?? null;
     const conflict =
       failure?.code === "DELEGATION_CONFLICT"
         ? await this.describeCheckoutConflict(record, failure.message)
