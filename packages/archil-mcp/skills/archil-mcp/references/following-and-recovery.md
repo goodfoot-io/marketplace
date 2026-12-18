@@ -161,7 +161,7 @@ Guard every write of a file you have read. Pass the `Content MD5` from `read_fil
 
 `edit_file {"path": "repo/src/app.ts", "edits": [{"oldText": "…", "newText": "…"}], "expectedEtag": "<Content MD5>"}`
 
-If the file changed since, or no longer exists, the call is refused with `FILE_CHANGED` and nothing is written. The error's `contentMd5` is the current value: read the file again, redo the change against what is there, and retry with that value. Keep the guard on. Do not pass the `ETag` instead: it can be stale (see [disk-behaviour.md](disk-behaviour.md)), and the guard compares content.
+If the file changed since, or no longer exists, the call is refused with `FILE_CHANGED` and nothing is written. The error's `contentMd5` is the current value: read the file again, redo the change against what is there, and retry with that value. One exception: if that `contentMd5` equals the `sentMd5` of your earlier `WRITE_NOT_APPLIED` or `OUTCOME_UNKNOWN` for the file, your earlier write landed late. The change is already there; do not make it twice. Keep the guard on. Do not pass the `ETag` instead: it can be stale (see [disk-behaviour.md](disk-behaviour.md)), and the guard compares content.
 
 **After `OUTCOME_UNKNOWN`:** the error carries `sentMd5`, `beforeMd5` when the server read the file first, and what its read-back saw.
 

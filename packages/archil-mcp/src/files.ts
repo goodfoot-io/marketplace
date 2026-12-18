@@ -327,7 +327,7 @@ export class FileTools {
    * @param expected - Content MD5 the caller last read, normalised by {@link guardValue}
    * @param budget - The call's operation budget
    * @returns The file's current bytes
-   * @throws {DomainError} FILE_CHANGED when the file is gone or its content differs; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
+   * @throws {DomainError} FILE_CHANGED when the file is gone or its content differs, naming a stale ETag passed in place of the Content MD5; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
    */
   private async guardedRead(path: WorkspacePath, expected: string, budget: OperationBudget): Promise<Uint8Array> {
     const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
@@ -350,17 +350,29 @@ export class FileTools {
         { recovery: "Change the file with a shell command in exec_command." },
       );
     const actual = md5Hex(read.bytes);
-    if (actual !== expected)
+    if (actual === expected) return read.bytes;
+    // A value equal to the stored ETag but not to the content means the ETag is stale: the content changed
+    // since the last object-API write, so FILE_CHANGED is true either way, but the caller may have passed the
+    // ETag by mistake, and the refusal names that rather than send it re-reading the same stale value.
+    if (read.metadata.etag?.toLowerCase() === expected)
       throw new DomainError(
         "FILE_CHANGED",
-        `${path.absolute} changed since it was read: its Content MD5 is now ${actual}, not ${expected}. Nothing was written.`,
+        `${path.absolute} changed since its last write through the object API: expectedEtag equals its ETag, which is stale, not its Content MD5, which is now ${actual}. Nothing was written.`,
         {
           recovery:
-            "Read the file again, redo the change against its current content, and retry with the Content MD5 it reports as expectedEtag.",
+            "If you passed the ETag, pass the Content MD5 instead: read the file with read_file, check the change still fits its content, and retry with the Content MD5 it reports as expectedEtag.",
           context: { contentMd5: actual, sizeBytes: read.bytes.byteLength },
         },
       );
-    return read.bytes;
+    throw new DomainError(
+      "FILE_CHANGED",
+      `${path.absolute} changed since it was read: its Content MD5 is now ${actual}, not ${expected}. Nothing was written.`,
+      {
+        recovery:
+          "If contentMd5 equals the sentMd5 of an earlier WRITE_NOT_APPLIED or OUTCOME_UNKNOWN for this file, that write landed late and the file already holds it: do not redo the change. Otherwise read the file again, redo the change against its current content, and retry with the Content MD5 it reports as expectedEtag.",
+        context: { contentMd5: actual, sizeBytes: read.bytes.byteLength },
+      },
+    );
   }
 
   async statFile(input: { path: string }): Promise<Record<string, unknown>> {

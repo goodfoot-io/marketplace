@@ -1305,6 +1305,44 @@ describe("content-MD5 write guard", () => {
     expect(s3.objects.get("r.txt")?.body.toString()).toBe("new\n");
   });
 
+  it("tells a guarded retry refused by its own late-landing write how to recognise it", async () => {
+    s3.put("late.txt", "old\n");
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "0" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    const notApplied = await refusal(write("late.txt", "new\n", md5("old\n")));
+    expect(notApplied.code).toBe("WRITE_NOT_APPLIED");
+    expect(notApplied.context).toMatchObject({ sentMd5: md5("new\n") });
+    s3.intercept = undefined;
+    // An earlier attempt the service applies late leaves the sent bytes in place.
+    s3.put("late.txt", "new\n");
+    const retried = await refusal(write("late.txt", "new\n", md5("old\n")));
+    expect(retried.code).toBe("FILE_CHANGED");
+    expect(retried.result()).toMatchObject({ contentMd5: notApplied.context.sentMd5 });
+    expect(retried.recovery).toContain("sentMd5");
+    expect(retried.recovery).toMatch(/landed late/u);
+    expect(retried.recovery).not.toContain("without expectedEtag");
+  });
+
+  it("names the mistake when expectedEtag is the file's stale ETag rather than its Content MD5", async () => {
+    s3.put("etag.txt", "abc", null, md5("abc"));
+    (s3.objects.get("etag.txt") as { body: Buffer }).body = Buffer.from("abcd");
+    const read = await files.readFile({ path: "etag.txt", encoding: "utf8" });
+    expect(read.etag).toBe(md5("abc"));
+    const error = await refusal(edit("etag.txt", "abcd", "x", String(read.etag)));
+    expect(error.code).toBe("FILE_CHANGED");
+    expect(`${error.message} ${error.recovery}`).toMatch(/ETag/u);
+    expect(error.message).toMatch(/not its Content MD5|instead of its Content MD5/u);
+    expect(error.recovery).toContain("Content MD5");
+    expect(error.recovery).toContain("read_file");
+    expect(error.recovery).not.toContain("without expectedEtag");
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    expect(s3.objects.get("etag.txt")?.body.toString()).toBe("abcd");
+  });
+
   it("points an unguarded write's unknown outcome at the guarded form", async () => {
     s3.put("u.txt", "old\n");
     s3.intercept = (_request, response, recorded) => {
