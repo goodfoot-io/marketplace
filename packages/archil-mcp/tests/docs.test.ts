@@ -62,6 +62,16 @@ describe("generated documentation", () => {
     expect(row).not.toContain("restartCursor");
   });
 
+  it("points a capacity refusal at list_processes and terminate_process, not at waiting for any execution", () => {
+    const row = renderErrors()
+      .split("\n")
+      .find((line) => line.startsWith("| `CAPACITY_EXCEEDED` |"));
+    expect(row).toContain("list_processes");
+    expect(row).toContain("terminate_process");
+    expect(row).toContain("frees its slot by itself");
+    expect(row).not.toContain("Wait for an active execution to finish");
+  });
+
   it("renders the shell help verbatim for a shell-help block", () => {
     expect(renderShellHelp()).toBe(`\`\`\`text\n${SHELL_USAGE}\n\`\`\``);
     expect(

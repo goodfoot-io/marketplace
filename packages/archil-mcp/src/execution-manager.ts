@@ -153,9 +153,6 @@ const UNKNOWN_SLOT_GRACE_MS = 60_000;
 /** Most slot holders a capacity refusal names in its message, and lists in its context. */
 const CAPACITY_HOLDERS_SHOWN = 3;
 const CAPACITY_HOLDERS_LISTED = 5;
-/** What a caller refused for capacity can do; a stop is offered only where one frees a slot. */
-const CAPACITY_RECOVERY =
-  "Use list_processes to see every execution. If you no longer need a running execution started through this server, stop it with terminate_process; an ended one, or one whose outcome is unknown, frees its slot by itself. Retry once a slot is free.";
 /** Most blocking checkouts, and most holders, one conflict message names. */
 const CONFLICT_BLOCKERS_SHOWN = 5;
 /** What a command start blocked by another checkout can do; only actions some tool performs. */
@@ -1393,7 +1390,6 @@ export class ExecutionManager {
       if (Buffer.byteLength(message, "utf8") <= ERROR_DETAIL_BYTES) break;
     }
     return new DomainError("CAPACITY_EXCEEDED", message, {
-      recovery: CAPACITY_RECOVERY,
       context: { holders: slots.slice(0, CAPACITY_HOLDERS_LISTED) },
     });
   }

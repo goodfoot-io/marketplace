@@ -64,7 +64,8 @@ export const DEFAULT_RECOVERY: Readonly<Record<ErrorCode, string>> = Object.free
   STDIN_UNAVAILABLE: "Start the command with stdin or terminal set to true.",
   STDIN_CLOSED: "Observe the execution with read_process.",
   TERMINAL_EOF_UNSUPPORTED: "Send the program's control characters, or use terminate_process.",
-  CAPACITY_EXCEEDED: "Wait for an active execution to finish, then retry.",
+  CAPACITY_EXCEEDED:
+    "Use list_processes to see every execution. If you no longer need a running execution started through this server, stop it with terminate_process; an ended one, or one whose outcome is unknown, frees its slot by itself. Retry once a slot is free.",
   RESOURCE_UNAVAILABLE: "Check the account, region, image and requested size, then retry.",
   PROVIDER_REJECTED: "Check the account permissions, region, image and requested size.",
   DELEGATION_CONFLICT:
