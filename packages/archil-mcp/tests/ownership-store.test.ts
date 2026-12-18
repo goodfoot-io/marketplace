@@ -192,6 +192,53 @@ describe("OwnershipStore", () => {
     expect(readdirSync(join(state, "ledgers")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
+  it.skip("round-trips release evidence and deadline through an adopted ledger", () => {
+    const store = OwnershipStore.open(state, "srv-1", TARGET);
+    store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z", {
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/src"],
+      releaseCheckUntil: "2026-12-09T00:21:00.000Z",
+    });
+    expect(store.entries()[0]).toMatchObject({ releaseCheckUntil: "2026-12-09T00:21:00.000Z" });
+    store.recordRelease("exe-1", {
+      ownedClientIds: ["6466630794557318848"],
+      releaseReason: "start_failure",
+      releaseCheckUntil: "2026-12-09T00:20:00.000Z",
+    });
+    store.release();
+    // Released, the ledger is no longer open in this process, so the next store adopts it.
+    const next = OwnershipStore.open(state, "srv-2", TARGET);
+    expect(next.entries()).toEqual([
+      expect.objectContaining({
+        executionId: "exe-1",
+        ownedClientIds: ["6466630794557318848"],
+        releaseReason: "start_failure",
+        releaseCheckUntil: "2026-12-09T00:20:00.000Z",
+      }),
+    ]);
+    next.release();
+  });
+
+  it.skip.each([
+    ["ownedClientIds", { ownedClientIds: [42] }],
+    ["releaseReason", { releaseReason: 7 }],
+    ["releaseCheckUntil", { releaseCheckUntil: ["2026-12-09"] }],
+  ])("rejects a leftover ledger whose %s is malformed", (_field, patch) => {
+    const file = leaveLedger(deadPid(), "srv-old", [{ ...entry("exe-1"), ...patch }]);
+    expect(() => OwnershipStore.open(state, "srv-1", TARGET)).toThrow(/invalid ledger entry/u);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it.skip("reads an entry without the release fields as no evidence and no deadline", () => {
+    leaveLedger(deadPid(), "srv-old", [entry("exe-1")]);
+    const store = OwnershipStore.open(state, "srv-1", TARGET);
+    const [adopted] = store.entries();
+    expect(adopted?.ownedClientIds ?? []).toEqual([]);
+    expect(adopted?.releaseReason ?? null).toBeNull();
+    expect(adopted?.releaseCheckUntil ?? null).toBeNull();
+    store.release();
+  });
+
   it("rejects a corrupt leftover ledger or owner file and changes nothing", () => {
     OwnershipStore.open(state, "srv-1", TARGET).release();
     const dead = deadPid();

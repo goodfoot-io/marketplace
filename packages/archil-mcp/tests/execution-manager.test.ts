@@ -1436,6 +1436,128 @@ describe("listing", () => {
   });
 });
 
+describe("checkout hold and holders in listings", () => {
+  /**
+   * Start a serverless checkout execution and wait until it runs.
+   *
+   * @param h - Harness to run it on
+   * @param checkoutPaths - Paths it checks out
+   * @param label - Optional label shown for it
+   * @returns Its execution ID and the process to finish it with
+   */
+  async function holding(
+    h: Harness,
+    checkoutPaths: string[],
+    label?: string,
+  ): Promise<{ executionId: string; process: FakeProcess }> {
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "sleep 60", checkoutPaths, ...(label === undefined ? {} : { label }), waitSeconds: 0 }),
+    )) as Execution;
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { waitSeconds: 0 }))).status === "running",
+    );
+    return { executionId: started.executionId, process };
+  }
+
+  it.skip("adds checkout with paths and hold to compact and verbose entries and results", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const { executionId, process } = await holding(h, ["project", "docs"]);
+    const compact = await h.manager.listProcesses(list({ verbose: false }));
+    expect((compact.executions as Record<string, unknown>[])[0]?.checkout).toEqual({
+      paths: ["/mnt/archil/docs", "/mnt/archil/project"],
+      hold: { state: "held" },
+    });
+    const verbose = await h.manager.listProcesses(list());
+    expect((verbose.executions as Record<string, unknown>[])[0]?.checkout).toMatchObject({ hold: { state: "held" } });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(compact).success).toBe(true);
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(verbose).success).toBe(true);
+    const page = await h.manager.readProcess(read(executionId, { waitSeconds: 0, verbose: false }));
+    expect(page.checkout).toMatchObject({ hold: { state: "held" } });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it.skip("leaves checkout out of an execution that requested none", async () => {
+    const h = harness();
+    const result = await h.manager.execCommand(execInput({ verbose: false }));
+    expect(result).not.toHaveProperty("checkout");
+    expect(await h.manager.listProcesses(list({ includeCompleted: true }))).not.toHaveProperty("checkouts");
+  });
+
+  it.skip("lists every hold on the disk with includeCheckouts, naming this server's holder", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const { executionId, process } = await holding(h, ["repo/held"], "long tests");
+    h.delegations.delegations = [
+      { clientId: "mine", inodeId: 3, path: "repo/held/src", isPending: false, isOrphaned: false },
+      { clientId: "other", inodeId: 4, path: "elsewhere", isPending: false, isOrphaned: false },
+      { clientId: "waiting", inodeId: 5, path: "repo/held", isPending: true, isOrphaned: false },
+      { clientId: "gone", inodeId: 6, path: undefined, isPending: false, isOrphaned: true },
+    ];
+    const listing = await h.manager.listProcesses(list({ includeCheckouts: true, verbose: false }));
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [
+        { path: "/mnt/archil/elsewhere", state: "active", holder: "another client" },
+        { path: "/mnt/archil/repo/held", state: "pending", holder: "another client" },
+        { path: "/mnt/archil/repo/held/src", state: "active", holder: { executionId, label: "long tests" } },
+        { path: "inode 6 (path unresolved)", state: "orphaned", holder: "another client" },
+      ],
+      more: 0,
+    });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(listing).success).toBe(true);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it.skip("reports an unavailable listing, never an empty one", async () => {
+    const h = harness();
+    h.delegations.listFailure = new Error("disk API down");
+    const listing = await h.manager.listProcesses(list({ includeCheckouts: true }));
+    expect(listing.checkouts).toEqual({ status: "unavailable", reason: expect.stringContaining("disk API down") });
+  });
+
+  it.skip("caps the entries at 50 and counts the rest", async () => {
+    const h = harness();
+    h.delegations.delegations = Array.from({ length: 60 }, (_, index) => ({
+      clientId: "other",
+      inodeId: index + 10,
+      path: `dir-${String(index).padStart(2, "0")}`,
+      isPending: false,
+      isOrphaned: false,
+    }));
+    const listing = await h.manager.listProcesses(list({ includeCheckouts: true }));
+    const checkouts = listing.checkouts as { entries: { path: string }[]; more: number };
+    expect(checkouts.entries).toHaveLength(50);
+    expect(checkouts.entries[0]?.path).toBe("/mnt/archil/dir-00");
+    expect(checkouts.more).toBe(10);
+  });
+
+  it.skip("trims entries, never the object, when the result would exceed its byte budget", async () => {
+    const h = harness({ limits: { resultBytes: 4_000 } });
+    h.delegations.delegations = Array.from({ length: 50 }, (_, index) => ({
+      clientId: "other",
+      inodeId: index + 10,
+      path: `${"deep/".repeat(20)}dir-${String(index).padStart(2, "0")}`,
+      isPending: false,
+      isOrphaned: false,
+    }));
+    const listing = await h.manager.listProcesses(list({ includeCheckouts: true, verbose: false }));
+    const checkouts = listing.checkouts as { status: string; entries: unknown[]; more: number };
+    expect(checkouts.status).toBe("listed");
+    expect(checkouts.entries.length).toBeLessThan(50);
+    expect(checkouts.entries.length + checkouts.more).toBe(50);
+    expect(renderedBytes(listing)).toBeLessThanOrEqual(4_000);
+  });
+
+  it.skip("combines includeCheckouts with an operationId lookup", async () => {
+    const h = harness();
+    await h.manager.execCommand(execInput({ operationId: "op-1" }));
+    const listing = await h.manager.listProcesses(list({ includeCheckouts: true, operationId: "op-1" }));
+    expect(listing.operation).toMatchObject({ status: "found" });
+    expect(listing.checkouts).toMatchObject({ status: "listed", entries: [], more: 0 });
+  });
+});
+
 describe("shutdown", () => {
   it("stops admission, retires dedicated work and reports unresolved cleanup", async () => {
     const h = dedicatedHarness();

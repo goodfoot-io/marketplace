@@ -24,7 +24,9 @@
       "packages/archil-mcp/docs/configuration.md",
       "packages/archil-mcp/docs/results.md",
       "packages/archil-mcp/docs/tools.json",
-      "packages/archil-mcp/archil-mcp.schema.json"
+      "packages/archil-mcp/archil-mcp.schema.json",
+      "packages/archil-mcp/CHANGELOG.md",
+      "packages/archil-mcp/skills/**"
     ],
     "packages/archil-mcp/tests/shell.test.ts": [],
     "packages/archil-mcp/tests/live-plain-text.test.ts": [],
@@ -42,6 +44,7 @@
     "packages/archil-mcp/tests/checkout-manager.test.ts": [],
     "packages/archil-mcp/tests/adapters-checkout.test.ts": [],
     "packages/archil-mcp/tests/delegation-cleanup.test.ts": [],
+    "packages/archil-mcp/tests/checkout-release.test.ts": [],
     "packages/archil-mcp/tests/tasks.test.ts": ["packages/archil-mcp/skills/**"],
     "packages/archil-mcp/tests/cache-contract.test.ts": [
       "packages/archil-mcp/vitest.cache.json",

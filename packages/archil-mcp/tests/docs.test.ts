@@ -120,6 +120,26 @@ describe("generated documentation", () => {
   });
 });
 
+describe("checkout release, holders and the file-tool wait", () => {
+  it("publishes includeCheckouts and both checkoutWaitSeconds parameters in the generated tool docs", () => {
+    const tools = renderTools();
+    const section = (name: string) => tools.slice(tools.indexOf(`### \`${name}\``)).split("\n### ")[0] ?? "";
+    expect(section("list_processes")).toContain("| `includeCheckouts` |");
+    expect(section("write_file")).toContain("| `checkoutWaitSeconds` |");
+    expect(section("edit_file")).toContain("| `checkoutWaitSeconds` |");
+  });
+
+  it.skip("explains the hold states, the holder listing and the wait in the results guide and the skill", () => {
+    const results = read("docs/results.md");
+    for (const token of ["releasing", "released", "release unconfirmed", "includeCheckouts", "listing unavailable"])
+      expect(results, token).toContain(token);
+    const skill = read("skills/archil-mcp/references/checkouts-and-git.md");
+    for (const token of ["released", "includeCheckouts", "checkoutWaitSeconds", "expectedEtag"])
+      expect(skill, token).toContain(token);
+    expect(read("CHANGELOG.md")).toContain("includeCheckouts");
+  });
+});
+
 describe("hand-written signal and PATH prose", () => {
   it("quotes the signal reasons and the PATH refusal exactly as the server words them", () => {
     const readme = read("README.md");

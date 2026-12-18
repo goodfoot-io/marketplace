@@ -357,6 +357,81 @@ describe("internal output schemas", () => {
     expect(OUTPUT_SCHEMAS.write_file.safeParse(refused).success).toBe(true);
   });
 
+  it("accepts the checkout hold on entries and results and the holder listing in either state", () => {
+    const listing = (extra: Record<string, unknown>) => ({
+      resultKind: "listing",
+      serverInstanceId: "srv",
+      executions: [
+        {
+          executionId: "exe-1",
+          commandSummary: "make",
+          status: "exited",
+          exitCode: 0,
+          elapsedSeconds: 1,
+          totalOutputBytes: 0,
+          checkout: { paths: ["/mnt/archil/a"], hold: { state: "releasing", checkingUntil: "2026-12-18T00:20:00Z" } },
+        },
+      ],
+      ...extra,
+    });
+    const listed = {
+      status: "listed",
+      entries: [
+        { path: "/mnt/archil/a", state: "active", holder: { executionId: "exe-1", label: "build" } },
+        { path: "inode 6 (path unresolved)", state: "orphaned", holder: "another client" },
+      ],
+      more: 0,
+    };
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(listing({ checkouts: listed })).success).toBe(true);
+    expect(
+      OUTPUT_SCHEMAS.list_processes.safeParse(listing({ checkouts: { status: "unavailable", reason: "down" } }))
+        .success,
+    ).toBe(true);
+    expect(
+      OUTPUT_SCHEMAS.list_processes.safeParse(listing({ checkouts: { status: "listed", entries: [] } })).success,
+    ).toBe(false);
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(listing({ checkouts: { status: "none" } })).success).toBe(false);
+    const execution = (checkout: unknown) =>
+      OUTPUT_SCHEMAS.exec_command.safeParse({
+        resultKind: "execution",
+        executionId: "exe-1",
+        status: "exited",
+        exitCode: 0,
+        elapsedSeconds: 1,
+        totalOutputBytes: 0,
+        hasMoreOutput: false,
+        nextCursor: "c",
+        output: [],
+        checkout,
+      }).success;
+    expect(execution({ paths: ["/mnt/archil/a"] })).toBe(true);
+    expect(execution({ paths: ["/mnt/archil/a"], hold: { state: "released" } })).toBe(true);
+    expect(execution({ paths: ["/mnt/archil/a"], hold: { state: "releaseUnconfirmed", reason: "still held" } })).toBe(
+      true,
+    );
+    expect(execution({ paths: ["/mnt/archil/a"], hold: { state: "releaseUnconfirmed" } })).toBe(false);
+    expect(execution({ paths: ["/mnt/archil/a"], hold: { state: "free" } })).toBe(false);
+  });
+
+  it.skip("accepts real results that carry a checkout and a holder listing", async () => {
+    harness.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const executed = await call("exec_command", { command: "true", checkoutPaths: ["schema-checkout"] });
+    expect(executed).toHaveProperty("checkout");
+    const { isError: _executedError, ...execution } = executed;
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(execution).success).toBe(true);
+    for (const verbose of [false, true]) {
+      const { isError: _isError, ...listing } = await call("list_processes", {
+        includeCompleted: true,
+        includeCheckouts: true,
+        verbose,
+      });
+      expect(listing).toHaveProperty("checkouts");
+      const parsed = OUTPUT_SCHEMAS.list_processes.safeParse(listing);
+      expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
+    }
+  });
+
   it("rejects a result with a field outside the contract", () => {
     expect(
       OUTPUT_SCHEMAS.stat_file.safeParse({

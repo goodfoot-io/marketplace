@@ -25,11 +25,13 @@ import {
   type SandboxStatus,
   type ServerlessBackend,
 } from "../../src/adapters/types.js";
+import type { ReleaseTiming } from "../../src/checkout-release.js";
 import { DEFAULT_LIMITS, type Limits } from "../../src/config.js";
 import type { ExecInput } from "../../src/contracts.js";
 import { ExecutionManager, type ManagerConfig, type OwnershipLedger } from "../../src/execution-manager.js";
 import type { LogFields, Logger } from "../../src/logging.js";
 import { TranscriptSpool } from "../../src/output/transcript.js";
+import type { LedgerEntry, LedgerRelease } from "../../src/ownership-store.js";
 import { BOOTSTRAP_ENV_NAME } from "../../src/runtime.js";
 import { TokenCodec } from "../../src/tokens.js";
 
@@ -344,6 +346,7 @@ export class MemoryLedger implements OwnershipLedger {
       baselineClientIds?: string[];
       status: string;
       failures: string[];
+      release?: LedgerRelease;
     }
   >();
   readonly events: string[] = [];
@@ -377,6 +380,11 @@ export class MemoryLedger implements OwnershipLedger {
     const entry = this.entries.get(executionId);
     if (entry !== undefined) Object.assign(entry, { sandboxId, status: "created" });
     this.events.push(`sandbox:${sandboxId}`);
+  }
+  recordRelease(executionId: string, release: LedgerRelease): void {
+    const entry = this.entries.get(executionId);
+    if (entry !== undefined) entry.release = { ...release, ownedClientIds: [...release.ownedClientIds] };
+    this.events.push(`release:${executionId}:${release.releaseReason}`);
   }
   recordRetiring(executionId: string): void {
     const entry = this.entries.get(executionId);
@@ -429,6 +437,8 @@ export interface Harness {
  * @param options.taskPinWindowMs - How long a finished task's record is pinned past each status answer (default 10 minutes)
  * @param options.taskLimit - Most tasks outstanding at once (default 64)
  * @param options.logger - The manager's logger, such as a real `DiagnosticLogger`; `Harness.logger` then records nothing
+ * @param options.inheritedReleases - Ledger entries an earlier server left, handed to the release monitor
+ * @param options.releaseTiming - Release monitor timing overrides, to keep checks fast
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -444,6 +454,8 @@ export function createHarness(
     taskPinWindowMs?: number;
     taskLimit?: number;
     logger?: Logger;
+    inheritedReleases?: readonly LedgerEntry[];
+    releaseTiming?: Partial<ReleaseTiming>;
   } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
@@ -485,6 +497,8 @@ export function createHarness(
     ...(options.ready === undefined ? {} : { ready: options.ready }),
     ...(options.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: options.taskPinWindowMs }),
     ...(options.taskLimit === undefined ? {} : { taskLimit: options.taskLimit }),
+    ...(options.inheritedReleases === undefined ? {} : { inheritedReleases: options.inheritedReleases }),
+    ...(options.releaseTiming === undefined ? {} : { releaseTiming: options.releaseTiming }),
   });
   return {
     manager,

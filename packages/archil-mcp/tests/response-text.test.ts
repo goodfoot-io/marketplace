@@ -916,6 +916,78 @@ describe("list_processes states", () => {
   });
 });
 
+describe("checkout holds", () => {
+  const PATHS = ["/mnt/archil/a", "/mnt/archil/b"];
+
+  it.skip.each([
+    [{ state: "held" }, "held"],
+    [
+      { state: "releasing", checkingUntil: "2026-12-18T00:20:00.000Z" },
+      "releasing (checking until 2026-12-18T00:20:00.000Z)",
+    ],
+    [{ state: "released" }, "released"],
+    [
+      { state: "releaseUnconfirmed", reason: "still held: /mnt/archil/a (active, another client)" },
+      "release unconfirmed: still held: /mnt/archil/a (active, another client)",
+    ],
+  ])("renders the Checkout line for hold %o", (hold, text) => {
+    const rendered = renderResult(execution({ checkout: { paths: PATHS, hold } }));
+    expect(rendered).toContain(`Checkout: /mnt/archil/a, /mnt/archil/b — ${text}`);
+  });
+
+  it.skip("renders a starting execution's checkout with its paths only", () => {
+    const rendered = renderResult(execution({ status: "starting", exitCode: null, checkout: { paths: PATHS } }));
+    expect(rendered).toContain("Checkout: /mnt/archil/a, /mnt/archil/b");
+    expect(rendered).not.toContain("Checkout: /mnt/archil/a, /mnt/archil/b —");
+  });
+
+  it.skip("renders the Checkout line on listing entries", () => {
+    const rendered = renderResult({
+      resultKind: "listing",
+      serverInstanceId: "srv",
+      executions: [
+        {
+          executionId: "exe-1",
+          commandSummary: "make test",
+          ...compactState({ checkout: { paths: PATHS, hold: { state: "held" } } }),
+        },
+      ],
+    });
+    expect(rendered).toContain("  Checkout: /mnt/archil/a, /mnt/archil/b — held");
+  });
+
+  it.skip("renders listed holds with their state and holder", () => {
+    const rendered = renderResult({
+      resultKind: "listing",
+      serverInstanceId: "srv",
+      executions: [],
+      checkouts: {
+        status: "listed",
+        entries: [
+          { path: "/mnt/archil/a", state: "active", holder: { executionId: "exe-1", label: "long tests" } },
+          { path: "/mnt/archil/b", state: "orphaned", holder: "another client" },
+          { path: "inode 6 (path unresolved)", state: "pending", holder: "another client" },
+        ],
+        more: 3,
+      },
+    });
+    expect(rendered).toContain("Checkouts:");
+    expect(rendered).toContain('/mnt/archil/a (active, held by exe-1 "long tests")');
+    expect(rendered).toContain("/mnt/archil/b (orphaned, held by another client)");
+    expect(rendered).toContain("inode 6 (path unresolved) (pending, held by another client)");
+    expect(rendered).toContain("3 more");
+  });
+
+  it.skip("says an empty listing has no holds and a failed one is unavailable, never none", () => {
+    const listing = (checkouts: Record<string, unknown>) =>
+      renderResult({ resultKind: "listing", serverInstanceId: "srv", executions: [], checkouts });
+    expect(listing({ status: "listed", entries: [], more: 0 })).toContain("Checkouts: none");
+    const unavailable = listing({ status: "unavailable", reason: "disk API down" });
+    expect(unavailable).toContain("Checkouts: listing unavailable (disk API down)");
+    expect(unavailable).not.toContain("Checkouts: none");
+  });
+});
+
 describe("file tool states", () => {
   it("renders truncated, cut and past-end text pages", () => {
     const base = {

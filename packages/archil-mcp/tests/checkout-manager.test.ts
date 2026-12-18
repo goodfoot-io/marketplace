@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ProviderError } from "../src/adapters/types.js";
 import type { ReadInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
-import { reconcileLedger } from "../src/execution-manager.js";
+import { COMMIT_FAILURE_NOTICE, reconcileLedger } from "../src/execution-manager.js";
+import type { LedgerEntry } from "../src/ownership-store.js";
 import {
   createHarness,
   execInput,
@@ -600,5 +601,312 @@ describe("reconcileLedger checkout cleanup", () => {
     );
     expect(result).toEqual({ retired: 1, unresolved: 0 });
     expect(h.delegations.revokes).toEqual([{ clientId: "c-d", inodeId: 4 }]);
+  });
+});
+
+/** Release timing that keeps inline rechecks and the timer fast in tests. */
+const FAST_RELEASE = { tickMs: 20, recheckMs: 1, rechecks: 2, listingMs: 500 };
+
+/**
+ * The `checkout` object of an execution result or listing entry.
+ *
+ * @param result - An execution result, page or listing entry
+ * @returns Its checkout paths and hold
+ */
+function checkoutOf(result: Record<string, unknown>): { paths: string[]; hold?: Record<string, unknown> } {
+  return result.checkout as { paths: string[]; hold?: Record<string, unknown> };
+}
+
+function inherited(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
+  return {
+    executionId: "exe-old",
+    route: "serverless",
+    sandboxId: null,
+    checkoutPaths: ["/mnt/archil/project"],
+    delegations: [],
+    status: "intent",
+    deadlineAt: new Date(Date.now() - 120_000).toISOString(),
+    cleanupAttempts: 0,
+    lastCleanupError: null,
+    updatedAt: new Date().toISOString(),
+    ownedClientIds: [],
+    releaseReason: null,
+    releaseCheckUntil: new Date(Date.now() + 600_000).toISOString(),
+    ...overrides,
+  };
+}
+
+describe("checkout hold per ending", () => {
+  it.skip("confirms a clean exit's release in its own result and keeps cleanup notRequired", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE });
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }));
+    expect(checkoutOf(result)).toEqual({ paths: ["/mnt/archil/project"], hold: { state: "released" } });
+    expect(result.cleanup).toMatchObject({ status: "notRequired" });
+    expect(h.ledger.entries.size).toBe(0);
+    expect(h.logger.events.find((event) => event.name === "checkout.release")?.fields).toMatchObject({
+      reason: "exit",
+      outcome: "released",
+    });
+  });
+
+  it.skip("shows a running checkout as held and a starting one with paths only", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"], verbose: false }))) as Record<
+      string,
+      unknown
+    >;
+    if (started.status === "starting") expect(checkoutOf(started)).toEqual({ paths: ["/mnt/archil/project"] });
+    await until(async () => {
+      const page = await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }));
+      return page.status === "running";
+    });
+    const page = await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }));
+    expect(checkoutOf(page).hold).toEqual({ state: "held" });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it.skip("ties cleanup to release after a stop and names each still-held path, its state and holder", async () => {
+    const h = harness({
+      releaseTiming: { ...FAST_RELEASE, tickMs: 3_600_000 },
+      limits: { initialObservationSeconds: 0 },
+    });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [
+        { clientId: "mine", inodeId: 1, path: "project", isPending: false, isOrphaned: false },
+      ];
+      return process;
+    };
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Record<string, unknown>;
+    await until(() => h.ledger.events.includes(`delegations:${started.executionId as string}`));
+    const stopped = await h.manager.terminateProcess({
+      executionId: started.executionId as string,
+      waitSeconds: 2,
+      maxOutputBytes: 32_768,
+      raw: false,
+      verbose: true,
+    });
+    const hold = checkoutOf(stopped).hold;
+    expect(hold).toMatchObject({ state: "releasing", checkingUntil: expect.any(String) });
+    expect(stopped.cleanup).toMatchObject({ status: "unverified" });
+    const detail = (stopped.cleanup as { detail: string }).detail;
+    expect(detail).toContain("/mnt/archil/project");
+    expect(detail).toContain("active");
+    expect(detail).toContain("this execution");
+    expect(detail).toContain(hold?.checkingUntil as string);
+    expect(h.delegations.revokes).toEqual([]);
+  });
+
+  it.skip("confirms cleanup for an abnormal ending once the listing shows the checkout gone", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE });
+    h.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "timed_out", exitCode: null, reason: "deadline" });
+    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 1, checkoutPaths: ["project"] }));
+    expect(checkoutOf(result).hold).toEqual({ state: "released" });
+    expect(result.cleanup).toMatchObject({ status: "confirmed" });
+  });
+
+  it.skip("reports releaseUnconfirmed with the reason once checking stops", async () => {
+    const h = harness({ releaseTiming: { ...FAST_RELEASE, windowMs: 100 } });
+    h.delegations.listFailure = new Error("disk API down");
+    h.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "timed_out", exitCode: null, reason: "deadline" });
+    const result = (await h.manager.execCommand(
+      execInput({ timeoutSeconds: 1, checkoutPaths: ["project"] }),
+    )) as Record<string, unknown>;
+    let page: Record<string, unknown> = {};
+    await until(async () => {
+      page = await h.manager.readProcess(read(result.executionId as string, { waitSeconds: 0 }));
+      return checkoutOf(page).hold?.state === "releaseUnconfirmed";
+    }, 5000);
+    expect(checkoutOf(page).hold?.reason).toContain("the delegation listing was unavailable: disk API down");
+    expect(page.cleanup).toMatchObject({ status: "unverified" });
+    expect(h.ledger.entries.size).toBe(1);
+  });
+});
+
+describe("ownership evidence", () => {
+  it.skip("records the requester a definitive conflict names and revokes its entries in any state", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE });
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [
+        { clientId: "holder", inodeId: 7, path: "project", isPending: false, isOrphaned: false },
+        { clientId: "4242", inodeId: 1, path: "/", isPending: false, isOrphaned: false },
+      ];
+      throw new ProviderError("conflict", "invalid_request: Delegation checkout timed out", null, {
+        requesterClientId: "4242",
+      });
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }));
+    expect(result).toMatchObject({ status: "failedToStart", startError: { code: "DELEGATION_CONFLICT" } });
+    expect(h.delegations.revokes).toEqual([{ clientId: "4242", inodeId: 1 }]);
+    expect(checkoutOf(result).hold).toEqual({ state: "released" });
+    expect(result.cleanup).toMatchObject({ status: "confirmed" });
+  });
+
+  it.skip("does not take a transport failure's requester as evidence", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "stream reset", null, { requesterClientId: "4242" });
+    };
+    await h.manager.execCommand(execInput({ timeoutSeconds: 1, checkoutPaths: ["project"] }));
+    const entry = [...h.ledger.entries.values()][0];
+    expect(entry?.release?.ownedClientIds ?? []).not.toContain("4242");
+  });
+
+  it.skip("records delegations observed at start only while the execution is still running", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [
+        { clientId: "mine", inodeId: 1, path: "project", isPending: false, isOrphaned: false },
+        { clientId: "queued", inodeId: 2, path: "project", isPending: true, isOrphaned: false },
+      ];
+      return process;
+    };
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Record<string, unknown>;
+    const executionId = started.executionId as string;
+    await until(() => h.ledger.events.includes(`delegations:${executionId}`));
+    expect(h.ledger.entries.get(executionId)?.delegations).toEqual([{ clientId: "mine", inodeId: 1 }]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+
+    const late = harness({ releaseTiming: FAST_RELEASE });
+    let releaseListing: () => void = () => undefined;
+    const listed = new Promise<void>((resolve) => {
+      releaseListing = resolve;
+    });
+    const list = late.delegations.list.bind(late.delegations);
+    let first = true;
+    late.delegations.list = async () => {
+      if (first) {
+        first = false;
+        await listed;
+      }
+      return list();
+    };
+    late.serverless.onStart = () => {
+      late.delegations.delegations = [
+        { clientId: "someone", inodeId: 3, path: "project", isPending: false, isOrphaned: false },
+      ];
+      return new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    };
+    const ended = (await late.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Record<
+      string,
+      unknown
+    >;
+    releaseListing();
+    expect(late.ledger.events).not.toContain(`delegations:${ended.executionId as string}`);
+  });
+});
+
+describe("release checking after an unknown outcome", () => {
+  it.skip("delays the first listing to the retry time while the command may still run", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "stream reset before confirmation");
+    };
+    const result = (await h.manager.execCommand(
+      execInput({ timeoutSeconds: 1, checkoutPaths: ["project"] }),
+    )) as Record<string, unknown>;
+    const page = await h.manager.readProcess(read(result.executionId as string, { waitSeconds: 0 }));
+    expect(page.status).toBe("unknown");
+    expect(checkoutOf(page).hold).toMatchObject({ state: "releasing" });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(h.delegations.listCalls).toBe(0);
+    expect(h.ledger.events).toContain(`release:${result.executionId as string}:outcome_unknown`);
+  });
+});
+
+describe("commit failure without a checkout", () => {
+  it.skip("names delegations of other clients in the durability detail and revokes nothing", async () => {
+    const h = harness();
+    h.delegations.delegations = [
+      { clientId: "implicit", inodeId: 1, path: "logs", isPending: false, isOrphaned: false },
+    ];
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", `${COMMIT_FAILURE_NOTICE}\n`)
+        .finishLater({ status: "completed", exitCode: 1, reason: null });
+    const result = await h.manager.execCommand(execInput());
+    expect(result.durability).toMatchObject({ status: "failed" });
+    const detail = (result.durability as { detail: string }).detail;
+    expect(detail).toContain(
+      "Archil lists write delegations on /mnt/archil/logs held by another client; list_processes includeCheckouts shows them.",
+    );
+    expect(h.delegations.revokes).toEqual([]);
+  });
+
+  it.skip("adds nothing when the listing fails", async () => {
+    const h = harness();
+    h.delegations.listFailure = new Error("disk API down");
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", `${COMMIT_FAILURE_NOTICE}\n`)
+        .finishLater({ status: "completed", exitCode: 1, reason: null });
+    const result = await h.manager.execCommand(execInput());
+    expect(result.durability).toMatchObject({ status: "failed" });
+    expect((result.durability as { detail: string }).detail).not.toContain("write delegations");
+  });
+
+  it.skip("enrols a checkout execution whose commit failed with reason commit_failed", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE });
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", `${COMMIT_FAILURE_NOTICE}\n`)
+        .finishLater({ status: "completed", exitCode: 1, reason: null });
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }));
+    expect(checkoutOf(result).hold).toEqual({ state: "released" });
+    expect(h.logger.events.find((event) => event.name === "checkout.release")?.fields).toMatchObject({
+      reason: "commit_failed",
+    });
+  });
+});
+
+describe("restart handoff", () => {
+  it.skip("monitors an inherited serverless entry with a future releaseCheckUntil instead of one pass", async () => {
+    const entry = inherited();
+    const h = harness({ releaseTiming: FAST_RELEASE, inheritedReleases: [entry] });
+    h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
+    const outcome = await reconcileLedger([entry], h.ledger, h.dedicated, new SilentLogger(), h.delegations);
+    expect(outcome).toEqual({ retired: 0, unresolved: 0 });
+    expect(h.ledger.events).not.toContain("failure:exe-old");
+    await until(() => h.delegations.revokes.length === 1 && h.delegations.delegations.length === 0, 5000);
+    await until(() => h.ledger.events.includes("remove:exe-old"), 5000);
+    expect(h.logger.events.find((event) => event.name === "checkout.release")?.fields).toMatchObject({
+      executionId: "exe-old",
+      reason: "restart",
+      outcome: "released",
+    });
+  });
+
+  it.skip("attributes a hold to an inherited execution in includeCheckouts", async () => {
+    const entry = inherited({ ownedClientIds: ["old"] });
+    const h = harness({ releaseTiming: { ...FAST_RELEASE, tickMs: 3_600_000 }, inheritedReleases: [entry] });
+    h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
+    const listing = await h.manager.listProcesses({
+      includeCompleted: true,
+      includeServerInfo: false,
+      includeCheckouts: true,
+      limit: 100,
+      verbose: false,
+    });
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil/project", state: "active", holder: { executionId: "exe-old" } }],
+      more: 0,
+    });
+  });
+
+  it.skip("gives an entry without releaseCheckUntil today's single startup attempt", async () => {
+    const h = harness();
+    const entry = inherited({ releaseCheckUntil: null });
+    h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
+    const outcome = await reconcileLedger([entry], h.ledger, h.dedicated, new SilentLogger(), h.delegations);
+    expect(outcome).toEqual({ retired: 0, unresolved: 0 });
+    expect(h.delegations.revokes).toEqual([{ clientId: "old", inodeId: 1 }]);
   });
 });

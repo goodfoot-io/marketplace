@@ -99,6 +99,83 @@ describe("selectOrphanedDelegations", () => {
   });
 });
 
+describe("selection with owned clients", () => {
+  it.skip("revokes an orphaned entry of an owned client wherever it is", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      ownedClientIds: ["mine"],
+      delegations: [
+        delegation({ clientId: "mine", inodeId: 1, path: "/mnt/archil/project" }),
+        delegation({ clientId: "mine", inodeId: 2, path: "/mnt/archil/elsewhere" }),
+      ],
+    });
+    expect(selection.targets).toEqual([
+      { clientId: "mine", inodeId: 1 },
+      { clientId: "mine", inodeId: 2 },
+    ]);
+    expect(selection.unresolved).toEqual([]);
+    expect(selection.held).toEqual([]);
+  });
+
+  it.skip("revokes every entry of a definitive start failure's requester, active or pending", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      ownedClientIds: ["requester"],
+      requesterClientId: "requester",
+      delegations: [
+        delegation({ clientId: "requester", inodeId: 1, isOrphaned: false }),
+        delegation({ clientId: "requester", inodeId: 2, path: "/", isOrphaned: false, isPending: true }),
+        delegation({ clientId: "holder", inodeId: 3, isOrphaned: false }),
+      ],
+    });
+    expect(selection.targets).toEqual([
+      { clientId: "requester", inodeId: 1 },
+      { clientId: "requester", inodeId: 2 },
+    ]);
+    expect(selection.targets).not.toContainEqual({ clientId: "holder", inodeId: 3 });
+    expect(selection.held).toEqual([]);
+  });
+
+  it.skip("treats an owned client's active entry as held by the execution and never revokes it", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [{ clientId: "mine", inodeId: 1 }],
+      ownedClientIds: ["mine"],
+      delegations: [delegation({ clientId: "mine", inodeId: 1, isOrphaned: false })],
+    });
+    expect(selection.targets).toEqual([]);
+    expect(selection.held).toEqual([{ path: "/mnt/archil/project", state: "active", holder: "execution" }]);
+  });
+
+  it.skip("lets an unknown client's active entry block release only when no owned client is known", () => {
+    const later = delegation({ clientId: "later", inodeId: 9, isOrphaned: false });
+    const known = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      ownedClientIds: ["mine"],
+      delegations: [later],
+    });
+    expect(known.targets).toEqual([]);
+    expect(known.held).toEqual([]);
+
+    const unknown = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      ownedClientIds: [],
+      delegations: [later],
+    });
+    expect(unknown.targets).toEqual([]);
+    expect(unknown.held).toEqual([{ path: "/mnt/archil/project", state: "active", holder: "unidentified" }]);
+  });
+});
+
 describe("releaseOrphanedDelegations", () => {
   it("revokes only selected orphaned pairs, verifies they are gone and reports success", async () => {
     const backend = new FakeDelegations();

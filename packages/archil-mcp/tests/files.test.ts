@@ -16,6 +16,7 @@ import { renderResult } from "../src/response-text.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
 import { TokenCodec } from "../src/tokens.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
+import { SilentLogger } from "./support/fakes.js";
 
 let s3: FakeS3;
 let files: FileTools;
@@ -2285,5 +2286,213 @@ describe("grep tells an append from a longer rewrite", () => {
       earlier: 0,
       files: [{ path: "/mnt/archil/wide/a.js", reason: "longLine" }],
     });
+  });
+});
+
+describe("waiting behind a checkout", () => {
+  const md5 = (text: string) => createHash("md5").update(text).digest("hex");
+
+  /**
+   * Refuse every PUT with Archil's write-delegation 409 while the hold lasts; reads pass through.
+   *
+   * @param held - The hold's switch
+   * @param held.value - Whether a checkout currently holds the path
+   */
+  function holdWrites(held: { value: boolean }): void {
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT" || !held.value) return false;
+      response.writeHead(409, { "content-type": "application/xml" });
+      response.end(
+        "<Error><Code>OperationAborted</Code><Message>The path /proj cannot be written because another client holds a write delegation. Release the delegation before retrying.</Message></Error>",
+      );
+      return true;
+    };
+  }
+
+  /**
+   * File tools on a virtual clock whose sleeps advance it and run `onSleep` first.
+   *
+   * @param onSleep - Called with each sleep and every sleep so far, before the clock advances
+   * @returns The tools, their clock, the recorded sleeps and the logger
+   */
+  function waitingTools(onSleep: (ms: number, slept: number[]) => void = () => undefined) {
+    const clock = { now: 1_000_000 };
+    const slept: number[] = [];
+    const logger = new SilentLogger();
+    const waiting = tools(
+      {},
+      {
+        now: () => clock.now,
+        logger,
+        sleep: async (ms) => {
+          slept.push(ms);
+          onSleep(ms, slept);
+          clock.now += ms;
+        },
+      },
+    );
+    return { waiting, clock, slept, logger };
+  }
+
+  async function failure(promise: Promise<unknown>): Promise<DomainError> {
+    try {
+      await promise;
+    } catch (error) {
+      if (error instanceof DomainError) return error;
+      throw error;
+    }
+    throw new Error("expected DomainError");
+  }
+
+  const puts = () => s3.requests.filter((request) => request.method === "PUT").length;
+
+  it.skip("fails at once without retrying when checkoutWaitSeconds is 0", async () => {
+    holdWrites({ value: true });
+    const { waiting, slept } = waitingTools();
+    const error = await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 0 }),
+    );
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    expect(puts()).toBe(1);
+    expect(slept).toEqual([]);
+    expect(error.context).not.toHaveProperty("attempts");
+  });
+
+  it.skip("writes once the hold clears, backing off from 1 s", async () => {
+    const held = { value: true };
+    holdWrites(held);
+    const { waiting, slept, logger } = waitingTools((_ms, sleeps) => {
+      if (sleeps.length === 2) held.value = false;
+    });
+    const result = await waiting.writeFile({
+      path: "proj/a.txt",
+      content: "x",
+      encoding: "utf8",
+      mode: 420,
+      checkoutWaitSeconds: 30,
+    });
+    expect(result).toMatchObject({ path: "/mnt/archil/proj/a.txt", contentMd5: md5("x") });
+    expect(slept).toEqual([1_000, 2_000]);
+    expect(logger.events.find((event) => event.name === "file.conflict_wait")?.fields).toMatchObject({
+      tool: "write_file",
+      path: "/mnt/archil/proj/a.txt",
+      waitSeconds: 30,
+      attempts: 3,
+      outcome: "written",
+    });
+  });
+
+  it.skip("re-reads after the wait, so a guarded write refuses the holder's change with FILE_CHANGED", async () => {
+    s3.put("proj/a.txt", "before\n");
+    const held = { value: true };
+    holdWrites(held);
+    const { waiting, logger } = waitingTools(() => {
+      s3.put("proj/a.txt", "holder wrote this\n");
+      held.value = false;
+    });
+    const error = await failure(
+      waiting.writeFile({
+        path: "proj/a.txt",
+        content: "mine\n",
+        encoding: "utf8",
+        mode: 420,
+        expectedEtag: md5("before\n"),
+        checkoutWaitSeconds: 30,
+      }),
+    );
+    expect(error.code).toBe("FILE_CHANGED");
+    expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("holder wrote this\n");
+    expect(logger.events.find((event) => event.name === "file.conflict_wait")?.fields).toMatchObject({
+      outcome: "changed",
+    });
+  });
+
+  it.skip("re-reads after the wait, so an edit whose text the holder removed fails with EDIT_NO_MATCH", async () => {
+    s3.put("proj/a.txt", "alpha\n");
+    const held = { value: true };
+    holdWrites(held);
+    const { waiting } = waitingTools(() => {
+      s3.put("proj/a.txt", "beta\n");
+      held.value = false;
+    });
+    const error = await failure(
+      waiting.editFile({
+        path: "proj/a.txt",
+        edits: [{ oldText: "alpha", newText: "gamma", replaceAll: false }],
+        checkoutWaitSeconds: 30,
+      }),
+    );
+    expect(error.code).toBe("EDIT_NO_MATCH");
+    expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("beta\n");
+  });
+
+  it.skip("applies an edit to the content the holder left", async () => {
+    s3.put("proj/a.txt", "alpha\n");
+    const held = { value: true };
+    holdWrites(held);
+    const { waiting } = waitingTools(() => {
+      s3.put("proj/a.txt", "alpha\nbeta\n");
+      held.value = false;
+    });
+    await waiting.editFile({
+      path: "proj/a.txt",
+      edits: [{ oldText: "alpha", newText: "gamma", replaceAll: false }],
+      checkoutWaitSeconds: 30,
+    });
+    expect(s3.objects.get("proj/a.txt")?.body.toString()).toBe("gamma\nbeta\n");
+  });
+
+  it.skip("never starts a retry with less than 10 s left, so 50 s of waiting cannot pass 50 s", async () => {
+    holdWrites({ value: true });
+    const { waiting, clock, slept, logger } = waitingTools();
+    const start = clock.now;
+    const error = await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 50 }),
+    );
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    expect(slept.slice(0, 3)).toEqual([1_000, 2_000, 4_000]);
+    expect(Math.max(...slept)).toBe(4_000);
+    expect(clock.now - start).toBeLessThanOrEqual(40_000);
+    expect(puts()).toBe(slept.length + 1);
+    expect(error.context).toEqual({ waitedSeconds: (clock.now - start) / 1000, attempts: slept.length + 1 });
+    expect(logger.events.find((event) => event.name === "file.conflict_wait")?.fields).toMatchObject({
+      outcome: "conflict",
+    });
+  });
+
+  it.skip("stops waiting when the request is cancelled and returns the last conflict", async () => {
+    holdWrites({ value: true });
+    const logger = new SilentLogger();
+    const waiting = tools({}, { logger });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 100);
+    const began = Date.now();
+    const error = await failure(
+      waiting.writeFile(
+        { path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 30 },
+        controller.signal,
+      ),
+    );
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    expect(Date.now() - began).toBeLessThan(900);
+    expect(logger.events.find((event) => event.name === "file.conflict_wait")?.fields).toMatchObject({
+      outcome: "cancelled",
+    });
+  });
+
+  it.skip("does not retry an error other than a delegation conflict", async () => {
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      response.writeHead(403, { "content-type": "application/xml" });
+      response.end("<Error><Code>AccessDenied</Code><Message>no</Message></Error>");
+      return true;
+    };
+    const { waiting, slept } = waitingTools();
+    const error = await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 30 }),
+    );
+    expect(error.code).not.toBe("DELEGATION_CONFLICT");
+    expect(puts()).toBe(1);
+    expect(slept).toEqual([]);
   });
 });

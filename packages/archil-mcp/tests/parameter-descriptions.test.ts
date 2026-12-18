@@ -116,6 +116,25 @@ describe("pinned guard descriptions", () => {
   });
 });
 
+describe("pinned checkout descriptions", () => {
+  it.each([
+    [
+      "write_file",
+      ["DELEGATION_CONFLICT", "defaults to 0", "fails at once", CAP, "reads the file again", "overwrites"],
+    ],
+    ["edit_file", ["DELEGATION_CONFLICT", "defaults to 0", "fails at once", CAP, "reads the file again", "edits"]],
+  ] as const)("%s checkoutWaitSeconds states the default, cap and re-check after the wait", (tool, tokens) => {
+    const text = description(tool, "checkoutWaitSeconds");
+    for (const token of [...tokens, "expectedEtag"]) expect(text, token).toContain(token);
+  });
+
+  it("list_processes includeCheckouts names the states, the holder and an unavailable listing", () => {
+    const text = description("list_processes", "includeCheckouts");
+    for (const token of ["active", "pending", "orphaned", "another client", "unavailable", "never as no holds"])
+      expect(text, token).toContain(token);
+  });
+});
+
 describe("description length", () => {
   it.each(TOOL_NAMES.map((tool) => [tool]))("keeps every %s parameter description within 600 characters", (tool) => {
     const schema = z.toJSONSchema(buildInputSchemas(DEFAULTS)[tool], { io: "input" }) as {

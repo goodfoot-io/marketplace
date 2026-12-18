@@ -83,6 +83,30 @@ describe("serverless checkout adapter", () => {
   });
 });
 
+describe("conflict requester", () => {
+  /**
+   * The conflict Archil returned in the live gate (main-26 note, run2), with
+   * the blocker completed from run1, whose blocker matched a listed clientId.
+   */
+  const QUEUE_TIMEOUT =
+    "invalid_request: Exec failed: Delegation checkout timed out. Server details: checkout of inode InodeId(0xffedc002) by client ClientIdV1(6466630794557318848) timed out after 12000 ms in the delegation queue; last observed blocker: target inode InodeId(0xffedc002) is delegated to client ClientIdV1(3420008345729305296)";
+
+  it.skip("extracts the requesting client, not the blocker, from a queue timeout", () => {
+    const failure = classify(new Error(QUEUE_TIMEOUT), { checkout: true });
+    expect(failure.kind).toBe("conflict");
+    expect(failure.requesterClientId).toBe("6466630794557318848");
+  });
+
+  it.skip("leaves the requester undefined when the message names none", () => {
+    expect(
+      classify(new Error("invalid_request: Exec failed: Delegation checkout timed out.")).requesterClientId,
+    ).toBeUndefined();
+    expect(
+      classify(new Error("container_failed: Exec failed: initialization failed")).requesterClientId,
+    ).toBeUndefined();
+  });
+});
+
 describe("host delegation adapter", () => {
   it("lists delegations and revokes an exact clientId/inodeId pair", async () => {
     const listDelegations = vi.fn(async () => [
