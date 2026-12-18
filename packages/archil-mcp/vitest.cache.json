@@ -10,6 +10,7 @@
     "packages/archil-mcp/tests/runtime.test.ts": [],
     "packages/archil-mcp/tests/exit-status.test.ts": [],
     "packages/archil-mcp/tests/ownership-store.test.ts": [],
+    "packages/archil-mcp/tests/execution-registry.test.ts": [],
     "packages/archil-mcp/tests/object-client.test.ts": [],
     "packages/archil-mcp/tests/files.test.ts": [],
     "packages/archil-mcp/tests/tail-pages.test.ts": [],
