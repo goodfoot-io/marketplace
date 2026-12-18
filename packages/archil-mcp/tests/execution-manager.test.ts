@@ -321,6 +321,35 @@ describe("admission", () => {
     running.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
+  it("names the one holder of a single slot in the singular", async () => {
+    const h = harness({ config: { maxConcurrentExecutions: 1 }, limits: { initialObservationSeconds: 0 } });
+    const running = new FakeProcess();
+    h.serverless.onStart = () => running;
+    await h.manager.execCommand(execInput({ command: "sleep 100" }));
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo second" })));
+    expect(error.message).toMatch(/^1 execution holds this server's slot \(limit 1\); no execution was created\. /u);
+    running.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("says a starting holder's start is in progress, not that it is running", async () => {
+    const h = harness({ config: { maxConcurrentExecutions: 1 }, limits: { initialObservationSeconds: 0 } });
+    let resolveStart: ((process: FakeProcess) => void) | undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        resolveStart = resolve;
+      });
+    const pending = (await h.manager.execCommand(execInput({ command: "sleep 100" }))) as Execution;
+    expect(pending.status).toBe("starting");
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo second" })));
+    expect(error.message).toMatch(
+      new RegExp(`${pending.executionId} \\(starting for \\d+ s, start in progress\\)`, "u"),
+    );
+    expect(error.context.holders).toEqual([expect.objectContaining({ status: "starting", slot: "starting" })]);
+    const process = new FakeProcess();
+    resolveStart?.(process);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
   it("names an ended execution whose cleanup is unconfirmed as holding its slot", async () => {
     const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
     h.dedicated.onCreate = (created) => {

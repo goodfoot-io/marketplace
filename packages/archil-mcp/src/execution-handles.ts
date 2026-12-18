@@ -32,11 +32,14 @@ export interface HandleCandidate {
   origin: "adopted" | "peer" | null;
 }
 
-/** Recovery when a near miss is offered: the caller decides; the server never picks for it. */
-const NEAR_MISS_RECOVERY =
-  "If that is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.";
+/**
+ * Recovery when a near miss is offered: the caller decides; the server never picks for it. The
+ * warning not to restart the command stays with the default recovery, for a reference nothing
+ * retained is close to.
+ */
+const NEAR_MISS_RECOVERY = "If that is the execution you meant, retry with its ID. Otherwise use list_processes.";
 const NEAR_MISSES_RECOVERY =
-  "If one of them is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.";
+  "If one of them is the execution you meant, retry with its ID. Otherwise use list_processes.";
 
 /** The record a reference resolved to, and which rule matched it. */
 export type HandleMatch<T> = { kind: "exact" | "label" | "suffix"; target: T };

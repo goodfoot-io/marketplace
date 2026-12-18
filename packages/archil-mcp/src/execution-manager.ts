@@ -1375,7 +1375,11 @@ export class ExecutionManager {
     const now = Date.now();
     const limit = this.deps.config.maxConcurrentExecutions;
     const slots = holding.map((record) => ({ ...this.holderOf(record, now), slot: slotReason(record) }));
-    const lead = `${holding.length} executions hold this server's slots (limit ${limit}); no execution was created.`;
+    const holds =
+      holding.length === 1
+        ? "1 execution holds this server's slot"
+        : `${holding.length} executions hold this server's slots`;
+    const lead = `${holds} (limit ${limit}); no execution was created.`;
     const meaning = ` An execution holds its slot while it runs and after it ends until its output is closed and its cleanup confirmed ("unresolved"); one whose outcome is unknown holds it until ${UNKNOWN_SLOT_GRACE_MS / 1000} s after its deadline (serverless) or until its environment is deleted (dedicated).`;
     let message = "";
     for (let shown = CAPACITY_HOLDERS_SHOWN; shown >= 0; shown--) {
@@ -5100,8 +5104,9 @@ function serverlessStartErrorCode(record: ExecutionRecord, failure: ProviderErro
 }
 
 /** Why an execution still holds a concurrency slot. */
-type SlotReason = "running" | "cleanupPending" | "unknownUntilDeadline" | "unknownUntilDeleted";
+type SlotReason = "starting" | "running" | "cleanupPending" | "unknownUntilDeadline" | "unknownUntilDeleted";
 const SLOT_REASON_TEXT: Readonly<Record<SlotReason, string>> = {
+  starting: "start in progress",
   running: "running",
   cleanupPending: "ended, cleanup not yet confirmed",
   unknownUntilDeadline: `outcome unknown, held until ${UNKNOWN_SLOT_GRACE_MS / 1000} s after its deadline`,
@@ -5109,7 +5114,7 @@ const SLOT_REASON_TEXT: Readonly<Record<SlotReason, string>> = {
 };
 
 function slotReason(record: ExecutionRecord): SlotReason {
-  if (record.status === "starting" || record.status === "running") return "running";
+  if (record.status === "starting" || record.status === "running") return record.status;
   if (record.status === "unknown")
     return record.route === "serverless" ? "unknownUntilDeadline" : "unknownUntilDeleted";
   return "cleanupPending";

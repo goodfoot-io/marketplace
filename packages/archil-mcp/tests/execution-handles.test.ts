@@ -131,9 +131,7 @@ describe("resolveHandleReference", () => {
     expect(error.message).toBe(
       'No execution matches exe-aaa-0123456789abcdeg; did you mean exe-aaa-0123456789abcdef ("nightly build", running)?',
     );
-    expect(error.recovery).toBe(
-      "If that is the execution you meant, retry with its ID. Otherwise use list_processes; do not restart the command automatically.",
-    );
+    expect(error.recovery).toBe("If that is the execution you meant, retry with its ID. Otherwise use list_processes.");
     expect(error.context).toEqual({ candidates: [a, far], suggestedExecutionId: a.executionId });
   });
 
@@ -144,7 +142,9 @@ describe("resolveHandleReference", () => {
     expect(error.message).toBe(
       "No execution matches exe-aaa-0123456789abcdeg; did you mean one of exe-aaa-0123456789abcdee (running), exe-aaa-0123456789abcdef (running)?",
     );
-    expect(error.recovery).toContain("If one of them is the execution you meant, retry with its ID.");
+    expect(error.recovery).toBe(
+      "If one of them is the execution you meant, retry with its ID. Otherwise use list_processes.",
+    );
     expect(error.context.suggestedExecutionId).toBeUndefined();
     expect(error.context.candidates).toEqual([b, a]);
   });
