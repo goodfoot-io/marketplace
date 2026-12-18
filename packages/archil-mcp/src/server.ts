@@ -114,8 +114,20 @@ export interface ServerDependencies {
 /** The protocol era an instance serves: `legacy` for 2025-era `initialize` sessions, `modern` for 2026-07-28. */
 export type ServerEra = "legacy" | "modern";
 
+/**
+ * What a handler records about its call beyond its answer: the execution a
+ * task handle follows, which the handle itself does not carry.
+ */
+interface CallNote {
+  taskExecutionId?: string;
+}
+
 /** A tool's handler: a structured result to render, or a task handle returned to the client as is. */
-type Handler = (input: unknown, ctx: ServerContext) => Promise<Record<string, unknown> | TaskToolResult>;
+type Handler = (
+  input: unknown,
+  ctx: ServerContext,
+  note: CallNote,
+) => Promise<Record<string, unknown> | TaskToolResult>;
 
 /**
  * Builds the MCP server for one protocol era and registers every tool. Each
@@ -130,6 +142,7 @@ type Handler = (input: unknown, ctx: ServerContext) => Promise<Record<string, un
  */
 export function createServer(deps: ServerDependencies, era: ServerEra): McpServer {
   const schemas = buildInputSchemas(deps.defaults);
+  const labelSchema = schemas.exec_command.shape.label;
   const guideFor = createArgumentGuide(schemas);
   const limits: ToolResultLimits = {
     resultBytes: deps.resultBytes ?? DEFAULT_LIMITS.resultBytes,
@@ -152,13 +165,14 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
   );
 
   const handlers: Record<ToolName, Handler> = {
-    exec_command: async (input, ctx) => {
+    exec_command: async (input, ctx, note) => {
       const parsed = schemas.exec_command.parse(input);
       const executions = await manager();
       // Only a request that declares the Tasks extension may be answered with a task.
       if (tasks === null || !declaresTasksExtension(ctx)) return executions.execCommand(parsed, ctx.mcpReq.signal);
       const outcome = await executions.execCommandOrTask(parsed, ctx.mcpReq.signal);
       if (outcome.kind === "result") return outcome.result;
+      note.taskExecutionId = outcome.executionId;
       return tasks.create(ctx, { context: { executionId: outcome.executionId } });
     },
     read_process: async (input, ctx) => {
@@ -231,6 +245,7 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
         const started = Date.now();
         let answer: Record<string, unknown> | TaskToolResult;
         let isError = false;
+        const note: CallNote = {};
         const token = ctx.mcpReq._meta?.progressToken;
         const stopProgress =
           token === undefined
@@ -245,7 +260,7 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           const surrogate = unpairedSurrogatePath(input, []);
           if (surrogate !== null)
             throw new DomainError("INVALID_ARGUMENT", `${surrogate} contains an unpaired Unicode surrogate.`);
-          answer = await handler(input, ctx);
+          answer = await handler(input, ctx, note);
         } catch (error) {
           isError = true;
           answer = toErrorResult(error, guide);
@@ -253,16 +268,20 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
           // A task answer ends progress too: the client follows the task from here.
           stopProgress();
         }
+        const requestedLabel = name === "exec_command" ? labelSchema.safeParse(labelOf(input)).data : undefined;
         if (isTaskResult(answer)) {
-          deps.logger.event("tool.call", { tool: name, outcome: "task", code: null, elapsedMs: Date.now() - started });
+          deps.logger.event("tool.call", {
+            tool: name,
+            elapsedMs: Date.now() - started,
+            ...callOutcome(name, { kind: "task", executionId: note.taskExecutionId }, requestedLabel),
+          });
           return answer;
         }
         const rendered = toCallToolResult(answer, isError, limits);
         deps.logger.event("tool.call", {
           tool: name,
-          outcome: rendered.code === null ? "ok" : "error",
-          code: rendered.code,
           elapsedMs: Date.now() - started,
+          ...callOutcome(name, { kind: "result", result: answer, code: rendered.code }, requestedLabel),
           ...(rendered.code === null ? callMetrics(name, answer) : {}),
         });
         return rendered.result;
@@ -270,6 +289,97 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
     );
   }
   return server;
+}
+
+/** Tools whose calls concern one execution, so their `tool.call` record names it. */
+const EXECUTION_TOOLS: ReadonlySet<ToolName> = new Set([
+  "exec_command",
+  "read_process",
+  "write_stdin",
+  "terminate_process",
+]);
+
+/** How a call was answered, as {@link callOutcome} reads it. */
+export type CallAnswer =
+  | {
+      kind: "result";
+      /** The structured result or error result the handler produced. */
+      result: Record<string, unknown>;
+      /** The error code the rendered result carries, or null for a success. */
+      code: string | null;
+    }
+  | {
+      kind: "task";
+      /** The execution the task handle follows. */
+      executionId: string | undefined;
+    };
+
+/**
+ * The `tool.call` fields that say how a call ended and which execution it
+ * concerned. `outcome` is `error` when the rendered result carries a code,
+ * and also when `exec_command` answers with an execution that failed to
+ * start, whose `startError.code` becomes the code: the call returned a
+ * result, but the command never ran. Reading an already-failed execution
+ * later succeeds as a call and stays `ok`. For the four execution tools,
+ * `executionId` and `label` come from the answer (an error result carries
+ * its context at the top level), the label otherwise from the validated
+ * `exec_command` input; a task names the execution it follows. Only these
+ * fields are read, so the command text and other input never reach the log.
+ *
+ * @param name - Tool that was called
+ * @param answer - The handler's result and its rendered code, or the task it answered with
+ * @param requestedLabel - The `exec_command` label, once validated; undefined for other tools or none
+ * @returns `outcome` and `code`, plus `executionId` and `label` when known
+ */
+export function callOutcome(
+  name: ToolName,
+  answer: CallAnswer,
+  requestedLabel: string | undefined,
+): Record<string, unknown> {
+  if (answer.kind === "task")
+    return {
+      outcome: "task",
+      code: null,
+      ...(answer.executionId === undefined ? {} : { executionId: answer.executionId }),
+      ...(requestedLabel === undefined ? {} : { label: requestedLabel }),
+    };
+  const { result } = answer;
+  const failedStart = name === "exec_command" && result.status === "failedToStart";
+  const fields: Record<string, unknown> = {
+    outcome: answer.code !== null || failedStart ? "error" : "ok",
+    code: answer.code ?? (failedStart ? (stringField(result.startError, "code") ?? null) : null),
+  };
+  if (!EXECUTION_TOOLS.has(name)) return fields;
+  const executionId = stringField(result, "executionId");
+  const label = stringField(result, "label") ?? requestedLabel;
+  return {
+    ...fields,
+    ...(executionId === undefined ? {} : { executionId }),
+    ...(label === undefined ? {} : { label }),
+  };
+}
+
+/**
+ * A string field of a value that may not be an object.
+ *
+ * @param value - Object to read, or anything else
+ * @param key - Field name
+ * @returns The field when it is a string, else undefined
+ */
+function stringField(value: unknown, key: string): string | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const field = (value as Record<string, unknown>)[key];
+  return typeof field === "string" ? field : undefined;
+}
+
+/**
+ * The raw `label` argument of a call, before validation.
+ *
+ * @param input - The call's arguments
+ * @returns The `label` field, or undefined
+ */
+function labelOf(input: unknown): unknown {
+  return typeof input === "object" && input !== null ? (input as Record<string, unknown>).label : undefined;
 }
 
 /**

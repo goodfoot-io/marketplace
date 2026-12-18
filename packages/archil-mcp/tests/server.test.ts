@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { type Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import manifest from "../package.json" with { type: "json" };
+import { ProviderError } from "../src/adapters/types.js";
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { contractVersion } from "../src/contract-version.js";
 import { TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
@@ -615,6 +616,127 @@ describe("native read metrics", () => {
     } finally {
       await s3.stop();
     }
+  });
+});
+
+describe("tool.call outcomes", () => {
+  const toolCalls = (connection: Connection) =>
+    connection.harness.logger.events.filter((event) => event.name === "tool.call").map((event) => event.fields);
+
+  it("logs a start refused by a held checkout as an error with its code, execution and label", async () => {
+    const connection = await connect();
+    const { client, harness } = connection;
+    harness.delegations.delegations = [
+      { clientId: "holder", inodeId: 7, path: "project", isPending: false, isOrphaned: false },
+    ];
+    harness.serverless.onStart = () => {
+      throw new ProviderError(
+        "conflict",
+        "invalid_request: Exec failed: Delegation checkout timed out. Server details: timed out after 5000 ms",
+      );
+    };
+    const result = await call(client, "exec_command", {
+      command: "make secret-command-marker",
+      label: "Build the site",
+      checkoutPaths: ["project"],
+      timeoutSeconds: 60,
+    });
+    // The refused start is an execution result the caller reads, not a failed call.
+    expect(result.isError).toBeUndefined();
+    const executionId = executionIdOf(textOf(result));
+    expect(toolCalls(connection)).toEqual([
+      {
+        tool: "exec_command",
+        outcome: "error",
+        code: "DELEGATION_CONFLICT",
+        elapsedMs: expect.any(Number),
+        executionId,
+        label: "Build the site",
+      },
+    ]);
+    expect(JSON.stringify(harness.logger.events)).not.toContain("secret-command-marker");
+  });
+
+  it("logs a successful start and a read by label with the resolved execution ID", async () => {
+    const connection = await connect();
+    const { client, harness } = connection;
+    const process = new FakeProcess();
+    harness.serverless.onStart = () => process;
+    const started = textOf(
+      await call(client, "exec_command", {
+        command: "sleep 100",
+        label: "watcher",
+        timeoutSeconds: 60,
+        waitSeconds: 0,
+      }),
+    );
+    const executionId = executionIdOf(started);
+    expect((await call(client, "read_process", { executionId: "watcher", waitSeconds: 0 })).isError).not.toBe(true);
+    harness.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const unlabelled = textOf(await call(client, "exec_command", { command: "true", timeoutSeconds: 60 }));
+    expect(toolCalls(connection)).toEqual([
+      { tool: "exec_command", outcome: "ok", code: null, elapsedMs: expect.any(Number), executionId, label: "watcher" },
+      { tool: "read_process", outcome: "ok", code: null, elapsedMs: expect.any(Number), executionId, label: "watcher" },
+      {
+        tool: "exec_command",
+        outcome: "ok",
+        code: null,
+        elapsedMs: expect.any(Number),
+        executionId: executionIdOf(unlabelled),
+      },
+    ]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("takes the execution from an error's context, and names none for an unknown handle", async () => {
+    const connection = await connect();
+    const { client, harness } = connection;
+    const process = new FakeProcess();
+    harness.serverless.onStart = () => process;
+    const executionId = executionIdOf(
+      textOf(await call(client, "exec_command", { command: "sleep 100", timeoutSeconds: 60, waitSeconds: 0 })),
+    );
+    expect((await call(client, "write_stdin", { executionId, data: "x" })).isError).toBe(true);
+    expect((await call(client, "read_process", { executionId: "no-such-label" })).isError).toBe(true);
+    expect(toolCalls(connection).slice(1)).toEqual([
+      {
+        tool: "write_stdin",
+        outcome: "error",
+        code: "STDIN_UNAVAILABLE",
+        elapsedMs: expect.any(Number),
+        executionId,
+      },
+      { tool: "read_process", outcome: "error", code: "EXECUTION_NOT_FOUND", elapsedMs: expect.any(Number) },
+    ]);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("logs a call answered with a task with the execution the task follows", async () => {
+    const connection = await connectServer({ era: "modern", declareTasks: true });
+    const { harness, tasks } = connection;
+    if (tasks === undefined) throw new Error("the client declares no tasks");
+    const process = new FakeProcess();
+    harness.serverless.onStart = () => process;
+    const outcome = await tasks.callTool({
+      name: "exec_command",
+      arguments: { command: "sleep 30 # secret-command-marker", label: "slow", timeoutSeconds: 60, waitSeconds: 0 },
+    });
+    expect(outcome.kind).toBe("task");
+    const created = harness.logger.events.find((event) => event.name === "task.created")?.fields;
+    expect(created?.executionId).toEqual(expect.stringMatching(/^exe-/u));
+    expect(toolCalls(connection)).toEqual([
+      {
+        tool: "exec_command",
+        outcome: "task",
+        code: null,
+        elapsedMs: expect.any(Number),
+        executionId: created?.executionId,
+        label: "slow",
+      },
+    ]);
+    expect(JSON.stringify(harness.logger.events)).not.toContain("secret-command-marker");
+    process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 });
 

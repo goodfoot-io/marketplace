@@ -1189,6 +1189,7 @@ describe("rule 9: task events", () => {
       outcome: "task",
       code: null,
       elapsedMs: expect.any(Number),
+      executionId: events(harness, "task.created")[0]?.fields.executionId,
     });
     expect(events(harness, "task.completed")[0]?.fields).toMatchObject({ status: "cancelled" });
     expect(JSON.stringify(harness.logger.events.filter((event) => event.name.startsWith("task.")))).not.toContain(
