@@ -32,9 +32,28 @@ import {
   type ServerlessBackend,
 } from "./adapters/types.js";
 import { CHECKOUT_QUEUE_MS, delegationWorkspacePath, normalizeCheckoutPaths } from "./checkout.js";
-import type { ReleaseTiming } from "./checkout-release.js";
+import {
+  CheckoutReleaseMonitor,
+  inheritedDescriptor,
+  intentReleaseCheckUntil,
+  monitoredAfterRestart,
+  OUTCOME_RETRY_MS,
+  RELEASE_WINDOW_MS,
+  type ReleaseDescriptor,
+  type ReleaseReason,
+  type ReleaseSettlement,
+  type ReleaseTiming,
+} from "./checkout-release.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
-import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
+import type {
+  CheckoutHold,
+  ExecInput,
+  ListInput,
+  ReadInput,
+  SERVER_LIMIT_NAMES,
+  TerminateInput,
+  WriteInput,
+} from "./contracts.js";
 import { type DelegationReleaseResult, releaseOrphanedDelegations } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { decodeContent } from "./files.js";
@@ -336,8 +355,16 @@ interface ExecutionRecord {
   checkoutPaths: string[];
   /** Disk-root-relative checkout paths for the serverless mount. */
   checkoutRelative: string[];
-  /** Delegation IDs recorded for this execution when the provider exposed them. */
+  /** Delegation IDs recorded for this execution when the provider exposed them, or observed at its start. */
   delegationIds: LedgerDelegation[];
+  /** The requester `ClientIdV1(…)` a definitive start failure named, evidence of this execution's client. */
+  requesterClientId: string | null;
+  /** Whether Archil's listing has confirmed the checkout released; null while starting or without checkout. */
+  hold: CheckoutHold | null;
+  /** The ending that enrolled the checkout for release checking; null before it ended. */
+  releaseReason: ReleaseReason | null;
+  /** The last cleanup detail written to the ledger as a failure, so an unchanged one is not written again. */
+  ledgerFailure: string | null;
   /** Whether this execution has a live ownership-ledger entry. */
   ledgerRecorded: boolean;
   /** Provider-reported status of the command process, when an exit was observed. */
@@ -346,8 +373,6 @@ interface ExecutionRecord {
   checkinFailure: string | null;
   /** Dedicated sandbox deletion was confirmed; only delegation cleanup remains. */
   environmentDeleted: boolean;
-  /** Do not retry background cleanup before this time (unknown provider outcome). */
-  cleanupRetryAfter: number | null;
   /** The last bytes of the command's stderr (its terminal output with a terminal), where Archil reports a failed commit. */
   errorTail: Uint8Array;
   watchdog: NodeJS.Timeout | null;
@@ -532,6 +557,9 @@ export class ExecutionManager {
   private globalPendingInput = 0;
   private admitting = true;
   private reconcileTimer: NodeJS.Timeout | null = null;
+  /** Confirms checkout release for every ending; null without a host delegation backend. */
+  private readonly releases: CheckoutReleaseMonitor | null;
+  private readonly releaseWindowMs: number;
   private sequence = 0;
   private nextCursorHandle = 1;
 
@@ -547,6 +575,35 @@ export class ExecutionManager {
     deps.spool.setReclaimer(() => this.reclaimTranscript());
     this.reconcileTimer = setInterval(() => void this.reconcileUnresolved(), RECONCILE_INTERVAL_MS);
     this.reconcileTimer.unref();
+    this.releaseWindowMs = deps.releaseTiming?.windowMs ?? RELEASE_WINDOW_MS;
+    this.releases =
+      deps.delegations === undefined
+        ? null
+        : new CheckoutReleaseMonitor({
+            delegations: deps.delegations,
+            ledger: {
+              recordRelease: (executionId, release) => {
+                // A dedicated entry tracks its sandbox too; its release is not carried across restarts.
+                if (this.records.get(executionId)?.route === "dedicated") return;
+                deps.ownership.recordRelease?.(executionId, release);
+              },
+              remove: (executionId) => {
+                const record = this.records.get(executionId);
+                // Sandbox retirement owns a dedicated entry; it is removed once the sandbox is deleted.
+                if (record?.route === "dedicated") return;
+                deps.ownership.remove(executionId);
+                if (record !== undefined) record.ledgerRecorded = false;
+              },
+            },
+            logger: deps.logger,
+            ...(deps.releaseTiming === undefined ? {} : { timing: deps.releaseTiming }),
+            onChange: (executionId, hold, settlement, seen) => this.holdChanged(executionId, hold, settlement, seen),
+          });
+    const now = Date.now();
+    for (const entry of deps.inheritedReleases ?? []) {
+      const descriptor = inheritedDescriptor(entry, now);
+      if (descriptor !== null) this.releases?.adopt(descriptor);
+    }
   }
 
   get instanceId(): string {
@@ -928,11 +985,14 @@ export class ExecutionManager {
       checkoutPaths: checkoutPaths.map((path) => path.absolute),
       checkoutRelative: checkoutPaths.map((path) => path.relative),
       delegationIds: [],
+      requesterClientId: null,
+      hold: null,
+      releaseReason: null,
+      ledgerFailure: null,
       ledgerRecorded: false,
       providerExitStatus: null,
       checkinFailure: null,
       environmentDeleted: false,
-      cleanupRetryAfter: null,
       errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),
@@ -1077,12 +1137,10 @@ export class ExecutionManager {
       if (failure.kind === "transport") {
         this.markUnknown(record, `Starting the execution got no clear answer: ${failure.message}`);
         record.durability = { status: "unverified", detail: "The execution may have run; its writes are unconfirmed." };
-        if (checkout)
-          this.markServerlessCheckoutPending(
-            record,
-            "The start outcome is unknown; checkout cleanup is pending.",
-            record.deadlineAt + 60_000,
-          );
+        if (checkout) {
+          this.markServerlessCheckoutPending(record, "The start outcome is unknown; checkout cleanup is pending.");
+          await this.enrolCheckout(record, "outcome_unknown", true);
+        }
         this.releaseUnknownAtDeadline(record);
         return;
       }
@@ -1092,7 +1150,8 @@ export class ExecutionManager {
       const joined = conflict === "" || /[.!?]$/u.test(message) ? `${message}${conflict}` : `${message}.${conflict}`;
       this.failStart(record, code, joined);
       record.durability = { status: "notApplicable", detail: "The command never ran." };
-      if (checkout) await this.cleanupServerlessDelegations(record, "start_failure", { ignoreActive: true });
+      record.requesterClientId = failure.requesterClientId ?? null;
+      if (checkout) await this.enrolCheckout(record, "start_failure");
       this.finalize(record);
       return;
     }
@@ -1104,11 +1163,12 @@ export class ExecutionManager {
           reason: errorMessage(error),
         }),
       );
-      if (checkout) await this.cleanupServerlessDelegations(record, "abandoned");
+      if (checkout) await this.enrolCheckout(record, "abandoned");
       return;
     }
     record.process = process;
     this.markRunning(record);
+    if (checkout) void this.observeDelegations(record);
     // A stop that arrived while the command was being submitted found no process to kill.
     if (record.stopRequested !== null) void this.stopServerless(record, record.stopRequested);
     void this.pumpInput(record);
@@ -1132,7 +1192,7 @@ export class ExecutionManager {
       // An accepted kill closes the stream without an exit frame: the provider stops the command and its environment.
       if (record.kill !== null && (await record.kill)) {
         this.recordStopped(record);
-        if (checkout) await this.cleanupServerlessDelegations(record, "stopped");
+        if (checkout) await this.enrolCheckout(record, "stopped");
         this.finalize(record);
         return;
       }
@@ -1140,21 +1200,28 @@ export class ExecutionManager {
       record.stopReason = "interrupted";
       record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
       this.failQueuedInput(record, "The connection to the execution was lost.");
-      if (checkout)
+      if (checkout) {
         this.markServerlessCheckoutPending(
           record,
           "The connection was lost before the exit was observed; checkout cleanup is pending.",
-          record.deadlineAt + 60_000,
         );
+        await this.enrolCheckout(record, "outcome_unknown", true);
+      }
       this.releaseUnknownAtDeadline(record);
       return;
     }
     this.recordExit(record, exit);
     this.failQueuedInput(record, "The execution ended before the input was delivered.");
     if (exit.status === "completed" && record.status === "exited") this.recordCommit(record);
+    if (record.durability.status === "failed" && !checkout) await this.noteUnattributedHolds(record);
     if (checkout) {
-      if (exit.status === "completed") this.releaseLedger(record);
-      else await this.cleanupServerlessDelegations(record, "abnormal_exit");
+      const reason: ReleaseReason =
+        exit.status !== "completed"
+          ? "abnormal_exit"
+          : record.durability.status === "failed"
+            ? "commit_failed"
+            : "exit";
+      await this.enrolCheckout(record, reason);
     }
     this.finalize(record);
   }
@@ -1235,6 +1302,7 @@ export class ExecutionManager {
     this.deps.ownership.recordIntent(record.executionId, new Date(record.deadlineAt).toISOString(), {
       route: "serverless",
       checkoutPaths: record.checkoutPaths,
+      releaseCheckUntil: new Date(intentReleaseCheckUntil(record.deadlineAt)).toISOString(),
     });
     record.ledgerRecorded = true;
   }
@@ -1245,63 +1313,209 @@ export class ExecutionManager {
     record.ledgerRecorded = false;
   }
 
-  private markServerlessCheckoutPending(record: ExecutionRecord, detail: string, retryAfter: number | null): void {
+  private markServerlessCheckoutPending(record: ExecutionRecord, detail: string): void {
     record.cleanup = { status: "unverified", detail };
-    record.cleanupRetryAfter = retryAfter;
     this.touch(record);
   }
 
-  private recordDelegationCleanupFailure(record: ExecutionRecord, reason: string): void {
-    const detail = boundErrorDetail(reason);
-    record.cleanup = { status: "unverified", detail };
-    record.cleanupRetryAfter = null;
-    if (record.ledgerRecorded) this.deps.ownership.recordCleanupFailure(record.executionId, detail);
-    this.deps.logger.event("delegation.cleanup_failed", { executionId: record.executionId, reason: detail });
-    this.touch(record);
+  /**
+   * Record that the ledger keeps an entry whose cleanup is not confirmed, once per distinct reason.
+   *
+   * @param record - Execution whose cleanup is unconfirmed
+   * @param detail - The cleanup detail now reported
+   */
+  private recordLedgerFailure(record: ExecutionRecord, detail: string): void {
+    if (!record.ledgerRecorded || record.ledgerFailure === detail) return;
+    record.ledgerFailure = detail;
+    this.deps.ownership.recordCleanupFailure(record.executionId, detail);
   }
 
-  private async cleanupServerlessDelegations(
-    record: ExecutionRecord,
-    reason: string,
-    options: { ignoreActive?: boolean } = {},
-  ): Promise<void> {
+  /**
+   * Hand an ended checkout execution to the release monitor and wait for its
+   * inline check, so the ending's own result usually reports `released`.
+   * An execution whose command may still be running is checked only from the
+   * retry time, `deadlineAt + 60 s`.
+   *
+   * @param record - Execution with checkout paths that just ended
+   * @param reason - The ending, as the `checkout.release` event names it
+   * @param delayed - Whether the command may still be running, so checking waits
+   */
+  private async enrolCheckout(record: ExecutionRecord, reason: ReleaseReason, delayed = false): Promise<void> {
     if (record.checkoutPaths.length === 0) return;
-    const backend = this.deps.delegations;
-    if (backend === undefined) {
-      this.recordDelegationCleanupFailure(record, "host delegation cleanup is unavailable");
-      return;
-    }
-    const result = await releaseOrphanedDelegations(backend, {
-      route: "serverless",
-      checkoutPaths: record.checkoutPaths,
-      recordedIds: record.delegationIds,
-      ...(options.ignoreActive === true ? { ignoreActive: true } : {}),
-    });
-    if (result.ok) {
-      record.cleanup = {
-        status: "confirmed",
-        detail: `The serverless execution ended abnormally (${reason}); checkout cleanup confirmed: ${result.detail}.`,
+    record.releaseReason = reason;
+    if (record.route === "serverless" && reason !== "exit" && record.durability.status === "confirmed")
+      record.durability = {
+        status: "unverified",
+        detail:
+          "The serverless execution's environment ended abnormally; its writes may not have been durably committed.",
       };
-      record.cleanupRetryAfter = null;
-      this.releaseLedger(record);
-      if (record.durability.status === "confirmed")
-        record.durability = {
-          status: "unverified",
-          detail:
-            "The serverless execution's environment ended abnormally; its writes may not have been durably committed.",
-        };
-      this.deps.logger.event("delegation.cleanup_succeeded", {
-        executionId: record.executionId,
-        reason,
-        revoked: result.revoked,
-      });
+    if (this.releases === null) {
+      record.hold = {
+        state: "releaseUnconfirmed",
+        reason: "the host delegation listing is unavailable to this server",
+      };
+      if (record.route === "serverless" && reason !== "exit") {
+        record.cleanup = { status: "unverified", detail: "host delegation cleanup is unavailable" };
+        this.recordLedgerFailure(record, record.cleanup.detail);
+      }
       this.touch(record);
       return;
     }
-    this.recordDelegationCleanupFailure(
-      record,
-      `The serverless execution ended abnormally (${reason}) and its checkout delegations could not be released: ${result.detail}`,
-    );
+    if (record.route === "serverless" && reason !== "exit" && !delayed)
+      record.cleanup = {
+        status: "inProgress",
+        detail: "Checking Archil's delegation listing for the checkout's release.",
+      };
+    const now = Date.now();
+    const checkFrom = delayed ? Math.max(now, record.deadlineAt + OUTCOME_RETRY_MS) : now;
+    const owned = new Set(record.delegationIds.map((delegation) => delegation.clientId));
+    if (record.requesterClientId !== null) owned.add(record.requesterClientId);
+    const descriptor: ReleaseDescriptor = {
+      executionId: record.executionId,
+      label: record.label,
+      route: record.route,
+      checkoutPaths: [...record.checkoutPaths],
+      recordedIds: record.delegationIds.map((delegation) => ({ ...delegation })),
+      ownedClientIds: [...owned],
+      requesterClientId: record.requesterClientId,
+      reason,
+      endedAt: now,
+      checkFrom,
+      checkUntil: checkFrom + this.releaseWindowMs,
+    };
+    await this.releases.enrol(descriptor);
+  }
+
+  /**
+   * Reflect a release monitor change on the execution's record: its hold,
+   * and for an abnormal serverless ending its cleanup, which is confirmed
+   * only once the hold is released.
+   *
+   * @param executionId - Execution whose hold changed
+   * @param hold - The new hold
+   * @param settlement - The final outcome, once checking ended
+   * @param seen - What the latest check saw, when it found the checkout still held or could not list
+   */
+  private holdChanged(
+    executionId: string,
+    hold: CheckoutHold,
+    settlement: ReleaseSettlement | null,
+    seen: string | null,
+  ): void {
+    const record = this.records.get(executionId);
+    if (record === undefined) return;
+    record.hold = hold;
+    const reason = record.releaseReason;
+    if (record.route === "serverless" && reason !== null && reason !== "exit") {
+      const ending = `The serverless execution ended abnormally (${reason})`;
+      if (hold.state === "released") {
+        const revoked = settlement?.revoked ?? 0;
+        record.cleanup = {
+          status: "confirmed",
+          detail: `${ending}; Archil's delegation listing confirms its checkout released${
+            revoked > 0 ? ` after ${revoked} orphaned delegation(s) were revoked` : ""
+          }.`,
+        };
+        this.deps.logger.event("delegation.cleanup_succeeded", { executionId, reason, revoked });
+      } else if (hold.state === "releaseUnconfirmed") {
+        record.cleanup = {
+          status: "unverified",
+          detail: boundErrorDetail(`${ending}; its checkout release is unconfirmed: ${hold.reason}.`),
+        };
+        this.recordLedgerFailure(record, record.cleanup.detail);
+        this.deps.logger.event("delegation.cleanup_failed", { executionId, reason: hold.reason });
+      } else if (hold.state === "releasing" && seen !== null) {
+        record.cleanup = {
+          status: "unverified",
+          detail: boundErrorDetail(
+            `${ending}; its checkout is not confirmed released yet: ${seen}. Checking continues until ${hold.checkingUntil}.`,
+          ),
+        };
+        this.recordLedgerFailure(record, record.cleanup.detail);
+      }
+    }
+    if (settlement !== null && record.slotHeld && this.completionConfirmed(record)) {
+      record.slotHeld = false;
+      record.completedAt = Date.now();
+    }
+    this.touch(record);
+  }
+
+  /**
+   * Record the delegations a serverless checkout holds, from one bounded
+   * listing taken once its start succeeded. A granted checkout is exclusive,
+   * so an active entry at a requested path is this execution's. Nothing is
+   * recorded once the execution has ended, since another client may then
+   * hold the path; pending entries are never recorded.
+   *
+   * @param record - Serverless execution whose start just succeeded
+   */
+  private async observeDelegations(record: ExecutionRecord): Promise<void> {
+    const backend = this.deps.delegations;
+    if (backend === undefined) return;
+    let listed: Delegation[];
+    try {
+      listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
+    } catch (error) {
+      this.deps.logger.event("checkout.observe_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+      return;
+    }
+    if (record.status !== "running" || record.releaseReason !== null) return;
+    const requested = new Set(record.checkoutPaths);
+    const observed = listed
+      .filter((delegation) => !delegation.isPending && !delegation.isOrphaned)
+      .filter((delegation) => {
+        const path = delegationWorkspacePath(delegation.path);
+        return path !== undefined && requested.has(path);
+      })
+      .map((delegation) => ({ clientId: delegation.clientId, inodeId: delegation.inodeId }));
+    if (observed.length === 0) return;
+    record.delegationIds = observed;
+    if (record.ledgerRecorded) this.deps.ownership.recordDelegations?.(record.executionId, observed);
+  }
+
+  /**
+   * After a commit failure of an execution without checkout paths, name the
+   * write delegations Archil lists that no running execution of this server
+   * accounts for; such an implicit hold is likely what blocks the paths now.
+   * Nothing is revoked, and a failed listing adds nothing.
+   *
+   * @param record - Serverless execution whose durability just became failed
+   */
+  private async noteUnattributedHolds(record: ExecutionRecord): Promise<void> {
+    const backend = this.deps.delegations;
+    if (backend === undefined) return;
+    let listed: Delegation[];
+    try {
+      listed = await withTimeout(backend.list(), CONFLICT_LISTING_MS);
+    } catch (error) {
+      this.deps.logger.event("checkout.commit_listing_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+      return;
+    }
+    const running = [...this.records.values()].filter((other) => other !== record && other.status === "running");
+    const paths = new Set<string>();
+    for (const delegation of listed) {
+      if (delegation.isPending) continue;
+      if (running.some((other) => other.delegationIds.some((id) => id.clientId === delegation.clientId))) continue;
+      const path = delegationWorkspacePath(delegation.path);
+      if (path === undefined) continue;
+      if (running.some((other) => other.checkoutPaths.some((held) => path === held || path.startsWith(`${held}/`))))
+        continue;
+      paths.add(path);
+    }
+    if (paths.size === 0) return;
+    const named = [...paths].sort().slice(0, CONFLICT_BLOCKERS_SHOWN).join(", ");
+    record.durability = {
+      ...record.durability,
+      detail: `${record.durability.detail} Archil lists write delegations on ${named} held by another client; list_processes includeCheckouts shows them.`,
+    };
+    this.touch(record);
   }
 
   // ── dedicated driver ─────────────────────────────────────────────────────
@@ -1577,6 +1791,8 @@ export class ExecutionManager {
           detail: `The environment is stopped; deletion was not confirmed: ${reason}`,
         };
         this.deps.logger.event("sandbox.delete_failed", { executionId: record.executionId, reason });
+        // The environment may still hold its checkout, so checking waits as for an unknown outcome.
+        await this.enrolCheckout(record, this.dedicatedReleaseReason(record), true);
         this.finalize(record);
         return;
       }
@@ -1598,6 +1814,7 @@ export class ExecutionManager {
           route: "dedicated",
           reason,
         });
+        await this.enrolCheckout(record, this.dedicatedReleaseReason(record));
         this.finalize(record);
         return;
       }
@@ -1610,7 +1827,22 @@ export class ExecutionManager {
     }
     record.cleanup = { status: "confirmed", detail: "The execution environment is stopped and deleted." };
     this.releaseLedger(record);
+    await this.enrolCheckout(record, this.dedicatedReleaseReason(record));
     this.finalize(record);
+  }
+
+  /**
+   * The ending a dedicated execution's release check reports.
+   *
+   * @param record - Dedicated execution whose environment was retired
+   * @returns The release reason matching how it ended
+   */
+  private dedicatedReleaseReason(record: ExecutionRecord): ReleaseReason {
+    if (record.status === "failedToStart") return "start_failure";
+    if (record.status === "unknown") return "outcome_unknown";
+    if (record.stopRequested !== null) return "stopped";
+    if (record.status === "exited" && record.providerExitStatus === "completed") return "exit";
+    return "abnormal_exit";
   }
 
   private dedicatedDelegationCleanupNeeded(record: ExecutionRecord): boolean {
@@ -1926,6 +2158,7 @@ export class ExecutionManager {
     });
     if (record.route === "dedicated")
       record.cleanup = { status: "notRequested", detail: "The execution environment is active." };
+    if (record.checkoutPaths.length > 0) record.hold = { state: "held" };
     this.touch(record);
   }
 
@@ -1957,8 +2190,9 @@ export class ExecutionManager {
         status: "unverified",
         detail: `An internal failure interrupted checkout cleanup: ${reason}`,
       };
-      record.cleanupRetryAfter = record.deadlineAt + 60_000;
-      if (record.ledgerRecorded) this.deps.ownership.recordCleanupFailure(record.executionId, record.cleanup.detail);
+      this.recordLedgerFailure(record, record.cleanup.detail);
+      // The command may still be running; the monitor checks from the retry time.
+      if (record.releaseReason === null) void this.enrolCheckout(record, "outcome_unknown", true);
     } else if (record.cleanup.status === "inProgress" || record.cleanup.status === "notRequested") {
       record.cleanup = { status: record.sandbox === null ? "notRequired" : "unverified", detail: reason };
     }
@@ -2072,12 +2306,10 @@ export class ExecutionManager {
     );
     record.stopReason = "timeout";
     record.durability = { status: "unverified", detail: "The execution's writes could not be confirmed." };
-    if (record.checkoutPaths.length > 0 && record.cleanup.status !== "confirmed")
-      this.markServerlessCheckoutPending(
-        record,
-        "The provider did not confirm the stop; checkout cleanup is pending.",
-        record.deadlineAt + 60_000,
-      );
+    if (record.checkoutPaths.length > 0 && record.cleanup.status !== "confirmed") {
+      this.markServerlessCheckoutPending(record, "The provider did not confirm the stop; checkout cleanup is pending.");
+      await this.enrolCheckout(record, "outcome_unknown", true);
+    }
     record.resolveProcessDone();
     this.failQueuedInput(record, "The execution was given up on after its deadline.");
     this.releaseUnknownAtDeadline(record);
@@ -2958,6 +3190,7 @@ export class ExecutionManager {
       ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
       ...(cleanupNotable ? { cleanup: { ...record.cleanup } } : {}),
       ...(durabilityNotable ? { durability: { ...record.durability } } : {}),
+      ...this.checkoutState(record),
       ...(loss === null ? {} : { outputLoss: loss }),
       totalOutputBytes: transcript.retainedBytes,
       ...(this.resting(record) ? { resting: true } : {}),
@@ -3048,6 +3281,7 @@ export class ExecutionManager {
       invalidUtf8Observed: record.transcript.invalidUtf8Observed,
       cleanup: { ...record.cleanup },
       durability: { ...record.durability },
+      ...this.checkoutState(record),
       completionConfirmed: this.completionConfirmed(record),
       retention: {
         targetSeconds: this.deps.config.limits.retentionSeconds,
@@ -3055,6 +3289,18 @@ export class ExecutionManager {
         expired: false,
       },
     };
+  }
+
+  /**
+   * The `checkout` field of an execution that requested checkout paths.
+   *
+   * @param record - Execution being reported
+   * @returns `{ checkout: { paths, hold? } }`, or nothing without checkout paths
+   */
+  private checkoutState(record: ExecutionRecord): Record<string, unknown> {
+    if (record.checkoutPaths.length === 0) return {};
+    const hold = record.hold ?? this.releases?.hold(record.executionId);
+    return { checkout: { paths: [...record.checkoutPaths], ...(hold === undefined || hold === null ? {} : { hold }) } };
   }
 
   private stdinOpen(record: ExecutionRecord): boolean {
@@ -3129,10 +3375,6 @@ export class ExecutionManager {
         },
       });
     return { position: payload.position, tailShownFrom: payload.tailShownFrom };
-  }
-
-  private cleanupConfirmed(record: ExecutionRecord): boolean {
-    return record.cleanup.status === "confirmed" || record.cleanup.status === "notRequired";
   }
 
   private completionConfirmed(record: ExecutionRecord): boolean {
@@ -3449,13 +3691,8 @@ export class ExecutionManager {
     for (const record of [...this.records.values()]) {
       if (record.cleanup.status !== "unverified" && record.cleanup.status !== "failed") continue;
       if (record.retirement !== null) continue;
-      if (record.route === "serverless") {
-        if (record.checkoutPaths.length === 0) continue;
-        if (record.cleanupRetryAfter !== null && Date.now() < record.cleanupRetryAfter) continue;
-        await this.cleanupServerlessDelegations(record, "reconciliation");
-        if (this.cleanupConfirmed(record)) this.finalize(record);
-        continue;
-      }
+      // The release monitor owns serverless checkout cleanup, so two retry loops never race on a record.
+      if (record.route === "serverless") continue;
       if (record.sandbox === null) {
         const found = await this.findByLabels({
           [OWNER_LABEL]: this.deps.ownership.ownerId,
@@ -3486,6 +3723,8 @@ export class ExecutionManager {
   async shutdown(graceMs: number): Promise<{ unresolved: number }> {
     this.admitting = false;
     if (this.reconcileTimer !== null) clearInterval(this.reconcileTimer);
+    // Pending checks stay in the ledger; the next start adopts them.
+    this.releases?.stop();
     const deadline = Date.now() + graceMs;
     if (this.deps.ready !== undefined) {
       let timer: NodeJS.Timeout | undefined;
@@ -3554,6 +3793,7 @@ export async function reconcileLedger(
     route?: "serverless" | "dedicated";
     checkoutPaths?: readonly string[];
     delegations?: readonly LedgerDelegation[];
+    releaseCheckUntil?: string | null;
   }[],
   ownership: Pick<OwnershipLedger, "ownerId" | "remove" | "recordCleanupFailure">,
   dedicated: DedicatedBackend,
@@ -3562,7 +3802,10 @@ export async function reconcileLedger(
 ): Promise<{ retired: number; unresolved: number }> {
   let retired = 0;
   let unresolved = 0;
+  const now = Date.now();
   for (const entry of entries) {
+    // The manager's release monitor keeps checking this entry until its deadline.
+    if (monitoredAfterRestart(entry, now)) continue;
     const route = entry.route ?? "dedicated";
     const checkoutPaths = [...(entry.checkoutPaths ?? [])];
     const labels = { [OWNER_LABEL]: ownership.ownerId, [EXECUTION_LABEL]: entry.executionId };

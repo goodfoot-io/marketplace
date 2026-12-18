@@ -114,8 +114,16 @@ export interface ReleaseMonitorOptions {
   /** Clock in epoch milliseconds; defaults to `Date.now`. */
   now?: () => number;
   timing?: Partial<ReleaseTiming>;
-  /** Called on every hold change of an enrolled execution, with the settlement once it is final. */
-  onChange?: (executionId: string, hold: CheckoutHold, settlement: ReleaseSettlement | null) => void;
+  /**
+   * Called when an execution is enrolled, after each check that leaves it
+   * pending (with what that check saw), and once it settles (with the settlement).
+   */
+  onChange?: (
+    executionId: string,
+    hold: CheckoutHold,
+    settlement: ReleaseSettlement | null,
+    seen: string | null,
+  ) => void;
 }
 
 /** Most settled holds kept for lookup after their check ends. */
@@ -281,7 +289,7 @@ export class CheckoutReleaseMonitor {
       releaseReason: descriptor.reason,
       releaseCheckUntil: new Date(descriptor.checkUntil).toISOString(),
     });
-    this.options.onChange?.(descriptor.executionId, check.hold, null);
+    this.options.onChange?.(descriptor.executionId, check.hold, null, null);
     return check;
   }
 
@@ -305,6 +313,8 @@ export class CheckoutReleaseMonitor {
         delegations: listing.delegations,
         recordedIds: descriptor.recordedIds,
         ownedClientIds: descriptor.ownedClientIds,
+        // A start that failed definitively never held its paths: an active entry there is the holder that blocked it.
+        ...(descriptor.reason === "start_failure" ? { ignoreActive: true } : {}),
         ...(descriptor.requesterClientId === null ? {} : { requesterClientId: descriptor.requesterClientId }),
       });
       if (selection.targets.length === 0 && selection.held.length === 0) {
@@ -342,6 +352,7 @@ export class CheckoutReleaseMonitor {
         { state: "releaseUnconfirmed", reason: check.lastSeen },
         check.listed ? "held" : "unconfirmed",
       );
+    else this.options.onChange?.(descriptor.executionId, check.hold, null, check.lastSeen);
   }
 
   private settle(check: PendingCheck, hold: CheckoutHold, outcome: ReleaseSettlement["outcome"]): void {
@@ -372,7 +383,7 @@ export class CheckoutReleaseMonitor {
       outcome: settlement.outcome,
       heldMs: settlement.heldMs,
     });
-    this.options.onChange?.(descriptor.executionId, hold, settlement);
+    this.options.onChange?.(descriptor.executionId, hold, settlement, null);
   }
 
   /**
@@ -451,10 +462,8 @@ export function intentReleaseCheckUntil(deadlineAt: number): number {
  * @returns The descriptor to adopt, or null when the entry is not monitored
  */
 export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDescriptor | null {
-  if (entry.route !== "serverless" || entry.checkoutPaths.length === 0) return null;
-  if (typeof entry.releaseCheckUntil !== "string") return null;
+  if (!monitoredAfterRestart(entry, now) || typeof entry.releaseCheckUntil !== "string") return null;
   const checkUntil = Date.parse(entry.releaseCheckUntil);
-  if (!Number.isFinite(checkUntil) || checkUntil <= now) return null;
   const enrolled = typeof entry.releaseReason === "string";
   const deadlineAt = Date.parse(entry.deadlineAt);
   const checkFrom = enrolled || !Number.isFinite(deadlineAt) ? now : Math.max(now, deadlineAt + OUTCOME_RETRY_MS);
@@ -474,6 +483,32 @@ export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDes
     checkFrom,
     checkUntil,
   };
+}
+
+/**
+ * Whether a restarted server's release monitor, rather than the single
+ * startup attempt, handles an inherited ledger entry: a serverless checkout
+ * whose `releaseCheckUntil` is still in the future.
+ *
+ * @param entry - The inherited entry's route, paths and checking deadline
+ * @param entry.route - Route the entry recorded; absent means dedicated
+ * @param entry.checkoutPaths - Paths it checked out
+ * @param entry.releaseCheckUntil - When checking stops, ISO 8601, when recorded
+ * @param now - Current time, in epoch milliseconds
+ * @returns True when the monitor adopts it
+ */
+export function monitoredAfterRestart(
+  entry: {
+    route?: "serverless" | "dedicated";
+    checkoutPaths?: readonly string[];
+    releaseCheckUntil?: string | null;
+  },
+  now: number,
+): boolean {
+  if (entry.route !== "serverless" || (entry.checkoutPaths ?? []).length === 0) return false;
+  if (typeof entry.releaseCheckUntil !== "string") return false;
+  const checkUntil = Date.parse(entry.releaseCheckUntil);
+  return Number.isFinite(checkUntil) && checkUntil > now;
 }
 
 /**

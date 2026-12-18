@@ -438,7 +438,7 @@ export interface Harness {
  * @param options.taskLimit - Most tasks outstanding at once (default 64)
  * @param options.logger - The manager's logger, such as a real `DiagnosticLogger`; `Harness.logger` then records nothing
  * @param options.inheritedReleases - Ledger entries an earlier server left, handed to the release monitor
- * @param options.releaseTiming - Release monitor timing overrides, to keep checks fast
+ * @param options.releaseTiming - Release monitor timing overrides; inline rechecks default to 5 ms apart
  * @returns The manager with its fakes; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -498,7 +498,8 @@ export function createHarness(
     ...(options.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: options.taskPinWindowMs }),
     ...(options.taskLimit === undefined ? {} : { taskLimit: options.taskLimit }),
     ...(options.inheritedReleases === undefined ? {} : { inheritedReleases: options.inheritedReleases }),
-    ...(options.releaseTiming === undefined ? {} : { releaseTiming: options.releaseTiming }),
+    // Inline rechecks 5 ms apart instead of 250 ms keep tests whose holds linger fast.
+    releaseTiming: { recheckMs: 5, ...options.releaseTiming },
   });
   return {
     manager,

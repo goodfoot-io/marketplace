@@ -190,6 +190,8 @@ export async function openRuntime(
       logger,
       instanceId,
       ready: reconciled,
+      // Serverless checkouts whose release checking had not ended are monitored again, not tried once.
+      inheritedReleases: inherited,
       ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
     });
     const files = new FileTools(objects, config.limits, codec);

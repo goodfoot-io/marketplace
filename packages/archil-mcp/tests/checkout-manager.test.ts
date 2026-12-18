@@ -118,9 +118,13 @@ describe("serverless checkout ownership", () => {
     expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     expect(h.serverless.starts[0]?.checkoutPaths).toEqual(["docs", "src/app"]);
     expect(launchText(h.serverless.starts[0])).not.toContain("__amcp_checkout_paths");
-    expect(h.ledger.events).toEqual([expect.stringContaining("intent:"), expect.stringContaining("remove:")]);
+    expect(h.ledger.events).toEqual([
+      expect.stringContaining("intent:"),
+      expect.stringMatching(/^release:.*:exit$/u),
+      expect.stringContaining("remove:"),
+    ]);
+    expect(result.checkout).toMatchObject({ hold: { state: "released" } });
     expect(h.delegations.revokes).toEqual([]);
-    expect(h.delegations.listCalls).toBe(0);
   });
 
   it("maps serverless contention to DELEGATION_CONFLICT and ignores another client's active holder", async () => {
@@ -242,7 +246,10 @@ describe("serverless checkout ownership", () => {
     expect(page.cleanup).toMatchObject({ status: "unverified" });
     expect((page.cleanup as { detail: string }).detail).toContain("checkout cleanup is pending");
     expect(h.ledger.entries.size).toBe(1);
-    expect(h.delegations.listCalls).toBe(0);
+    // The only listing is the one taken when the start succeeded; release checking waits for the retry time.
+    expect(h.delegations.listCalls).toBe(1);
+    expect(h.delegations.revokes).toEqual([]);
+    expect((page.checkout as { hold: { state: string } }).hold.state).toBe("releasing");
   });
 });
 
@@ -340,8 +347,10 @@ describe("dedicated checkout ownership", () => {
     expect(script).toContain("__amcp_checkout_paths=('/mnt/archil/docs' '/mnt/archil/src/app')");
     expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf('"$__amcp_setpriv" --reuid'));
     expect(h.dedicated.sandboxes[0]?.runs[0]?.checkoutPaths).toBeUndefined();
-    expect(h.delegations.listCalls).toBe(0);
+    // One listing confirms the release; nothing is revoked.
+    expect(h.delegations.listCalls).toBe(1);
     expect(h.delegations.revokes).toEqual([]);
+    expect(result.checkout).toMatchObject({ hold: { state: "released" } });
     expect(h.ledger.entries.size).toBe(0);
     expect(result.cleanup).toMatchObject({ status: "confirmed" });
   });
@@ -510,7 +519,9 @@ describe("dedicated checkout ownership", () => {
       status: "failedToStart",
       startError: { code: "DELEGATION_CONFLICT" },
     });
-    expect(h.delegations.listCalls).toBe(0);
+    // Only the release confirmation lists; host fallback revokes nothing.
+    expect(h.delegations.listCalls).toBe(1);
+    expect(h.delegations.revokes).toEqual([]);
     expect(h.ledger.entries.size).toBe(0);
   });
 
@@ -637,7 +648,7 @@ function inherited(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
 }
 
 describe("checkout hold per ending", () => {
-  it.skip("confirms a clean exit's release in its own result and keeps cleanup notRequired", async () => {
+  it("confirms a clean exit's release in its own result and keeps cleanup notRequired", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE });
     h.serverless.onStart = () =>
       new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
@@ -651,7 +662,7 @@ describe("checkout hold per ending", () => {
     });
   });
 
-  it.skip("shows a running checkout as held and a starting one with paths only", async () => {
+  it("shows a running checkout as held and a starting one with paths only", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
     const process = new FakeProcess();
     h.serverless.onStart = () => process;
@@ -669,7 +680,7 @@ describe("checkout hold per ending", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
-  it.skip("ties cleanup to release after a stop and names each still-held path, its state and holder", async () => {
+  it("ties cleanup to release after a stop and names each still-held path, its state and holder", async () => {
     const h = harness({
       releaseTiming: { ...FAST_RELEASE, tickMs: 3_600_000 },
       limits: { initialObservationSeconds: 0 },
@@ -701,7 +712,7 @@ describe("checkout hold per ending", () => {
     expect(h.delegations.revokes).toEqual([]);
   });
 
-  it.skip("confirms cleanup for an abnormal ending once the listing shows the checkout gone", async () => {
+  it("confirms cleanup for an abnormal ending once the listing shows the checkout gone", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE });
     h.serverless.onStart = () =>
       new FakeProcess().finishLater({ status: "timed_out", exitCode: null, reason: "deadline" });
@@ -710,7 +721,7 @@ describe("checkout hold per ending", () => {
     expect(result.cleanup).toMatchObject({ status: "confirmed" });
   });
 
-  it.skip("reports releaseUnconfirmed with the reason once checking stops", async () => {
+  it("reports releaseUnconfirmed with the reason once checking stops", async () => {
     const h = harness({ releaseTiming: { ...FAST_RELEASE, windowMs: 100 } });
     h.delegations.listFailure = new Error("disk API down");
     h.serverless.onStart = () =>
@@ -730,7 +741,7 @@ describe("checkout hold per ending", () => {
 });
 
 describe("ownership evidence", () => {
-  it.skip("records the requester a definitive conflict names and revokes its entries in any state", async () => {
+  it("records the requester a definitive conflict names and revokes its entries in any state", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE });
     h.serverless.onStart = () => {
       h.delegations.delegations = [
@@ -748,7 +759,7 @@ describe("ownership evidence", () => {
     expect(result.cleanup).toMatchObject({ status: "confirmed" });
   });
 
-  it.skip("does not take a transport failure's requester as evidence", async () => {
+  it("does not take a transport failure's requester as evidence", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
     h.serverless.onStart = () => {
       throw new ProviderError("transport", "stream reset", null, { requesterClientId: "4242" });
@@ -758,7 +769,7 @@ describe("ownership evidence", () => {
     expect(entry?.release?.ownedClientIds ?? []).not.toContain("4242");
   });
 
-  it.skip("records delegations observed at start only while the execution is still running", async () => {
+  it("records delegations observed at start only while the execution is still running", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
     const process = new FakeProcess();
     h.serverless.onStart = () => {
@@ -804,7 +815,7 @@ describe("ownership evidence", () => {
 });
 
 describe("release checking after an unknown outcome", () => {
-  it.skip("delays the first listing to the retry time while the command may still run", async () => {
+  it("delays the first listing to the retry time while the command may still run", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
     h.serverless.onStart = () => {
       throw new ProviderError("transport", "stream reset before confirmation");
@@ -822,7 +833,7 @@ describe("release checking after an unknown outcome", () => {
 });
 
 describe("commit failure without a checkout", () => {
-  it.skip("names delegations of other clients in the durability detail and revokes nothing", async () => {
+  it("names delegations of other clients in the durability detail and revokes nothing", async () => {
     const h = harness();
     h.delegations.delegations = [
       { clientId: "implicit", inodeId: 1, path: "logs", isPending: false, isOrphaned: false },
@@ -840,7 +851,7 @@ describe("commit failure without a checkout", () => {
     expect(h.delegations.revokes).toEqual([]);
   });
 
-  it.skip("adds nothing when the listing fails", async () => {
+  it("adds nothing when the listing fails", async () => {
     const h = harness();
     h.delegations.listFailure = new Error("disk API down");
     h.serverless.onStart = () =>
@@ -852,7 +863,7 @@ describe("commit failure without a checkout", () => {
     expect((result.durability as { detail: string }).detail).not.toContain("write delegations");
   });
 
-  it.skip("enrols a checkout execution whose commit failed with reason commit_failed", async () => {
+  it("enrols a checkout execution whose commit failed with reason commit_failed", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE });
     h.serverless.onStart = () =>
       new FakeProcess()
@@ -867,7 +878,7 @@ describe("commit failure without a checkout", () => {
 });
 
 describe("restart handoff", () => {
-  it.skip("monitors an inherited serverless entry with a future releaseCheckUntil instead of one pass", async () => {
+  it("monitors an inherited serverless entry with a future releaseCheckUntil instead of one pass", async () => {
     const entry = inherited();
     const h = harness({ releaseTiming: FAST_RELEASE, inheritedReleases: [entry] });
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
@@ -901,7 +912,7 @@ describe("restart handoff", () => {
     });
   });
 
-  it.skip("gives an entry without releaseCheckUntil today's single startup attempt", async () => {
+  it("gives an entry without releaseCheckUntil today's single startup attempt", async () => {
     const h = harness();
     const entry = inherited({ releaseCheckUntil: null });
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
