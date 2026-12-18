@@ -48,10 +48,7 @@
       "packages/archil-mcp/src/**",
       "packages/archil-mcp/scripts/**"
     ],
-    "packages/archil-mcp/tests/skills.test.ts": [
-      "packages/archil-mcp/skills/**",
-      "packages/archil-mcp/README.md"
-    ]
+    "packages/archil-mcp/tests/skills.test.ts": ["packages/archil-mcp/skills/**"]
   },
   "executables": {
     "files": {

@@ -1,0 +1,43 @@
+# Checkouts and git
+
+## What a checkout does
+
+`checkoutPaths` takes up to 16 existing paths under `/mnt/archil` and holds each exclusively for the life of the command. While it is held:
+
+- file opens beneath it are served locally, so file-heavy commands (test runners, builds, `find`, `tar`) run much faster;
+- another execution writing beneath it fails with `EROFS`;
+- your own `write_file` and `edit_file` beneath it fail with `DELEGATION_CONFLICT`;
+- another command that asks for the same path, or a path overlapping it, waits up to its `checkoutWaitSeconds` (default 5, at most 600) and then fails to start with `DELEGATION_CONFLICT`.
+
+Reads and writes outside the checked-out paths are unaffected, and a command without a checkout can still read beneath one.
+
+## Choosing paths
+
+- Check out the narrowest subtrees the command writes or reads heavily. For a test run in a worktree, that is the worktree, not the repository root or `/mnt/archil`.
+- Never check out a path you will change with `edit_file` or `write_file` while the command runs. Make those changes before the command, or inside it.
+- A read-only command needs no checkout. Add one only when it opens many files, and do not run two such commands on the same path at once: the second queues behind the first.
+- Each path must exist when the call starts. A missing path fails to start with `NOT_FOUND`. Create it (`mkdir -p`) in an earlier call.
+- The disk root itself, and one path nested under another in the same list, are refused with `INVALID_ARGUMENT`.
+
+## When a checkout is refused
+
+`DELEGATION_CONFLICT` at start names the overlapping held paths when Archil lists them, and, when the holder is another execution of this server, its execution ID, `label` and running time. That is why `label` is worth setting.
+
+- The holder is your own earlier command: wait for it, or stop it with `terminate_process`.
+- The holder is someone else: wait with a larger `checkoutWaitSeconds`, or work on another path. Do not remove their files.
+- `EROFS` inside a command means another execution holds a path you wrote to.
+
+`checkoutWaitSeconds` counts against `timeoutSeconds`.
+
+## When writes become visible
+
+- A command that ends on its own has its checkout's writes committed once its result is final, unless its durability line says otherwise. A command stopped by `terminate_process` or its deadline may lose writes it had not flushed.
+- Writes inside a checkout may not be visible to other executions until then. Put logs and anything others must read mid-run outside the checkout: a log under `/mnt/archil/logs/` can be read with `tail` from another command while the run goes.
+
+## Git
+
+- Commits do not need `.git` checked out. Git writes the index, objects and refs wherever they are.
+- A linked worktree (`git worktree add`) shares the main repository's `.git`. A git write in it also writes `.git/worktrees/<name>/` and shared refs in the main repository, outside the worktree's checkout.
+- Nothing stops two executions from writing the shared `.git` at once: git's own lock files are the only guard, and they are not reliable on this disk (see [disk-behaviour.md](disk-behaviour.md)). Give each concurrent job its own worktree, and make commits on the main checkout from one execution at a time.
+- `git grep` searches tracked files only, so it skips ignored build output.
+- Removing a large worktree with `rm -rf` can take many minutes and prints nothing until it ends. First stop every command still using it (check `list_processes`), then remove it in its own call with a generous `timeoutSeconds`, then run `git worktree prune`.

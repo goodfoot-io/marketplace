@@ -5,23 +5,26 @@
  * Checks the catalog and how its folder is located, what a Skills-aware client
  * and a plain client see, that serving the skill never reaches the backend or
  * the files on disk after startup, that a broken bundle fails closed and is
- * recorded in the diagnostics log, and that the skill body stays in step with
- * the README.
+ * recorded in the diagnostics log, and that the manual is whole and true:
+ * every supporting file is listed, linked and verified, and every tool,
+ * parameter and error code it names exists in the published contract.
  *
  * @summary Tests of the bundled skill served through the MCP Skills extension
  */
 
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { SkillCatalogError } from "@modelcontextprotocol/server/ext/skills";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { parseConfig } from "../src/config.js";
-import { DomainError } from "../src/errors.js";
+import { buildInputSchemas, TOOL_DESCRIPTIONS, TOOL_NAMES } from "../src/contracts.js";
+import { DEFAULT_RECOVERY, DomainError } from "../src/errors.js";
 import { startServer } from "../src/serve.js";
 import type { ServerEra } from "../src/server.js";
 import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills, skillsRootFor } from "../src/skills.js";
@@ -42,17 +45,47 @@ vi.mock("../src/skills.js", async (importOriginal) => {
   return { ...actual, loadBundledSkills: vi.fn(actual.loadBundledSkills) };
 });
 
-const SKILL_BODY = [
-  "Opening a file on an Archil disk asks the Archil server each time (about a millisecond), except beneath a `checkoutPaths` checkout, where the client answers locally, so file-heavy commands run markedly faster with `checkoutPaths` on the narrowest subtrees they read.",
-  "",
-  "## Shell habits",
-  "",
-  "- Chain dependent steps with `&&`. Commands run with `pipefail` on but `errexit` off, so after `;` the next step still runs and the exit code is the last command's: `yarn build > log; echo $?` reports `echo`, not the build.",
-  "- `pipefail` makes a pipeline fail when any stage fails, so `rg foo | wc -l` with `rg` missing no longer exits 0. It also means `| head` can give exit code 141 (SIGPIPE) when the producer keeps writing after `head` stops reading; `set +o pipefail` turns it off for one command.",
-  "- Stop your own background processes by PID (`kill $!`) or with `terminate_process`, never `pkill -f` on text from the command: the pattern can match other commands of yours, and `pkill bash` or `kill 0` stops the command's own shell.",
-].join("\n");
+/** The bundled skill's folder. */
+const SKILL_DIR = new URL("../skills/archil-mcp/", import.meta.url);
 
-const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
+/**
+ * Every file in the bundled skill's folder, walked recursively.
+ *
+ * @param prefix - Folder relative to the skill's root, with a trailing slash; empty for the root
+ * @returns Paths relative to the skill's root, with forward slashes, sorted
+ */
+function bundledFiles(prefix = ""): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(new URL(prefix, SKILL_DIR), { withFileTypes: true })) {
+    if (entry.isDirectory()) files.push(...bundledFiles(`${prefix}${entry.name}/`));
+    else files.push(`${prefix}${entry.name}`);
+  }
+  return files.sort();
+}
+
+/**
+ * The resources a skills entry must list for the bundle as it is on disk.
+ *
+ * @returns One resource per bundled file, with its URI, digest and size, sorted by URI
+ */
+function expectedResources(): { uri: string; digest: string; size: number }[] {
+  return bundledFiles()
+    .map((file) => {
+      const bytes = readFileSync(new URL(file, SKILL_DIR));
+      const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      return { uri: `skill://archil-mcp/${file}`, digest, size: bytes.byteLength };
+    })
+    .sort((a, b) => a.uri.localeCompare(b.uri));
+}
+
+/**
+ * The manual as it is on disk.
+ *
+ * @returns Every bundled file's path relative to the skill's root, with its text
+ */
+function manual(): { file: string; text: string }[] {
+  return bundledFiles().map((file) => ({ file, text: readFileSync(new URL(file, SKILL_DIR), "utf8") }));
+}
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -108,6 +141,27 @@ describe("bundled catalog", () => {
     expect(logger.events).toEqual([{ name: "skills.loaded", fields: { count: 1, root: bundledSkillsRoot() } }]);
   });
 
+  it("describes the skill in 1 to 1024 characters, the limit a strict catalog enforces", async () => {
+    const [entry] = (await loadBundledSkills(new SilentLogger())).entries;
+    const description = String(entry?.frontmatter.description ?? "");
+    expect(description.length).toBeGreaterThan(0);
+    expect(description.length).toBeLessThanOrEqual(1024);
+  });
+
+  it("loads a supporting file without frontmatter in a nested folder and lists it with its own digest", async () => {
+    const root = scratch();
+    writeSkill(root, "archil-mcp", "archil-mcp");
+    mkdirSync(join(root, "archil-mcp", "references"));
+    writeFileSync(join(root, "archil-mcp", "references", "detail.md"), "# Detail\n\nNo frontmatter.\n");
+    const [entry] = (await loadBundledSkills(new SilentLogger(), root)).entries;
+    const bytes = readFileSync(join(root, "archil-mcp", "references", "detail.md"));
+    expect(entry?.resources).toContainEqual({
+      uri: "skill://archil-mcp/references/detail.md",
+      digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+      size: bytes.byteLength,
+    });
+  });
+
   it("resolves the package's skills folder from source", () => {
     expect(bundledSkillsRoot()).toBe(fileURLToPath(new URL("../skills/", import.meta.url)));
   });
@@ -156,21 +210,29 @@ describe("a client that supports the Skills extension", () => {
     expect(listing.skills.map((skill) => skill.uri)).toEqual([BUNDLED_SKILL_URI]);
     const [entry] = listing.skills;
     if (entry === undefined) throw new Error("no skill listed");
-    const bytes = readFileSync(new URL("../skills/archil-mcp/SKILL.md", import.meta.url));
-    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-    expect(entry.resources).toEqual([{ uri: BUNDLED_SKILL_URI, digest, size: bytes.byteLength }]);
+    if (entry.resources === "dynamic") throw new Error("the bundled skill must list its files");
+    const resources = expectedResources();
+    expect(resources.map((resource) => resource.uri)).toContain(BUNDLED_SKILL_URI);
+    expect([...entry.resources].sort((a, b) => a.uri.localeCompare(b.uri))).toEqual(resources);
 
     expect((await skills.get(BUNDLED_SKILL_URI)).skill).toEqual(entry);
 
     const file = await skills.read(entry);
     expect(file.verified).toBe(true);
     expect(file.frontmatter).toMatchObject({ name: "archil-mcp" });
-    expect(file.body?.trim()).toBe(SKILL_BODY);
+    expect(file.body?.trim()).not.toBe("");
+    for (const resource of resources) {
+      const supporting = await skills.read(entry, resource.uri);
+      expect(supporting.verified, resource.uri).toBe(true);
+      expect(supporting.bytes.byteLength, resource.uri).toBe(resource.size);
+    }
 
     const raw = await client.readResource({ uri: BUNDLED_SKILL_URI });
     const [content] = raw.contents;
     if (content === undefined || !("text" in content)) throw new Error("SKILL.md was not returned as text");
-    expect(`sha256:${createHash("sha256").update(content.text, "utf8").digest("hex")}`).toBe(digest);
+    expect(`sha256:${createHash("sha256").update(content.text, "utf8").digest("hex")}`).toBe(
+      resources.find((resource) => resource.uri === BUNDLED_SKILL_URI)?.digest,
+    );
   });
 });
 
@@ -325,17 +387,136 @@ describe("a failed skill load at startup", () => {
   });
 });
 
-describe("the skill body", () => {
-  it("keeps the README's load-bearing clauses", () => {
-    const readme = read("README.md");
-    const file = read("skills/archil-mcp/SKILL.md");
-    for (const clause of [
-      "asks the Archil server each time (about a millisecond)",
-      "the client answers locally, so file-heavy commands",
-      "markedly faster with `checkoutPaths` on the narrowest subtrees they read",
-    ]) {
-      expect(file).toContain(clause);
-      expect(readme).toContain(clause);
+/** Tools, parameters and error codes the manual must teach; each must exist in the published contract. */
+const REQUIRED = {
+  tools: [
+    "exec_command",
+    "read_process",
+    "terminate_process",
+    "list_processes",
+    "stat_file",
+    "edit_file",
+    "write_file",
+  ],
+  parameters: [
+    "operationId",
+    "label",
+    "includeCompleted",
+    "until",
+    "from",
+    "cursor",
+    "waitSeconds",
+    "expectedEtag",
+    "checkoutPaths",
+    "checkoutWaitSeconds",
+    "timeoutSeconds",
+    "vcpuCount",
+    "memSizeMib",
+  ],
+  errorCodes: ["OUTCOME_UNKNOWN", "DELEGATION_CONFLICT", "OPERATION_CONFLICT", "FILE_CHANGED", "INVALID_ARGUMENT"],
+  // Not a server error code: the error a command's own write gets beneath another holder's checkout.
+  contractWords: ["EROFS"],
+} as const;
+
+/**
+ * Behaviour sibling cards will ship and the manual must not claim before they
+ * land: main-24 (pipefail by default), main-25 (a read_file tail mode and a
+ * grep tool) and main-27 (write_file expectedEtag). When one lands, its
+ * contract check below fails: delete its entry and reword the manual.
+ */
+const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [
+  { card: "main-24", claim: /pipefail (?:is )?(?:on|set|enabled) by default|pipefail is on\b/iu },
+  { card: "main-25", claim: /`read_file`[^.\n]*\btail\b|\btail mode\b/iu },
+  { card: "main-25", claim: /`grep`|mcp__archil__grep\b/u },
+  { card: "main-27", claim: /`write_file`[^.\n]*`expectedEtag`|write_file \{[^}\n]*"expectedEtag"/u },
+];
+
+/** Lowercase snake-case names the manual may use that are not tools: folders it tells commands to skip. */
+const NOT_TOOLS = ["node_modules"];
+
+/**
+ * Every parameter name the published tools accept, nested edit keys included.
+ *
+ * @returns The names, each once
+ */
+function parameterNames(): string[] {
+  const names = new Set<string>(["oldText", "newText", "replaceAll"]);
+  const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 });
+  for (const tool of TOOL_NAMES) {
+    const schema = z.toJSONSchema(schemas[tool], { io: "input" }) as { properties?: Record<string, unknown> };
+    for (const name of Object.keys(schema.properties ?? {})) names.add(name);
+  }
+  return [...names];
+}
+
+describe("the manual", () => {
+  const files = manual();
+  const all = files.map(({ text }) => text).join("\n");
+  const inline = [...all.matchAll(/`([^`\n]+)`/gu)].map((match) => match[1] ?? "");
+
+  it("links every supporting file from SKILL.md, and every relative link resolves to a bundled file", () => {
+    const bundled = bundledFiles();
+    const skill = files.find(({ file }) => file === "SKILL.md")?.text ?? "";
+    const fromSkill = [...skill.matchAll(/\]\(([^)#\s]+\.md)\)/gu)].map((match) => match[1]);
+    for (const file of bundled) if (file !== "SKILL.md") expect(fromSkill, file).toContain(file);
+    for (const { file, text } of files) {
+      for (const match of text.matchAll(/\]\(([^)#\s:]+)\)/gu)) {
+        const target = posix.normalize(posix.join(posix.dirname(file), match[1] ?? ""));
+        expect(bundled, `${file} links ${match[1]}`).toContain(target);
+      }
     }
+  });
+
+  it("teaches the required tools, parameters and error codes, each as the contract spells it", () => {
+    const parameters = parameterNames();
+    const descriptions = JSON.stringify(
+      z.toJSONSchema(buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 }).exec_command),
+    );
+    for (const tool of REQUIRED.tools) {
+      expect(TOOL_NAMES, tool).toContain(tool);
+      expect(inline, tool).toContain(tool);
+    }
+    for (const parameter of REQUIRED.parameters) {
+      expect(parameters, parameter).toContain(parameter);
+      expect(all, parameter).toContain(`\`${parameter}\``);
+    }
+    for (const code of REQUIRED.errorCodes) {
+      expect(Object.keys(DEFAULT_RECOVERY), code).toContain(code);
+      expect(inline, code).toContain(code);
+    }
+    for (const word of REQUIRED.contractWords) {
+      expect(descriptions, word).toContain(word);
+      expect(inline, word).toContain(word);
+    }
+  });
+
+  it("names only tools and error codes that exist, and passes only accepted keys in its example calls", () => {
+    const parameters = parameterNames();
+    const codes = Object.keys(DEFAULT_RECOVERY);
+    for (const token of inline) {
+      if (/^[a-z]+(?:_[a-z]+)+$/u.test(token) && !NOT_TOOLS.includes(token)) expect(TOOL_NAMES, token).toContain(token);
+      if (/^[A-Z]+(?:_[A-Z]+)+$/u.test(token)) expect(codes, token).toContain(token);
+      const tool = /^mcp__archil__(\w+)$/u.exec(token)?.[1];
+      if (tool !== undefined && tool !== "") expect(TOOL_NAMES, token).toContain(tool);
+    }
+    for (const match of all.matchAll(/"(\w+)":/gu)) expect(parameters, match[1]).toContain(match[1]);
+  });
+
+  it("claims no behaviour that has not shipped", () => {
+    for (const { card, claim } of UNSHIPPED) expect(all, `${card}: ${claim.source}`).not.toMatch(claim);
+    // The contract still lacks each feature; when a card lands, the matching check fails and its entry goes.
+    expect(TOOL_NAMES).not.toContain("grep");
+    expect(parameterNames()).not.toContain("tail");
+    const writeFile = z.toJSONSchema(
+      buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 }).write_file,
+    ) as { properties?: Record<string, unknown> };
+    expect(Object.keys(writeFile.properties ?? {})).not.toContain("expectedEtag");
+    expect(Object.values(TOOL_DESCRIPTIONS).join(" ")).not.toMatch(/pipefail/u);
+  });
+
+  it("carries no disk IDs, host paths or project names", () => {
+    expect(all).not.toMatch(/\bdsk-[0-9a-z]/iu);
+    expect(all).not.toMatch(/\/workspace\b/u);
+    expect(all).not.toMatch(/agent-origin|kache|goodfoot/iu);
   });
 });
