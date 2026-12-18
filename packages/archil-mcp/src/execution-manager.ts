@@ -65,6 +65,7 @@ import {
 } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
+import type { ExitStatus, ExitStatusStore } from "./exit-status.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
 import { cleanTerminalText } from "./output/terminal.js";
@@ -99,6 +100,14 @@ const SANDBOX_CLEANUP_MARGIN_SECONDS = 120;
 const OPERATION_TOMBSTONES = 1024;
 const RECONCILE_INTERVAL_MS = 30_000;
 const KILL_SETTLE_MS = 5_000;
+/** How long past its deadline an `unknown` execution is still probed for an exit-status file. */
+const EVIDENCE_GRACE_MS = 60_000;
+/** Shortest interval between two probes of one execution's exit-status file. */
+const EVIDENCE_PROBE_INTERVAL_MS = 5_000;
+/** Longest a call waits for exit-status probes before it answers; one budget covers a whole listing. */
+const EVIDENCE_BUDGET_MS = 2_000;
+/** How often stale exit-status files of every instance are swept from the disk. */
+const EXIT_STATUS_SWEEP_INTERVAL_MS = 3_600_000;
 /** How long a finished task's record stays pinned past its last status answer. */
 const TASK_PIN_WINDOW_MS = 600_000;
 /** Most tasks outstanding at once. */
@@ -407,6 +416,10 @@ interface ExecutionRecord {
   changedAt: number;
   /** The task following this execution, or null when none was returned. */
   task: TaskBinding | null;
+  /** When the exit-status file was last looked for, in epoch milliseconds; 0 before the first probe. */
+  evidenceProbedAt: number;
+  /** The probe in flight, shared by concurrent callers; null when none is. */
+  evidenceProbe: Promise<void> | null;
 }
 
 /** Which part of the output a result carries and in what form. */
@@ -508,6 +521,11 @@ export interface ManagerDependencies {
   /** Host-side delegation listing and revocation for checkout cleanup fallback. */
   delegations?: DelegationBackend;
   ownership: OwnershipLedger;
+  /**
+   * Reads the exit-status files the bootstrap leaves, the only evidence that
+   * settles an `unknown` execution. Without it such an execution stays unknown.
+   */
+  exitStatus?: ExitStatusStore;
   spool: TranscriptSpool;
   codec: TokenCodec;
   logger: Logger;
@@ -586,6 +604,8 @@ export class ExecutionManager {
   private readonly releaseWindowMs: number;
   private sequence = 0;
   private nextCursorHandle = 1;
+  /** When stale exit-status files were last swept, in epoch milliseconds; 0 before the first sweep. */
+  private exitStatusSweptAt = 0;
 
   constructor(private readonly deps: ManagerDependencies) {
     this.instanceTag = deps.instanceId.replace(/^srv-/u, "").slice(0, 12);
@@ -936,6 +956,7 @@ export class ExecutionManager {
       stdinOpen: stdinRequested,
       terminal,
       toolsDir: config.toolsDir,
+      serverInstanceId: this.deps.instanceId,
       ...(config.path === undefined ? {} : { path: config.path }),
       ...(config.commandUser === undefined ? {} : { runAs: config.commandUser }),
       ...(route === "dedicated" && checkoutPaths.length > 0
@@ -1027,6 +1048,8 @@ export class ExecutionManager {
       lastContactAt: now,
       changedAt: now,
       task: null,
+      evidenceProbedAt: 0,
+      evidenceProbe: null,
     };
     this.records.set(executionId, record);
     this.orderOf(record);
@@ -2051,6 +2074,8 @@ export class ExecutionManager {
     record.exitedAt = Date.now();
     record.lastContactAt = record.exitedAt;
     record.providerExitStatus = exit.status;
+    // The exit frame arrived, so the file the bootstrap may have left is not needed.
+    void this.removeExitStatus(record);
     this.consumeCheckinMarker(record);
     record.stdinClosed = true;
     const head = Buffer.from(record.head).toString("utf8");
@@ -2281,7 +2306,8 @@ export class ExecutionManager {
   private releaseUnknownAtDeadline(record: ExecutionRecord): void {
     const timer = setTimeout(
       () => {
-        if (record.slotHeld) {
+        // A record evidence has settled releases its slot through finalization, after its cleanup.
+        if (record.slotHeld && record.status === "unknown") {
           record.slotHeld = false;
           record.completedAt = Date.now();
           this.touch(record);
@@ -2291,6 +2317,114 @@ export class ExecutionManager {
     );
     timer.unref();
     this.touch(record);
+  }
+
+  /**
+   * Look for the exit-status file of an execution whose outcome is unknown,
+   * and settle it when the file is there. Probes run only before the deadline
+   * plus {@link EVIDENCE_GRACE_MS}, at most once per
+   * {@link EVIDENCE_PROBE_INTERVAL_MS}, and concurrent callers share one.
+   * A probe that fails is logged and counts as no evidence.
+   *
+   * @param record - Execution to probe; anything not `unknown` is left alone
+   * @param budgetMs - Longest the caller waits; a probe still running after it may settle the record later
+   */
+  private async probeEvidence(record: ExecutionRecord, budgetMs = EVIDENCE_BUDGET_MS): Promise<void> {
+    const store = this.deps.exitStatus;
+    if (store === undefined || record.status !== "unknown") return;
+    const now = Date.now();
+    if (now >= record.deadlineAt + EVIDENCE_GRACE_MS) return;
+    if (record.evidenceProbe === null) {
+      if (now - record.evidenceProbedAt < EVIDENCE_PROBE_INTERVAL_MS) return;
+      record.evidenceProbedAt = now;
+      record.evidenceProbe = this.readEvidence(store, record).finally(() => {
+        record.evidenceProbe = null;
+      });
+    }
+    await withinBudget(record.evidenceProbe, budgetMs);
+  }
+
+  /**
+   * Probe every given execution at once under one shared budget.
+   *
+   * @param records - Executions a call is about to report
+   */
+  private async probeAll(records: readonly ExecutionRecord[]): Promise<void> {
+    const unknown = records.filter((record) => record.status === "unknown");
+    if (unknown.length > 0) await Promise.all(unknown.map((record) => this.probeEvidence(record)));
+  }
+
+  private async readEvidence(store: ExitStatusStore, record: ExecutionRecord): Promise<void> {
+    let evidence: ExitStatus | null;
+    try {
+      evidence = await store.read(this.deps.instanceId, record.executionId);
+    } catch (error) {
+      this.deps.logger.event("execution.evidence_probe_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+      return;
+    }
+    if (evidence === null || record.status !== "unknown") return;
+    this.recordEvidenceExit(record, evidence);
+  }
+
+  /**
+   * Settle an `unknown` execution from the exit-status file its command left.
+   * The status becomes `exited` with the file's code and end time; the
+   * durability stays unverified, since the file says nothing about the
+   * commit; and the slot is released by {@link finalize}, so a held checkout
+   * keeps it until its cleanup is confirmed.
+   *
+   * @param record - Execution whose outcome was unknown
+   * @param evidence - The exit code and end time the file records
+   */
+  private recordEvidenceExit(record: ExecutionRecord, evidence: ExitStatus): void {
+    record.status = "exited";
+    record.exitCode = evidence.exitCode;
+    record.exitedAt = evidence.exitedAt;
+    if (record.stopReason === "interrupted") record.stopReason = null;
+    record.exitReason = signalExitReason(evidence.exitCode, record.commandSendsSignals);
+    record.resolveProcessDone();
+    this.deps.logger.event("execution.resolved_from_evidence", {
+      executionId: record.executionId,
+      source: "exitStatusFile",
+      exitCode: evidence.exitCode,
+    });
+    void this.removeExitStatus(record);
+    this.finalize(record);
+  }
+
+  /**
+   * Delete an execution's exit-status file in the background; a failure is logged and the sweep retries it.
+   *
+   * @param record - Execution whose file is no longer needed
+   */
+  private async removeExitStatus(record: ExecutionRecord): Promise<void> {
+    const store = this.deps.exitStatus;
+    if (store === undefined) return;
+    try {
+      await store.remove(this.deps.instanceId, record.executionId);
+    } catch (error) {
+      this.deps.logger.event("execution.exit_status_remove_failed", {
+        executionId: record.executionId,
+        reason: errorMessage(error),
+      });
+    }
+  }
+
+  /** Delete exit-status files of any instance older than the retention, once per sweep interval. */
+  private async sweepExitStatus(): Promise<void> {
+    const store = this.deps.exitStatus;
+    const now = Date.now();
+    if (store === undefined || now - this.exitStatusSweptAt < EXIT_STATUS_SWEEP_INTERVAL_MS) return;
+    this.exitStatusSweptAt = now;
+    try {
+      const removed = await store.sweep(this.deps.config.limits.retentionSeconds * 1000);
+      if (removed > 0) this.deps.logger.event("execution.exit_status_swept", { removed });
+    } catch (error) {
+      this.deps.logger.event("execution.exit_status_sweep_failed", { reason: errorMessage(error) });
+    }
   }
 
   /**
@@ -2720,6 +2854,7 @@ export class ExecutionManager {
     const record = this.resolveHandle(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
+    await this.probeEvidence(record);
     const untilExit = input.until === "exit";
     // Waiting for the end is for the result, so an unpositioned read returns the end of the output.
     const tail = input.from === "end" || (untilExit && input.cursor === undefined && input.from === undefined);
@@ -2777,6 +2912,8 @@ export class ExecutionManager {
     const record = this.resolveHandle(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
+    // Evidence first: a command its file shows ended has nothing left to stop.
+    await this.probeEvidence(record);
     const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "terminate");
     const start = opened === undefined ? record.transcript.earliest : opened.position;
     const waitSeconds = this.cappedWait(input.waitSeconds);
@@ -2848,6 +2985,7 @@ export class ExecutionManager {
     if (input.operationId !== undefined) {
       const executionId = this.operations.get(input.operationId);
       const record = executionId === undefined ? undefined : this.records.get(executionId);
+      if (record !== undefined) await this.probeAll([record]);
       operation =
         record !== undefined
           ? { operationId: input.operationId, status: "found", execution: entry(record) }
@@ -2869,6 +3007,8 @@ export class ExecutionManager {
         ? -1
         : this.listings.resolve("list_processes", query, input.continuationToken);
     const labelled = [...this.records.values()].filter((record) => label === undefined || record.label === label);
+    // Settled before the filter runs, so a record its evidence finishes is listed as what it now is.
+    await this.probeAll(labelled);
     const listed = (record: ExecutionRecord): boolean =>
       input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld || this.stillHolding(record);
     // Counted over every retained record the label filter keeps, so each page says what includeCompleted leaves out.
@@ -3954,8 +4094,13 @@ export class ExecutionManager {
     return null;
   }
 
-  /** Retry cleanup that could not be confirmed, including ambiguous creations. */
+  /**
+   * Retry cleanup that could not be confirmed, including ambiguous creations;
+   * probe unknown executions for evidence and sweep stale exit-status files.
+   */
   private async reconcileUnresolved(): Promise<void> {
+    await this.probeAll([...this.records.values()]);
+    await this.sweepExitStatus();
     for (const record of [...this.records.values()]) {
       if (record.cleanup.status !== "unverified" && record.cleanup.status !== "failed") continue;
       if (record.retirement !== null) continue;
@@ -4231,6 +4376,27 @@ export function collapseRedraws(events: readonly OutputEvent[]): OutputEvent[] {
  */
 function overlaps(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Wait for `promise`, but no longer than `ms`; it keeps running past that.
+ *
+ * @param promise - Work that never rejects
+ * @param ms - Longest wait in milliseconds
+ */
+async function withinBudget(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ms);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

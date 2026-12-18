@@ -28,7 +28,9 @@ import {
 import type { ReleaseTiming } from "../../src/checkout-release.js";
 import { DEFAULT_LIMITS, type Limits } from "../../src/config.js";
 import type { ExecInput } from "../../src/contracts.js";
+import { DomainError } from "../../src/errors.js";
 import { ExecutionManager, type ManagerConfig, type OwnershipLedger } from "../../src/execution-manager.js";
+import type { ExitStatus, ExitStatusStore } from "../../src/exit-status.js";
 import type { LogFields, Logger } from "../../src/logging.js";
 import { TranscriptSpool } from "../../src/output/transcript.js";
 import type { LedgerEntry, LedgerRelease } from "../../src/ownership-store.js";
@@ -401,6 +403,61 @@ export class MemoryLedger implements OwnershipLedger {
   }
 }
 
+/**
+ * Exit-status files kept in memory, keyed as the disk keys them: by the
+ * instance that started the execution, then its ID. Tests write a file as the
+ * guest bootstrap would, and read what the manager read and removed.
+ */
+export class MemoryExitStatusStore implements ExitStatusStore {
+  readonly files = new Map<string, { exitStatus: ExitStatus; modifiedAt: number }>();
+  /** Every read, as `<instanceId>/<executionId>`, in order. */
+  readonly reads: string[] = [];
+  /** Every removal, as `<instanceId>/<executionId>`, in order. */
+  readonly removals: string[] = [];
+  /** Every sweep's `olderThanMs`, in order. */
+  readonly sweeps: number[] = [];
+  /** When set, reads reject as an unreachable disk does. */
+  readFailure: string | null = null;
+
+  /**
+   * Leave a file as the bootstrap does after the command ends.
+   *
+   * @param instanceId - Server instance that started the execution
+   * @param executionId - Execution whose status the file holds
+   * @param exitStatus - The exit code and end time the file records
+   * @param modifiedAt - The object's last-modified time, in epoch milliseconds; defaults to now
+   */
+  write(instanceId: string, executionId: string, exitStatus: ExitStatus, modifiedAt = Date.now()): void {
+    this.files.set(`${instanceId}/${executionId}`, { exitStatus, modifiedAt });
+  }
+
+  async read(instanceId: string, executionId: string): Promise<ExitStatus | null> {
+    const key = `${instanceId}/${executionId}`;
+    this.reads.push(key);
+    if (this.readFailure !== null) throw new DomainError("RESOURCE_UNAVAILABLE", this.readFailure);
+    const file = this.files.get(key);
+    return file === undefined ? null : { ...file.exitStatus };
+  }
+
+  async remove(instanceId: string, executionId: string): Promise<void> {
+    const key = `${instanceId}/${executionId}`;
+    this.removals.push(key);
+    this.files.delete(key);
+  }
+
+  async sweep(olderThanMs: number): Promise<number> {
+    this.sweeps.push(olderThanMs);
+    const cutoff = Date.now() - olderThanMs;
+    let removed = 0;
+    for (const [key, file] of [...this.files])
+      if (file.modifiedAt < cutoff) {
+        this.files.delete(key);
+        removed++;
+      }
+    return removed;
+  }
+}
+
 export class SilentLogger implements Logger {
   readonly events: { name: string; fields: LogFields }[] = [];
   event(name: string, fields: LogFields = {}): void {
@@ -416,6 +473,7 @@ export interface Harness {
   dedicated: FakeDedicated;
   delegations: FakeDelegations;
   ledger: MemoryLedger;
+  exitStatus: MemoryExitStatusStore;
   logger: SilentLogger;
   spool: TranscriptSpool;
   instanceId: string;
@@ -439,7 +497,7 @@ export interface Harness {
  * @param options.logger - The manager's logger, such as a real `DiagnosticLogger`; `Harness.logger` then records nothing
  * @param options.inheritedReleases - Ledger entries an earlier server left, handed to the release monitor
  * @param options.releaseTiming - Release monitor timing overrides; inline rechecks default to 5 ms apart
- * @returns The manager with its fakes; call `dispose` to delete the temporary directory
+ * @returns The manager with its fakes, including an in-memory exit-status store; call `dispose` to delete the temporary directory
  */
 export function createHarness(
   options: {
@@ -465,6 +523,7 @@ export function createHarness(
   const dedicated = new FakeDedicated();
   const delegations = new FakeDelegations();
   const ledger = new MemoryLedger();
+  const exitStatus = new MemoryExitStatusStore();
   const logger = new SilentLogger();
   const instanceId = "srv-0123456789abcdef";
   const config: ManagerConfig = {
@@ -486,6 +545,7 @@ export function createHarness(
     dedicated,
     delegations,
     ownership: ledger,
+    exitStatus,
     spool,
     codec: new TokenCodec(),
     logger: options.logger ?? logger,
@@ -507,6 +567,7 @@ export function createHarness(
     dedicated,
     delegations,
     ledger,
+    exitStatus,
     logger,
     spool,
     instanceId,

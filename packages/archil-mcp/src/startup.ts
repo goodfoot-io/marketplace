@@ -19,6 +19,7 @@ import type { Archil } from "disk";
 import type { ArchilConnection, ServerConfig } from "./config.js";
 import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
+import { ObjectExitStatusStore } from "./exit-status.js";
 import type { FileTools } from "./files.js";
 import { DiagnosticLogger, type Logger } from "./logging.js";
 import { ObjectClient } from "./object-client.js";
@@ -185,6 +186,7 @@ export async function openRuntime(
       dedicated,
       delegations: delegationBackend,
       ownership,
+      exitStatus: new ObjectExitStatusStore(objects, config.toolsDir),
       spool,
       codec,
       logger,

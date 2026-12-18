@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { classify } from "../src/adapters/archil.js";
 import { ProviderError } from "../src/adapters/types.js";
 import { contractVersion } from "../src/contract-version.js";
-import { type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
+import { type ExecInput, type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
 import {
   COMMIT_FAILURE_NOTICE,
@@ -17,6 +17,7 @@ import {
   signalledExitReason,
   signalNameOf,
 } from "../src/execution-manager.js";
+import { exitStatusPath } from "../src/exit-status.js";
 import { DiagnosticLogger } from "../src/logging.js";
 import { renderResult } from "../src/response-text.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
@@ -628,13 +629,23 @@ describe("dedicated execution", () => {
       `remove:${started.executionId}`,
     ]);
     expect(h.ledger.entries.size).toBe(0);
-    // Durability rests on the clean stop alone: the guest neither flushes nor writes anything after the command.
+    // Durability rests on the clean stop alone: the guest never flushes, and after the command it writes
+    // only this execution's exit-status file, which the clean stop flushes like any other write.
     expect(result.durability).toEqual({
       status: "confirmed",
       detail: "A clean stop flushed the shared workspace before deletion.",
     });
-    expect(launchText(sandbox?.runs[0])).not.toContain("sync");
-    expect(launchText(sandbox?.runs[0])).not.toContain(".archil-mcp");
+    const launch = launchText(sandbox?.runs[0]);
+    expect(launch).not.toContain("sync");
+    const statusFile = exitStatusPath("/mnt/archil/.tools", h.instanceId, started.executionId);
+    const temporary = statusFile.replace(/([^/]+)$/u, ".$1.tmp");
+    const written = (launch.match(/'[^']*\.archil-mcp[^']*'/gu) ?? []).map((quoted) => quoted.slice(1, -1));
+    expect(written).toContain(statusFile);
+    for (const path of written)
+      expect(
+        [statusFile, temporary].some((file) => file.startsWith(path)),
+        path,
+      ).toBe(true);
   });
 
   it("leaves durability unverified when the environment ends without a clean stop", async () => {
@@ -3555,5 +3566,153 @@ describe("stop delivery", () => {
       stopRequested: "user",
       stopDelivery: "delivered",
     });
+  });
+});
+
+describe("exit-status evidence", () => {
+  /**
+   * Start a serverless command and lose its stream, so its outcome is unknown.
+   *
+   * @param h - Harness to run in
+   * @param overrides - Execution input overrides
+   * @returns The execution, now unknown
+   */
+  async function lost(h: Harness, overrides: Partial<ExecInput> = {}): Promise<Execution> {
+    const process = new FakeProcess().emit("stdout", "partial\n");
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(
+      execInput({ command: "make gate", stdin: true, timeoutSeconds: 600, ...overrides }),
+    )) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    process.breakStream();
+    await until(() => h.logger.events.some((event) => event.name === "execution.stream_failed"));
+    // Reading or listing would probe for evidence, so the test waits without either.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    return started;
+  }
+  const key = (h: Harness, executionId: string): string => `${h.instanceId}/${executionId}`;
+  const active = async (h: Harness): Promise<number> =>
+    ((await h.manager.listProcesses(list({ includeServerInfo: true }))).limits as { activeExecutions: number })
+      .activeExecutions;
+
+  it("tells the bootstrap where to leave the exit-status file", async () => {
+    const h = harness();
+    const done = (await h.manager.execCommand(execInput())) as Execution;
+    expect(launchText(h.serverless.starts[0])).toContain(
+      exitStatusPath("/mnt/archil/.tools", h.instanceId, done.executionId).split("/").slice(-3).join("/"),
+    );
+  });
+
+  it("removes the file of a command whose exit frame arrived, in the background", async () => {
+    const h = harness();
+    const done = (await h.manager.execCommand(execInput())) as Execution;
+    await until(() => h.exitStatus.removals.includes(key(h, done.executionId)));
+    expect(h.exitStatus.reads).toEqual([]);
+  });
+
+  it("settles an unknown execution from its exit-status file on read, and frees its slot through finalization", async () => {
+    const h = harness();
+    const started = await lost(h);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "unknown" });
+    expect(await active(h)).toBe(1);
+    const exitedAt = Date.now() - 1000;
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 3, exitedAt });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6000);
+    let settled: Record<string, unknown>;
+    try {
+      settled = await h.manager.readProcess(read(started.executionId, { from: "start" }));
+    } finally {
+      clock.mockRestore();
+    }
+    expect(settled).toMatchObject({
+      status: "exited",
+      exitCode: 3,
+      stopReason: null,
+      exitedAt: new Date(exitedAt).toISOString(),
+      durability: { status: "unverified" },
+      completionConfirmed: true,
+    });
+    expect(outputText(settled)).toBe("partial\n");
+    expect(settled).not.toHaveProperty("sinceContactSeconds");
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(settled).success).toBe(true);
+    expect(await active(h)).toBe(0);
+    expect(h.logger.events).toContainEqual({
+      name: "execution.resolved_from_evidence",
+      fields: expect.objectContaining({ executionId: started.executionId, source: "exitStatusFile", exitCode: 3 }),
+    });
+    await until(() => !h.exitStatus.files.has(key(h, started.executionId)));
+  });
+
+  it("probes at most once per five seconds, and never past the deadline plus its grace", async () => {
+    const h = harness();
+    const started = await lost(h, { timeoutSeconds: 60 });
+    const reads = (): number => h.exitStatus.reads.filter((entry) => entry === key(h, started.executionId)).length;
+    const base = Date.now();
+    await h.manager.readProcess(read(started.executionId));
+    await h.manager.readProcess(read(started.executionId));
+    expect(reads()).toBe(1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(base + 6000);
+    try {
+      await h.manager.readProcess(read(started.executionId));
+      expect(reads()).toBe(2);
+      // A file left after deadline plus grace is not looked for: the outcome stays unknown for good.
+      h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 0, exitedAt: base });
+      clock.mockReturnValue(base + 61_000 + 60_000);
+      expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "unknown" });
+      expect(reads()).toBe(2);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("treats a disk that cannot be read as no evidence, and logs it", async () => {
+    const h = harness();
+    const started = await lost(h);
+    h.exitStatus.readFailure = "the disk is unreachable";
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "unknown" });
+    expect(h.logger.events).toContainEqual({
+      name: "execution.evidence_probe_failed",
+      fields: expect.objectContaining({ executionId: started.executionId }),
+    });
+  });
+
+  it("settles from evidence before a stop, which then has nothing to stop", async () => {
+    const h = harness();
+    const started = await lost(h);
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 0, exitedAt: Date.now() });
+    expect(
+      await h.manager.terminateProcess({
+        executionId: started.executionId,
+        waitSeconds: 0,
+        maxOutputBytes: 1024,
+        raw: false,
+        verbose: true,
+      }),
+    ).toMatchObject({ status: "exited", exitCode: 0, stopRequested: null, stopDelivery: null });
+  });
+
+  it("settles listed unknown executions, including an operation lookup", async () => {
+    const h = harness();
+    const first = await lost(h, { operationId: "op-lost" });
+    h.exitStatus.write(h.instanceId, first.executionId, { exitCode: 1, exitedAt: Date.now() });
+    const lookup = await h.manager.listProcesses(list({ operationId: "op-lost", verbose: false }));
+    expect(lookup.operation).toMatchObject({ status: "found", execution: { status: "exited", exitCode: 1 } });
+
+    const second = harness();
+    const other = await lost(second);
+    second.exitStatus.write(second.instanceId, other.executionId, { exitCode: 2, exitedAt: Date.now() });
+    const listing = await second.manager.listProcesses(list({ includeCompleted: true }));
+    expect(listing.executions).toEqual([
+      expect.objectContaining({ executionId: other.executionId, status: "exited", exitCode: 2 }),
+    ]);
+  });
+
+  it("keeps the slot of a settled execution whose checkout cleanup is still pending", async () => {
+    const h = harness();
+    const started = await lost(h, { checkoutPaths: ["project"] });
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 0, exitedAt: Date.now() });
+    const settled = await h.manager.readProcess(read(started.executionId));
+    expect(settled).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "unverified" } });
+    expect(await active(h)).toBe(1);
   });
 });
