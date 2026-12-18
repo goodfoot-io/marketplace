@@ -44,7 +44,8 @@ export interface ExitStatusStore {
   read(instanceId: string, executionId: string): Promise<ExitStatus | null>;
   /**
    * Delete one execution's file; succeeds when it is already gone. Resolves to whether the disk showed a file just
-   * before the delete, for the diagnostic log; the delete is sent either way.
+   * before the delete, for the diagnostic log; the delete is sent either way, though it cannot reach a file whose
+   * upload from the guest lands after it, which is left to {@link sweep}.
    */
   remove(instanceId: string, executionId: string): Promise<boolean>;
   /** Delete every exit-status file, of any instance, last modified more than `olderThanMs` ago; resolves to the number deleted. */
@@ -126,8 +127,9 @@ export class ObjectExitStatusStore implements ExitStatusStore {
     const key = this.key(instanceId, executionId);
     const budget = this.budget();
     // The object service answers a delete of a missing object as a success, so whether there was a file is asked
-    // first. The answer only feeds the log: a file the guest wrote through the mount may not show to a HEAD yet,
-    // so the delete is sent regardless rather than leaving that file for the sweep.
+    // first. The answer only feeds the log, and the delete is sent regardless, so a HEAD that answers from a stale
+    // view does not keep a file the service holds. A file the guest's upload has not yet landed is beyond any
+    // delete sent now; the sweep removes it once it is old enough.
     const existed = (await this.objects.head(key, budget)) !== null;
     await this.objects.delete(key, budget);
     return existed;
