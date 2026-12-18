@@ -162,4 +162,10 @@ describe("requestedPathsText", () => {
     expect(requestedPathsText(long)).toBe(`${JSON.stringify(long[0])} and 5 more paths`);
     expect(requestedPathsText([`a${"x".repeat(150)}`, `b${"x".repeat(150)}`])).toMatch(/ and 1 more path$/u);
   });
+
+  it("cuts a first path that alone exceeds the byte budget at a character boundary and marks the cut", () => {
+    const text = requestedPathsText(["漢".repeat(200), "b"]);
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(240 + " and 1 more path".length);
+    expect(text).toMatch(/^"漢+…" and 1 more path$/u);
+  });
 });

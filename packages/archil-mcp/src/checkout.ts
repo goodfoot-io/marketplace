@@ -164,7 +164,7 @@ export function renderHolders(report: HolderReport, limit: number): RenderedHold
   return { text, terminate };
 }
 
-/** Most UTF-8 bytes of requested paths one start error names before it counts the rest; the first is always named. */
+/** Most UTF-8 bytes of requested paths one start error names before it counts the rest. */
 const REQUESTED_PATHS_BYTES = 240;
 
 /**
@@ -172,11 +172,12 @@ const REQUESTED_PATHS_BYTES = 240;
  * spelled it, JSON-quoted, while they fit {@link REQUESTED_PATHS_BYTES}
  * (always the first), then a count of the rest. Sixteen paths of up to 200
  * characters each, which a call may name, would otherwise push the holders
- * and the recovery past the 900-byte error bound. A path is never cut,
- * since half a path reads like a real one.
+ * and the recovery past the 900-byte error bound. Only a first path that
+ * alone exceeds the budget is cut, and it ends in `…` so the cut shows; 200
+ * characters of CJK text are 600 bytes.
  *
  * @param spelled - The paths as the caller spelled them, in order
- * @returns The named paths joined with commas, and `and N more path(s)` when some are left out
+ * @returns The named paths joined with commas, and `and N more path(s)` when some are left out; never over the budget
  */
 export function requestedPathsText(spelled: readonly string[]): string {
   const shown: string[] = [];
@@ -184,12 +185,37 @@ export function requestedPathsText(spelled: readonly string[]): string {
   for (const path of spelled) {
     const quoted = JSON.stringify(path);
     const next = bytes + (shown.length === 0 ? 0 : 2) + Buffer.byteLength(quoted, "utf8");
-    if (shown.length > 0 && next > REQUESTED_PATHS_BYTES) break;
+    if (shown.length === 0 && next > REQUESTED_PATHS_BYTES) {
+      shown.push(quotedWithin(path, REQUESTED_PATHS_BYTES));
+      break;
+    }
+    if (next > REQUESTED_PATHS_BYTES) break;
     shown.push(quoted);
     bytes = next;
   }
   const rest = spelled.length - shown.length;
   return rest === 0 ? shown.join(", ") : `${shown.join(", ")} and ${rest} more path${rest === 1 ? "" : "s"}`;
+}
+
+/**
+ * A path JSON-quoted and cut at a character boundary so the quoted form,
+ * with its closing `…`, fits a byte budget.
+ *
+ * @param path - The path as the caller spelled it
+ * @param budget - Most UTF-8 bytes of the result
+ * @returns The quoted path, cut and marked with `…` inside the quotes
+ */
+function quotedWithin(path: string, budget: number): string {
+  // Two quotes and the three-byte ellipsis.
+  let room = budget - 5;
+  let kept = "";
+  for (const character of path) {
+    const size = Buffer.byteLength(JSON.stringify(character).slice(1, -1), "utf8");
+    if (size > room) break;
+    kept += character;
+    room -= size;
+  }
+  return JSON.stringify(`${kept}…`);
 }
 
 function holderPhrase(holder: CheckoutHolder): string {

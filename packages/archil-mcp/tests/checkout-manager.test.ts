@@ -166,7 +166,7 @@ describe("serverless checkout ownership", () => {
       startError: { code: "INVALID_ARGUMENT" },
     });
     expect((result.startError as { message: string }).message).toBe(
-      'Archil could not set up the checkout of "missing"; it did not name a path, and whether "missing" exists could not be checked; check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
+      'Archil could not set up the checkout of "missing"; it did not name a path, and whether it exists could not be checked; check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again. Archil said: container_failed: Exec failed: initialization failed',
     );
     expect(result.startError).not.toHaveProperty("missingCheckoutPath");
     expect(h.delegations.revokes).toEqual([{ clientId: "failed-client", inodeId: 12 }]);
@@ -1366,5 +1366,36 @@ describe("holder naming boundaries", () => {
       "check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.",
     );
     expect(message).toMatch(/Archil said: container_failed: Exec failed: initialization failed$/u);
+  });
+
+  const cjkPath = "漢".repeat(200);
+
+  it("keeps the missing-checkout recovery whole within the bound for a long multibyte path", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("invalid", "container_failed: Exec failed: initialization failed");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: [cjkPath] }));
+    const message = (result.startError as { message: string }).message;
+    expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(message).not.toContain("(truncated)");
+    expect(message).toContain(
+      "check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.",
+    );
+    expect(message).toMatch(/Archil said: container_failed: Exec failed: initialization failed$/u);
+  });
+
+  it("keeps the conflict recovery whole within the bound for a long multibyte path", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: [cjkPath] }));
+    const message = (result.startError as { message: string }).message;
+    expect(Buffer.byteLength(message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(message).not.toContain("(truncated)");
+    expect(message).toMatch(
+      /held by another client\. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it\.$/u,
+    );
   });
 });

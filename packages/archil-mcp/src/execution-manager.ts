@@ -1558,7 +1558,6 @@ export class ExecutionManager {
       ),
     );
     const requested = (index: number): string => record.checkoutRequested[index] ?? record.checkoutPaths[index] ?? "";
-    const spelled = (index: number): string => JSON.stringify(requested(index));
     const missing = found.flatMap((exists, index) => (exists === false ? [index] : []));
     const unchecked = found.flatMap((exists, index) => (exists === undefined ? [index] : []));
     const provider = ` Archil said: ${detail}`;
@@ -1567,15 +1566,22 @@ export class ExecutionManager {
       const rest = missing.length - 1;
       const others = rest === 0 ? "" : ` (${rest} more requested path${rest === 1 ? " is" : "s are"} missing too)`;
       return {
-        message: `Archil could not set up the checkout: ${spelled(first)} does not exist on the disk${others}. ${MISSING_CHECKOUT_RECOVERY}${provider}`,
+        message: `Archil could not set up the checkout: ${requestedPathsText([requested(first)])} does not exist on the disk${others}. ${MISSING_CHECKOUT_RECOVERY}${provider}`,
         path: requested(first),
       };
     }
     const all = requestedPathsText(record.checkoutPaths.map((_, index) => requested(index)));
+    // When no path could be checked, the paths were just named; naming them again would only crowd out the recovery.
+    const whether =
+      unchecked.length === record.checkoutPaths.length
+        ? unchecked.length === 1
+          ? "it exists"
+          : "they exist"
+        : `${requestedPathsText(unchecked.map(requested))} ${unchecked.length === 1 ? "exists" : "exist"}`;
     const check =
       unchecked.length === 0
         ? "and every requested path exists on the disk"
-        : `and whether ${requestedPathsText(unchecked.map(requested))} ${unchecked.length === 1 ? "exists" : "exist"} could not be checked; check with stat_file, and if one is missing, ${MISSING_CHECKOUT_RECOVERY.charAt(0).toLowerCase()}${MISSING_CHECKOUT_RECOVERY.slice(1)}`;
+        : `and whether ${whether} could not be checked; check with stat_file, and if one is missing, ${MISSING_CHECKOUT_RECOVERY.charAt(0).toLowerCase()}${MISSING_CHECKOUT_RECOVERY.slice(1)}`;
     return {
       message: `Archil could not set up the checkout of ${all}; it did not name a path, ${check}${unchecked.length === 0 ? "." : ""}${provider}`,
     };
