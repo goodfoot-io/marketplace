@@ -4,7 +4,7 @@ These come from the Archil filesystem, not from this server, and are already rep
 
 ## Locks do not exclude other executions
 
-`flock` and `fcntl` locks on a file under `/mnt/archil` work between processes inside one command, but a concurrent command in another sandbox acquires the same lock at once, with no error.
+A `flock` lock on a file under `/mnt/archil` works between processes inside one command, but a concurrent command in another sandbox acquires the same lock at once, with no error. `fcntl` record locks have not been tested: treat them the same way until they are.
 
 Workaround: run work that must be serialized inside one command. Otherwise give each concurrent job its own files or worktree, or use `checkoutPaths`, the only exclusion across executions.
 
@@ -36,7 +36,7 @@ Workaround: open such a store from one execution at a time. For a cache that eve
 
 Exclusive file creation is not reliably exactly-once on the disk, so git can fail with `Unable to create '.git/index.lock': File exists` (or `HEAD.lock`) on its first attempt. Nothing else protects a `.git` shared by several worktrees across executions.
 
-Workaround: check that no git command of yours is still running (`list_processes`), then delete the empty lock file and retry. Keep one writer per worktree, and commit on the main checkout from one execution at a time.
+Workaround: delete the lock only when no execution on this disk can be running git in that repository: check `list_processes`, and check that the lock file is empty (`wc -c`). If other agents share the repository, wait and retry instead of deleting it. Keep one writer per worktree, and commit on the main checkout from one execution at a time.
 
 ## Metadata-heavy work is slow
 

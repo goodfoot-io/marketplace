@@ -9,38 +9,54 @@
 | `cursor` (the previous `Next cursor`) | exactly where the last page stopped | read everything in order |
 | `from: "start"` | the earliest retained byte | replay from the beginning |
 | `from: "end"` | the last `maxOutputBytes` of output | read failures and summaries |
-| `until: "exit"` alone | the end of the output, once the command ends or `waitSeconds` passes | wait for the result |
+| `until: "exit"` alone | the end of the output, once the command ends or `waitSeconds` passes | wait for the result; a task's result is this page |
 | nothing | the current end; only output new to this call | watch live progress |
 
 `cursor` cannot be combined with `from`. A read that skips earlier output says `<n> earlier bytes skipped (from: "start" reads them)`, so an ended command read with no position shows an empty page and that count.
 
-## Waiting for a long command (headless clients)
+## Waiting for a long command without a task
+
+When `exec_command` returns `Running for …` with an execution ID, follow it:
 
 ```text
-→ exec_command {"command": "cd /mnt/archil/repo && yarn test", "operationId": "test-7", "label": "unit tests", "timeoutSeconds": 1200}
-← Running for 10.0s
+→ exec_command {"command": "set -o pipefail; cd /mnt/archil/repo && yarn test", "operationId": "test-7", "label": "unit tests", "timeoutSeconds": 1200}
+← Execution: exe-…
+  Running for 10.0s
   Next cursor: c1
+  Output:
+  …
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
-← Running for 60.3s …
+← Execution: exe-…
+  Running for 60.3s; 18211 earlier bytes skipped (from: "start" reads them)
+  Next cursor: c2
+  Output:
+  …
 → read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}
-← Exited with code 1 in 95.1s; 120333 bytes unread
-  Next cursor: c9
+← Execution: exe-…
+  Exited with code 1 in 95.1s; 120333 earlier bytes skipped (from: "start" reads them)
+  Output:
+  …the end of the output: the failures and the summary
 ```
 
-Each `until: "exit"` call waits up to 50 seconds. Keep calling until the state line says the command exited. Do not put `sleep` loops inside another `exec_command` to wait.
+Each `until: "exit"` call waits up to 50 seconds. Keep calling until the state line says the command ended. Do not put `sleep` loops inside another `exec_command` to wait.
 
-A client with MCP tasks does this waiting itself: the task's result is the `until: "exit"` page, and cancelling the task stops the command as `terminate_process` does.
+A client waiting on an MCP task does this waiting itself. The task's result is the same `until: "exit"` page, and cancelling the task stops the command as `terminate_process` does.
 
-## Reading an exited result's unread bytes
+## Reading the rest of the output
 
-`<n> bytes unread` means more output is retained after the page you got. Nothing was lost. Read it instead of running the command again:
+The `until: "exit"` page is the end of the output. `<n> earlier bytes skipped` and `<n> bytes unread` both mean more output is retained than the page shows. Nothing was lost. Read it instead of running the command again:
 
 ```text
-→ read_process {"executionId": "exe-…", "from": "end"}       the summary and failures
-→ read_process {"executionId": "exe-…", "cursor": "c9"}     the next page in order
+→ read_process {"executionId": "exe-…", "from": "start"}
+← Execution: exe-…
+  Exited with code 1 in 95.1s; 103949 bytes unread
+  Next cursor: c3
+  Output:
+  …the first page
+→ read_process {"executionId": "exe-…", "cursor": "c3"}
 ```
 
-A result with no `Next cursor:` line is complete.
+Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`.
 
 ## Keeping the answer on stdout
 
@@ -58,18 +74,28 @@ Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log` under `se
 
 ## After a lost reply from exec_command
 
-`Connection closed`, a client timeout or `OUTCOME_UNKNOWN` means the command may have started. Look it up first:
+`Connection closed`, a client timeout, `OUTCOME_UNKNOWN` or `STALE_HANDLE` means the command may have started. Look it up first:
 
 ```text
 → list_processes {"operationId": "test-7", "includeCompleted": true}
+← Operation test-7: found
+  - exe-… (unit tests): set -o pipefail; cd /mnt/archil/repo && yarn test
+    running for 42.0s, 9120 bytes output
 ```
 
-- Found: follow it with `read_process` using the execution ID shown. Copy the ID exactly.
-- Not found: this does not prove it never ran. Calling `exec_command` again with the same `operationId` and the same arguments is safe: if the first call started it, you get that execution back, marked `(replayed)`, and nothing new runs.
-- The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command.
-- Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line before deciding to run it again.
+The server keeps operations in memory, so what the lookup says depends on what it still holds:
 
-`EXECUTION_NOT_FOUND` means the record was discarded or the ID is wrong. `STALE_HANDLE` means the server restarted. In both cases use `list_processes`; do not restart the command automatically.
+- `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs.
+- `expired (its record was discarded; this does not prove the command never ran)`: the command ran long enough ago that its record is gone. Check its effects on disk (the files it writes, `git log`, its log under `/mnt/archil`) before running it again.
+- `not found (a missing record does not prove the command never ran)`: the server never saw it, or has restarted since. Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
+
+The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line.
+
+`EXECUTION_NOT_FOUND` means the record was discarded or the ID is wrong. `STALE_HANDLE` means the handle came from another server instance, so this server has no record of it. In both cases use `list_processes` and check effects on disk; do not restart the command automatically.
+
+## Outcome unknown
+
+A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to the command, means the server lost track of it. It may have run to the end. `read_process` will show nothing more for it. Check its effects on disk before running it again.
 
 ## After an uncertain file write
 

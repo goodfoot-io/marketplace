@@ -1,6 +1,6 @@
 # Sizing a command
 
-`vcpuCount` (1-32) and `memSizeMib` (256-65536) are set independently: more memory adds no CPUs, and more CPUs add no memory. The defaults are small. The package default is 2 vCPU and 4096 MiB; a server can configure others, and each parameter's description states the default that applies.
+`vcpuCount` (1-32) and `memSizeMib` (256-65536) are set independently: more memory adds no CPUs, and more CPUs add no memory. The defaults are too small for builds and full test runs. The package defaults are 2 vCPU, 4096 MiB and a `timeoutSeconds` of 120, which stops a long run; a server can configure others, and each parameter's description states the default that applies. Set all three per command.
 
 Set them per command, by what the command does:
 
