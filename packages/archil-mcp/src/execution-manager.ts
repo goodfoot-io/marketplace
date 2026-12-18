@@ -418,6 +418,8 @@ interface ExecutionRecord {
   checkinFailure: string | null;
   /** Dedicated sandbox deletion was confirmed; only delegation cleanup remains. */
   environmentDeleted: boolean;
+  /** Whether the retirement's stop flushed the workspace; null until a stop has returned. */
+  stopFlushed: boolean | null;
   /** The last bytes of the command's stderr (its terminal output with a terminal), where Archil reports a failed commit. */
   errorTail: Uint8Array;
   watchdog: NodeJS.Timeout | null;
@@ -1071,6 +1073,7 @@ export class ExecutionManager {
       providerExitStatus: null,
       checkinFailure: null,
       environmentDeleted: false,
+      stopFlushed: null,
       errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),
@@ -1843,6 +1846,7 @@ export class ExecutionManager {
         this.deps.logger.event("sandbox.stop_failed", { executionId: record.executionId, reason });
         return;
       }
+      record.stopFlushed = flushed;
       if (record.status === "running") {
         // The environment is stopped, so the command is gone; its exit status was not observed.
         record.status = "exited";
@@ -1857,20 +1861,7 @@ export class ExecutionManager {
       record.stdinClosed = true;
       this.closeOutput(record);
       record.resolveProcessDone();
-      if (record.durability.status === "pending" || record.durability.status === "unverified") {
-        const completedNormally =
-          record.stopRequested === null && record.status === "exited" && record.stopReason === null;
-        record.durability =
-          flushed && completedNormally
-            ? { status: "confirmed", detail: "A clean stop flushed the shared workspace before deletion." }
-            : flushed
-              ? {
-                  status: "unverified",
-                  detail:
-                    "The environment stopped cleanly, but the command was interrupted; not all of its writes may be committed.",
-                }
-              : { status: "unverified", detail: "The environment ended without an observed clean stop." };
-      }
+      this.applyStopDurability(record, flushed);
       try {
         await sandbox.delete();
         await this.awaitDeletion(sandbox);
@@ -1935,6 +1926,30 @@ export class ExecutionManager {
     if (record.stopRequested !== null) return "stopped";
     if (record.status === "exited" && record.providerExitStatus === "completed") return "exit";
     return "abnormal_exit";
+  }
+
+  /**
+   * The durability a dedicated execution has once its environment has
+   * stopped: confirmed when the stop flushed the workspace and the command
+   * completed on its own, otherwise unverified with the reason. A durability
+   * already settled any other way is left alone.
+   *
+   * @param record - Dedicated execution whose environment has stopped
+   * @param flushed - Whether the stop flushed the workspace
+   */
+  private applyStopDurability(record: ExecutionRecord, flushed: boolean): void {
+    if (record.durability.status !== "pending" && record.durability.status !== "unverified") return;
+    const completedNormally = record.stopRequested === null && record.status === "exited" && record.stopReason === null;
+    record.durability =
+      flushed && completedNormally
+        ? { status: "confirmed", detail: "A clean stop flushed the shared workspace before deletion." }
+        : flushed
+          ? {
+              status: "unverified",
+              detail:
+                "The environment stopped cleanly, but the command was interrupted; not all of its writes may be committed.",
+            }
+          : { status: "unverified", detail: "The environment ended without an observed clean stop." };
   }
 
   private dedicatedDelegationCleanupNeeded(record: ExecutionRecord): boolean {
@@ -2370,14 +2385,12 @@ export class ExecutionManager {
     if (store === undefined || record.status !== "unknown" || record.origin === "peer") return;
     const now = Date.now();
     if (now >= record.deadlineAt + EVIDENCE_GRACE_MS) return;
-    if (record.evidenceProbe === null) {
+    let read = record.evidenceProbe;
+    if (read === null) {
       if (now - record.evidenceProbedAt < EVIDENCE_PROBE_INTERVAL_MS) return;
-      record.evidenceProbedAt = now;
-      record.evidenceProbe = this.readEvidence(store, record).finally(() => {
-        record.evidenceProbe = null;
-      });
+      read = this.startEvidenceRead(store, record, true);
     }
-    await withinBudget(record.evidenceProbe, budgetMs);
+    await withinBudget(read, budgetMs);
   }
 
   /**
@@ -2393,25 +2406,45 @@ export class ExecutionManager {
   /**
    * Read the exit-status file of a dedicated execution whose connection was
    * lost, once its environment has stopped, and take its exit code when the
-   * file is there. The read is the record's shared probe, so a probe already
-   * in flight is joined rather than repeated, and a probe started meanwhile
-   * joins this one; either way the file is read and removed once. Unlike a
-   * probe it starts, it leaves finalization to the retirement in progress. A
-   * missing file, a failed read or one slower than {@link EVIDENCE_BUDGET_MS}
-   * leaves the outcome unknown; a later read may still settle it.
+   * file is there. Only a read issued after the stop can find what the stop
+   * made final, so a probe in flight, begun before it, is waited for (its
+   * file, if it found one, is as good as any) and then the file is read again.
+   * That read is the record's shared probe, so probes started meanwhile join
+   * it rather than read the file twice. Unlike a probe's, its settling leaves
+   * finalization to the retirement while that is still in progress. A missing
+   * file, a failed read or one slower than {@link EVIDENCE_BUDGET_MS} leaves
+   * the outcome unknown; a later read may still settle it.
    *
    * @param record - Dedicated execution whose outcome is unknown
    */
   private async settleFromEvidence(record: ExecutionRecord): Promise<void> {
     const store = this.deps.exitStatus;
     if (store === undefined) return;
-    if (record.evidenceProbe === null) {
-      record.evidenceProbedAt = Date.now();
-      record.evidenceProbe = this.readEvidence(store, record, false).finally(() => {
-        record.evidenceProbe = null;
-      });
-    }
-    await withinBudget(record.evidenceProbe, EVIDENCE_BUDGET_MS);
+    const earlier = record.evidenceProbe;
+    if (earlier !== null) await withinBudget(earlier, EVIDENCE_BUDGET_MS);
+    if (record.status !== "unknown") return;
+    // A probe started once the earlier read ended began after the stop too, so it is shared rather than repeated.
+    const current = record.evidenceProbe;
+    const read = current === null || current === earlier ? this.startEvidenceRead(store, record, false) : current;
+    await withinBudget(read, EVIDENCE_BUDGET_MS);
+  }
+
+  /**
+   * Start a read of an execution's exit-status file as its shared probe.
+   *
+   * @param store - Where the file is read
+   * @param record - Execution whose outcome is unknown
+   * @param finalize - Whether settling finalizes; false while a retirement in progress will
+   * @returns The read, also held as the record's probe until it ends
+   */
+  private startEvidenceRead(store: ExitStatusStore, record: ExecutionRecord, finalize: boolean): Promise<void> {
+    record.evidenceProbedAt = Date.now();
+    const read: Promise<void> = this.readEvidence(store, record, finalize).finally(() => {
+      // A read that outlived its budget may have been replaced by a later one, which stays the probe.
+      if (record.evidenceProbe === read) record.evidenceProbe = null;
+    });
+    record.evidenceProbe = read;
+    return read;
   }
 
   /**
@@ -2441,7 +2474,10 @@ export class ExecutionManager {
    * The status becomes `exited` with the file's code and end time; the
    * durability stays unverified, since the file says nothing about the
    * commit; and the slot is released by {@link finalize}, so a held checkout
-   * keeps it until its cleanup is confirmed.
+   * keeps it until its cleanup is confirmed. Once a dedicated environment's
+   * stop has returned, the durability is the one that stop gives a command
+   * that completed, so a file read too late for the retirement leaves the
+   * record as a timely read would have.
    *
    * @param record - Execution whose outcome was unknown
    * @param evidence - The exit code and end time the file records
@@ -2459,7 +2495,9 @@ export class ExecutionManager {
       exitCode: evidence.exitCode,
     });
     this.removeExitStatus(record);
-    if (!finalize) {
+    if (record.stopFlushed !== null) this.applyStopDurability(record, record.stopFlushed);
+    // A retirement still in progress finalizes the record itself; one that has ended left that to this read.
+    if (!finalize && record.retirement !== null) {
       this.touch(record);
       return;
     }
@@ -4166,11 +4204,15 @@ export class ExecutionManager {
       checkoutPaths: [],
       checkoutRelative: [],
       delegationIds: [],
+      requesterClientId: null,
+      hold: null,
+      releaseReason: null,
+      ledgerFailure: null,
       ledgerRecorded: false,
       providerExitStatus: null,
       checkinFailure: null,
       environmentDeleted: false,
-      cleanupRetryAfter: null,
+      stopFlushed: null,
       errorTail: new Uint8Array(0),
       watchdog: null,
       waiters: new Set(),

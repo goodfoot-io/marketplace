@@ -210,6 +210,8 @@ export class FakeSandbox implements DedicatedSandbox {
   /** When true, the sandbox remains running after deletion. */
   deleteIneffective = false;
   stopFailure: ProviderError | null = null;
+  /** When set, every stop waits for it before the environment reports stopped. */
+  stopGate: Promise<void> | null = null;
   onRun: () => FakeProcess = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
   onAttach: (processId: string, offset: number) => FakeProcess = () => {
     throw new ProviderError("transport", "attach unavailable");
@@ -258,6 +260,7 @@ export class FakeSandbox implements DedicatedSandbox {
 
   async stop(): Promise<SandboxSnapshot> {
     this.stops++;
+    if (this.stopGate !== null) await this.stopGate;
     if (this.stopFailure !== null) throw this.stopFailure;
     if (this.status !== "absent") this.status = "stopped";
     return this.snapshot();
@@ -419,7 +422,7 @@ export class MemoryExitStatusStore implements ExitStatusStore {
   readonly sweeps: number[] = [];
   /** When set, reads reject as an unreachable disk does. */
   readFailure: string | null = null;
-  /** When set, every read waits for it after being recorded, as a slow disk does. */
+  /** When set, every read waits for it after being recorded, as a slow disk does; it answers with what was there when it began. */
   readGate: Promise<void> | null = null;
   /** When set, every removal waits for it after being recorded and before the file goes. */
   removeGate: Promise<void> | null = null;
@@ -439,9 +442,9 @@ export class MemoryExitStatusStore implements ExitStatusStore {
   async read(instanceId: string, executionId: string): Promise<ExitStatus | null> {
     const key = `${instanceId}/${executionId}`;
     this.reads.push(key);
+    const file = this.files.get(key);
     if (this.readGate !== null) await this.readGate;
     if (this.readFailure !== null) throw new DomainError("RESOURCE_UNAVAILABLE", this.readFailure);
-    const file = this.files.get(key);
     return file === undefined ? null : { ...file.exitStatus };
   }
 

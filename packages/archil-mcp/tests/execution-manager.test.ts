@@ -3655,6 +3655,77 @@ describe("exit-status evidence", () => {
     expect(h.exitStatus.removals).toEqual([key(h, started.executionId)]);
   });
 
+  it("reads again after the stop when a probe began before it, so a file the command left is found", async () => {
+    const h = dedicatedHarness();
+    let releaseReads: () => void = () => undefined;
+    let releaseStop: () => void = () => undefined;
+    h.exitStatus.readGate = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const process = new FakeProcess();
+    let sandbox: FakeSandbox | undefined;
+    h.dedicated.onCreate = (created) => {
+      sandbox = created;
+      created.stopGate = new Promise<void>((resolve) => {
+        releaseStop = resolve;
+      });
+      created.onRun = () => {
+        setTimeout(() => {
+          created.status = "stopped";
+          process.breakStream();
+        }, 20);
+        return process;
+      };
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    // The outcome is unknown and the stop is under way: a read of the execution probes before the file is final.
+    await until(() => sandbox?.stops === 1);
+    const probed = h.manager.readProcess(read(started.executionId));
+    await until(() => h.exitStatus.reads.length === 1);
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 6, exitedAt: Date.now() });
+    releaseStop();
+    releaseReads();
+    await probed;
+    await until(async () => (await active(h)) === 0);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "exited", exitCode: 6 });
+    expect(h.exitStatus.reads.slice(0, 2)).toEqual([key(h, started.executionId), key(h, started.executionId)]);
+  });
+
+  it("gives a file read too late for the retirement the durability a timely read would have", async () => {
+    const h = dedicatedHarness();
+    let releaseReads: () => void = () => undefined;
+    h.exitStatus.readGate = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const process = new FakeProcess();
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => {
+        setTimeout(() => {
+          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
+            exitCode: 0,
+            exitedAt: Date.now(),
+          });
+          created.status = "stopped";
+          process.breakStream();
+        }, 20);
+        return process;
+      };
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    // The read outlasts the retirement's budget, so the retirement finishes with the outcome unknown.
+    await until(async () => (await active(h)) === 0, 5000);
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "unknown" });
+    releaseReads();
+    await until(() => h.logger.events.some((event) => event.name === "execution.resolved_from_evidence"));
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+      status: "exited",
+      exitCode: 0,
+      stopReason: null,
+      durability: { status: "confirmed" },
+      cleanup: { status: "confirmed" },
+    });
+  }, 15_000);
+
   it("waits at shutdown for the removal of a file evidence settled", async () => {
     const h = dedicatedHarness();
     let releaseRemovals: () => void = () => undefined;
