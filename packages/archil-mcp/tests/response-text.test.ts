@@ -14,6 +14,17 @@ import { parseToolText } from "./live/plain-text.js";
 
 const EXECUTION_ID = "exe-7f3a1c9e2b4d-9a8b7c6d5e4f3a2b";
 const CURSOR = "AQAAAA4B7hQw9xYp2LmN";
+/** The handle line of a resting result with nothing after its page. */
+const FINAL = `Execution ${EXECUTION_ID} is the handle for this run; final result; nothing after this page`;
+/**
+ * The handle line of a result whose run can still change.
+ *
+ * @param cursor - The cursor the line names
+ * @param until - What `until: "exit"` waits for
+ * @returns The handle line
+ */
+const RUNNING = (cursor = CURSOR, until = "the end") =>
+  `Execution ${EXECUTION_ID} is the handle for this run; next: read_process executionId=${EXECUTION_ID} cursor=${cursor} (until: "exit" waits for ${until})`;
 
 function execution(extra: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -51,9 +62,14 @@ describe("v2 plain-text examples", () => {
         exitCode: 0,
         elapsedSeconds: 0.2,
         totalOutputBytes: 6,
+        resting: true,
+        operationId: "op-1",
+        resources: { vcpuCount: 2, memSizeMib: 4096 },
         output: [{ stream: "stdout", data: "hello\n" }],
       }),
-      [`Execution: ${EXECUTION_ID}`, "Exited with code 0 in 0.2s", "Output:", "hello", ""].join("\n"),
+      [FINAL, "Exited with code 0 in 0.2s", "Run: 2 vCPU, 4096 MiB; operationId op-1", "Output:", "hello", ""].join(
+        "\n",
+      ),
     ],
     [
       "read_process",
@@ -64,12 +80,16 @@ describe("v2 plain-text examples", () => {
         totalOutputBytes: 18,
         unreadBytes: 12,
         hasMoreOutput: true,
+        shownFrom: 0,
+        shownTo: 6,
+        outputEnd: 18,
+        outputStart: 0,
         output: [{ stream: "stdout", data: "hello\n" }],
       }),
       [
-        `Execution: ${EXECUTION_ID}`,
-        "Running for 2s; 12 bytes unread",
-        `Next cursor: ${CURSOR}`,
+        RUNNING(),
+        "Running for 2s",
+        `Shown: bytes 0–6 of 18; 12 bytes after are unread; rest: the call on line 1; end: read_process executionId=${EXECUTION_ID} from: "end"`,
         "Output:",
         "hello",
         "",
@@ -94,9 +114,8 @@ describe("v2 plain-text examples", () => {
         }),
       },
       [
-        `Execution: ${EXECUTION_ID}`,
+        RUNNING("AQAAAAkA3f9Kx2mZq7Lp"),
         "Input wr-1a2b3c4d5e6f7a8b handed off; still running (0.7s elapsed), stdin open",
-        "Next cursor: AQAAAAkA3f9Kx2mZq7Lp",
         "Output:",
         "42",
         ">>> ",
@@ -115,12 +134,13 @@ describe("v2 plain-text examples", () => {
           detail: "The command was stopped before completing; writes it had not flushed with fsync may be lost.",
         },
         totalOutputBytes: 8,
+        resting: true,
         output: [{ stream: "stdout", data: "working\n" }],
       }),
       [
-        `Execution: ${EXECUTION_ID}`,
+        FINAL,
         "Stopped on request after 1.8s",
-        "Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost.",
+        `Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost. — ${DURABILITY_ACTIONS.unverified}`,
         "Output:",
         "working",
         "",
@@ -140,14 +160,19 @@ describe("v2 plain-text examples", () => {
             exitCode: null,
             stdinOpen: true,
             elapsedSeconds: 12.4,
+            quietSeconds: 3.1,
+            outputSeen: true,
             totalOutputBytes: 812,
+            operationId: "op-dev",
+            resources: { vcpuCount: 2, memSizeMib: 4096 },
           },
         ],
       },
       [
-        "Executions:",
+        "Executions on this server instance (srv-7f3a1c9e2b4d5678): 1 listed",
         `- ${EXECUTION_ID} (dev server): npm run dev`,
-        "  running for 12.4s, stdin open, 812 bytes output",
+        "  running for 12.4s, quiet for 3.1s, stdin open, 812 bytes output",
+        "  Run: 2 vCPU, 4096 MiB; operationId op-dev",
       ].join("\n"),
     ],
     [
@@ -272,15 +297,15 @@ describe("v2 plain-text examples", () => {
 });
 
 describe("compact execution states", () => {
-  it("omits the terminal cursor and false details from a complete finished page", () => {
-    expect(renderResult(execution({ nextCursor: CURSOR }))).toBe(
-      [`Execution: ${EXECUTION_ID}`, "Exited with code 0 in 0.2s"].join("\n"),
+  it("says final and omits false details from a complete finished page", () => {
+    expect(renderResult(execution({ nextCursor: CURSOR, resting: true }))).toBe(
+      [FINAL, "Exited with code 0 in 0.2s"].join("\n"),
     );
   });
 
-  it("keeps the cursor while starting, running, paged, or still settling", () => {
+  it("names the next call while starting, running, paged, or still settling", () => {
     expect(renderResult(execution({ status: "starting", exitCode: null, elapsedSeconds: 0.5 }))).toBe(
-      [`Execution: ${EXECUTION_ID}`, "Starting for 0.5s", `Next cursor: ${CURSOR}`].join("\n"),
+      [RUNNING(), "Starting for 0.5s"].join("\n"),
     );
     expect(
       renderResult(
@@ -292,13 +317,24 @@ describe("compact execution states", () => {
           stdout: undefined,
         }),
       ),
-    ).toContain("Still starting after 35s (likely provider fault)");
+    ).toContain("Still starting after 35s");
     expect(renderResult(execution({ status: "running", exitCode: null, elapsedSeconds: 1.2 }))).toBe(
-      [`Execution: ${EXECUTION_ID}`, "Running for 1.2s", `Next cursor: ${CURSOR}`].join("\n"),
+      [RUNNING(), "Running for 1.2s"].join("\n"),
     );
     expect(
-      renderResult(execution({ hasMoreOutput: true, unreadBytes: 4, output: [{ stream: "stdout", data: "x" }] })),
-    ).toContain("4 bytes unread");
+      renderResult(
+        execution({
+          resting: true,
+          hasMoreOutput: true,
+          unreadBytes: 4,
+          shownFrom: 0,
+          shownTo: 1,
+          outputEnd: 5,
+          outputStart: 0,
+          output: [{ stream: "stdout", data: "x" }],
+        }),
+      ),
+    ).toContain("4 bytes after are unread");
     expect(
       renderResult(
         execution({
@@ -308,11 +344,10 @@ describe("compact execution states", () => {
       ),
     ).toBe(
       [
-        `Execution: ${EXECUTION_ID}`,
+        RUNNING(CURSOR, "the final state"),
         "Exited with code 0 in 0.2s",
         "Cleanup in progress: Stopping the execution environment.",
-        "Durability pending: Shared-disk finalization is not yet observed.",
-        `Next cursor: ${CURSOR}`,
+        `Durability pending: Shared-disk finalization is not yet observed. — ${DURABILITY_ACTIONS.pending}`,
       ].join("\n"),
     );
   });
@@ -321,6 +356,7 @@ describe("compact execution states", () => {
     expect(
       renderResult(
         execution({
+          resting: true,
           exitCode: -1,
           elapsedSeconds: 2,
           exitReason: signalledExitReason(true),
@@ -328,18 +364,15 @@ describe("compact execution states", () => {
       ),
     ).toBe(
       [
-        `Execution: ${EXECUTION_ID}`,
+        FINAL,
         "Ended by signal (exit code -1) after 2s: A signal ended the command, and Archil reports this as exit code -1 without naming the signal (the command ran kill, pkill or killall, which may have stopped its own shell)",
       ].join("\n"),
     );
     expect(
-      renderResult(execution({ exitCode: 135, elapsedSeconds: 2, exitReason: signalExitReason(135) ?? "missing" })),
-    ).toBe(
-      [
-        `Execution: ${EXECUTION_ID}`,
-        "Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135",
-      ].join("\n"),
-    );
+      renderResult(
+        execution({ resting: true, exitCode: 135, elapsedSeconds: 2, exitReason: signalExitReason(135) ?? "missing" }),
+      ),
+    ).toBe([FINAL, "Exited with code 135 in 2s: Killed by SIGBUS (signal 7), reported as exit code 135"].join("\n"));
     // A state fact after the reason stays separable: the reason holds no "; " and no closing period.
     expect(
       renderResult(
@@ -347,33 +380,16 @@ describe("compact execution states", () => {
           exitCode: 141,
           elapsedSeconds: 2,
           exitReason: signalExitReason(141) ?? "missing",
-          unreadBytes: 12,
+          stopRequested: "user",
         }),
       ),
     ).toContain(
-      "Exited with code 141 in 2s: Killed by SIGPIPE (signal 13), reported as exit code 141: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status; 12 bytes unread",
+      "Exited with code 141 in 2s: Killed by SIGPIPE (signal 13), reported as exit code 141: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status; stop requested: user",
     );
-  });
-
-  it("parses back a signal reason and the state facts after it with the live result parser", () => {
-    for (const [exitCode, exitReason] of [
-      [141, signalExitReason(141, true) ?? "missing"],
-      [-1, signalledExitReason(true)],
-    ] as const) {
-      const text = renderResult(execution({ exitCode, elapsedSeconds: 2, exitReason, unreadBytes: 12 }));
-      expect(parseToolText("exec_command", text, false)).toMatchObject({ exitCode, exitReason, unreadBytes: 12 });
-    }
-    // A tail read reports its skipped bytes with a hint, which the parser must still count.
-    const tail = renderResult(execution({ exitCode: 3, elapsedSeconds: 2, skippedBytes: 40, unreadBytes: 12 }));
-    expect(tail).toContain('40 earlier bytes skipped (from: "start" reads them)');
-    expect(parseToolText("read_process", tail, false)).toMatchObject({
-      exitCode: 3,
-      skippedBytes: 40,
-      unreadBytes: 12,
-    });
     expect(
       renderResult(
         execution({
+          resting: true,
           exitCode: null,
           elapsedSeconds: 1,
           stopRequested: "timeout",
@@ -381,7 +397,7 @@ describe("compact execution states", () => {
           timeoutReached: true,
         }),
       ),
-    ).toBe([`Execution: ${EXECUTION_ID}`, "Stopped on timeout after 1s"].join("\n"));
+    ).toBe([FINAL, "Stopped on timeout after 1s"].join("\n"));
     expect(renderResult(execution({ exitCode: null, stopReason: "shutdown", elapsedSeconds: 3 }))).toContain(
       "Stopped by server shutdown after 3s",
     );
@@ -396,30 +412,62 @@ describe("compact execution states", () => {
     );
   });
 
+  it("parses back a signal reason, the state facts after it and the window line with the live result parser", () => {
+    for (const [exitCode, exitReason] of [
+      [141, signalExitReason(141, true) ?? "missing"],
+      [-1, signalledExitReason(true)],
+    ] as const) {
+      const text = renderResult(execution({ exitCode, elapsedSeconds: 2, exitReason, stopRequested: "user" }));
+      expect(parseToolText("exec_command", text, false)).toMatchObject({ exitCode, exitReason, stopRequested: "user" });
+    }
+    // A tail read reports its skipped bytes on the window line with a hint, which the parser must still count.
+    const tail = renderResult(
+      execution({
+        exitCode: 3,
+        elapsedSeconds: 2,
+        skippedBytes: 40,
+        unreadBytes: 12,
+        shownFrom: 40,
+        shownTo: 52,
+        outputEnd: 64,
+        outputStart: 0,
+      }),
+    );
+    expect(tail).toContain('the 40 earlier bytes are not shown (from: "start" reads them)');
+    expect(parseToolText("read_process", tail, false)).toMatchObject({
+      exitCode: 3,
+      skippedBytes: 40,
+      unreadBytes: 12,
+    });
+  });
+
   it("shows failed starts and unknown outcomes with their causes", () => {
     expect(
       renderResult(
         execution({
           status: "failedToStart",
           exitCode: null,
+          resting: true,
           startError: { code: "BOOTSTRAP_FAILED", message: "The guest bootstrap failed." },
         }),
       ),
     ).toBe(
-      [`Execution: ${EXECUTION_ID}`, "Failed to start: BOOTSTRAP_FAILED — The guest bootstrap failed."].join("\n"),
+      [FINAL, "Failed to start: BOOTSTRAP_FAILED — The guest bootstrap failed; the command did not run"].join("\n"),
     );
     expect(
       renderResult(
         execution({
           status: "unknown",
           exitCode: null,
+          resting: true,
+          operationId: "op-9",
           exitReason: "The provider connection closed before the exit status was observed.",
         }),
       ),
     ).toBe(
       [
-        `Execution: ${EXECUTION_ID}`,
-        "Outcome unknown after 0.2s: The provider connection closed before the exit status was observed.",
+        FINAL,
+        "Outcome unknown after 0.2s: The provider connection closed before the exit status was observed; the command may have run — look it up with list_processes operationId=op-9 before running it again",
       ].join("\n"),
     );
   });
@@ -434,19 +482,23 @@ describe("compact execution states", () => {
         skippedBytes: 40,
         unreadBytes: 12,
         hasMoreOutput: true,
+        shownFrom: 40,
+        shownTo: 42,
+        outputEnd: 54,
+        outputStart: 0,
         replayed: true,
         cleanup: { status: "unverified", detail: "Cleanup was not attempted: provider unreachable." },
         outputLoss: { reason: "transcriptLimit", droppedBytes: 2048, exact: true },
         output: [{ stream: "stdout", data: "a\n" }],
       }),
     );
-    expect(text).toContain(`Execution: ${EXECUTION_ID} (replayed)`);
+    expect(text).toContain(`Execution ${EXECUTION_ID} (replayed) is the handle for this run; next: `);
+    expect(text).toContain("\nRunning for 2s; stdin open\n");
     expect(text).toContain(
-      'Running for 2s; stdin open; 40 earlier bytes skipped (from: "start" reads them); 12 bytes unread',
+      'Shown: bytes 40–42 of 54; the 40 earlier bytes are not shown (from: "start" reads them); 12 bytes after are unread',
     );
     expect(text).toContain("Cleanup unverified: Cleanup was not attempted: provider unreachable.");
     expect(text).toContain("Output loss: 2048 bytes dropped (transcript limit)");
-    expect(text).toContain(`Next cursor: ${CURSOR}`);
     expect(
       renderResult(execution({ status: "running", exitCode: null, elapsedSeconds: 2, stdinOpen: false })),
     ).toContain("Running for 2s; stdin closed");
@@ -462,6 +514,7 @@ describe("compact execution states", () => {
   it("labels interleaved output streams and preserves raw output", () => {
     const text = renderResult(
       execution({
+        resting: true,
         output: [
           { stream: "stdout", data: "out\n" },
           { stream: "stderr", data: "err\n" },
@@ -470,17 +523,9 @@ describe("compact execution states", () => {
       }),
     );
     expect(text).toBe(
-      [
-        `Execution: ${EXECUTION_ID}`,
-        "Exited with code 0 in 0.2s",
-        "Output:",
-        "[stdout]",
-        "out",
-        "[stderr]",
-        "err",
-        "[stdout]",
-        "more",
-      ].join("\n"),
+      [FINAL, "Exited with code 0 in 0.2s", "Output:", "[stdout]", "out", "[stderr]", "err", "[stdout]", "more"].join(
+        "\n",
+      ),
     );
   });
 });
@@ -491,7 +536,7 @@ describe("renderStatusLine", () => {
     [
       "slow to start",
       execution({ status: "starting", exitCode: null, elapsedSeconds: 35, startingForSeconds: 35 }),
-      "Still starting after 35s (likely provider fault)",
+      "Still starting after 35s",
     ],
     ["running", execution({ status: "running", exitCode: null, elapsedSeconds: 42 }), "Running for 42s"],
     ["exited", execution({ exitCode: 7, elapsedSeconds: 1.5 }), "Exited with code 7 in 1.5s"],
@@ -519,7 +564,7 @@ describe("compact input states", () => {
       }),
     ).toBe(
       [
-        `Execution: ${EXECUTION_ID}`,
+        RUNNING(CURSOR, "the final state"),
         "Input wr-2 failed: The execution ended before the input was delivered; exited with code 1 in 0.4s",
       ].join("\n"),
     );
@@ -530,9 +575,9 @@ describe("compact input states", () => {
         writeId: "wr-3",
         deliveryStatus: "handedOff",
         replayed: true,
-        ...compactState({ status: "exited", exitCode: 0, elapsedSeconds: 0.1 }),
+        ...compactState({ status: "exited", exitCode: 0, elapsedSeconds: 0.1, resting: true }),
       }),
-    ).toBe([`Execution: ${EXECUTION_ID}`, "Input wr-3 (replayed) handed off; exited with code 0 in 0.1s"].join("\n"));
+    ).toBe([FINAL, "Input wr-3 (replayed) handed off; exited with code 0 in 0.1s"].join("\n"));
     expect(
       renderResult({
         resultKind: "input",
@@ -716,7 +761,9 @@ describe("verbose results", () => {
 
 describe("list_processes states", () => {
   it("renders empty listings, paging tokens, operation lookups and server info", () => {
-    expect(renderResult({ resultKind: "listing", serverInstanceId: "srv", executions: [] })).toBe("Executions: none");
+    expect(renderResult({ resultKind: "listing", serverInstanceId: "srv", executions: [] })).toBe(
+      "Executions on this server instance (srv): none",
+    );
     const serverInfo = renderResult({
       resultKind: "listing",
       serverInstanceId: "srv",
@@ -743,7 +790,7 @@ describe("list_processes states", () => {
         "Defaults: cwd /mnt/archil; tools /opt/tools; 2 vCPU; 4096 MiB; 600s timeout; image baseImage node:24; user 0:0",
         "Capabilities: stdin; terminal 80x24",
         "Limits: maxConcurrentExecutions 16, activeExecutions 1, resultBytes 40000",
-        "Executions: none",
+        "Executions on this server instance (srv): none",
         "Continue with continuationToken tok-1",
       ].join("\n"),
     );
@@ -762,7 +809,9 @@ describe("list_processes states", () => {
           },
         },
       }),
-    ).toBe(["Operation op-1: found", "- exe-1: echo hi", "  exited with code 0 in 2s"].join("\n"));
+    ).toBe(
+      ["Operation op-1: found on this server instance", "- exe-1: echo hi", "  exited with code 0 in 2s"].join("\n"),
+    );
     expect(
       renderResult({
         resultKind: "listing",
@@ -770,7 +819,7 @@ describe("list_processes states", () => {
         executions: [],
         operation: { operationId: "op-2", status: "notFound" },
       }),
-    ).toBe("Operation op-2: not found (a missing record does not prove the command never ran)");
+    ).toBe("Operation op-2: not found on this server instance (a missing record does not prove the command never ran)");
     expect(
       renderResult({
         resultKind: "listing",
@@ -778,7 +827,9 @@ describe("list_processes states", () => {
         executions: [],
         operation: { operationId: "op-3", status: "expired" },
       }),
-    ).toContain("Operation op-3: expired (its record was discarded; this does not prove the command never ran)");
+    ).toContain(
+      "Operation op-3: expired on this server instance (its record was discarded; this does not prove the command never ran)",
+    );
   });
 
   it("renders compact state details and verbose entries in listings", () => {
@@ -807,10 +858,10 @@ describe("list_processes states", () => {
       }),
     ).toBe(
       [
-        "Executions:",
+        "Executions on this server instance (srv): 1 listed",
         "- exe-1: sleep 100",
         "  stopped on request after 1.8s",
-        "  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost.",
+        `  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost. — ${DURABILITY_ACTIONS.unverified}`,
         "  Output loss: 12 bytes dropped (spool write failed)",
       ].join("\n"),
     );
@@ -1367,7 +1418,7 @@ describe("result headers", () => {
   const END_CALL = `end: read_process executionId=${EXECUTION_ID} from: "end"`;
   const firstLine = (result: Record<string, unknown>): string => renderResult(result).split("\n")[0] ?? "";
 
-  it.skip.each([
+  it.each([
     ["starting", { status: "starting", exitCode: null }, `${NEXT} (until: "exit" waits for the end)`],
     ["running", { status: "running", exitCode: null }, `${NEXT} (until: "exit" waits for the end)`],
     [
@@ -1394,13 +1445,13 @@ describe("result headers", () => {
     expect(text.split(CURSOR).length).toBeLessThanOrEqual(2);
   });
 
-  it.skip("puts the label and the replay on the handle line", () => {
+  it("puts the label and the replay on the handle line", () => {
     expect(firstLine(execution({ label: "build", replayed: true, resting: true }))).toBe(
       `Execution ${EXECUTION_ID} (label: build) (replayed) is the handle for this run; final result; nothing after this page`,
     );
   });
 
-  it.skip("opens a write_stdin result with the handle line, then the input line", () => {
+  it("opens a write_stdin result with the handle line, then the input line", () => {
     const text = renderResult({
       resultKind: "input",
       executionId: EXECUTION_ID,
@@ -1414,7 +1465,7 @@ describe("result headers", () => {
     ]);
   });
 
-  it.skip("shows the run's resources and operationId on a Run line, and only when the result carries them", () => {
+  it("shows the run's resources and operationId on a Run line, and only when the result carries them", () => {
     const facts = { operationId: "op-5f1c", resources: { vcpuCount: 2, memSizeMib: 4096 } };
     const first = renderResult(execution({ resting: true, ...facts })).split("\n");
     expect(first[2]).toBe("Run: 2 vCPU, 4096 MiB; operationId op-5f1c");
@@ -1435,7 +1486,7 @@ describe("result headers", () => {
     ]);
   });
 
-  it.skip.each([
+  it.each([
     [
       "bytes after the page unread",
       { unreadBytes: 73728, shownFrom: 0, shownTo: 24576, outputEnd: 98304, outputStart: 0 },
@@ -1461,7 +1512,7 @@ describe("result headers", () => {
     expect(lines).toContain(line);
   });
 
-  it.skip("prints no window line for a cursor page that starts past byte 0 and holds the rest", () => {
+  it("prints no window line for a cursor page that starts past byte 0 and holds the rest", () => {
     const text = renderResult(
       execution({ resting: true, shownFrom: 4096, shownTo: 8000, outputEnd: 8000, outputStart: 0 }),
     );
@@ -1469,7 +1520,7 @@ describe("result headers", () => {
     expect(text).not.toContain("earlier");
   });
 
-  it.skip("announces the tail marker on the window line and puts it on its own line", () => {
+  it("announces the tail marker on the window line and puts it on its own line", () => {
     const base = {
       resting: true,
       unreadBytes: 13843,
@@ -1503,7 +1554,7 @@ describe("result headers", () => {
     ).toBe(true);
   });
 
-  it.skip("labels each stream of the tail after the marker when streams are interleaved", () => {
+  it("labels each stream of the tail after the marker when streams are interleaved", () => {
     const text = renderResult(
       execution({
         resting: true,
@@ -1519,7 +1570,7 @@ describe("result headers", () => {
     expect(text.endsWith("Output:\n[stdout]\nout\n[… 200 bytes not shown …]\n[stderr]\nerr\n")).toBe(true);
   });
 
-  it.skip("says how long a running call waited and how long the command has been quiet", () => {
+  it("says how long a running call waited and how long the command has been quiet", () => {
     const running = execution({
       status: "running",
       exitCode: null,
@@ -1547,7 +1598,7 @@ describe("result headers", () => {
     );
   });
 
-  it.skip("heads a listing with this server instance, the count and the completed runs it hides", () => {
+  it("heads a listing with this server instance, the count and the completed runs it hides", () => {
     expect(renderListingHeader("srv-1", 0, 0)).toBe("Executions on this server instance (srv-1): none");
     expect(renderListingHeader("srv-1", 2, 0)).toBe("Executions on this server instance (srv-1): 2 listed");
     expect(renderListingHeader("srv-1", 0, 3)).toBe(
@@ -1589,7 +1640,7 @@ describe("result headers", () => {
     );
   });
 
-  it.skip("states what a start outcome means without guessing a cause", () => {
+  it("states what a start outcome means without guessing a cause", () => {
     expect(renderStatusLine({ status: "starting", elapsedSeconds: 31, startingForSeconds: 31 })).toBe(
       "Still starting after 31s",
     );
@@ -1614,7 +1665,7 @@ describe("result headers", () => {
     );
   });
 
-  it.skip("appends what to do to each durability state that needs it, in results, listings and verbose records", () => {
+  it("appends what to do to each durability state that needs it, in results, listings and verbose records", () => {
     const states = [
       ["pending", "Not yet known."],
       ["unverified", "The command was stopped before completing."],

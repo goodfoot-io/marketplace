@@ -22,10 +22,6 @@ export const GLOB_SPECIAL_SUFFIX = " (symlink or special file)";
 export const GLOB_PATHS_HEADER = "Paths:";
 /** Line used when a grep page has no matches. */
 export const GREP_EMPTY_MATCHES = "No matches";
-/** Line used when list_processes has no executions. */
-export const LIST_EMPTY_EXECUTIONS = "Executions: none";
-/** Header used when list_processes has executions. */
-export const LIST_EXECUTIONS_HEADER = "Executions:";
 /**
  * What a caller should do about each durability state short of its expected
  * outcome, appended after ` — ` to the compact `Durability` line.
@@ -36,6 +32,14 @@ export const DURABILITY_ACTIONS: Readonly<Record<"pending" | "unverified" | "fai
     "files this command wrote may be incomplete; check them with stat_file or read_file before relying on them",
   failed: "some of its writes are missing; check the files and write them again before relying on them",
 });
+/** The `pending` action of a verbose result, whose cursors are on its `Page:` line. */
+const VERBOSE_PENDING_ACTION = 'read again with the latest Next cursor; until: "exit" waits for it';
+/** The `pending` action of a listing entry, which carries no cursor. */
+const LISTING_PENDING_ACTION = 'read it with read_process; until: "exit" waits for it';
+/** Where a line is rendered, which decides how a pending durability tells the caller to read again. */
+type LineContext = "result" | "verbose" | "listing";
+/** Hint on a running result's quiet time: output sent to a file never reaches the transcript. */
+const REDIRECT_HINT = "(output redirected to a file is not shown here; read_file reads it)";
 
 /**
  * Render the first line of a `list_processes` result without an operation lookup.
@@ -44,13 +48,11 @@ export const DURABILITY_ACTIONS: Readonly<Record<"pending" | "unverified" | "fai
  * @param listed - Entries on this page
  * @param hidden - Retained executions left out only because completed runs were not asked for
  * @returns The header line
- * @throws {Error} Always, until implemented
  */
 export function renderListingHeader(serverInstanceId: string, listed: number, hidden: number): string {
-  void serverInstanceId;
-  void listed;
-  void hidden;
-  throw new Error("Not Implemented");
+  const count = listed === 0 ? "none" : `${listed} listed`;
+  const hiddenPart = hidden > 0 ? `; ${hidden} completed hidden (includeCompleted: true)` : "";
+  return `Executions on this server instance (${serverInstanceId}): ${count}${hiddenPart}`;
 }
 
 /**
@@ -73,15 +75,16 @@ export function renderResult(result: Result): string {
 }
 
 /**
- * Render the one-line status of an execution, exactly as it appears on the
- * second line of a compact execution result: "Running for 42.0s",
- * "Still starting after 31.0s (likely provider fault)", "Exited with code 0 in 0.2s".
+ * Render the one-line status of an execution, as it appears on the second
+ * line of a compact execution result but without the call's wait or the
+ * redirected-output hint: "Running for 42.0s; quiet for 31.2s",
+ * "Still starting after 31.0s", "Exited with code 0 in 0.2s".
  *
  * @param state - Execution state fields (status, elapsed seconds, exit code, stop and start details)
  * @returns The status line, without the execution ID or output
  */
 export function renderStatusLine(state: Result): string {
-  return statusLine(state, { lowercase: false, separator: "; ", includeOutputBytes: false });
+  return statusLine(state, STATUS_PLAIN);
 }
 
 /**
@@ -207,11 +210,10 @@ function inlineValue(value: unknown): string {
 
 function renderCompactExecution(result: Result): string {
   const lines: string[] = [];
-  const id = str(result, "executionId");
-  if (id !== undefined) lines.push(`Execution: ${id}${result.replayed === true ? " (replayed)" : ""}`);
-  lines.push(statusLine(result, { lowercase: false, separator: "; ", includeOutputBytes: false }));
-  lines.push(...stateDetailLines(result));
-  lines.push(...cursorLines(result, false));
+  const handle = handleLine(result, result.replayed === true);
+  if (handle !== undefined) lines.push(handle);
+  lines.push(statusLine(result, STATUS_RESULT));
+  lines.push(...pageHeaderLines(result));
   const output = compactOutputSection(result);
   if (output !== undefined) lines.push(output);
   return lines.join("\n");
@@ -219,8 +221,8 @@ function renderCompactExecution(result: Result): string {
 
 function renderCompactInput(result: Result): string {
   const lines: string[] = [];
-  const id = str(result, "executionId");
-  if (id !== undefined) lines.push(`Execution: ${id}`);
+  const handle = handleLine(result, false);
+  if (handle !== undefined) lines.push(handle);
   const writeId = str(result, "writeId") ?? "";
   const delivery = str(result, "deliveryStatus") ?? "";
   const deliveryText = delivery === "indeterminate" ? "delivery indeterminate" : humanWords(delivery);
@@ -235,26 +237,157 @@ function renderCompactInput(result: Result): string {
     if (stdinOpen === true) inputLine += ", stdin open";
     else if (stdinOpen === false) inputLine += ", stdin closed";
   } else {
-    inputLine += `; ${statusLine(result, { lowercase: true, separator: ", ", includeOutputBytes: false })}`;
+    inputLine += `; ${statusLine(result, { ...STATUS_RESULT, lowercase: true, separator: ", " })}`;
   }
   lines.push(inputLine);
-  lines.push(...stateDetailLines(result));
-  lines.push(...cursorLines(result, false));
+  lines.push(...pageHeaderLines(result));
   const output = compactOutputSection(result);
   if (output !== undefined) lines.push(output);
   return lines.join("\n");
 }
 
-function statusLine(
-  result: Result,
-  options: { lowercase: boolean; separator: string; includeOutputBytes: boolean },
-): string {
-  const parts = statusParts(result, options.includeOutputBytes);
+/**
+ * The first line of a compact execution or input result: the execution ID as
+ * the handle to keep, its label, and the next call or the final marker.
+ *
+ * @param result - Compact execution or input result
+ * @param replayed - Whether to mark a replayed operationId on the handle
+ * @returns The handle line, or undefined without an execution ID
+ */
+function handleLine(result: Result, replayed: boolean): string | undefined {
+  const id = str(result, "executionId");
+  if (id === undefined) return undefined;
+  const label = str(result, "label");
+  const head = `Execution ${id}${label ? ` (label: ${label})` : ""}${replayed ? " (replayed)" : ""} is the handle for this run; `;
+  const cursor = str(result, "nextCursor");
+  const call = `read_process executionId=${id}${cursor === undefined ? "" : ` cursor=${cursor}`}`;
+  if (result.resting !== true) {
+    const status = str(result, "status");
+    const until = status === "starting" || status === "running" ? "the end" : "the final state";
+    return `${head}next: ${call} (until: "exit" waits for ${until})`;
+  }
+  const unread = num(result, "unreadBytes") ?? 0;
+  return unread > 0 ? `${head}final result; the rest: ${call}` : `${head}final result; nothing after this page`;
+}
+
+/**
+ * The lines between the status and the output of a compact page: the run's
+ * facts, the window the page shows, and warnings.
+ *
+ * @param result - Compact execution or input result
+ * @returns The lines, in order
+ */
+function pageHeaderLines(result: Result): string[] {
+  const lines: string[] = [];
+  const run = runLine(result);
+  if (run !== undefined) lines.push(run);
+  const window = windowLine(result);
+  if (window !== undefined) lines.push(window);
+  lines.push(...stateDetailLines(result, "", "result"));
+  return lines;
+}
+
+/**
+ * The `Run:` line: the resources the run got and its operationId.
+ *
+ * @param result - Compact result or listing entry
+ * @returns The line, or undefined when the result does not carry the run's facts
+ */
+function runLine(result: Result): string | undefined {
+  const operation = str(result, "operationId");
+  const resources = isObj(result.resources) ? result.resources : undefined;
+  if (operation === undefined || resources === undefined) return undefined;
+  const vcpu = num(resources, "vcpuCount");
+  const mem = num(resources, "memSizeMib");
+  return `Run: ${vcpu ?? "?"} vCPU, ${mem ?? "?"} MiB; operationId ${operation}`;
+}
+
+/**
+ * The `Shown:` line of a partial page: which transcript bytes it holds, what
+ * it left out and the calls that read the rest and the end.
+ *
+ * @param result - Compact execution or input result
+ * @returns The line, or undefined when the page shows all retained output from the earliest byte
+ */
+function windowLine(result: Result): string | undefined {
+  const from = num(result, "shownFrom");
+  const to = num(result, "shownTo");
+  const end = num(result, "outputEnd");
+  if (from === undefined || to === undefined || end === undefined) return undefined;
+  const start = num(result, "outputStart") ?? 0;
+  const skipped = num(result, "skippedBytes") ?? 0;
+  const unread = num(result, "unreadBytes") ?? 0;
+  const tail = isObj(result.tail) ? result.tail : undefined;
+  if (skipped <= 0 && start <= 0 && unread <= 0 && tail === undefined) return undefined;
+  let shown = `Shown: bytes ${from}–${to} of ${end}`;
+  if (tail !== undefined) {
+    const tailFrom = num(tail, "from") ?? to;
+    const tailTo = num(tail, "to") ?? end;
+    shown += `, then the last ${tailTo - tailFrom} bytes (${tailFrom}–${tailTo}) after the "${tailMarker(tail, to)}" marker`;
+  }
+  const clauses = [shown];
+  if (skipped > 0)
+    clauses.push(
+      `the ${skipped} earlier ${start > 0 ? "retained " : ""}bytes are not shown (from: "start" reads them)`,
+    );
+  if (start > 0) clauses.push(`output before byte ${start} was dropped (see Output loss)`);
+  if (tail !== undefined) clauses.push("rest: the call on line 1");
+  else if (unread > 0) clauses.push(`${unread} bytes after are unread; rest: the call on line 1`);
+  if (tail !== undefined || unread > 0)
+    clauses.push(`end: read_process executionId=${str(result, "executionId") ?? ""} from: "end"`);
+  return clauses.join("; ");
+}
+
+/**
+ * The line that separates a head page from the tail carried after it.
+ *
+ * @param tail - The result's tail section
+ * @param headEnd - Transcript position just past the head page
+ * @returns The marker text, naming the gap and whether a line break was added before it
+ */
+function tailMarker(tail: Result, headEnd: number): string {
+  const gap = (num(tail, "from") ?? headEnd) - headEnd;
+  return `[… ${gap} bytes not shown${tail.lineBreakAdded === true ? "; line break added" : ""} …]`;
+}
+
+interface StatusOptions {
+  lowercase: boolean;
+  separator: string;
+  includeOutputBytes: boolean;
+  /** Keep skipped and unread byte counts on the status line, as verbose records do. */
+  paging: boolean;
+  /** Add the redirected-output hint to a running result's quiet time. */
+  hints: boolean;
+}
+
+/** A compact result's status line. */
+const STATUS_RESULT: StatusOptions = {
+  lowercase: false,
+  separator: "; ",
+  includeOutputBytes: false,
+  paging: false,
+  hints: true,
+};
+/** The task status message: the status line without hints. */
+const STATUS_PLAIN: StatusOptions = { ...STATUS_RESULT, hints: false };
+/** A compact listing entry's state line. */
+const STATUS_LISTING: StatusOptions = {
+  lowercase: true,
+  separator: ", ",
+  includeOutputBytes: true,
+  paging: false,
+  hints: false,
+};
+/** A verbose record's `Status:` line. */
+const STATUS_VERBOSE: StatusOptions = { ...STATUS_PLAIN, paging: true };
+
+function statusLine(result: Result, options: StatusOptions): string {
+  const parts = statusParts(result, options);
   if (!options.lowercase) return parts.join(options.separator);
   return parts.map((part, index) => (index === 0 ? lowerFirst(part) : part)).join(options.separator);
 }
 
-function statusParts(result: Result, includeOutputBytes: boolean): string[] {
+function statusParts(result: Result, options: StatusOptions): string[] {
   const status = str(result, "status") ?? "unknown";
   const elapsed = seconds(num(result, "elapsedSeconds") ?? 0);
   const exitCode = nullableNum(result, "exitCode");
@@ -265,20 +398,33 @@ function statusParts(result: Result, includeOutputBytes: boolean): string[] {
   const exitReason = str(result, "exitReason");
   const parts: string[] = [];
   if (status === "starting") {
-    if (startingFor !== undefined) parts.push(`Still starting after ${seconds(startingFor)} (likely provider fault)`);
+    if (startingFor !== undefined) parts.push(`Still starting after ${seconds(startingFor)}`);
     else parts.push(`Starting for ${elapsed}`);
   } else if (status === "running") {
     parts.push(`Running for ${elapsed}`);
+    const waited = num(result, "waitedSeconds");
+    if (waited !== undefined) parts.push(`waited ${seconds(waited)}`);
+    const quiet = num(result, "quietSeconds");
+    if (quiet !== undefined) {
+      const phrase = result.outputSeen === false ? "no output yet" : `quiet for ${seconds(quiet)}`;
+      parts.push(options.hints ? `${phrase} ${REDIRECT_HINT}` : phrase);
+    }
   } else if (status === "failedToStart") {
     const code = startError === undefined ? undefined : str(startError, "code");
     const message = startError === undefined ? undefined : str(startError, "message");
+    let phrase = "Failed to start";
     if (code !== undefined && message !== undefined && message.length > 0)
-      parts.push(`Failed to start: ${code} — ${message}`);
-    else if (code !== undefined) parts.push(`Failed to start: ${code}`);
-    else parts.push("Failed to start");
+      phrase = `Failed to start: ${code} — ${withoutFinalStop(message)}`;
+    else if (code !== undefined) phrase = `Failed to start: ${code}`;
+    parts.push(`${phrase}; the command did not run`);
   } else if (status === "unknown") {
+    const operation = str(result, "operationId");
+    const lookup =
+      operation === undefined
+        ? "check before running it again"
+        : `look it up with list_processes operationId=${operation} before running it again`;
     parts.push(
-      exitReason === undefined ? `Outcome unknown after ${elapsed}` : `Outcome unknown after ${elapsed}: ${exitReason}`,
+      `Outcome unknown after ${elapsed}${exitReason === undefined ? "" : `: ${withoutFinalStop(exitReason)}`}; the command may have run — ${lookup}`,
     );
   } else {
     if (stopReason !== undefined) {
@@ -315,29 +461,27 @@ function statusParts(result: Result, includeOutputBytes: boolean): string[] {
   const stdinOpen = bool(result, "stdinOpen");
   if (stdinOpen === true) parts.push("stdin open");
   else if (stdinOpen === false && (status === "starting" || status === "running")) parts.push("stdin closed");
-  const skipped = num(result, "skippedBytes");
-  if (skipped !== undefined && skipped > 0) parts.push(`${skipped} earlier bytes skipped (from: "start" reads them)`);
-  const unread = num(result, "unreadBytes");
-  if (unread !== undefined && unread > 0) parts.push(`${unread} bytes unread`);
-  if (includeOutputBytes) {
+  if (options.paging) {
+    const skipped = num(result, "skippedBytes");
+    if (skipped !== undefined && skipped > 0) parts.push(`${skipped} earlier bytes skipped (from: "start" reads them)`);
+    const unread = num(result, "unreadBytes");
+    if (unread !== undefined && unread > 0) parts.push(`${unread} bytes unread`);
+  }
+  if (options.includeOutputBytes) {
     const total = num(result, "totalOutputBytes");
     if (total !== undefined && total > 0) parts.push(`${total} bytes output`);
   }
   return parts;
 }
 
-function stateDetailLines(result: Result, indent = ""): string[] {
+function stateDetailLines(result: Result, indent: string, context: LineContext): string[] {
   const lines: string[] = [];
   if (isObj(result.cleanup)) {
     const status = humanWords(str(result.cleanup, "status") ?? "unknown");
     const detail = str(result.cleanup, "detail");
     lines.push(`${indent}Cleanup ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
   }
-  if (isObj(result.durability)) {
-    const status = humanWords(str(result.durability, "status") ?? "unknown");
-    const detail = str(result.durability, "detail");
-    lines.push(`${indent}Durability ${status}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
-  }
+  if (isObj(result.durability)) lines.push(`${indent}${durabilityLine(result.durability, context)}`);
   if (isObj(result.outputLoss)) {
     const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
     const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
@@ -347,29 +491,45 @@ function stateDetailLines(result: Result, indent = ""): string[] {
   return lines;
 }
 
-function cursorLines(result: Result, verbose: boolean): string[] {
-  if (verbose) return [];
-  const cursor = str(result, "nextCursor");
-  if (cursor === undefined || !shouldShowCursor(result)) return [];
-  return [`Next cursor: ${cursor}`];
-}
-
-function shouldShowCursor(result: Result): boolean {
-  const status = str(result, "status");
-  if (status === "starting" || status === "running") return true;
-  if (result.hasMoreOutput === true) return true;
-  const unread = num(result, "unreadBytes");
-  if (unread !== undefined && unread > 0) return true;
-  const cleanup = isObj(result.cleanup) ? str(result.cleanup, "status") : undefined;
-  const durability = isObj(result.durability) ? str(result.durability, "status") : undefined;
-  if (cleanup === "inProgress" || cleanup === "notRequested") return true;
-  if (durability === "pending") return true;
-  return false;
+/**
+ * A `Durability` line, with what to do about a state short of its expected outcome.
+ *
+ * @param durability - The durability state and detail
+ * @param context - Where the line is rendered, which decides the pending action's wording
+ * @returns The line, without indentation
+ */
+function durabilityLine(durability: Result, context: LineContext): string {
+  const key = str(durability, "status") ?? "unknown";
+  const detail = str(durability, "detail");
+  let action: string | undefined;
+  if (key === "pending")
+    action =
+      context === "listing"
+        ? LISTING_PENDING_ACTION
+        : context === "verbose"
+          ? VERBOSE_PENDING_ACTION
+          : DURABILITY_ACTIONS.pending;
+  else if (key === "unverified" || key === "failed") action = DURABILITY_ACTIONS[key];
+  const text = `Durability ${humanWords(key)}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`;
+  return action === undefined ? text : `${text} — ${action}`;
 }
 
 function compactOutputSection(result: Result): string | undefined {
-  const output = result.output;
-  if (!Array.isArray(output)) return undefined;
+  const events = textEvents(result.output);
+  const tail = isObj(result.tail) ? result.tail : undefined;
+  const tailEvents = tail === undefined ? [] : textEvents(tail.output);
+  if (events.length === 0 && tailEvents.length === 0) return undefined;
+  const labelled = new Set([...events, ...tailEvents].map((event) => event.stream)).size > 1;
+  let body = streamText(events, labelled);
+  if (tail !== undefined) {
+    if (body.length > 0 && !body.endsWith("\n")) body += "\n";
+    body += `${tailMarker(tail, num(result, "shownTo") ?? 0)}\n${streamText(tailEvents, labelled)}`;
+  }
+  return `Output:\n${body}`;
+}
+
+function textEvents(output: unknown): { stream: string; data: string }[] {
+  if (!Array.isArray(output)) return [];
   const events: { stream: string; data: string }[] = [];
   for (const item of output) {
     if (!isObj(item)) continue;
@@ -377,9 +537,18 @@ function compactOutputSection(result: Result): string | undefined {
     if (data === undefined || data.length === 0) continue;
     events.push({ stream: str(item, "stream") ?? "stdout", data });
   }
-  if (events.length === 0) return undefined;
-  const streams = new Set(events.map((event) => event.stream));
-  if (streams.size === 1) return `Output:\n${events.map((event) => event.data).join("")}`;
+  return events;
+}
+
+/**
+ * Join output events, starting each run of one stream with its label when streams are interleaved.
+ *
+ * @param events - Output events in order
+ * @param labelled - Whether to label stream runs
+ * @returns The output text
+ */
+function streamText(events: readonly { stream: string; data: string }[], labelled: boolean): string {
+  if (!labelled) return events.map((event) => event.data).join("");
   let body = "";
   let previous: string | undefined;
   for (const event of events) {
@@ -390,7 +559,7 @@ function compactOutputSection(result: Result): string | undefined {
     }
     body += event.data;
   }
-  return `Output:\n${body}`;
+  return body;
 }
 
 // ── verbose execution and input ─────────────────────────────────────────────
@@ -399,7 +568,7 @@ function renderVerboseExecution(result: Result): string {
   const lines: string[] = [];
   const id = str(result, "executionId");
   if (id !== undefined) lines.push(`Execution: ${id}${result.replayed === true ? " (replayed)" : ""}`);
-  lines.push(...verboseLines(result, ""));
+  lines.push(...verboseLines(result, "", "verbose"));
   const output = verboseOutputSection(result, "");
   if (output !== undefined) lines.push(output);
   return lines.join("\n");
@@ -418,13 +587,13 @@ function renderVerboseInput(result: Result): string {
   const detail = str(result, "detail");
   if (detail !== undefined && detail.length > 0) input += ` — ${detail}`;
   lines.push(input);
-  lines.push(...verboseLines(result, ""));
+  lines.push(...verboseLines(result, "", "verbose"));
   const output = verboseOutputSection(result, "");
   if (output !== undefined) lines.push(output);
   return lines.join("\n");
 }
 
-function verboseLines(result: Result, indent: string): string[] {
+function verboseLines(result: Result, indent: string, context: LineContext): string[] {
   const lines: string[] = [];
   if (result.operationId !== undefined || result.serverInstanceId !== undefined) {
     const parts: string[] = [];
@@ -460,9 +629,7 @@ function verboseLines(result: Result, indent: string): string[] {
   if (exitedAt !== undefined) times.push(`exited ${exitedAt ?? "not yet"}`);
   if (deadlineAt !== undefined) times.push(`deadline ${deadlineAt ?? "unknown"}`);
   if (times.length > 0) lines.push(`${indent}Times: ${times.join("; ")}`);
-  lines.push(
-    `${indent}Status: ${statusLine(result, { lowercase: false, separator: "; ", includeOutputBytes: false })}`,
-  );
+  lines.push(`${indent}Status: ${statusLine(result, STATUS_VERBOSE)}`);
   const exitReason = str(result, "exitReason");
   const status = str(result, "status");
   const exitCode = nullableNum(result, "exitCode");
@@ -496,11 +663,8 @@ function verboseLines(result: Result, indent: string): string[] {
     const detail = str(result.cleanup, "detail");
     lines.push(`${indent}Cleanup ${cleanupStatus}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
   }
-  if (result.durability !== undefined && isObj(result.durability)) {
-    const durabilityStatus = humanWords(str(result.durability, "status") ?? "unknown");
-    const detail = str(result.durability, "detail");
-    lines.push(`${indent}Durability ${durabilityStatus}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`);
-  }
+  if (result.durability !== undefined && isObj(result.durability))
+    lines.push(`${indent}${durabilityLine(result.durability, context)}`);
   if (isObj(result.outputLoss)) {
     const reason = humanWords(str(result.outputLoss, "reason") ?? "unknown");
     const dropped = num(result.outputLoss, "droppedBytes") ?? 0;
@@ -632,13 +796,15 @@ function renderListing(result: Result): string {
     const operationId = str(operation, "operationId") ?? "";
     const status = str(operation, "status") ?? "unknown";
     if (status === "found" && operation.execution !== undefined) {
-      lines.push(`Operation ${operationId}: found`);
+      lines.push(`Operation ${operationId}: found on this server instance`);
       lines.push(...renderListEntry(operation.execution));
     } else if (status === "notFound") {
-      lines.push(`Operation ${operationId}: not found (a missing record does not prove the command never ran)`);
+      lines.push(
+        `Operation ${operationId}: not found on this server instance (a missing record does not prove the command never ran)`,
+      );
     } else if (status === "expired") {
       lines.push(
-        `Operation ${operationId}: expired (its record was discarded; this does not prove the command never ran)`,
+        `Operation ${operationId}: expired on this server instance (its record was discarded; this does not prove the command never ran)`,
       );
     } else {
       lines.push(`Operation ${operationId}: ${status}`);
@@ -646,12 +812,14 @@ function renderListing(result: Result): string {
   }
   const executions = Array.isArray(result.executions) ? result.executions : [];
   if (result.operation === undefined) {
-    if (executions.length === 0) {
-      lines.push(LIST_EMPTY_EXECUTIONS);
-    } else {
-      lines.push(LIST_EXECUTIONS_HEADER);
-      for (const execution of executions) lines.push(...renderListEntry(execution));
-    }
+    lines.push(
+      renderListingHeader(
+        str(result, "serverInstanceId") ?? "",
+        executions.length,
+        num(result, "hiddenCompleted") ?? 0,
+      ),
+    );
+    for (const execution of executions) lines.push(...renderListEntry(execution));
   }
   const continuation = str(result, "continuationToken");
   if (continuation !== undefined) lines.push(renderContinuationToken(continuation));
@@ -666,7 +834,7 @@ function renderListEntry(entry: unknown): string[] {
     const label = str(item, "label");
     const command = str(item, "commandSummary");
     lines.push(`- ${id}${label ? ` (${label})` : ""}${command !== undefined ? `: ${command}` : ""}`);
-    const recordLines = verboseLines(item, "  ");
+    const recordLines = verboseLines(item, "  ", "listing");
     // Drop duplicate identity/command lines already shown in the bullet.
     const status = recordLines.find((line) => line.startsWith("  Status:"));
     const details = recordLines.filter((line) => !line.startsWith("  Command:") && !line.startsWith("  Status:"));
@@ -678,8 +846,10 @@ function renderListEntry(entry: unknown): string[] {
   const label = str(item, "label");
   const command = str(item, "commandSummary");
   const lines = [`- ${id}${label ? ` (${label})` : ""}${command !== undefined ? `: ${command}` : ""}`];
-  lines.push(`  ${statusLine(item, { lowercase: true, separator: ", ", includeOutputBytes: true })}`);
-  lines.push(...stateDetailLines(item, "  "));
+  lines.push(`  ${statusLine(item, STATUS_LISTING)}`);
+  const run = runLine(item);
+  if (run !== undefined) lines.push(`  ${run}`);
+  lines.push(...stateDetailLines(item, "  ", "listing"));
   return lines;
 }
 
@@ -1037,10 +1207,15 @@ function renderUnknown(result: Result): string {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+/**
+ * Whether a result is a verbose record. Verbose records always carry the
+ * server instance; compact results never do, though they may carry an operationId.
+ *
+ * @param result - Execution or input result, or a listing entry
+ * @returns True for a verbose record
+ */
 function isVerboseRecord(result: Result): boolean {
-  return (
-    result.operationId !== undefined || result.serverInstanceId !== undefined || result.bytesAccepted !== undefined
-  );
+  return result.serverInstanceId !== undefined || result.bytesAccepted !== undefined;
 }
 
 function isObj(value: unknown): value is Result {
@@ -1097,6 +1272,10 @@ function formatMode(mode: number): string {
 
 function lowerFirst(text: string): string {
   return text.length === 0 ? text : `${text[0]?.toLowerCase() ?? ""}${text.slice(1)}`;
+}
+
+function withoutFinalStop(text: string): string {
+  return text.replace(/\.$/u, "");
 }
 
 function lowerLeadingArticle(text: string): string {

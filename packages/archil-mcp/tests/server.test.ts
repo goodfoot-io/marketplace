@@ -95,7 +95,7 @@ function textOf(result: ToolResult): string {
  * @returns The execution ID on the first line
  */
 function executionIdOf(text: string): string {
-  const match = /^Execution: (\S+)/mu.exec(text);
+  const match = /^Execution:? (\S+)/mu.exec(text);
   expect(match, text).not.toBeNull();
   return match?.[1] ?? "";
 }
@@ -288,7 +288,9 @@ describe("tools/call", () => {
     expect(result.isError).toBeUndefined();
     const text = textOf(result);
     // A nonzero exit is a successful observation of a failed command.
-    expect(text).toMatch(/^Execution: \S+\nExited with code 7 in \d+(?:\.\d+)?s\nOutput:\nhello\n$/u);
+    expect(text).toMatch(
+      /^Execution \S+ is the handle for this run; final result; nothing after this page\nExited with code 7 in \d+(?:\.\d+)?s\nRun: \d+ vCPU, \d+ MiB; operationId \S+\nOutput:\nhello\n$/u,
+    );
     expect(text).not.toMatch(/resultKind|"status"/u);
   });
 
@@ -328,7 +330,8 @@ describe("tools/call", () => {
     expect(text).toContain("Stopped on request after ");
     expect(text).toContain("Durability unverified: ");
     expect(text).not.toContain("Cleanup");
-    expect(text).not.toContain("Next cursor:");
+    expect(text).not.toContain("Next cursor");
+    expect(text).toContain("is the handle for this run; final result; nothing after this page");
     expect(process.killed).toBe(1);
   });
 
@@ -340,7 +343,8 @@ describe("tools/call", () => {
     expect(compact).toContain("Exited with code 0 in ");
     expect(compact).toContain("Output:\nhi\n");
     expect(compact).not.toContain("serverInstanceId");
-    expect(compact).not.toContain("Next cursor:");
+    expect(compact).not.toContain("Next cursor");
+    expect(compact).toContain("final result; nothing after this page");
     const executionId = executionIdOf(compact);
     const verbose = textOf(await call(client, "read_process", { executionId, from: "start", verbose: true }));
     expect(verbose).toContain(`server ${harness.instanceId}`);
@@ -371,8 +375,11 @@ describe("tools/call", () => {
         .finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = await call(client, "exec_command", { command: "npm test", timeoutSeconds: 60 });
     const text = textOf(result);
-    expect(text).toContain("bytes unread");
-    expect(text).toContain("Next cursor: ");
+    // The end of the output rides along after the head page; the first line still names the call for the rest.
+    expect(text).toMatch(/\nShown: bytes 0–\d+ of \d+, then the last \d+ bytes /u);
+    expect(text).toMatch(
+      /^Execution \S+ is the handle for this run; final result; the rest: read_process executionId=\S+ cursor=\S+\n/u,
+    );
     expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(DEFAULT_LIMITS.resultBytes);
   });
 

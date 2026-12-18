@@ -116,7 +116,7 @@ async function callAfterExecution(
   args: (executionId: string) => Record<string, unknown>,
 ): Promise<{ text: string; isError: boolean | undefined }> {
   const started = (await client.callTool({ name: "exec_command", arguments: { command: "true" } })) as ToolResult;
-  const executionId = /^Execution: (\S+)/u.exec(started.content[0]?.text ?? "")?.[1] ?? "";
+  const executionId = /^Execution (\S+)/u.exec(started.content[0]?.text ?? "")?.[1] ?? "";
   const result = (await client.callTool({ name, arguments: args(executionId) })) as ToolResult;
   expect(result.content).toHaveLength(1);
   const [text] = normalizeNoise([started.content[0]?.text ?? "", result.content[0]?.text ?? ""]).slice(1);
@@ -163,6 +163,19 @@ const SHORT_WINDOW_MS = 1500;
 
 const textOf = (result: { content?: unknown }): string =>
   ((result.content as { text?: string }[] | undefined)?.[0]?.text ?? "") as string;
+
+/**
+ * A completed task's result text without the `Run:` line it adds as a first
+ * result, for comparison with a later `read_process`, which leaves it out.
+ *
+ * @param text - Rendered task result
+ * @returns The text without its `Run:` line
+ */
+const withoutRunLine = (text: string): string =>
+  text
+    .split("\n")
+    .filter((line) => !line.startsWith("Run: "))
+    .join("\n");
 
 /**
  * Make every serverless start in `harness` return one process that runs until the test ends it.
@@ -275,7 +288,7 @@ describe("rule 3: a task is its execution", () => {
       arguments: { executionId: task.taskId },
     })) as ToolResult;
     expect(read.isError).toBeUndefined();
-    expect(textOf(read)).toContain(`Execution: ${task.taskId}`);
+    expect(textOf(read)).toContain(`Execution ${task.taskId} is the handle for this run; next: `);
     const listed = (await client.callTool({ name: "list_processes", arguments: {} })) as ToolResult;
     expect(textOf(listed)).toContain(task.taskId);
     const stopped = (await client.callTool({
@@ -314,7 +327,9 @@ describe("rule 4: when exec_command returns a task", () => {
       results.push(normalizeNoise([textOf(result)])[0] ?? "");
       expect(events(harness, "task.created")).toEqual([]);
     }
-    expect(results[0]).toMatch(/^Execution: exe-#1\n(Starting|Running) for <s>/u);
+    expect(results[0]).toMatch(
+      /^Execution exe-#1 is the handle for this run; next: read_process executionId=exe-#1 cursor=<cursor> \(until: "exit" waits for the end\)\n(Starting|Running) for <s>/u,
+    );
     expect(results[0]).toBe(results[1]);
   });
 
@@ -325,14 +340,16 @@ describe("rule 4: when exec_command returns a task", () => {
     const { tasks, harness } = await declared();
     running(harness);
     const result = await startInline(tasks, { command: "cat", waitSeconds: 0, ...args });
-    expect(textOf(result)).toMatch(/^Execution: \S+\n(Starting|Running) for /u);
+    expect(textOf(result)).toMatch(/^Execution \S+ is the handle for this run; next: [^\n]+\n(Starting|Running) for /u);
     expect(events(harness, "task.created")).toEqual([]);
   });
 
   it("answers a declared call that settles within the wait inline", async () => {
     const { tasks } = await declared();
     const result = await startInline(tasks, { command: "echo ok", waitSeconds: 2 });
-    expect(textOf(result)).toMatch(/^Execution: \S+\nExited with code 0 in /u);
+    expect(textOf(result)).toMatch(
+      /^Execution \S+ is the handle for this run; final result; nothing after this page\nExited with code 0 in /u,
+    );
   });
 
   it("answers inline and logs task.declined when the task table is full", async () => {
@@ -340,7 +357,7 @@ describe("rule 4: when exec_command returns a task", () => {
     running(harness);
     await startTask(tasks);
     const result = await startInline(tasks, { command: "sleep 31", waitSeconds: 0 });
-    expect(textOf(result)).toMatch(/^Execution: \S+\n(Starting|Running) for /u);
+    expect(textOf(result)).toMatch(/^Execution \S+ is the handle for this run; next: [^\n]+\n(Starting|Running) for /u);
     expect(events(harness, "task.declined")).toEqual([
       { name: "task.declined", fields: { reason: "limit", outstanding: 1 } },
     ]);
@@ -439,7 +456,7 @@ describe("rule 4: when exec_command returns a task", () => {
       name: "read_process",
       arguments: { executionId: first.taskId, until: "exit", waitSeconds: 0, maxOutputBytes: 100 },
     })) as ToolResult;
-    expect(textOf(done.result)).toBe(textOf(read));
+    expect(withoutRunLine(textOf(done.result))).toBe(textOf(read));
   });
 
   it("answers a replay after the execution rests with the inline replayed page", async () => {
@@ -449,7 +466,12 @@ describe("rule 4: when exec_command returns a task", () => {
     process.finish({ status: "completed", exitCode: 0, reason: null });
     await pollUntil(tasks, task.taskId, "completed");
     const replayed = await startInline(tasks, { command: "sleep 30", operationId: "op-rested", waitSeconds: 0 });
-    expect(textOf(replayed)).toMatch(new RegExp(`^Execution: ${task.taskId} \\(replayed\\)\\nExited with code 0`, "u"));
+    expect(textOf(replayed)).toMatch(
+      new RegExp(
+        `^Execution ${task.taskId} \\(replayed\\) is the handle for this run; final result; nothing after this page\\nExited with code 0`,
+        "u",
+      ),
+    );
   });
 
   it("binds a first task when a declared replay finds an inline-started execution still running", async () => {
@@ -462,7 +484,7 @@ describe("rule 4: when exec_command returns a task", () => {
         name: "exec_command",
         arguments: { command: "sleep 30", timeoutSeconds: 60, waitSeconds: 0, operationId: "op-late" },
       })) as ToolResult;
-      const executionId = /^Execution: (\S+)/u.exec(textOf(inline))?.[1];
+      const executionId = /^Execution (\S+)/u.exec(textOf(inline))?.[1];
       const task = await startTask(withTasks.tasks, { operationId: "op-late" });
       expect(task.taskId).toBe(executionId);
       expect(events(harness, "task.created")).toHaveLength(1);
@@ -484,7 +506,9 @@ describe("rule 4: when exec_command returns a task", () => {
         name: "exec_command",
         arguments: { command: "sleep 30", timeoutSeconds: 60, waitSeconds: 0, operationId: "op-undeclared" },
       })) as ToolResult;
-      expect(textOf(inline)).toMatch(new RegExp(`^Execution: ${task.taskId} \\(replayed\\)\\n`, "u"));
+      expect(textOf(inline)).toMatch(
+        new RegExp(`^Execution ${task.taskId} \\(replayed\\) is the handle for this run; next: `, "u"),
+      );
     } finally {
       await closeConnections();
       await harness.manager.shutdown(2000);
@@ -595,7 +619,7 @@ describe("rule 5: task status follows the record", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(established + 31_000);
     try {
       const snapshot = await tasks.get(task.taskId);
-      expect(snapshot.statusMessage).toMatch(/^Still starting after \d+(\.\d+)?s \(likely provider fault\)$/u);
+      expect(snapshot.statusMessage).toMatch(/^Still starting after \d+(\.\d+)?s$/u);
       expect(snapshot.statusMessage).toBe(renderStatusLine(harness.manager.taskView(task.taskId)?.state ?? {}));
     } finally {
       clock.mockRestore();
@@ -624,7 +648,8 @@ describe("rule 5: task status follows the record", () => {
       name: "read_process",
       arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0, maxOutputBytes: 2048, ...page },
     })) as ToolResult;
-    expect(done.result.content).toEqual(read.content);
+    expect(withoutRunLine(textOf(done.result))).toBe(textOf(read));
+    expect(done.result.content).toHaveLength(1);
     expect(done.result.isError).toBe(read.isError);
     expect(done.result.isError).toBeUndefined();
   });
@@ -645,7 +670,7 @@ describe("rule 5: task status follows the record", () => {
     );
   });
 
-  it.skip("adds the run's facts to a completed task's result, which a later read_process leaves out", async () => {
+  it("adds the run's facts to a completed task's result, which a later read_process leaves out", async () => {
     const { client, tasks, harness } = await declared();
     const process = running(harness);
     const task = await startTask(tasks, { maxOutputBytes: 2048, operationId: "op-task-facts" });
@@ -675,7 +700,7 @@ describe("rule 5: task status follows the record", () => {
       name: "read_process",
       arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
     })) as ToolResult;
-    expect(done.result.content).toEqual(read.content);
+    expect(withoutRunLine(textOf(done.result))).toBe(textOf(read));
     expect(done.result.isError).toBe(read.isError);
   });
 
@@ -694,7 +719,7 @@ describe("rule 5: task status follows the record", () => {
       name: "read_process",
       arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
     })) as ToolResult;
-    expect(done.result.content).toEqual(read.content);
+    expect(withoutRunLine(textOf(done.result))).toBe(textOf(read));
   });
 
   it("delivers a completed task at once while a cleanup retry is in progress, with the page as it stands", async () => {
@@ -993,7 +1018,7 @@ describe("rule 7: unknown tasks fail closed", () => {
   it("answers -32602 for an inline-started execution, retained or evicted", async () => {
     const { client, tasks } = await declared({ harnessOptions: { limits: { completedRecords: 1 } } });
     const first = await startInline(tasks, { command: "echo one", waitSeconds: 2 });
-    const firstId = /^Execution: (\S+)/u.exec(textOf(first))?.[1] ?? "";
+    const firstId = /^Execution (\S+)/u.exec(textOf(first))?.[1] ?? "";
     await expect(tasks.get(firstId)).rejects.toMatchObject(notFound);
     await expect(tasks.cancel(firstId)).rejects.toMatchObject(notFound);
     await startInline(tasks, { command: "echo two", waitSeconds: 2 });

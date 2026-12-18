@@ -154,8 +154,9 @@ export class ExecutionTaskStore implements TaskStore {
 
   /**
    * Render a completed task's result: the `read_process {until:"exit"}` page
-   * with the task's first page options, exactly as the tool would answer,
-   * read without waiting ({@link RESULT_READ}).
+   * with the task's first page options, as the tool would answer, read
+   * without waiting ({@link RESULT_READ}), plus the run's facts that the
+   * first exec_command result would have carried.
    *
    * @param manager - Manager holding the record the page is read from
    * @param view - The completed task
@@ -165,8 +166,11 @@ export class ExecutionTaskStore implements TaskStore {
     const { limits, readSchema } = this.options;
     try {
       // Read at once, before anything else can evict the record just delivered.
+      // A task client never sees the first exec_command result, so its result carries the run's facts.
       const page = await manager.readProcess(
         readSchema.parse({ executionId: view.executionId, ...view.page, ...RESULT_READ }),
+        undefined,
+        { runFacts: true },
       );
       return toCallToolResult(page, false, limits).result;
     } catch (error) {

@@ -1181,7 +1181,7 @@ describe("observation", () => {
     expect(written.code).toBe("CURSOR_INVALID");
     expect(written.context.restartCursor).toBeUndefined();
     expect(written.recovery).toBe(
-      "The input was not sent. Retry with the Next cursor from the latest result for this execution, or omit cursor.",
+      "The input was not sent. Retry with the cursor on the latest result's first line for this execution, or omit cursor.",
     );
     expect(process.inputs).toEqual([]);
 
@@ -1198,7 +1198,7 @@ describe("observation", () => {
     expect(stopped.code).toBe("CURSOR_INVALID");
     expect(stopped.context.restartCursor).toBeUndefined();
     expect(stopped.recovery).toBe(
-      "The stop was not requested. Retry with the Next cursor from the latest result for this execution, or with from.",
+      "The stop was not requested. Retry with the cursor on the latest result's first line for this execution, or with from.",
     );
     expect(process.killed).toBe(0);
     const after = await h.manager.readProcess(read(started.executionId, { from: "start" }));
@@ -1221,7 +1221,9 @@ describe("observation", () => {
     // Restarting from the earliest retained output would replay it all; the error points at the latest cursor instead.
     expect(crossed.context.restartCursor).toBeUndefined();
     expect(crossed.context.executionId).toBe(a.executionId);
-    expect(crossed.recovery).toBe("Pass the Next cursor from the latest result for this execution, or read with from.");
+    expect(crossed.recovery).toBe(
+      "Pass the cursor on the latest result's first line for this execution, or read with from.",
+    );
     expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: "forged.token" })))).code).toBe(
       "CURSOR_INVALID",
     );
@@ -1269,7 +1271,8 @@ describe("listing", () => {
     const active = (await h.manager.execCommand(execInput({ command: "sleep 9" }))) as Execution;
     const listing = await h.manager.listProcesses(list());
     expect((listing.executions as Execution[]).map((execution) => execution.executionId)).toEqual([active.executionId]);
-    expect(Object.keys(listing)).toEqual(["resultKind", "serverInstanceId", "executions"]);
+    expect(Object.keys(listing)).toEqual(["resultKind", "serverInstanceId", "hiddenCompleted", "executions"]);
+    expect(listing.hiddenCompleted).toBe(1);
     expect(listing).not.toHaveProperty("operation");
     expect(listing).not.toHaveProperty("continuationToken");
     expect(listing).toMatchObject({ resultKind: "listing", serverInstanceId: h.instanceId });
@@ -1360,6 +1363,9 @@ describe("listing", () => {
       exitCode: 0,
       elapsedSeconds: expect.any(Number),
       totalOutputBytes: 3,
+      resting: true,
+      operationId: expect.any(String),
+      resources: { vcpuCount: 2, memSizeMib: 4096 },
     });
     expect(second).toEqual({
       executionId: active.executionId,
@@ -1369,7 +1375,11 @@ describe("listing", () => {
       exitCode: null,
       stdinOpen: true,
       elapsedSeconds: expect.any(Number),
+      quietSeconds: expect.any(Number),
+      outputSeen: true,
       totalOutputBytes: 8,
+      operationId: expect.any(String),
+      resources: { vcpuCount: 2, memSizeMib: 4096 },
     });
     expect(OUTPUT_SCHEMAS.list_processes.safeParse(compact).success).toBe(true);
     expect(OUTPUT_SCHEMAS.list_processes.safeParse({ ...compact, executions: [{ ...first, cwd: "/" }] }).success).toBe(
@@ -1400,6 +1410,9 @@ describe("listing", () => {
         elapsedSeconds: expect.any(Number),
         durability: { status: "unverified", detail: expect.any(String) },
         totalOutputBytes: 8,
+        resting: true,
+        operationId: active.operationId,
+        resources: { vcpuCount: 2, memSizeMib: 4096 },
       },
     });
     expect(OUTPUT_SCHEMAS.list_processes.safeParse(lookup).success).toBe(true);
@@ -2268,6 +2281,13 @@ describe("compact results", () => {
       "exitCode",
       "elapsedSeconds",
       "totalOutputBytes",
+      "resting",
+      "operationId",
+      "resources",
+      "shownFrom",
+      "shownTo",
+      "outputEnd",
+      "outputStart",
       "hasMoreOutput",
       "nextCursor",
       "output",
@@ -2742,7 +2762,7 @@ describe("result headers", () => {
   const tailText = (result: Record<string, unknown>): string =>
     (result.tail as Tail).output.map((event) => event.data).join("");
 
-  it.skip("reports how long the call waited on both exec paths, measured from the call", async () => {
+  it("reports how long the call waited on both exec paths, measured from the call", async () => {
     const h = harness();
     h.serverless.onStart = () => new FakeProcess().killDisconnects();
     const before = Date.now();
@@ -2761,7 +2781,7 @@ describe("result headers", () => {
     expect(finished.waitedSeconds).toBeLessThan(0.5);
   });
 
-  it.skip("reports how long a running command has been quiet, and whether it has printed anything", async () => {
+  it("reports how long a running command has been quiet, and whether it has printed anything", async () => {
     const h = harness();
     const process = new FakeProcess().killDisconnects();
     h.serverless.onStart = () => process;
@@ -2777,7 +2797,7 @@ describe("result headers", () => {
     expect(OUTPUT_SCHEMAS.read_process.safeParse(quiet).success).toBe(true);
   });
 
-  it.skip("gives the run's facts and label on the first result only, and marks a resting result", async () => {
+  it("gives the run's facts and label on the first result only, and marks a resting result", async () => {
     const h = harness();
     const first = await h.manager.execCommand(execInput({ verbose: false, label: "build", operationId: "op-facts" }));
     expect(first).toMatchObject({
@@ -2799,7 +2819,7 @@ describe("result headers", () => {
     expect(forTask).toMatchObject({ operationId: "op-facts", resources: { vcpuCount: 2, memSizeMib: 4096 } });
   });
 
-  it.skip("states the window of a compact page in transcript positions", async () => {
+  it("states the window of a compact page in transcript positions", async () => {
     const h = harness();
     exited(h, "0123456789");
     const started = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 4 }));
@@ -2811,7 +2831,7 @@ describe("result headers", () => {
     expect(next).not.toHaveProperty("skippedBytes");
   });
 
-  it.skip("carries the line-aligned end of an ended run's output after a head page, without overlap", async () => {
+  it("carries the line-aligned end of an ended run's output after a head page, without overlap", async () => {
     const h = harness();
     const text = numbered(6000);
     exited(h, text);
@@ -2826,7 +2846,7 @@ describe("result headers", () => {
     expect(text[tail.from - 1]).toBe("\n");
     expect(tail.to - tail.from).toBeLessThanOrEqual(2048);
     expect(tailText(result)).toBe(text.slice(tail.from));
-    expect(tail.lineBreakAdded).toBe(false);
+    expect(tail.lineBreakAdded).toBe(!text.slice(0, 8192 - 2048).endsWith("\n"));
     expect(result.unreadBytes).toBe(text.length - (8192 - 2048));
     expect(OUTPUT_SCHEMAS.exec_command.safeParse(result).success).toBe(true);
     const fromStart = await h.manager.readProcess(
@@ -2835,7 +2855,7 @@ describe("result headers", () => {
     expect(fromStart.tail).toEqual(tail);
   });
 
-  it.skip("says a line break was added when the head page ends mid-line", async () => {
+  it("says a line break was added when the head page ends mid-line", async () => {
     const h = harness();
     const text = `${"a".repeat(10_000)}\n${numbered(2000)}`;
     exited(h, text);
@@ -2844,7 +2864,7 @@ describe("result headers", () => {
     expect(outputText(result).endsWith("\n")).toBe(false);
   });
 
-  it.skip.each([
+  it.each([
     ["all output fits, even with a long last line", `short\n${"x".repeat(5000)}`, 32_768],
     ["the page is too small for a 256-byte tail", numbered(500), 1000],
   ])("carries no tail when %s", async (_name, text, maxOutputBytes) => {
@@ -2855,7 +2875,7 @@ describe("result headers", () => {
     expect(outputText(result)).toBe(text.slice(0, Math.min(text.length, maxOutputBytes)));
   });
 
-  it.skip("carries no tail on cursor continuation pages, reads of the end, running runs or write_stdin", async () => {
+  it("carries no tail on cursor continuation pages, reads of the end, running runs or write_stdin", async () => {
     const h = harness();
     const text = numbered(6000);
     exited(h, text);
@@ -2889,9 +2909,9 @@ describe("result headers", () => {
     expect(replay).not.toHaveProperty("tail");
   });
 
-  it.skip("fits a full page, header and tail within resultBytes and pages from the head exactly once", async () => {
+  it("fits a full page, header and tail within resultBytes and pages from the head exactly once", async () => {
     const h = harness({ limits: { resultBytes: 4096 } });
-    const text = numbered(5000);
+    const text = numbered(6000);
     expect(text.length).toBeGreaterThan(60_000);
     exited(h, text);
     const first = await h.manager.execCommand(
@@ -2901,7 +2921,7 @@ describe("result headers", () => {
     expect(renderedBytes(first)).toBeLessThanOrEqual(4096);
     expect(rendered).toContain("Run: 2 vCPU, 4096 MiB; operationId op-budget");
     expect(rendered).toMatch(/^Shown: bytes 0–\d+ of \d+, then the last \d+ bytes/mu);
-    expect(rendered).toContain(" bytes not shown …]\n");
+    expect(rendered).toMatch(/\n\[… \d+ bytes not shown(?:; line break added)? …\]\n/u);
     expect(first.tail).toBeDefined();
     let result: Record<string, unknown> = first;
     let collected = "";
@@ -2916,7 +2936,7 @@ describe("result headers", () => {
     expect(collected).toBe(text);
   });
 
-  it.skip("counts the completed runs a listing hides across all its pages", async () => {
+  it("counts the completed runs a listing hides across all its pages", async () => {
     const h = harness();
     const runners: FakeProcess[] = [];
     h.serverless.onStart = (spec) => {

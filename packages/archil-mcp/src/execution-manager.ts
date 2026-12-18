@@ -48,7 +48,7 @@ import type {
   TranscriptSpool,
 } from "./output/transcript.js";
 import type { LedgerDelegation, LedgerIntentOptions } from "./ownership-store.js";
-import { LIST_EMPTY_EXECUTIONS, LIST_EXECUTIONS_HEADER, renderListingEntry } from "./response-text.js";
+import { renderListingEntry, renderListingHeader } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import {
   BOOTSTRAP_ENV_BYTES,
@@ -92,11 +92,11 @@ const CONFLICT_BLOCKERS_SHOWN = 5;
  * from the earliest retained output would replay it all, so each points at the latest cursor.
  */
 const CURSOR_INVALID_RECOVERY = {
-  read: "Pass the Next cursor from the latest result for this execution, or read with from.",
+  read: "Pass the cursor on the latest result's first line for this execution, or read with from.",
   write:
-    "The input was not sent. Retry with the Next cursor from the latest result for this execution, or omit cursor.",
+    "The input was not sent. Retry with the cursor on the latest result's first line for this execution, or omit cursor.",
   terminate:
-    "The stop was not requested. Retry with the Next cursor from the latest result for this execution, or with from.",
+    "The stop was not requested. Retry with the cursor on the latest result's first line for this execution, or with from.",
 } as const;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
@@ -2313,6 +2313,7 @@ export class ExecutionManager {
         : {
             resultKind: "input",
             executionId: record.executionId,
+            ...(record.label === null ? {} : { label: record.label }),
             writeId: write.writeId,
             deliveryStatus: write.deliveryStatus,
             ...(replayed ? { replayed: true } : {}),
@@ -2533,21 +2534,32 @@ export class ExecutionManager {
       input.continuationToken === undefined
         ? -1
         : this.listings.resolve("list_processes", query, input.continuationToken);
+    const listed = (record: ExecutionRecord): boolean =>
+      input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld;
+    // Counted over every retained record, so each page says what the filter leaves out.
+    const hiddenCompleted = [...this.records.values()].filter((record) => !listed(record)).length;
+    const hidden = hiddenCompleted > 0 ? { hiddenCompleted } : {};
     const candidates = [...this.records.values()]
-      .filter((record) => input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld)
+      .filter(listed)
       .map((record) => ({ record, order: this.orderOf(record) }))
       .filter(({ order }) => order > after)
       .sort((a, b) => a.order - b.order);
     // Reserve room for the envelope and a conservative continuation token.
-    // The empty skeleton prints "Executions: none"; a populated page replaces
-    // that line with "Executions:" plus one rendered entry block per record.
+    // The empty skeleton's header says "none"; a populated page's says how
+    // many are listed, which is widest at the requested limit, and adds one
+    // rendered entry block per record.
     const skeleton = {
       ...fixed,
+      ...hidden,
       executions: [],
       continuationToken: TOKEN_PLACEHOLDER,
     };
     const baseBytes = renderedBytes(skeleton);
-    const entryBudget = limit - baseBytes + textBytes(LIST_EMPTY_EXECUTIONS) - textBytes(LIST_EXECUTIONS_HEADER);
+    const entryBudget =
+      limit -
+      baseBytes +
+      textBytes(renderListingHeader(this.deps.instanceId, 0, hiddenCompleted)) -
+      textBytes(renderListingHeader(this.deps.instanceId, input.limit, hiddenCompleted));
     let used = 0;
     while (executions.length < input.limit && executions.length < candidates.length) {
       const candidate = candidates[executions.length];
@@ -2567,6 +2579,7 @@ export class ExecutionManager {
       continuationToken = this.listings.issue("list_processes", query, last.order);
     const result = {
       ...fixed,
+      ...hidden,
       executions,
       ...(continuationToken === null ? {} : { continuationToken }),
     };
@@ -2659,6 +2672,7 @@ export class ExecutionManager {
         : {
             resultKind: "execution",
             executionId: record.executionId,
+            ...(record.label === null ? {} : { label: record.label }),
             ...(replayed === true ? { replayed: true } : {}),
             ...fields,
           },
@@ -2742,9 +2756,9 @@ export class ExecutionManager {
     const page = this.readPage(record, position, request.maxOutputBytes, request.raw);
     // The position is clamped into the retained output, so output evicted during a wait counts as zero here.
     const skipped = request.tail || request.reportSkipped ? { skippedBytes: position - transcript.earliest } : {};
-    // A page that ends before the retained end leaves output the caller has not seen; say how much.
-    const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};
-    if (request.verbose)
+    if (request.verbose) {
+      // A page that ends before the retained end leaves output the caller has not seen; say how much.
+      const unread = transcript.latest > page.next ? { unreadBytes: transcript.latest - page.next } : {};
       return {
         readFromCursor: this.cursor(record, position),
         nextCursor: this.cursor(record, page.next),
@@ -2758,13 +2772,72 @@ export class ExecutionManager {
         observationComplete: this.completionConfirmed(record) && page.next >= transcript.latest,
         output: page.events,
       };
+    }
+    const preview = this.tailPreview(record, request, position, page);
+    const head = preview?.head ?? page;
+    const live = record.status === "starting" || record.status === "running";
     return {
       ...this.compactState(record),
+      ...(request.runFacts
+        ? {
+            operationId: record.operationId,
+            resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib },
+          }
+        : {}),
+      ...(live ? { waitedSeconds: tenths(Date.now() - request.calledAt) } : {}),
       ...skipped,
-      ...unread,
-      hasMoreOutput: transcript.latest > page.next,
-      nextCursor: this.cursor(record, page.next),
-      output: mergeEvents(page.events),
+      ...(transcript.latest > head.next ? { unreadBytes: transcript.latest - head.next } : {}),
+      shownFrom: position,
+      shownTo: head.next,
+      outputEnd: transcript.latest,
+      outputStart: transcript.earliest,
+      hasMoreOutput: transcript.latest > head.next,
+      nextCursor: this.cursor(record, head.next),
+      output: mergeEvents(head.events),
+      ...(preview === undefined ? {} : { tail: preview.tail }),
+    };
+  }
+
+  /**
+   * Split a first look at an ended run's output into a shorter head page and
+   * the end of the output, when the full page leaves bytes unread. The tail
+   * starts at a whole line after the head, and is carried only when it
+   * reaches the end of the output with a gap before it; otherwise the full
+   * page is returned as it is. The cursor stays with the head.
+   *
+   * @param record - Execution being reported
+   * @param request - The compact page requested
+   * @param position - Where the page starts
+   * @param full - The page read with the full `maxOutputBytes`
+   * @returns The head page and the tail, or undefined when no tail is carried
+   */
+  private tailPreview(
+    record: ExecutionRecord,
+    request: PageRequest,
+    position: number,
+    full: TranscriptPage,
+  ): { head: TranscriptPage; tail: Record<string, unknown> } | undefined {
+    const transcript = record.transcript;
+    if (request.tail || request.reportSkipped || !request.tailPreview || !this.ended(record)) return undefined;
+    if (position > transcript.earliest || full.next >= transcript.latest) return undefined;
+    const tailBytes = Math.min(TAIL_MAX_BYTES, Math.floor(request.maxOutputBytes / 4));
+    if (tailBytes < TAIL_MIN_BYTES) return undefined;
+    const head = this.readPage(record, position, request.maxOutputBytes - tailBytes, request.raw);
+    const from = Math.max(transcript.tailStart(tailBytes), head.next);
+    // Without a gap the full page already reaches as far as a tail would begin.
+    if (from <= head.next) return undefined;
+    const tail = this.readPage(record, from, transcript.latest - from, request.raw);
+    // A tail the event limit cut short would not be the end of the output.
+    if (tail.next < transcript.latest) return undefined;
+    const last = mergeEvents(head.events).at(-1);
+    return {
+      head,
+      tail: {
+        from,
+        to: tail.next,
+        output: mergeEvents(tail.events),
+        lineBreakAdded: last !== undefined && !last.data.endsWith("\n"),
+      },
     };
   }
 
@@ -2781,6 +2854,8 @@ export class ExecutionManager {
       ...(record.label === null ? {} : { label: record.label }),
       commandSummary: record.commandSummary,
       ...this.compactState(record),
+      operationId: record.operationId,
+      resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib },
     };
   }
 
@@ -2806,6 +2881,7 @@ export class ExecutionManager {
       (record.durability.status === "pending" && ended);
     const loss = transcript.loss;
     const startingFor = this.slowStartSeconds(record);
+    const quietSince = record.lastOutputAt || record.startedAt || record.createdAt;
     return {
       status: record.status,
       exitCode: record.exitCode,
@@ -2819,13 +2895,19 @@ export class ExecutionManager {
       record.exitReason !== null
         ? { exitReason: record.exitReason }
         : {}),
+      // An unknown outcome names the lookup to make before running the command again.
+      ...(record.status === "unknown" ? { operationId: record.operationId } : {}),
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
       elapsedSeconds: this.elapsedSeconds(record),
+      ...(record.status === "running"
+        ? { quietSeconds: tenths(Date.now() - quietSince), outputSeen: record.lastOutputAt > 0 }
+        : {}),
       ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
       ...(cleanupNotable ? { cleanup: { ...record.cleanup } } : {}),
       ...(durabilityNotable ? { durability: { ...record.durability } } : {}),
       ...(loss === null ? {} : { outputLoss: loss }),
       totalOutputBytes: transcript.retainedBytes,
+      ...(this.resting(record) ? { resting: true } : {}),
     };
   }
 
@@ -3639,6 +3721,16 @@ function fingerprintOf(value: unknown): string {
  * @param events - Page events in transcript order
  * @returns One entry per run of output on one stream
  */
+/**
+ * Milliseconds as seconds to a tenth, as elapsed times are reported.
+ *
+ * @param ms - A duration in milliseconds; negative counts as zero
+ * @returns Seconds rounded to one decimal place
+ */
+function tenths(ms: number): number {
+  return Math.round(Math.max(0, ms) / 100) / 10;
+}
+
 function mergeEvents(events: readonly OutputEvent[]): { stream: OutputStream; data: string }[] {
   const merged: { stream: OutputStream; data: string }[] = [];
   for (const event of events) {
