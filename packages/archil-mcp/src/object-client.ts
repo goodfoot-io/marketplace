@@ -98,6 +98,11 @@ export interface Settlement {
 export interface WriteContext {
   /** Content the file held before this write, read in the same operation; proves a resend safe. */
   prior?: Uint8Array;
+  /**
+   * ETag of the object that read returned, unquoted as stat_file reports it,
+   * so an OUTCOME_UNKNOWN can offer stat_file's ETag as the comparison.
+   */
+  priorEtag?: string;
   /** The file tool making the write. */
   tool?: WriteTool;
   /** Whether the caller's expectedEtag guard was checked against `prior`. */
@@ -1205,16 +1210,18 @@ export class ObjectClient {
       });
     const sentMd5 = md5Hex(settled.sent);
     const beforeMd5 = settled.prior === undefined ? undefined : md5Hex(settled.prior);
+    const preWriteEtag = decisiveEtag(settled.priorEtag, sentMd5, beforeMd5);
     return new DomainError(
       "OUTCOME_UNKNOWN",
       `${base} The outcome could not be verified: ${observationReason(settled.observation, settled.prior !== undefined)}.`,
       {
-        recovery: unknownRecovery(sentMd5, beforeMd5, settled),
+        recovery: unknownRecovery(sentMd5, beforeMd5, preWriteEtag, settled),
         context: {
           // A blind retry is safe only when the guard would refuse it after a landing, or it would change nothing.
           ...mutationContext(info, settled.guarded === true || beforeMd5 === sentMd5),
           sentMd5,
           ...(beforeMd5 === undefined ? {} : { beforeMd5 }),
+          ...(preWriteEtag === undefined ? {} : { preWriteEtag }),
           ...observationContext(settled.observation),
         },
       },
@@ -1640,22 +1647,55 @@ function observationContext(observation: WriteObservation): Record<string, unkno
 }
 
 /**
+ * The pre-write ETag an OUTCOME_UNKNOWN may offer, or undefined when comparing
+ * stat_file's ETag with it cannot tell the outcome: no ETag was read, the
+ * content sent equals the content before (the file is the same either way),
+ * or the ETag equals the MD5 of the bytes sent, which a landed PUT could
+ * leave in place (a stale ETag after a mount write can be that value).
+ *
+ * @param priorEtag - ETag the write's read returned, unquoted
+ * @param sentMd5 - MD5 of the content sent
+ * @param beforeMd5 - MD5 of the content before the write, when it was read
+ * @returns The ETag to carry as `preWriteEtag`, or undefined
+ */
+function decisiveEtag(
+  priorEtag: string | undefined,
+  sentMd5: string,
+  beforeMd5: string | undefined,
+): string | undefined {
+  if (priorEtag === undefined || beforeMd5 === sentMd5 || priorEtag.toLowerCase() === sentMd5) return undefined;
+  return priorEtag;
+}
+
+/**
  * The recovery for a settled write whose outcome stayed unknown: which values
  * to compare, where to read the current one, and whether a retry is safe.
  *
  * @param sentMd5 - MD5 of the content sent
  * @param beforeMd5 - MD5 of the content before the write, when it was read
+ * @param preWriteEtag - ETag before the write when comparing stat_file's with it decides the outcome
  * @param context - Whether the call was guarded
- * @returns Recovery text naming read_file's Content MD5, and stat_file only once its ETag is proven to be the PUT's MD5
+ * @returns Recovery text leading with stat_file against preWriteEtag when there is one, and read_file's Content MD5 as the answer for a mount write or when there is none
  */
-function unknownRecovery(sentMd5: string, beforeMd5: string | undefined, context: WriteContext): string {
+function unknownRecovery(
+  sentMd5: string,
+  beforeMd5: string | undefined,
+  preWriteEtag: string | undefined,
+  context: WriteContext,
+): string {
   if (beforeMd5 === sentMd5)
     return "The content sent equals the content before the write, so the file holds that content either way whether or not the write landed; read_file shows whether anything else changed it.";
-  const parts = [
+  const contentCheck =
     beforeMd5 === undefined
-      ? "Call read_file and compare its Content MD5 with sentMd5: equal means the write landed."
-      : "Call read_file and compare its Content MD5 with sentMd5 (the write landed) and beforeMd5 (it did not).",
-  ];
+      ? "compare its Content MD5 with sentMd5: equal means the write landed."
+      : "compare its Content MD5 with sentMd5 (the write landed) and beforeMd5 (it did not).";
+  const parts =
+    preWriteEtag === undefined
+      ? [`Call read_file and ${contentCheck}`]
+      : [
+          "Call stat_file: an ETag still equal to preWriteEtag means the write did not land; a different one means a write landed, and read_file's Content MD5 equal to sentMd5 says it was this one.",
+          `An ETag reflects only the last object-API write, so for a file a command may have written through the mount, call read_file and ${contentCheck}`,
+        ];
   if (STAT_ETAG_EQUALS_PUT_MD5)
     parts.push(
       "stat_file is quicker: its ETag equal to sentMd5 means the write landed, and still equal to beforeMd5 means it did not. An ETag reflects only the last object-API write, so for a file a command may have written through the mount compare read_file's Content MD5 instead.",
@@ -1664,6 +1704,7 @@ function unknownRecovery(sentMd5: string, beforeMd5: string | undefined, context
     parts.push(
       "Retrying with the same expectedEtag is safe: it is refused with FILE_CHANGED if the first attempt landed.",
     );
+  else if (preWriteEtag !== undefined) parts.push("Retry only if it did not land.");
   else if (beforeMd5 !== undefined) parts.push("Retry only if it still equals beforeMd5.");
   else
     parts.push(

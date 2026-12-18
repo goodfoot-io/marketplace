@@ -6,7 +6,7 @@
 
 import type { ServerResponse } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DomainError } from "../src/errors.js";
+import { DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 import { md5Hex, ObjectClient, OperationBudget, parseListing } from "../src/object-client.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 
@@ -1011,6 +1011,69 @@ describe("proof-bounded write settlement", () => {
       client.put("a", bytes("qqq"), 0o644, client.budget(), { prior: bytes("qqq"), tool: "write_file" }),
     );
     expect(same.context).toMatchObject({ sentMd5: md5("qqq"), beforeMd5: md5("qqq") });
+    expect(same.recovery).toContain("either way");
+  });
+
+  it("leads OUTCOME_UNKNOWN with stat_file against the pre-write ETag when the write read one", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "xyz") });
+    const fallback =
+      "An ETag reflects only the last object-API write, so for a file a command may have written through the mount, call read_file and compare its Content MD5 with sentMd5 (the write landed) and beforeMd5 (it did not).";
+    const lead =
+      "Call stat_file: an ETag still equal to preWriteEtag means the write did not land; a different one means a write landed, and read_file's Content MD5 equal to sentMd5 says it was this one.";
+    const guarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), {
+        prior: bytes("old"),
+        priorEtag: "etag-pre",
+        tool: "write_file",
+        guarded: true,
+      }),
+    );
+    expect(guarded.code).toBe("OUTCOME_UNKNOWN");
+    expect(guarded.context).toMatchObject({ preWriteEtag: "etag-pre", sentMd5: md5("new"), beforeMd5: md5("old") });
+    expect(guarded.recovery).toBe(
+      `${lead} ${fallback} Retrying with the same expectedEtag is safe: it is refused with FILE_CHANGED if the first attempt landed.`,
+    );
+    expect(Buffer.byteLength(guarded.recovery, "utf8")).toBeLessThan(ERROR_DETAIL_BYTES);
+    expect(guarded.context.retryable).toBe(true);
+
+    const unguarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), {
+        prior: bytes("old"),
+        priorEtag: "etag-pre",
+        tool: "edit_file",
+      }),
+    );
+    expect(unguarded.context).toMatchObject({ preWriteEtag: "etag-pre" });
+    expect(unguarded.recovery).toBe(`${lead} ${fallback} Retry only if it did not land.`);
+    expect(Buffer.byteLength(unguarded.recovery, "utf8")).toBeLessThan(ERROR_DETAIL_BYTES);
+    expect(unguarded.context.retryable).not.toBe(true);
+  });
+
+  it("offers no ETag comparison when the pre-write ETag cannot tell the outcome", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "xyz") });
+    // A stale ETag equal to the MD5 of the bytes sent would read the same after the write landed.
+    const stale = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), {
+        prior: bytes("old"),
+        priorEtag: md5("new").toUpperCase(),
+        tool: "edit_file",
+        guarded: true,
+      }),
+    );
+    expect(stale.context).not.toHaveProperty("preWriteEtag");
+    expect(stale.recovery).not.toContain("stat_file");
+    expect(stale.recovery).toContain("beforeMd5");
+    // Sending what was already there leaves the file the same either way.
+    const same = await failure(
+      client.put("a", bytes("qqq"), 0o644, client.budget(), {
+        prior: bytes("qqq"),
+        priorEtag: "etag-pre",
+        tool: "write_file",
+      }),
+    );
+    expect(same.context).not.toHaveProperty("preWriteEtag");
     expect(same.recovery).toContain("either way");
   });
 

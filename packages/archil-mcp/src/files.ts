@@ -23,7 +23,7 @@ import { compileGlob } from "./glob.js";
 import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
 import type { Logger } from "./logging.js";
-import { md5Hex, type ObjectClient, type OperationBudget } from "./object-client.js";
+import { md5Hex, type ObjectClient, type OperationBudget, type WriteContext } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
 import {
   GLOB_EMPTY_PATHS,
@@ -319,12 +319,13 @@ export class FileTools {
       );
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
     return this.withConflictWait("write_file", path, input.checkoutWaitSeconds ?? 0, signal, async (budget) => {
+      // An unguarded write reads nothing, so it has no prior content or ETag to settle against.
       const prior = expected === undefined ? undefined : await this.guardedRead(path, expected, budget);
       const { etag } = await putOrConflict(
         this.objects.put(path.key, bytes, input.mode, budget, {
           tool: "write_file",
           guarded: prior !== undefined,
-          ...(prior === undefined ? {} : { prior }),
+          ...(prior === undefined ? {} : priorContext(prior)),
         }),
       );
       return {
@@ -387,17 +388,17 @@ export class FileTools {
     requestedMode: number | undefined,
     budget: OperationBudget,
   ): Promise<Record<string, unknown>> {
-    let prior: Uint8Array;
+    let prior: PriorRead;
     if (expected !== undefined) prior = await this.guardedRead(path, expected, budget);
     else {
       const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
       if (read.kind === "notFound") throw await this.missingFile(path, budget);
       if (read.kind === "tooLarge") throw tooLarge(path, this.limits.fileBytes, read.sizeBytes);
-      prior = read.bytes;
+      prior = { bytes: read.bytes, etag: read.metadata.etag };
     }
     let text: string;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(prior);
+      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(prior.bytes);
     } catch {
       throw new DomainError("INVALID_ENCODING", `${path.absolute} is not valid UTF-8 text. Nothing was written.`, {
         recovery: "edit_file changes text files only; replace a binary file whole with write_file and encoding base64.",
@@ -414,7 +415,7 @@ export class FileTools {
     const mode = requestedMode ?? (outcome.text.startsWith("#!") ? SCRIPT_MODE : DEFAULT_MODE);
     const { etag } = await putOrConflict(
       this.objects.put(path.key, bytes, mode, budget, {
-        prior,
+        ...priorContext(prior),
         tool: "edit_file",
         guarded: expected !== undefined,
       }),
@@ -521,10 +522,10 @@ export class FileTools {
    * @param path - File the write targets
    * @param expected - Content MD5 the caller last read, normalised by {@link guardValue}
    * @param budget - The call's operation budget
-   * @returns The file's current bytes
+   * @returns The file's current bytes and the ETag the read returned
    * @throws {DomainError} FILE_CHANGED when the file is gone or its content differs, naming a stale ETag passed in place of the Content MD5; FILE_TOO_LARGE when it is over the write limit; IS_DIRECTORY or a path error
    */
-  private async guardedRead(path: WorkspacePath, expected: string, budget: OperationBudget): Promise<Uint8Array> {
+  private async guardedRead(path: WorkspacePath, expected: string, budget: OperationBudget): Promise<PriorRead> {
     const read = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
     if (read.kind === "notFound") {
       const missing = await this.missingFile(path, budget);
@@ -545,7 +546,7 @@ export class FileTools {
         { recovery: "Change the file with a shell command in exec_command." },
       );
     const actual = md5Hex(read.bytes);
-    if (actual === expected) return read.bytes;
+    if (actual === expected) return { bytes: read.bytes, etag: read.metadata.etag };
     // A value equal to the stored ETag but not to the content means the ETag is stale: the content changed
     // since the last object-API write, so FILE_CHANGED is true either way, but the caller may have passed the
     // ETag by mistake, and the refusal names that rather than send it re-reading the same stale value.
@@ -1510,6 +1511,23 @@ function _concatBytes(left: Uint8Array, right: Uint8Array): Uint8Array {
   joined.set(left, 0);
   joined.set(right, left.byteLength);
   return joined;
+}
+
+/** The content a write read before it, and that read's ETag in stat_file's unquoted form. */
+interface PriorRead {
+  bytes: Uint8Array;
+  etag: string | null;
+}
+
+/**
+ * The write context a read before the write gives its PUT: the prior content
+ * that proves a resend safe, and the ETag an uncertain outcome is compared with.
+ *
+ * @param prior - What the read returned
+ * @returns The `prior` and, when the service sent one, `priorEtag` fields of a write context
+ */
+function priorContext(prior: PriorRead): Pick<WriteContext, "prior" | "priorEtag"> {
+  return { prior: prior.bytes, ...(prior.etag === null ? {} : { priorEtag: prior.etag }) };
 }
 
 function shrankDuringTail(path: WorkspacePath, detail: string): DomainError {

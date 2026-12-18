@@ -6,6 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { buildInputSchemas } from "../src/contracts.js";
@@ -1344,6 +1345,32 @@ describe("content-MD5 write guard", () => {
     expect(s3.objects.get("etag.txt")?.body.toString()).toBe("abcd");
   });
 
+  it("carries the pre-write ETag, as stat_file reports it, on an uncertain write that read the file first", async () => {
+    const failEveryPut = (): void => {
+      s3.intercept = (_request, response, recorded) => {
+        if (recorded.method !== "PUT") return false;
+        s3.put("p.txt", "another writer's content\n");
+        response.writeHead(503, { "content-type": "application/xml" });
+        response.end("<Error><Code>InternalError</Code><Message>failed</Message></Error>");
+        return true;
+      };
+    };
+    for (const attempt of [() => write("p.txt", "new\n", md5("old\n")), () => edit("p.txt", "old", "new")]) {
+      s3.intercept = undefined;
+      s3.put("p.txt", "old\n");
+      const before = await files.statFile({ path: "p.txt" });
+      failEveryPut();
+      const error = await refusal(attempt());
+      expect(error.code).toBe("OUTCOME_UNKNOWN");
+      expect(before.etag).toEqual(expect.any(String));
+      expect(error.context.preWriteEtag).toBe(before.etag);
+      expect(error.recovery).toMatch(
+        /^Call stat_file: an ETag still equal to preWriteEtag means the write did not land/u,
+      );
+      expect(error.recovery).toContain("sentMd5");
+    }
+  });
+
   it("points an unguarded write's unknown outcome at the guarded form", async () => {
     s3.put("u.txt", "old\n");
     s3.intercept = (_request, response, recorded) => {
@@ -1356,6 +1383,80 @@ describe("content-MD5 write guard", () => {
     expect(error.code).toBe("OUTCOME_UNKNOWN");
     expect(error.result()).toMatchObject({ sentMd5: md5("new\n"), observedState: "content" });
     expect(error.recovery).toContain("expectedEtag");
+    // An unguarded write reads nothing first, so it has no ETag to compare against.
+    expect(error.context).not.toHaveProperty("preWriteEtag");
+    expect(error.recovery).not.toContain("stat_file");
+  });
+});
+
+describe("FILE_CHANGED texts", () => {
+  const md5 = (text: string | Buffer): string => createHash("md5").update(text).digest("hex");
+  const refusal = async (promise: Promise<unknown>): Promise<DomainError> => {
+    const caught = await promise.catch((error: unknown) => error);
+    if (!(caught instanceof DomainError)) throw new Error(`expected a DomainError, got ${String(caught)}`);
+    return caught;
+  };
+
+  it("never tell a caller to drop expectedEtag, across every FILE_CHANGED the file tools raise", async () => {
+    const refusals: DomainError[] = [];
+    // Guarded write to a file that is gone.
+    refusals.push(
+      await refusal(
+        files.writeFile({ path: "gone.txt", content: "x", encoding: "utf8", mode: 420, expectedEtag: md5("x") }),
+      ),
+    );
+    // Guarded write whose content changed.
+    s3.put("c.txt", "theirs\n");
+    refusals.push(
+      await refusal(
+        files.writeFile({ path: "c.txt", content: "mine", encoding: "utf8", mode: 420, expectedEtag: md5("ours\n") }),
+      ),
+    );
+    // Guarded edit passing the stale ETag in place of the Content MD5.
+    s3.put("etag.txt", "abc", null, md5("abc"));
+    (s3.objects.get("etag.txt") as { body: Buffer }).body = Buffer.from("abcd");
+    refusals.push(
+      await refusal(
+        files.editFile({
+          path: "etag.txt",
+          edits: [{ oldText: "abcd", newText: "x", replaceAll: false }],
+          expectedEtag: md5("abc"),
+        }),
+      ),
+    );
+    // A tail page back past a file that shrank.
+    s3.put("cut.log", Array.from({ length: 50 }, (_, index) => `line ${index + 1}\n`).join(""));
+    const first = await files.readFile({ path: "cut.log", encoding: "utf8", from: "end", limit: 5 });
+    s3.put("cut.log", "line 1\n");
+    refusals.push(
+      await refusal(
+        files.readFile({ path: "cut.log", encoding: "utf8", from: "end", beforeByte: Number(first.startByte) }),
+      ),
+    );
+    // A base64 continuation of a file that changed between pages.
+    s3.put("bin.dat", Buffer.alloc(40_000, 7));
+    const small = tools({ resultBytes: 4096 });
+    const page = await small.readFile({ path: "bin.dat", encoding: "base64" });
+    s3.put("bin.dat", Buffer.from("changed"));
+    refusals.push(
+      await refusal(
+        small.readFile({ path: "bin.dat", encoding: "base64", continuationToken: String(page.continuationToken) }),
+      ),
+    );
+
+    expect(refusals.map((error) => error.code)).toEqual(Array(5).fill("FILE_CHANGED"));
+    // Each source text is exercised once; a new FILE_CHANGED in files.ts must join this scan.
+    expect(new Set(refusals.map((error) => error.message.replace(/\/\S+/gu, "<path>"))).size).toBe(5);
+    const source = await readFile(new URL("../src/files.ts", import.meta.url), "utf8");
+    expect(source.match(/new DomainError\(\s*"FILE_CHANGED"/gu)).toHaveLength(5);
+    for (const error of refusals) {
+      const text = `${error.message} ${error.recovery}`;
+      expect(text, text).not.toMatch(/without expectedEtag/iu);
+      expect(text, text).not.toMatch(
+        /\b(drop|omit|remove)\w*\b[^.]*expectedEtag|expectedEtag[^.]*\b(drop|omit|remove)\w*/iu,
+      );
+      expect(text, text).not.toContain("exec_command in the holding execution");
+    }
   });
 });
 
