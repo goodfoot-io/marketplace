@@ -131,7 +131,7 @@ function parseVerboseExecution(name: string, text: string): Result {
     else if (line.startsWith("Exit reason: ")) result.exitReason = line.slice("Exit reason: ".length);
     else if (line.startsWith("Flags: ")) parseFlagsLine(line.slice("Flags: ".length), result);
     else if (line.startsWith("Cleanup ")) result.cleanup = parseStateLine(line.slice("Cleanup ".length));
-    else if (line.startsWith("Durability ")) result.durability = parseStateLine(line.slice("Durability ".length));
+    else if (line.startsWith("Durability ")) result.durability = parseDurabilityLine(line);
     else if (line.startsWith("Output loss: ")) result.outputLoss = parseOutputLoss(line.slice("Output loss: ".length));
     else if (line.startsWith("Page: ")) parsePageLine(line.slice("Page: ".length), result);
   }
@@ -192,6 +192,18 @@ function parseStateLine(line: string): { status: string; detail: string } {
     "not applicable": "notApplicable",
   };
   return { status: map[words] ?? words, detail };
+}
+
+/**
+ * Parse a Durability line, leaving out the action a result appends after ` — `.
+ *
+ * @param line - The whole Durability line
+ * @returns Status in schema form and detail text
+ */
+function parseDurabilityLine(line: string): { status: string; detail: string } {
+  const state = parseStateLine(line.slice("Durability ".length));
+  const action = state.detail.lastIndexOf(" — ");
+  return action === -1 ? state : { status: state.status, detail: state.detail.slice(0, action) };
 }
 
 /**
@@ -312,7 +324,7 @@ function parseInputLine(line: string, result: Result): void {
 function parseStatusText(line: string, result: Result): void {
   const matchers: ((text: string, target: Result) => string | undefined)[] = [
     (text, target) => {
-      const match = /^(?:Still starting after|Starting for) ([\d.]+)s(?: \(likely provider fault\))?/iu.exec(text);
+      const match = /^(?:Still starting after|Starting for) ([\d.]+)s/iu.exec(text);
       if (match === null) return undefined;
       target.status = "starting";
       target.exitCode = null;
@@ -386,21 +398,24 @@ function parseStatusText(line: string, result: Result): void {
       target.status = "failedToStart";
       target.exitCode = null;
       if (match[1] !== undefined) {
-        const split = match[1].indexOf(" — ");
+        const detail = match[1].replace(/; the command did not run$/u, "");
+        const split = detail.indexOf(" — ");
         target.startError =
           split === -1
-            ? { code: match[1], message: "" }
-            : { code: match[1].slice(0, split), message: match[1].slice(split + 3) };
+            ? { code: detail, message: "" }
+            : { code: detail.slice(0, split), message: detail.slice(split + 3) };
       }
       return "";
     },
     (text, target) => {
-      const match = /^outcome unknown after ([\d.]+)s(?:: (.*))?/iu.exec(text);
+      const match = /^outcome unknown after ([\d.]+)s(?:: (.*?))?; the command may have run — /iu.exec(text);
       if (match === null) return undefined;
       target.status = "unknown";
       target.exitCode = null;
       target.elapsedSeconds = Number(match[1]);
       if (match[2] !== undefined) target.exitReason = match[2];
+      const operation = /list_processes operationId=(\S+)/u.exec(text);
+      if (operation?.[1] !== undefined) target.operationId = operation[1];
       return "";
     },
   ];
@@ -417,13 +432,72 @@ function parseStatusText(line: string, result: Result): void {
     else if (part === "stdin open") result.stdinOpen = true;
     else if (part === "stdin closed") result.stdinOpen = false;
     else {
-      // The count may carry the hint on how to read the skipped bytes.
+      // Verbose status lines keep the paging counts, the skipped count with its hint on how to read the
+      // skipped bytes; compact ones carry them on the Shown: line.
       const skipped = /^(\d+) earlier bytes skipped(?: \(from: "start" reads them\))?$/u.exec(part);
       if (skipped) result.skippedBytes = Number(skipped[1]);
       const unread = /^(\d+) bytes unread$/u.exec(part);
       if (unread) result.unreadBytes = Number(unread[1]);
+      const waited = /^waited ([\d.]+)s$/u.exec(part);
+      if (waited) result.waitedSeconds = Number(waited[1]);
+      const quiet = /^quiet for ([\d.]+)s/u.exec(part);
+      if (quiet) {
+        result.quietSeconds = Number(quiet[1]);
+        result.outputSeen = true;
+      }
+      if (part.startsWith("no output yet")) result.outputSeen = false;
     }
   }
+}
+
+/**
+ * Parse the handle line of a compact result: the execution ID, label, replay,
+ * and the cursor of the next call or the final marker.
+ *
+ * @param line - First line of a compact execution or input result
+ * @param result - Result being populated
+ * @returns True when the line is a handle line
+ */
+function parseHandleLine(line: string, result: Result): boolean {
+  const match = /^Execution (\S+)( \(label: (.*?)\))?( \(replayed\))? is the handle for this run; (.*)$/u.exec(line);
+  if (match === null) return false;
+  result.executionId = match[1];
+  if (match[3] !== undefined) result.label = match[3];
+  if (match[4] !== undefined) result.replayed = true;
+  const next = match[5] ?? "";
+  result.final = next.startsWith("final result");
+  const cursor = /cursor=(\S+)/u.exec(next);
+  if (cursor?.[1] !== undefined) result.nextCursor = cursor[1];
+  return true;
+}
+
+/**
+ * Parse the Shown: window line of a compact page into its positions, the
+ * counts it states and the exact tail marker it announces.
+ *
+ * @param line - Shown line body, after the label
+ * @param result - Result being populated
+ * @returns The tail marker the output section carries, or undefined
+ */
+function parseWindowLine(line: string, result: Result): string | undefined {
+  const range = /^bytes (\d+)–(\d+) of (\d+)/u.exec(line);
+  if (range) {
+    result.shownFrom = Number(range[1]);
+    result.shownTo = Number(range[2]);
+    result.outputEnd = Number(range[3]);
+  }
+  const skipped = /the (\d+) earlier (?:retained )?bytes are not shown/u.exec(line);
+  if (skipped) result.skippedBytes = Number(skipped[1]);
+  const dropped = /output before byte (\d+) was dropped/u.exec(line);
+  result.outputStart = dropped ? Number(dropped[1]) : 0;
+  const unread = /; (\d+) bytes after are unread/u.exec(line);
+  if (unread) result.unreadBytes = Number(unread[1]);
+  const tail = /, then the last \d+ bytes \((\d+)–(\d+)\) after the "(.+?)" marker/u.exec(line);
+  if (tail === null) return undefined;
+  // With a tail, the bytes after the head are unread too: the cursor continues from the head.
+  result.unreadBytes = Number(result.outputEnd) - Number(result.shownTo);
+  result.tail = { from: Number(tail[1]), to: Number(tail[2]), output: [] };
+  return tail[3];
 }
 
 /**
@@ -437,13 +511,7 @@ function parseCompactExecution(name: string, text: string): Result {
   const lines = text.split("\n");
   const result: Result = { resultKind: name === "write_stdin" ? "input" : "execution", isError: false };
   let index = 0;
-  const executionLine = lines[index];
-  if (executionLine?.startsWith("Execution: ")) {
-    const match = /^Execution: (\S+)( \(replayed\))?/u.exec(executionLine);
-    if (match?.[1] !== undefined) result.executionId = match[1];
-    if (match?.[2] !== undefined) result.replayed = true;
-    index++;
-  }
+  if (parseHandleLine(lines[index] ?? "", result)) index++;
   const nextLine = lines[index];
   if (nextLine?.startsWith("Input ")) {
     parseCompactInputLine(nextLine, result);
@@ -453,6 +521,7 @@ function parseCompactExecution(name: string, text: string): Result {
     index++;
   }
   let output: string | undefined;
+  let marker: string | undefined;
   for (; index < lines.length; index++) {
     const line = lines[index] ?? "";
     if (line === "Output:") {
@@ -460,23 +529,53 @@ function parseCompactExecution(name: string, text: string): Result {
       break;
     }
     if (line.startsWith("Cleanup ")) result.cleanup = parseStateLine(line.slice("Cleanup ".length));
-    else if (line.startsWith("Durability ")) result.durability = parseStateLine(line.slice("Durability ".length));
+    else if (line.startsWith("Durability ")) result.durability = parseDurabilityLine(line);
     else if (line.startsWith("Output loss: ")) result.outputLoss = parseOutputLoss(line.slice("Output loss: ".length));
-    else if (line.startsWith("Next cursor: ")) result.nextCursor = line.slice("Next cursor: ".length);
+    else if (line.startsWith("Run: ")) parseRunLine(line.slice("Run: ".length), result);
+    else if (line.startsWith("Shown: ")) marker = parseWindowLine(line.slice("Shown: ".length), result);
   }
-  if (output !== undefined) result.output = [{ stream: "stdout", data: output }];
+  if (output !== undefined) result.output = [{ stream: "stdout", data: splitTail(output, marker, result) }];
   const unread = result.unreadBytes;
   result.hasMoreOutput = typeof unread === "number" && unread > 0;
-  if (result.status === "exited" && result.hasMoreOutput === false && result.nextCursor === undefined) {
-    const cleanup = result.cleanup as { status?: unknown } | undefined;
-    const durability = result.durability as { status?: unknown } | undefined;
-    const settling =
-      cleanup?.status === "inProgress" || cleanup?.status === "notRequested" || durability?.status === "pending";
-    result.observationComplete = !settling;
+  if (result.final === true && result.hasMoreOutput === false) {
+    result.observationComplete = true;
     result.outputLoss = result.outputLoss ?? null;
     result.invalidUtf8Observed = false;
   }
   return result;
+}
+
+/**
+ * Parse the Run line's resources and operationId.
+ *
+ * @param line - Run line body, after the label
+ * @param result - Result being populated
+ */
+function parseRunLine(line: string, result: Result): void {
+  const match = /^(\d+) vCPU, (\d+) MiB; operationId (\S+)$/u.exec(line);
+  if (match === null) return;
+  result.resources = { vcpuCount: Number(match[1]), memSizeMib: Number(match[2]) };
+  result.operationId = match[3];
+}
+
+/**
+ * Split the output section at the tail marker the Shown: line announced, so
+ * `output` is the head page the cursor continues from and the tail is kept apart.
+ *
+ * @param output - Text after the `Output:` line
+ * @param marker - The exact marker text, or undefined when no tail is carried
+ * @param result - Result whose tail receives the text after the marker
+ * @returns The head page's text
+ */
+function splitTail(output: string, marker: string | undefined, result: Result): string {
+  if (marker === undefined) return output;
+  const at = output.indexOf(`${marker}\n`);
+  if (at === -1) return output;
+  // The renderer adds a newline before a marker that would otherwise start mid-line; it is not output.
+  const head = output.slice(0, at);
+  const tail = result.tail as { output: unknown[] } | undefined;
+  if (tail !== undefined) tail.output = [{ stream: "stdout", data: output.slice(at + marker.length + 1) }];
+  return marker.includes("; line break added") ? head.slice(0, -1) : head;
 }
 
 /**
