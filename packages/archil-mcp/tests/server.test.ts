@@ -350,8 +350,8 @@ describe("tools/call", () => {
     const removed = await call(client, "read_process", { executionId, knownStateVersion: 1 });
     expect(removed.isError).toBe(true);
     expect(textOf(removed)).toContain("Error INVALID_ARGUMENT: ");
-    expect(textOf(removed)).toContain("Unrecognized key");
-    expect(textOf(removed)).toContain("knownStateVersion");
+    expect(textOf(removed)).toContain('unknown key "knownStateVersion"');
+    expect(textOf(removed)).not.toContain("did you mean");
   });
 
   it("keeps a default page of ordinary text well under 40,000 plain-text bytes", async () => {
