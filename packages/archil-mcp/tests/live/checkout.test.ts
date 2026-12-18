@@ -379,7 +379,9 @@ describe("dedicated checkout gates", () => {
       status: "failedToStart",
       startError: { code: "DELEGATION_CONFLICT" },
     });
-    expect(String((last.startError as { message?: string }).message)).toMatch(/delegation|conflicts/u);
+    expect(String((last.startError as { message?: string }).message)).toMatch(
+      /^Checkout path "dedicated-contention" overlaps a checkout held by /u,
+    );
     const marker = await server.call("stat_file", { path: "dedicated-contention-ran" });
     expect(errorCode(marker)).toBe("NOT_FOUND");
     await server.call("terminate_process", { executionId: holder.executionId, waitSeconds: 20 });
