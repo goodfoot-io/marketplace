@@ -51,7 +51,7 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   stat_file:
     "Return a file's or directory's metadata, including the ETag for expectedEtag, without reading it. A symlink or special file is reported as kind special, not followed: use exec_command (readlink).",
   glob: "Find files matching a glob pattern, skipping .git and node_modules unless exclude says otherwise; use it instead of find. Returns files only, marking symlinks and special files without following them; a symlinked directory fails with SYMLINK_NOT_FOLLOWED: use exec_command.",
-  grep: "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.",
+  grep: "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, searches large files in ranges, skips build output and binary files, and reports what it scanned, skipped or could not search in full.",
 });
 
 /**
@@ -1012,13 +1012,23 @@ const grepMatches = z
     skipped: z
       .object({
         binary: count,
-        tooLarge: count,
         /** 0-byte entries: empty files, symbolic links and special files, which the listing cannot tell apart. */
         empty: count,
       })
       .strict(),
+    /**
+     * Files this page could not search in full: a line over 1 MiB (the rest of the file was searched), or
+     * a file that changed on every read. Present only when there are any; the first few are named.
+     */
+    unsearched: z
+      .object({
+        count: z.number().int().min(1),
+        files: z.array(z.object({ path: z.string(), reason: z.enum(["longLine", "changed"]) }).strict()),
+      })
+      .strict()
+      .optional(),
     excluded: excludedReport,
-    /** A file that changed since the previous page and was searched again from line 1. */
+    /** A file that changed during the search and was searched again from line 1. */
     restartedFile: z.string().optional(),
     stoppedBy: z.enum(GREP_STOPS).nullable(),
     /** Present exactly when stoppedBy is not null. */

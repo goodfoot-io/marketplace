@@ -1168,7 +1168,7 @@ describe("native read results", () => {
       ],
       filesScanned: 412,
       bytesRead: 3100000,
-      skipped: { binary: 3, tooLarge: 2, empty: 5 },
+      skipped: { binary: 3, empty: 5 },
       excluded: { count: 1, directories: ["/mnt/archil/packages/a/node_modules"] },
       stoppedBy: "matchLimit",
       continuationToken: "tok",
@@ -1176,7 +1176,7 @@ describe("native read results", () => {
     expect(renderResult(page)).toBe(
       [
         'Search: "OperationBudget" (literal) in /mnt/archil/packages',
-        "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 2 over 1 MiB, 5 empty files, symlinks or special files",
+        "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 5 empty files, symlinks or special files",
         "Excluded 1 directory: /mnt/archil/packages/a/node_modules",
         "Stopped: the match limit was reached",
         "/mnt/archil/packages/a.ts:22:import { OperationBudget } from x;",
@@ -1192,7 +1192,7 @@ describe("native read results", () => {
         matches: [],
         filesScanned: 1,
         bytesRead: 1,
-        skipped: { binary: 0, tooLarge: 0, empty: 0 },
+        skipped: { binary: 0, empty: 0 },
         excluded: undefined,
         restartedFile: "/mnt/archil/packages/a.ts",
         stoppedBy: null,
@@ -1202,7 +1202,7 @@ describe("native read results", () => {
       [
         'Search: "OperationBudget" (regex, ignoring case) in /mnt/archil/packages',
         "Scanned: 1 file, 1 byte read",
-        "Restarted: /mnt/archil/packages/a.ts changed since the previous page and was searched again from line 1",
+        "Restarted: /mnt/archil/packages/a.ts changed during the search and was searched again from line 1",
         "Search complete",
         "No matches",
       ].join("\n"),
@@ -1213,6 +1213,33 @@ describe("native read results", () => {
       ["bytesLimit", "Stopped: this call read its 64 MiB limit"],
     ])
       expect(renderResult({ ...page, stoppedBy })).toContain(`\n${line}\n`);
+    // A search that could not cover a file in full names it and does not call itself complete.
+    expect(
+      renderResult({
+        ...page,
+        matches: [],
+        unsearched: {
+          count: 3,
+          files: [
+            { path: "/mnt/archil/packages/min.js", reason: "longLine" },
+            { path: "/mnt/archil/logs/run.log", reason: "changed" },
+          ],
+        },
+        excluded: undefined,
+        stoppedBy: null,
+        continuationToken: undefined,
+      }),
+    ).toBe(
+      [
+        'Search: "OperationBudget" (literal) in /mnt/archil/packages',
+        "Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 5 empty files, symlinks or special files",
+        'Not searched in full: 3 files (2 listed); search them with grep -n in exec_command, or read the end with read_file from "end"',
+        "- /mnt/archil/packages/min.js: a line over 1 MiB was not searched; the lines around it were",
+        "- /mnt/archil/logs/run.log: it changed on every read, so it was not searched",
+        "Search finished, except for the files not searched in full",
+        "No matches",
+      ].join("\n"),
+    );
   });
 
   it("renders symbolic links and special files in stat, listings and glob", () => {

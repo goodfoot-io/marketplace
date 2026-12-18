@@ -5,13 +5,18 @@
  * Files come from the same ordered tree scan as glob and recursive listings,
  * so excluded directories are skipped without being listed. Up to
  * {@link GREP_CONCURRENCY} files are fetched at once, but matches are
- * emitted strictly in key order. Files larger than {@link GREP_FILE_BYTES}
- * and 0-byte entries (empty files, symbolic links and special files, which
- * the listing cannot tell apart) are counted and never fetched; a file with
- * NUL in its first 8 KiB or invalid UTF-8 is counted as binary. A page stops
- * at the match limit, the result byte budget, the call's time budget or the
- * per-call transfer cap, says which, and carries a continuation token that
- * resumes at the next unreported line.
+ * emitted strictly in key order. A file larger than {@link GREP_FILE_BYTES}
+ * is searched in bounded ranges of {@link GREP_RANGE_BYTES}, its lines
+ * numbered across them and every range checked against the first one's ETag;
+ * one that changes is searched again from line 1, once. 0-byte entries (empty
+ * files, symbolic links and special files, which the listing cannot tell
+ * apart) are counted and never fetched; a file with NUL in its first 8 KiB or
+ * invalid UTF-8 is counted as binary. A file that could not be searched in
+ * full (a line over {@link GREP_LINE_BYTES}, or changes on every read) is
+ * named, so the search does not read as complete. A page stops at the match
+ * limit, the result byte budget, the call's time budget or the per-call
+ * transfer cap, says which, and carries a continuation token that resumes at
+ * the next unreported line, inside a large file by byte position.
  *
  * A JavaScript regular expression cannot be interrupted, so regex matching
  * runs in a worker thread that the call terminates when its budget runs out;
@@ -24,16 +29,22 @@ import { Worker } from "node:worker_threads";
 import type { Limits } from "./config.js";
 import { DomainError, errorMessage } from "./errors.js";
 import { compileGlob } from "./glob.js";
-import type { ObjectClient, OperationBudget } from "./object-client.js";
+import type { ObjectClient, OperationBudget, RangeRead } from "./object-client.js";
 import { absoluteFromKey, type WorkspacePath } from "./paths.js";
-import { GREP_EMPTY_MATCHES, renderGrepRestart } from "./response-text.js";
+import { GREP_EMPTY_MATCHES, renderGrepRestart, renderUnsearchedFile } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import { type ScanState, startScan, TreeScan } from "./tree-scan.js";
 
 /** Files fetched at once. */
 export const GREP_CONCURRENCY = 16;
-/** Larger files are counted as too large and never fetched: the read limit. */
+/** Files up to this size are fetched whole; larger ones are searched in ranges. */
 export const GREP_FILE_BYTES = 1_048_576;
+/** Bytes of one ranged read of a large file. */
+export const GREP_RANGE_BYTES = 1_048_576;
+/** A longer line is not searched; the lines after it are, and the file is named. */
+export const GREP_LINE_BYTES = 1_048_576;
+/** Files named in a page's unsearched report; the count covers the rest. */
+export const GREP_UNSEARCHED_LISTED = 10;
 /** No new fetch starts once a call has started fetching this many bytes. */
 export const GREP_BYTES_PER_CALL = 64 * 1024 * 1024;
 /** Characters of a match line kept around its first match. */
@@ -42,10 +53,15 @@ export const GREP_LINE_CHARS = 240;
 export const GREP_SNIFF_BYTES = 8192;
 /** Entries taken from the scan ahead of the one being matched; bounds memory and the continuation state. */
 const LOOKAHEAD_ENTRIES = 64;
-/** See `PAGE_RESERVE_MS` in files.ts: no new request starts with less budget than this once a page has progress. */
+/**
+ * See `PAGE_RESERVE_MS` in files.ts: no new request starts with less budget than this once a page has
+ * progress. A listing counts as progress here, so a budget configured below three times this keeps a
+ * third of itself instead, leaving room to fetch after the first listing.
+ */
 const PAGE_RESERVE_MS = 5_000;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
+const NEWLINE = 0x0a;
 
 /** One matching line as returned. */
 export interface GrepMatch {
@@ -83,7 +99,22 @@ export interface GrepState {
   resumeLine: number;
   /** ETag of `pending[0]` when the page stopped inside it; a different ETag restarts the file at line 1. */
   etag: string | null;
+  /** Where a large file searched in ranges resumes reading; null to read the file from its start. */
+  offset: RangeOffset | null;
 }
+
+/** A resume position inside a file searched in ranges. */
+export interface RangeOffset {
+  /** Byte to read from: the start of line `line`, or a byte inside it when `skipping`. */
+  byte: number;
+  /** Number of the line at `byte`. */
+  line: number;
+  /** `byte` is inside a line over {@link GREP_LINE_BYTES}, whose rest is dropped. */
+  skipping: boolean;
+}
+
+/** Why a file was not searched in full. */
+export type UnsearchedReason = "longLine" | "changed";
 
 /** Arguments of one grep call after schema validation. */
 export interface GrepQuery {
@@ -170,11 +201,36 @@ export function cutLine(line: string, match: LineMatch, width = GREP_LINE_CHARS)
   return { text: `${start > 0 ? "…" : ""}${line.slice(start, end)}${end < line.length ? "…" : ""}`, cut: true };
 }
 
-/** A queued entry: classified by its listed size, and fetched ahead when it is a candidate. */
+/** A queued entry: classified by its listed size, and fetched ahead when it is read whole. */
 interface QueueItem {
   entry: PendingEntry;
-  kind: "empty" | "tooLarge" | "candidate";
+  kind: "empty" | "ranged" | "candidate";
   fetch?: Promise<FetchOutcome>;
+}
+
+/** Where the next page resumes within the queue's first entry. */
+interface Resume {
+  line: number;
+  etag: string | null;
+  offset: RangeOffset | null;
+}
+
+/**
+ * How a file searched in ranges ended for this page: done with, or the page
+ * stopped inside it or after its last line, with where to resume.
+ */
+type RangedEnd = { kind: "finished" } | { kind: "stopped" | "stoppedAtEnd"; resume: Resume };
+
+const FRESH: Resume = Object.freeze({ line: 1, etag: null, offset: null });
+
+/** What one page has done so far, shared by its listing, fetching and matching steps. */
+interface PageRun {
+  /** Anything was listed, searched or skipped: the page may now stop at the reserve. */
+  progress: boolean;
+  /** A match call finished, so a later stall is not the pattern's fault alone. */
+  matched: boolean;
+  /** Bytes of every fetch and ranged read started, against the per-call cap. */
+  startedBytes: number;
 }
 
 type FetchOutcome =
@@ -224,9 +280,9 @@ export class Grep {
     // A fresh search of a subdirectory proves its root once: any key beneath it is proof.
     let rootProven = resumed !== undefined || directory.key === "";
     const queue: QueueItem[] = (resumed?.pending ?? []).map(classify);
-    let resume = { line: resumed?.resumeLine ?? 1, etag: resumed?.etag ?? null };
-    let progress = false;
-    let startedBytes = 0;
+    let resume: Resume =
+      resumed === undefined ? FRESH : { line: resumed.resumeLine, etag: resumed.etag, offset: resumed.offset };
+    const run: PageRun = { progress: false, matched: false, startedBytes: 0 };
     let scanDone = false;
 
     /**
@@ -234,7 +290,8 @@ export class Grep {
      *
      * @returns Whether another listing or fetch may start
      */
-    const mayRequest = (): boolean => !(progress && budget.remainingMs() < PAGE_RESERVE_MS);
+    const reserveMs = Math.min(PAGE_RESERVE_MS, budget.totalMs / 3);
+    const mayRequest = (): boolean => !(run.progress && budget.remainingMs() < reserveMs);
     // Keep up to GREP_CONCURRENCY unconsumed fetches running, in key order.
     const startFetches = (): void => {
       let inFlight = 0;
@@ -243,8 +300,8 @@ export class Grep {
         if (item.fetch !== undefined) {
           inFlight++;
         } else {
-          if (inFlight >= GREP_CONCURRENCY || !mayRequest() || startedBytes >= GREP_BYTES_PER_CALL) return;
-          startedBytes += item.entry.sizeBytes;
+          if (inFlight >= GREP_CONCURRENCY || !mayRequest() || run.startedBytes >= GREP_BYTES_PER_CALL) return;
+          run.startedBytes += item.entry.sizeBytes;
           item.fetch = this.fetch(item.entry.key, budget);
           inFlight++;
         }
@@ -252,7 +309,9 @@ export class Grep {
     };
     /**
      * Take entries from the scan until the lookahead holds enough candidates
-     * to keep the fetch window full, listing as needed.
+     * to keep the fetch window full, listing as needed. A listing is progress,
+     * as in glob, so a slow listing of entries that `include` rejects ends the
+     * page at the reserve with a token instead of running out of time.
      *
      * @returns False when a listing was needed but the budget forbids it
      */
@@ -266,11 +325,18 @@ export class Grep {
         }
         if (next === undefined) {
           if (!mayRequest()) return false;
-          const received = await scan.fetch(budget);
+          let received: number;
+          try {
+            received = await scan.fetch(budget);
+          } catch (error) {
+            if (run.progress && isTimeout(error)) return false;
+            throw error;
+          }
           if (!rootProven) {
             if (received === 0) await this.host.verifyRoot(directory, budget);
             rootProven = true;
           }
+          run.progress = true;
           continue;
         }
         scan.take();
@@ -279,6 +345,27 @@ export class Grep {
         queue.push(classify({ key: next.key, sizeBytes: next.sizeBytes }));
       }
       return true;
+    };
+    /** The queue's first file is done: move on to the next one at its first line. */
+    const next = (): void => {
+      queue.shift();
+      resume = FRESH;
+      run.progress = true;
+    };
+    /**
+     * The page stopped in or at the end of the first file: when the match
+     * limit fell on that file's last match and nothing else remains, the
+     * search is complete after all.
+     *
+     * @param fileDone - Whether the stop came after the file's last line
+     */
+    const stopAt = async (fileDone: boolean): Promise<void> => {
+      page.filesScanned++;
+      run.progress = true;
+      if (!fileDone) return;
+      next();
+      if (page.stoppedBy === "matchLimit" && queue.length === 0 && (await this.scanFinished(scan, budget, mayRequest)))
+        page.stoppedBy = null;
     };
 
     try {
@@ -290,82 +377,69 @@ export class Grep {
           if (!listed) page.stop("budget");
           break;
         }
-        if (head.kind !== "candidate") {
-          page.skip(head.kind === "empty" ? "empty" : "tooLarge");
-          queue.shift();
-          resume = { line: 1, etag: null };
-          progress = true;
+        if (head.kind === "empty") {
+          page.skip("empty");
+          next();
           continue;
         }
-        if (head.fetch === undefined) {
-          page.stop(startedBytes >= GREP_BYTES_PER_CALL ? "bytesLimit" : "budget");
-          break;
-        }
-        const outcome = await head.fetch;
-        if (outcome.kind === "failed") {
-          if (progress && outcome.error instanceof DomainError && outcome.error.code === "FILE_OPERATION_TIMEOUT") {
-            page.stop("budget");
+        let outcome: FetchOutcome | null = null;
+        if (head.kind === "candidate") {
+          if (head.fetch === undefined) {
+            page.stop(run.startedBytes >= GREP_BYTES_PER_CALL ? "bytesLimit" : "budget");
             break;
           }
-          throw outcome.error;
+          outcome = await head.fetch;
+          if (outcome.kind === "failed") {
+            if (run.progress && isTimeout(outcome.error)) {
+              page.stop("budget");
+              break;
+            }
+            throw outcome.error;
+          }
+          if (outcome.kind === "gone" || outcome.kind === "special") {
+            // Removed since it was listed: nothing to search. Not a regular file: skipped.
+            if (outcome.kind === "special") page.skip("empty");
+            next();
+            continue;
+          }
         }
-        if (outcome.kind !== "ok") {
-          // Removed since it was listed: nothing to search. Grown past the limit, or not a regular file: skipped.
-          if (outcome.kind === "tooLarge") page.skip("tooLarge");
-          if (outcome.kind === "special") page.skip("empty");
-          queue.shift();
-          resume = { line: 1, etag: null };
-          progress = true;
-          continue;
+        if (outcome === null || outcome.kind === "tooLarge") {
+          // Over the whole-file limit when listed, or grown past it since.
+          const ranged = await this.searchRanged(head.entry, resume, { page, matcher, budget, run, mayRequest });
+          if (ranged.kind === "finished") {
+            next();
+            continue;
+          }
+          resume = ranged.resume;
+          await stopAt(ranged.kind === "stoppedAtEnd");
+          break;
         }
         const path = absoluteFromKey(head.entry.key);
         const lines = textLines(outcome.bytes);
         page.read(outcome.bytes.byteLength);
         if (lines === null) {
           page.skip("binary");
-          queue.shift();
-          resume = { line: 1, etag: null };
-          progress = true;
+          next();
           continue;
         }
         if (resume.line > 1 && outcome.etag !== resume.etag) {
           page.restarted(path);
-          resume = { line: 1, etag: null };
+          resume = FRESH;
         }
-        let found: Found[];
-        try {
-          found = await matcher.match(lines, resume.line, budget);
-        } catch (error) {
-          if (!(error instanceof Stalled)) throw error;
-          if (!progress)
-            throw new DomainError(
-              "INVALID_PATTERN",
-              `The pattern did not finish on ${path} within the ${Math.round(budget.totalMs / 1000)}-second time budget.`,
-              { recovery: "Simplify the regular expression, narrow the search with include, or search literally." },
-            );
+        const matched = await this.matchFile(matcher, lines, resume.line, path, { budget, run });
+        if (matched === null) {
           page.stop("budget");
-          resume = { line: resume.line, etag: outcome.etag };
+          resume = { line: resume.line, etag: outcome.etag, offset: null };
           break;
         }
-        const stoppedAt = page.add(path, lines, found);
+        const stoppedAt = page.add(path, lines, matched);
         if (stoppedAt !== null) {
-          resume = { line: stoppedAt, etag: outcome.etag };
-          if (stoppedAt > lines.length) {
-            queue.shift();
-            resume = { line: 1, etag: null };
-          }
-          page.filesScanned++;
-          progress = true;
-          if (page.stoppedBy === "matchLimit" && stoppedAt > lines.length) {
-            // The limit fell on the file's last match: stop only if anything remains.
-            if (queue.length === 0 && (await this.scanFinished(scan, budget, mayRequest))) page.stoppedBy = null;
-          }
+          resume = { line: stoppedAt, etag: outcome.etag, offset: null };
+          await stopAt(stoppedAt > lines.length);
           break;
         }
         page.filesScanned++;
-        progress = true;
-        queue.shift();
-        resume = { line: 1, etag: null };
+        next();
       }
     } finally {
       matcher.close();
@@ -379,8 +453,229 @@ export class Grep {
             pending: queue.map((item) => item.entry),
             resumeLine: resume.line,
             etag: resume.etag,
+            offset: resume.offset,
           };
     return { result: page.result(this.host.excludedReport(scan.excluded)), state };
+  }
+
+  /**
+   * Match a run of lines, telling a slow pattern from a slow page: a stall is
+   * the pattern's fault only when it ran for at least half the call's budget
+   * and nothing else on the page finished matching; otherwise the page stops
+   * and the next one gives the same lines the whole budget.
+   *
+   * @param matcher - The call's matcher
+   * @param lines - Lines to match
+   * @param fromLine - First line of `lines` to match, from 1
+   * @param path - The file's absolute path, for the error
+   * @param context - The call's budget and page bookkeeping
+   * @param context.budget - The call's operation budget
+   * @param context.run - What the page has done so far
+   * @returns The matches, or null when the page must stop for time
+   * @throws {DomainError} INVALID_PATTERN when the pattern alone used half the budget without finishing
+   */
+  private async matchFile(
+    matcher: Matcher,
+    lines: readonly string[],
+    fromLine: number,
+    path: string,
+    context: { budget: OperationBudget; run: PageRun },
+  ): Promise<Found[] | null> {
+    const { budget, run } = context;
+    try {
+      const found = await matcher.match(lines, fromLine, budget);
+      run.matched = true;
+      return found;
+    } catch (error) {
+      if (!(error instanceof Stalled)) throw error;
+      if (!run.matched && error.ranMs >= budget.totalMs / 2)
+        throw new DomainError(
+          "INVALID_PATTERN",
+          `The pattern did not finish on ${path} within the ${Math.round(budget.totalMs / 1000)}-second time budget.`,
+          { recovery: "Simplify the regular expression, narrow the search with include, or search literally." },
+        );
+      return null;
+    }
+  }
+
+  /**
+   * Search a file over the whole-file limit in bounded ranges, carrying the
+   * unfinished last line of each range into the next and numbering lines
+   * across them. Every range must carry the ETag of the first: a file that
+   * changes is searched again from line 1 with this page's matches from it
+   * withdrawn, and named as unsearched if it changes again. A line over
+   * {@link GREP_LINE_BYTES} is dropped and the file named; the lines after it
+   * are searched.
+   *
+   * @param entry - The file
+   * @param resumed - Where the previous page stopped in it, or a fresh start
+   * @param context - The page being built and the call's matcher, budget and bookkeeping
+   * @param context.page - The page being built
+   * @param context.matcher - The call's matcher
+   * @param context.budget - The call's operation budget
+   * @param context.run - What the page has done so far
+   * @param context.mayRequest - Whether the budget still allows a request
+   * @returns How the file ended for this page, and where to resume when the page stopped in it
+   * @throws {DomainError} INVALID_PATTERN for a pattern that stalls; provider errors other than a timeout after progress
+   */
+  private async searchRanged(
+    entry: PendingEntry,
+    resumed: Resume,
+    context: { page: GrepPage; matcher: Matcher; budget: OperationBudget; run: PageRun; mayRequest: () => boolean },
+  ): Promise<RangedEnd> {
+    const { page, matcher, budget, run, mayRequest } = context;
+    const path = absoluteFromKey(entry.key);
+    const mark = page.mark();
+    let from: RangeOffset = resumed.offset ?? { byte: 0, line: 1, skipping: false };
+    // Lines before this one were reported by an earlier page.
+    let reportFrom = resumed.offset === null ? 1 : resumed.line;
+    let expected = resumed.offset === null ? null : resumed.etag;
+    let changes = 0;
+    let longLine = false;
+    pass: for (;;) {
+      let position = from.byte;
+      let line = from.line;
+      let skipping = from.skipping;
+      let carry: Uint8Array = new Uint8Array();
+      let etag = expected;
+      let total: number | null = null;
+      let first = true;
+      const stopped = (kind: "stopped" | "stoppedAtEnd" = "stopped", at = Math.max(reportFrom, line)) => ({
+        kind,
+        resume: {
+          line: at,
+          etag,
+          offset: skipping
+            ? { byte: position, line, skipping: true }
+            : { byte: position - carry.byteLength, line, skipping: false },
+        },
+      });
+      for (;;) {
+        if (total !== null && position >= total) {
+          page.filesScanned++;
+          return { kind: "finished" };
+        }
+        if (run.startedBytes >= GREP_BYTES_PER_CALL) {
+          page.stop("bytesLimit");
+          return stopped();
+        }
+        if (!mayRequest()) {
+          page.stop("budget");
+          return stopped();
+        }
+        const end = Math.max(position + 1, Math.min(total ?? Number.POSITIVE_INFINITY, position + GREP_RANGE_BYTES));
+        run.startedBytes += end - position;
+        let read: RangeRead;
+        try {
+          read = await this.objects.readSlice(entry.key, position, end, budget);
+        } catch (error) {
+          if (error instanceof DomainError && error.code === "UNSUPPORTED_FILE_TYPE") {
+            page.rollback(mark);
+            page.skip("empty");
+            return { kind: "finished" };
+          }
+          if (run.progress && isTimeout(error)) {
+            page.stop("budget");
+            return stopped();
+          }
+          throw error;
+        }
+        if (read.kind === "notFound") {
+          // Removed while it was searched: nothing of it is reported.
+          page.rollback(mark);
+          return { kind: "finished" };
+        }
+        page.read(read.bytes.byteLength);
+        const moved =
+          (etag !== null && read.metadata.etag !== etag) ||
+          (total !== null && read.totalBytes !== total) ||
+          (read.bytes.byteLength === 0 && position < read.totalBytes) ||
+          read.totalBytes < position;
+        if (moved) {
+          page.rollback(mark);
+          // A change since an earlier page restarts the file; a change within this page counts against it.
+          if (!(first && expected !== null) && ++changes > 1) {
+            page.unsearched(path, "changed");
+            return { kind: "finished" };
+          }
+          page.restarted(path);
+          from = { byte: 0, line: 1, skipping: false };
+          reportFrom = 1;
+          expected = null;
+          continue pass;
+        }
+        etag = read.metadata.etag;
+        total = read.totalBytes;
+        position += read.bytes.byteLength;
+        let bytes = read.bytes;
+        if (first && from.byte === 0 && bytes.subarray(0, GREP_SNIFF_BYTES).includes(0)) {
+          page.rollback(mark);
+          page.skip("binary");
+          return { kind: "finished" };
+        }
+        first = false;
+        if (!skipping && carry.byteLength > 0) {
+          // The line carried over is too long once it reaches past the limit in this range.
+          const newline = bytes.indexOf(NEWLINE);
+          if (carry.byteLength + (newline === -1 ? bytes.byteLength : newline) > GREP_LINE_BYTES) {
+            if (!longLine) page.unsearched(path, "longLine");
+            longLine = true;
+            carry = new Uint8Array();
+            skipping = true;
+          }
+        }
+        if (skipping) {
+          const newline = bytes.indexOf(NEWLINE);
+          if (newline === -1) continue;
+          bytes = bytes.subarray(newline + 1);
+          line++;
+          skipping = false;
+        }
+        const buffer = concat(carry, bytes);
+        const final = position >= total;
+        const cut = final ? buffer.byteLength : buffer.lastIndexOf(NEWLINE) + 1;
+        if (cut === 0) {
+          carry = buffer;
+          if (carry.byteLength > GREP_LINE_BYTES) {
+            if (!longLine) page.unsearched(path, "longLine");
+            longLine = true;
+            carry = new Uint8Array();
+            skipping = true;
+          }
+          continue;
+        }
+        const lines = decodeLines(buffer.subarray(0, cut));
+        if (lines === null) {
+          page.rollback(mark);
+          page.skip("binary");
+          return { kind: "finished" };
+        }
+        carry = buffer.slice(cut);
+        const portionStart = line;
+        const portionEnd = line + lines.length - 1;
+        const startAt = Math.max(1, reportFrom - portionStart + 1);
+        const local = await this.matchFile(matcher, lines, startAt, path, { budget, run });
+        if (local === null) {
+          // Resume at the start of this portion.
+          carry = concat(buffer.subarray(0, cut), carry);
+          page.stop("budget");
+          return stopped();
+        }
+        run.progress = true;
+        const found: Found[] = local.map(([at, index, length]) => [at + portionStart - 1, index, length]);
+        const stoppedAt = page.add(path, lines, found, portionStart);
+        if (stoppedAt !== null) {
+          if (stoppedAt > portionEnd && final) return stopped("stoppedAtEnd", stoppedAt);
+          if (stoppedAt > portionEnd) {
+            line = portionEnd + 1;
+            return stopped("stopped", stoppedAt);
+          }
+          carry = concat(buffer.subarray(0, cut), carry);
+          return stopped("stopped", stoppedAt);
+        }
+        line = portionEnd + 1;
+      }
+    }
   }
 
   /**
@@ -424,7 +719,7 @@ export class Grep {
 
 function classify(entry: PendingEntry): QueueItem {
   if (entry.sizeBytes === 0) return { entry, kind: "empty" };
-  if (entry.sizeBytes > GREP_FILE_BYTES) return { entry, kind: "tooLarge" };
+  if (entry.sizeBytes > GREP_FILE_BYTES) return { entry, kind: "ranged" };
   return { entry, kind: "candidate" };
 }
 
@@ -437,6 +732,16 @@ function classify(entry: PendingEntry): QueueItem {
  */
 function textLines(bytes: Uint8Array): string[] | null {
   if (bytes.subarray(0, GREP_SNIFF_BYTES).includes(0)) return null;
+  return decodeLines(bytes);
+}
+
+/**
+ * Whole lines decoded strictly, or null when the bytes are not valid UTF-8.
+ *
+ * @param bytes - Bytes that end at a line break or at the end of the file
+ * @returns Lines without their line breaks, or null
+ */
+function decodeLines(bytes: Uint8Array): string[] | null {
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -447,6 +752,18 @@ function textLines(bytes: Uint8Array): string[] | null {
   const lines = text.split("\n");
   if (text.endsWith("\n")) lines.pop();
   return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+}
+
+function isTimeout(error: unknown): boolean {
+  return error instanceof DomainError && error.code === "FILE_OPERATION_TIMEOUT";
+}
+
+function concat(left: Uint8Array, right: Uint8Array): Uint8Array {
+  if (left.byteLength === 0) return right;
+  const joined = new Uint8Array(left.byteLength + right.byteLength);
+  joined.set(left);
+  joined.set(right, left.byteLength);
+  return joined;
 }
 
 function isHighSurrogate(unit: number): boolean {
@@ -460,7 +777,9 @@ function isLowSurrogate(unit: number): boolean {
 /** The page being built: matches within the limit and the result byte budget, and what was scanned. */
 class GrepPage {
   readonly matches: GrepMatch[] = [];
-  readonly skipped = { binary: 0, tooLarge: 0, empty: 0 };
+  readonly skipped = { binary: 0, empty: 0 };
+  private unsearchedCount = 0;
+  private readonly unsearchedFiles: { path: string; reason: UnsearchedReason }[] = [];
   filesScanned = 0;
   bytesRead = 0;
   stoppedBy: "matchLimit" | "resultBytes" | "budget" | "bytesLimit" | null = null;
@@ -489,8 +808,38 @@ class GrepPage {
   }
 
   restarted(path: string): void {
+    if (this.restartedFile !== null) this.budgetBytes += textBytes(renderGrepRestart(this.restartedFile)) + 1;
     this.restartedFile = path;
     this.budgetBytes -= textBytes(renderGrepRestart(path)) + 1;
+  }
+
+  /**
+   * Name a file that was not searched in full, while its line fits; the count covers every one.
+   *
+   * @param path - The file's absolute path
+   * @param reason - Why part or all of it was not searched
+   */
+  unsearched(path: string, reason: UnsearchedReason): void {
+    this.unsearchedCount++;
+    if (this.unsearchedFiles.length >= GREP_UNSEARCHED_LISTED) return;
+    const cost = textBytes(renderUnsearchedFile({ path, reason })) + 1;
+    if (this.usedBytes + cost > this.budgetBytes) return;
+    this.unsearchedFiles.push({ path, reason });
+    this.budgetBytes -= cost;
+  }
+
+  /**
+   * Where the page's matches end, to withdraw a file's matches if it must be searched again.
+   *
+   * @returns The current match count and bytes used
+   */
+  mark(): { matches: number; usedBytes: number } {
+    return { matches: this.matches.length, usedBytes: this.usedBytes };
+  }
+
+  rollback(mark: { matches: number; usedBytes: number }): void {
+    this.matches.length = mark.matches;
+    this.usedBytes = mark.usedBytes;
   }
 
   /**
@@ -499,16 +848,17 @@ class GrepPage {
    * @param path - The file's absolute path
    * @param lines - The file's lines
    * @param found - Its matches from the resume line on
+   * @param firstLine - Number of `lines[0]` in the file
    * @returns The line to resume at when the page stopped in this file (past the last line when nothing in it remains), or null
    * @throws {DomainError} RESOURCE_UNAVAILABLE when the first match alone cannot fit the result
    */
-  add(path: string, lines: readonly string[], found: readonly Found[]): number | null {
+  add(path: string, lines: readonly string[], found: readonly Found[], firstLine = 1): number | null {
     for (const [line, index, length] of found) {
       if (this.matches.length >= this.query.limit) {
         this.stoppedBy = "matchLimit";
         return line;
       }
-      const shown = cutLine(lines[line - 1] ?? "", { index, length });
+      const shown = cutLine(lines[line - firstLine] ?? "", { index, length });
       const match: GrepMatch = { path, line, text: shown.text, ...(shown.cut ? { cut: true as const } : {}) };
       const cost = textBytes(`${path}:${line}:${shown.text}`) + 1;
       if (this.usedBytes + cost > this.budgetBytes) {
@@ -538,6 +888,9 @@ class GrepPage {
       filesScanned: this.filesScanned,
       bytesRead: this.bytesRead,
       skipped: { ...this.skipped },
+      ...(this.unsearchedCount === 0
+        ? {}
+        : { unsearched: { count: this.unsearchedCount, files: this.unsearchedFiles.map((file) => ({ ...file })) } }),
       ...excluded,
       ...(this.restartedFile === null ? {} : { restartedFile: this.restartedFile }),
       stoppedBy: this.stoppedBy,
@@ -564,13 +917,14 @@ class GrepPage {
   private matchBudget(): number {
     const placeholder = Number.MAX_SAFE_INTEGER;
     const fixed = Math.max(
-      ...(["matchLimit", "resultBytes", "budget", "bytesLimit"] as const).map((stoppedBy) =>
+      ...(["matchLimit", "resultBytes", "budget", "bytesLimit", null] as const).map((stoppedBy) =>
         renderedBytes({
           ...this.skeleton(),
           matches: [],
           filesScanned: placeholder,
           bytesRead: placeholder,
-          skipped: { binary: placeholder, tooLarge: placeholder, empty: placeholder },
+          skipped: { binary: placeholder, empty: placeholder },
+          unsearched: { count: placeholder, files: [] },
           excluded: { count: placeholder, directories: [] },
           stoppedBy,
           continuationToken: TOKEN_PLACEHOLDER,
@@ -590,7 +944,16 @@ class GrepPage {
 }
 
 /** Raised when a regular expression did not finish within the call's budget. */
-class Stalled extends Error {}
+class Stalled extends Error {
+  /**
+   * Record how long the pattern ran, so a stall is blamed on it only when it had a fair share of the budget.
+   *
+   * @param ranMs - How long the worker ran on the lines before it was stopped
+   */
+  constructor(readonly ranMs: number) {
+    super("The regular expression did not finish within the budget.");
+  }
+}
 
 interface Matcher {
   match(lines: readonly string[], fromLine: number, budget: OperationBudget): Promise<Found[]>;
@@ -661,11 +1024,12 @@ class WorkerMatcher implements Matcher {
         this.close();
         reject(error);
       };
+      const started = Date.now();
       const timer = setTimeout(
         () => {
           settle();
           this.close();
-          reject(new Stalled());
+          reject(new Stalled(Date.now() - started));
         },
         Math.max(1, budget.remainingMs()),
       );

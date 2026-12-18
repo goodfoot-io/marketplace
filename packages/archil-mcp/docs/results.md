@@ -295,7 +295,7 @@ The second line is the returned line range and byte size: `Line N of M` for one 
 
 ### `read_file` tail pages
 
-With `from: "end"`, `read_file` returns the last `limit` lines (default 2,000) of a file of any size from ranged reads of its end, never from byte 0. It is how to check a running command's redirected log without starting compute. A file within the 1 MiB read limit is read whole, so its lines are numbered:
+With `from: "end"`, `read_file` returns the last `limit` lines (default 2,000) of a file of any size from ranged reads of its end, never from byte 0. It is how to check a running command's redirected log without starting compute. A file within the 1 MiB read limit is read whole in one request, so its lines are numbered from a single version of it:
 
 ```text
 Path: /mnt/archil/logs/app.log
@@ -437,7 +437,7 @@ The `Scanned:` line reports how many entries this call examined and whether the 
 
 ```text
 Search: "OperationBudget" (literal) in /mnt/archil/packages
-Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 2 over 1 MiB, 5 empty files, symlinks or special files
+Scanned: 412 files, 3100000 bytes read; skipped 3 binary, 5 empty files, symlinks or special files
 Excluded 4 directories: /mnt/archil/packages/a/node_modules, …
 Stopped: the match limit was reached
 /mnt/archil/packages/archil-mcp/src/files.ts:22:import type { ObjectClient, OperationBudget } from "./object-client.js";
@@ -446,12 +446,22 @@ Continue with continuationToken <token>
 ```
 
 - The first line gives the pattern and its mode: `literal` or `regex`, with `, ignoring case` for `ignoreCase`.
-- `Scanned:` counts the files whose text this page searched and the bytes it read, then each kind of file it skipped: binary (a NUL byte in the first 8 KiB, or invalid UTF-8), over 1 MiB, and 0-byte entries, which are never fetched. The listing cannot tell an empty file from a symbolic link or special file, so a link's target directory is never searched through the link and is counted here rather than missed silently.
+- `Scanned:` counts the files whose text this page searched and the bytes it read, then each kind of file it skipped: binary (a NUL byte in the first 8 KiB, or invalid UTF-8) and 0-byte entries, which are never fetched. A file over 1 MiB is searched in 1 MiB ranges, its lines numbered across them, and counts as scanned. The listing cannot tell an empty file from a symbolic link or special file, so a link's target directory is never searched through the link and is counted here rather than missed silently.
 - `Excluded …` names the directories the page skipped, as for `glob`. The default list is `.git`, `node_modules`, `.wrangler`, `dist`, `build`, `target`, `.next`, `.turbo`, `.cache`, `coverage`, `__pycache__` and `.venv`; `exclude` replaces it, so `[]` searches everything.
-- The fourth line says why the page ended: `Search complete`, or `Stopped:` with the match limit, the result byte limit, the time budget, or the call's 64 MiB read limit. A continuation token is present exactly when the page stopped with something left, so a capped search never reads as complete.
+- A file the page could not search in full is named after the exclusions, the first 10 of them while the result budget allows:
+
+  ```text
+  Not searched in full: 2 files; search them with grep -n in exec_command, or read the end with read_file from "end"
+  - /mnt/archil/web/app.min.js: a line over 1 MiB was not searched; the lines around it were
+  - /mnt/archil/logs/run.log: it changed on every read, so it was not searched
+  ```
+
+  The count covers every such file, with `(N listed)` when fewer are named. A file over 1 MiB whose ETag changes between its ranges is searched again from line 1 once; one that changes again is named here.
+- The next line says why the page ended: `Search complete` when every text file was searched in full, `Search finished, except for the files not searched in full` when one was not, or `Stopped:` with the match limit, the result byte limit, the time budget, or the call's 64 MiB read limit. A continuation token is present exactly when the page stopped with something left, so a capped search never reads as complete. A listing counts as progress, so a slow listing ends the page at the time reserve with a token rather than `FILE_OPERATION_TIMEOUT`.
 - Matches are `path:line:text` in path order and line order. A line longer than 240 characters is cut to a window around its first match, with `…` at each cut end. A `\r` before the newline is not shown. With no matches the page prints `No matches`.
-- A file that changed between pages is searched again from its first line, and the page prints `Restarted: <path> changed since the previous page and was searched again from line 1`.
-- A regular expression runs in a worker thread that is stopped when the call's budget runs out: the page ends with `Stopped: the time budget ran out`, or the call fails with `INVALID_PATTERN` when the pattern cannot finish the first file. A literal search cannot stall.
+- A file that changed between pages, or between the ranges of one page, is searched again from its first line, any matches this page found in its old version are withdrawn, and the page prints `Restarted: <path> changed during the search and was searched again from line 1`.
+- A regular expression runs in a worker thread that is stopped when the call's budget runs out: the page ends with `Stopped: the time budget ran out`, or the call fails with `INVALID_PATTERN` when the pattern ran for half the budget on the page's first file without finishing, so time spent listing is never blamed on the pattern. A literal search cannot stall.
+- A `directory` that is a file returns `NOT_DIRECTORY` with a recovery naming its parent directory and an `include` that searches just that file.
 
 **Exclusions.** A recursive `list_files`, `glob` and `grep` leave out every directory whose name is in `exclude`, at any depth below the searched directory. The default is `[".git", "node_modules"]`, or the longer list above for `grep`; `[]` includes everything. A name may use `*`, `?`, character classes and braces within one name, such as `*.egg-info`; a name with a slash is `INVALID_ARGUMENT`. `glob` still searches directories that the pattern's literal leading part names, so `node_modules/react/**/*.js` searches that package (but not a `node_modules` nested inside it). An immediate listing ignores `exclude` and lists excluded directories like any other.
 

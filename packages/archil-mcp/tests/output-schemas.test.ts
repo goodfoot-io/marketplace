@@ -294,6 +294,7 @@ describe("internal output schemas", () => {
   it("accepts tail pages, grep matches and special entries", async () => {
     s3.put("logs/big.log", Buffer.alloc(DEFAULT_LIMITS.fileBytes + 10, 0x0a));
     s3.special.add("doc/link");
+    s3.put("wide/min.js", `x\n${"z".repeat(DEFAULT_LIMITS.fileBytes + 10)}\n`);
     const results: [ToolName, Record<string, unknown>][] = [
       ["read_file", { path: "doc/long.txt", from: "end", limit: 5, lineNumbers: true }],
       ["read_file", { path: "doc/minified.js", from: "end" }],
@@ -302,12 +303,14 @@ describe("internal output schemas", () => {
       ["grep", { pattern: "line 1", directory: "doc", limit: 2 }],
       ["grep", { pattern: "x", regex: true, exclude: [] }],
       ["grep", { pattern: "(", regex: true }],
+      ["grep", { pattern: "x", directory: "wide" }],
       ["stat_file", { path: "doc/link" }],
       ["list_files", { path: "doc" }],
       ["glob", { pattern: "doc/*" }],
     ];
     for (const [name, args] of results) {
       const { isError: _isError, ...result } = await call(name, args);
+      if (name === "grep" && args.directory === "wide") expect(result).toHaveProperty("unsearched");
       const parsed = OUTPUT_SCHEMAS[name].safeParse(result);
       expect(
         parsed.success,

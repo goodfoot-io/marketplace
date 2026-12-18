@@ -831,7 +831,7 @@
     {
       "name": "grep",
       "title": "Search files",
-      "description": "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, skips build output, binary and large files, and reports what it scanned and skipped.",
+      "description": "Search file contents under a directory for a literal or regular-expression pattern without starting compute; returns path:line:text, searches large files in ranges, skips build output and binary files, and reports what it scanned, skipped or could not search in full.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,

@@ -508,7 +508,13 @@ export class FileTools {
     const resumed =
       input.continuationToken === undefined ? undefined : this.resume("grep", "grep", query, input.continuationToken);
     const grep = new Grep(this.objects, this.limits, {
-      verifyRoot: (path, budget) => this.requireDirectory(path, budget),
+      verifyRoot: async (path, budget) => {
+        try {
+          await this.requireDirectory(path, budget);
+        } catch (error) {
+          throw error instanceof DomainError && error.code === "NOT_DIRECTORY" ? grepFileRoot(path, error) : error;
+        }
+      },
       excludes: (names) => this.excludeMatcher(names),
       excludedReport,
     });
@@ -551,24 +557,33 @@ export class FileTools {
             budget,
           );
     if (first.kind === "notFound") throw await this.missingFile(path, budget);
-    const size = first.totalBytes;
+    let size = first.totalBytes;
+    let metadata = first.metadata;
     if (beforeByte !== undefined && beforeByte > size)
       throw shrankDuringTail(path, `is now ${size} bytes, before byte ${beforeByte}`);
-    const end = beforeByte ?? size;
     let window: TailWindow = {
-      bytes: first.bytes.subarray(0, Math.max(0, end - first.start)),
+      bytes: first.bytes.subarray(0, Math.max(0, (beforeByte ?? size) - first.start)),
       start: first.start,
       firstLine: null,
     };
     const pageOptions = { limit: options.limit, lineNumbers: options.lineNumbers, budgetBytes, subject: path.absolute };
-    const counted = size <= this.limits.fileBytes;
     let totalLines: number | null = null;
-    if (counted) {
-      // A file within the read limit is read whole, so its lines are numbered and counted.
-      const whole = await this.wholeForTail(path, first, size, budget);
-      window = { bytes: whole.subarray(0, end), start: 0, firstLine: 1 };
-      totalLines = countLines(whole);
+    if (size <= this.limits.fileBytes) {
+      // A file within the read limit is read whole in one request, so its lines are numbered and counted
+      // from a single version of it; stitching ranges could join bytes of two versions.
+      const whole = await this.objects.getBounded(path.key, this.limits.fileBytes, budget);
+      if (whole.kind === "notFound") throw shrankDuringTail(path, "was removed");
+      if (whole.kind === "ok") {
+        size = whole.bytes.byteLength;
+        metadata = whole.metadata;
+        if (beforeByte !== undefined && beforeByte > size)
+          throw shrankDuringTail(path, `is now ${size} bytes, before byte ${beforeByte}`);
+        window = { bytes: whole.bytes.subarray(0, beforeByte ?? size), start: 0, firstLine: 1 };
+        totalLines = countLines(whole.bytes);
+      }
+      // A file that grew past the limit meanwhile keeps the first read, uncounted.
     }
+    const counted = totalLines !== null;
     let page = tailPage(window, pageOptions);
     if (page.needsEarlierBytes && window.start > 0) {
       const earlier = await this.objects.readSlice(
@@ -579,6 +594,8 @@ export class FileTools {
       );
       if (earlier.kind === "notFound") throw shrankDuringTail(path, "was removed");
       if (earlier.totalBytes < size) throw shrankDuringTail(path, `is now ${earlier.totalBytes} bytes`);
+      // Earlier bytes of another version would join two files into one page.
+      if (earlier.metadata.etag !== metadata.etag) throw changedDuringRead(path);
       const start = earlier.start;
       window = { bytes: concatBytes(earlier.bytes, window.bytes), start, firstLine: start === 0 ? 1 : null };
       page = tailPage(window, pageOptions);
@@ -597,8 +614,8 @@ export class FileTools {
       from: "end",
       content: page.content,
       sizeBytes: size,
-      etag: first.metadata.etag,
-      lastModified: first.metadata.lastModified,
+      etag: metadata.etag,
+      lastModified: metadata.lastModified,
       startByte: page.startByte,
       endByte: page.endByte,
       startLine,
@@ -607,46 +624,6 @@ export class FileTools {
       ...(page.cutLine ? { cutLine: true } : {}),
       ...(previous === undefined ? {} : { previous }),
     });
-  }
-
-  /**
-   * The whole of a file within the read limit, given one ranged read of it:
-   * the bytes before and after that read are fetched with bounded slices. A
-   * file that grew meanwhile is fine, since appends never move earlier bytes;
-   * one that shrank fails closed.
-   *
-   * @param path - File being read
-   * @param first - The ranged read already made
-   * @param first.bytes - The bytes that read returned
-   * @param first.start - File offset of its first byte
-   * @param size - The size that read saw
-   * @param budget - The call's operation budget
-   * @returns Bytes `[0, size)`
-   * @throws {DomainError} FILE_CHANGED when the file shrank or vanished between the requests
-   */
-  private async wholeForTail(
-    path: WorkspacePath,
-    first: { bytes: Uint8Array; start: number },
-    size: number,
-    budget: OperationBudget,
-  ): Promise<Uint8Array> {
-    const firstEnd = first.start + first.bytes.byteLength;
-    const parts: Uint8Array[] = [];
-    for (const [start, end] of [
-      [0, first.start],
-      [firstEnd, size],
-    ] as const) {
-      if (end <= start) {
-        parts.push(new Uint8Array());
-        continue;
-      }
-      const slice = await this.objects.readSlice(path.key, start, end, budget);
-      if (slice.kind === "notFound") throw shrankDuringTail(path, "was removed");
-      if (slice.totalBytes < size || slice.bytes.byteLength !== end - start)
-        throw shrankDuringTail(path, `is now ${slice.totalBytes} bytes`);
-      parts.push(slice.bytes);
-    }
-    return concatBytes(concatBytes(parts[0] ?? new Uint8Array(), first.bytes), parts[1] ?? new Uint8Array());
   }
 
   private async readBase64(
@@ -1396,6 +1373,22 @@ function notDirectory(path: WorkspacePath, trailingSlash = false): DomainError {
     recovery: trailingSlash
       ? "Address the file without the trailing slash."
       : "Use stat_file or read_file for the file, or list its parent directory.",
+  });
+}
+
+/**
+ * NOT_DIRECTORY for a grep root that is a file, pointing at the search that covers just that file.
+ *
+ * @param path - The root that turned out to be a file
+ * @param error - The NOT_DIRECTORY error to reword
+ * @returns The error with a recovery naming the parent directory and an include for the file
+ */
+function grepFileRoot(path: WorkspacePath, error: DomainError): DomainError {
+  const slash = path.absolute.lastIndexOf("/");
+  const parent = path.absolute.slice(0, slash);
+  const name = path.absolute.slice(slash + 1);
+  return new DomainError("NOT_DIRECTORY", error.message, {
+    recovery: `To search just this file, pass directory ${JSON.stringify(parent)} with include ${JSON.stringify(name)}.`,
   });
 }
 

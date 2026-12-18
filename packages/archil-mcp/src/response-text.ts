@@ -901,7 +901,24 @@ function renderGlob(result: Result): string {
  * @returns One line naming the file
  */
 export function renderGrepRestart(path: string): string {
-  return `Restarted: ${path} changed since the previous page and was searched again from line 1`;
+  return `Restarted: ${path} changed during the search and was searched again from line 1`;
+}
+
+const UNSEARCHED_REASONS: Readonly<Record<string, string>> = Object.freeze({
+  longLine: "a line over 1 MiB was not searched; the lines around it were",
+  changed: "it changed on every read, so it was not searched",
+});
+
+/**
+ * Render one line of a grep page's unsearched report.
+ *
+ * @param file - A file the search could not cover in full
+ * @param file.path - The file's absolute path
+ * @param file.reason - Why part or all of it was not searched
+ * @returns The line, naming the file and what was left out
+ */
+export function renderUnsearchedFile(file: { path: string; reason: string }): string {
+  return `- ${file.path}: ${UNSEARCHED_REASONS[file.reason] ?? file.reason}`;
 }
 
 const GREP_STOPPED: Readonly<Record<string, string>> = Object.freeze({
@@ -919,7 +936,6 @@ function renderMatches(result: Result): string {
   const skippedFields = isObj(result.skipped) ? result.skipped : {};
   const skipped = [
     [num(skippedFields, "binary") ?? 0, "binary"],
-    [num(skippedFields, "tooLarge") ?? 0, "over 1 MiB"],
     [num(skippedFields, "empty") ?? 0, "empty files, symlinks or special files"],
   ] as const;
   const skippedText = skipped
@@ -934,8 +950,25 @@ function renderMatches(result: Result): string {
   if (excluded !== undefined) lines.push(excluded);
   const restarted = str(result, "restartedFile");
   if (restarted !== undefined) lines.push(renderGrepRestart(restarted));
+  const unsearched = isObj(result.unsearched) ? result.unsearched : undefined;
+  const unsearchedCount = unsearched === undefined ? 0 : (num(unsearched, "count") ?? 0);
+  if (unsearched !== undefined && unsearchedCount > 0) {
+    const named = Array.isArray(unsearched.files) ? unsearched.files.filter(isObj) : [];
+    const listed = named.length < unsearchedCount ? ` (${named.length} listed)` : "";
+    lines.push(
+      `Not searched in full: ${unsearchedCount} ${plural(unsearchedCount, "file", "files")}${listed}; search ${plural(unsearchedCount, "it", "them")} with grep -n in exec_command, or read the end with read_file from "end"`,
+    );
+    for (const file of named)
+      lines.push(renderUnsearchedFile({ path: str(file, "path") ?? "", reason: str(file, "reason") ?? "" }));
+  }
   const stoppedBy = str(result, "stoppedBy");
-  lines.push(stoppedBy === undefined ? "Search complete" : (GREP_STOPPED[stoppedBy] ?? `Stopped: ${stoppedBy}`));
+  lines.push(
+    stoppedBy !== undefined
+      ? (GREP_STOPPED[stoppedBy] ?? `Stopped: ${stoppedBy}`)
+      : unsearchedCount > 0
+        ? `Search finished, except for the ${plural(unsearchedCount, "file", "files")} not searched in full`
+        : "Search complete",
+  );
   const matches = Array.isArray(result.matches) ? result.matches.filter(isObj) : [];
   if (matches.length === 0) lines.push(GREP_EMPTY_MATCHES);
   for (const match of matches)
