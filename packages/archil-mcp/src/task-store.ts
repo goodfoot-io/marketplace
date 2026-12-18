@@ -106,7 +106,8 @@ export class ExecutionTaskStore implements TaskStore {
    */
   async get(taskId: string, access?: TaskAccess): Promise<DetailedTask | undefined> {
     const manager = await this.managerFor(access);
-    const view = manager?.serveTask(taskId);
+    // An execution an earlier or other instance ran is known only to the registry, and is answered as completed.
+    const view = manager?.serveTask(taskId) ?? manager?.persistedTaskView(taskId);
     if (manager === undefined || view === undefined) return undefined;
     const task = this.toTask(view, manager.taskPinWindowMs);
     if (view.status !== "completed") return { ...task, status: view.status };
@@ -122,7 +123,8 @@ export class ExecutionTaskStore implements TaskStore {
    * @returns Whether the task is known
    */
   async update(taskId: string, _inputResponses: InputResponses, access?: TaskAccess): Promise<boolean> {
-    return (await this.managerFor(access))?.taskView(taskId) !== undefined;
+    const manager = await this.managerFor(access);
+    return (manager?.taskView(taskId) ?? manager?.persistedTaskView(taskId)) !== undefined;
   }
 
   /**
@@ -133,7 +135,10 @@ export class ExecutionTaskStore implements TaskStore {
    * @returns Whether the task is known
    */
   async cancel(taskId: string, access?: TaskAccess): Promise<boolean> {
-    return (await this.managerFor(access))?.cancelTask(taskId) ?? false;
+    const manager = await this.managerFor(access);
+    if (manager === undefined) return false;
+    // No stop reaches another instance's execution; the task is known, so the cancel is acknowledged.
+    return manager.cancelTask(taskId) || manager.persistedTaskView(taskId) !== undefined;
   }
 
   /**

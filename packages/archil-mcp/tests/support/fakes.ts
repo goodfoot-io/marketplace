@@ -30,6 +30,7 @@ import { DEFAULT_LIMITS, type Limits } from "../../src/config.js";
 import type { ExecInput } from "../../src/contracts.js";
 import { DomainError } from "../../src/errors.js";
 import { ExecutionManager, type ManagerConfig, type OwnershipLedger } from "../../src/execution-manager.js";
+import { ExecutionRegistry } from "../../src/execution-registry.js";
 import type { ExitStatus, ExitStatusStore } from "../../src/exit-status.js";
 import type { LogFields, Logger } from "../../src/logging.js";
 import { TranscriptSpool } from "../../src/output/transcript.js";
@@ -474,6 +475,10 @@ export interface Harness {
   delegations: FakeDelegations;
   ledger: MemoryLedger;
   exitStatus: MemoryExitStatusStore;
+  /** The persisted registry, opened over the harness's state directory. */
+  registry: ExecutionRegistry;
+  /** The state directory the registry lives in. */
+  stateDir: string;
   logger: SilentLogger;
   spool: TranscriptSpool;
   instanceId: string;
@@ -497,6 +502,8 @@ export interface Harness {
  * @param options.logger - The manager's logger, such as a real `DiagnosticLogger`; `Harness.logger` then records nothing
  * @param options.inheritedReleases - Ledger entries an earlier server left, handed to the release monitor
  * @param options.releaseTiming - Release monitor timing overrides; inline rechecks default to 5 ms apart
+ * @param options.stateDir - State directory for the persisted registry; defaults to one inside the harness's temporary directory. Two harnesses over one directory model a restart
+ * @param options.instanceId - The server instance ID (default `srv-0123456789abcdef`)
  * @returns The manager with its fakes, including an in-memory exit-status store; call `dispose` to delete the temporary directory
  */
 export function createHarness(
@@ -514,6 +521,8 @@ export function createHarness(
     logger?: Logger;
     inheritedReleases?: readonly LedgerEntry[];
     releaseTiming?: Partial<ReleaseTiming>;
+    stateDir?: string;
+    instanceId?: string;
   } = {},
 ): Harness {
   const directory = mkdtempSync(join(tmpdir(), "archil-mcp-test-"));
@@ -525,7 +534,14 @@ export function createHarness(
   const ledger = new MemoryLedger();
   const exitStatus = new MemoryExitStatusStore();
   const logger = new SilentLogger();
-  const instanceId = "srv-0123456789abcdef";
+  const instanceId = options.instanceId ?? "srv-0123456789abcdef";
+  const stateDir = options.stateDir ?? join(directory, "state");
+  const registry = ExecutionRegistry.open(
+    stateDir,
+    instanceId,
+    { retentionSeconds: limits.retentionSeconds, completedRecords: limits.completedRecords },
+    logger,
+  );
   const config: ManagerConfig = {
     diskId: FAKE_DISK_ID,
     workdir: "/mnt/archil",
@@ -546,6 +562,7 @@ export function createHarness(
     delegations,
     ownership: ledger,
     exitStatus,
+    registry,
     spool,
     codec: new TokenCodec(),
     logger: options.logger ?? logger,
@@ -568,10 +585,15 @@ export function createHarness(
     delegations,
     ledger,
     exitStatus,
+    registry,
+    stateDir,
     logger,
     spool,
     instanceId,
-    dispose: () => rmSync(directory, { recursive: true, force: true }),
+    dispose: () => {
+      registry.release();
+      rmSync(directory, { recursive: true, force: true });
+    },
   };
 }
 

@@ -757,6 +757,18 @@ const startingForSeconds = z
   .describe(
     "Present while status is starting and the start has taken 30 seconds or more: seconds since the execution was accepted. Archil has not confirmed that the command started.",
   );
+const earlierInstance = z
+  .literal(true)
+  .optional()
+  .describe(
+    "Present on an execution an earlier server instance ran, read from the persisted registry; it holds no output, command text or resources.",
+  );
+const outputRetained = z
+  .literal(false)
+  .optional()
+  .describe(
+    "Present as false on an execution another server instance ran, earlier or alongside this one: none of its output is held here.",
+  );
 const sinceContactSeconds = z
   .number()
   .min(0)
@@ -780,6 +792,8 @@ const compactState = {
     .describe(
       "The command's exit status, or null while it runs and after a stop. -1 means a signal ended the command, such as Ctrl-C sent to a terminal; the provider does not say which signal.",
     ),
+  earlierInstance,
+  outputRetained,
   stopRequested: stopReason.optional(),
   stopDelivery: stopDelivery.optional(),
   stopReason: stopReason.optional(),
@@ -853,7 +867,7 @@ const compactSummary = z
   .object({
     executionId: z.string(),
     label: z.string().optional(),
-    commandSummary: z.string(),
+    commandSummary: z.string().optional(),
     ...compactState,
     resources: resources.optional(),
   })
@@ -867,10 +881,12 @@ const executionSummary = {
   serverInstanceId: z.string(),
   accepted: z.literal(true),
   status: executionStatus,
+  earlierInstance,
+  outputRetained,
   label: z.string().nullable(),
-  commandSummary: z.string(),
-  cwd: z.string(),
-  resources,
+  commandSummary: z.string().optional(),
+  cwd: z.string().optional(),
+  resources: resources.optional(),
   createdAt: z.string(),
   startedAt: z.string().nullable(),
   exitedAt: z.string().nullable(),

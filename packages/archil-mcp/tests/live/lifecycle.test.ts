@@ -249,9 +249,10 @@ describe("gate 10: faults and ownership", () => {
       expect(after.entries.map((candidate) => candidate.executionId)).toEqual(["exe-foreign-0"]);
       expect(after.entries[0]).toMatchObject({ cleanupAttempts: 1 });
       expect(String(after.entries[0]?.lastCleanupError)).toContain("does not carry this owner's labels");
-      // A handle from the crashed instance is recognised as stale, not run again.
-      const stale = await restarted.call("read_process", { executionId });
-      expect(errorCode(stale)).toBe("STALE_HANDLE");
+      // A handle from the crashed instance is answered from the registry it left: its outcome is unknown, and it is not run again.
+      const earlier = await restarted.call("read_process", { executionId });
+      expect(errorCode(earlier)).toBeUndefined();
+      expect(earlier.status).toBe("unknown");
     } finally {
       await restarted.close();
     }

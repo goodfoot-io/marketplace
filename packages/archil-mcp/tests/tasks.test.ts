@@ -14,6 +14,9 @@
  * @summary Era parity, extension discovery and exec_command tasks for the stdio server
  */
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Client } from "@modelcontextprotocol/client";
 import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import type { CreateTaskResult, DetailedTask, TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
@@ -1206,5 +1209,39 @@ describe("rule 9: task events", () => {
     await tasks.get(task.taskId);
     await tasks.get(task.taskId);
     expect(events(harness, "task.completed")).toHaveLength(1);
+  });
+});
+
+describe("tasks across a restart", () => {
+  it("answers tasks/get for an earlier instance's execution as completed, with the read_process text", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "archil-mcp-state-"));
+    const earlier = createHarness({ stateDir });
+    try {
+      earlier.serverless.onStart = () =>
+        new FakeProcess().emit("stdout", "built\n").finishLater({ status: "completed", exitCode: 2, reason: null });
+      const done = await earlier.manager.execCommand(execInput({ command: "make", verbose: false }));
+      const executionId = String(done.executionId);
+      await earlier.manager.shutdown(2000);
+      earlier.registry.release();
+
+      const { client, tasks } = await declared({ harnessOptions: { stateDir, instanceId: "srv-fedcba9876543210" } });
+      const task = await tasks.get(executionId);
+      expect(task).toMatchObject({ taskId: executionId, status: "completed" });
+      const read = (await client.callTool({
+        name: "read_process",
+        arguments: { executionId, until: "exit", waitSeconds: 0 },
+      })) as ToolResult;
+      expect((task as DetailedTask & { result: ToolResult }).result.content).toEqual(read.content);
+      expect(textOf(read)).toContain("code 2");
+      // The task is known, so a cancel is acknowledged; it changes nothing.
+      await tasks.cancel(executionId);
+      expect((await tasks.get(executionId)).status).toBe("completed");
+      // Tasks stay exact: a suffix of the same ID is not a task.
+      await expect(tasks.get(executionId.slice(-8))).rejects.toMatchObject({ code: -32602 });
+      await expect(tasks.get("exe-0123456789ab-0011223344556677")).rejects.toMatchObject({ code: -32602 });
+    } finally {
+      earlier.dispose();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 });

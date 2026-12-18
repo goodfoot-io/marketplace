@@ -19,6 +19,7 @@ import type { Archil } from "disk";
 import type { ArchilConnection, ServerConfig } from "./config.js";
 import { DomainError, errorMessage } from "./errors.js";
 import type { ExecutionManager } from "./execution-manager.js";
+import { ExecutionRegistry } from "./execution-registry.js";
 import { ObjectExitStatusStore } from "./exit-status.js";
 import type { FileTools } from "./files.js";
 import { DiagnosticLogger, type Logger } from "./logging.js";
@@ -128,6 +129,14 @@ export async function openRuntime(
     throw failStart(logger, role, error);
   }
 
+  // Never throws: a registry that cannot write logs it and keeps its records in memory.
+  const registry = ExecutionRegistry.open(
+    config.stateDir,
+    instanceId,
+    { retentionSeconds: config.limits.retentionSeconds, completedRecords: config.limits.completedRecords },
+    logger,
+  );
+
   let spool: TranscriptSpool;
   try {
     const spoolDirectory = mkdtempSync(join(config.spoolDir ?? tmpdir(), "archil-mcp-"));
@@ -135,6 +144,7 @@ export async function openRuntime(
       logger.event("spool.error", { reason: errorMessage(error) }),
     );
   } catch (error) {
+    registry.release();
     ownership.release();
     throw failStart(logger, role, error);
   }
@@ -187,6 +197,7 @@ export async function openRuntime(
       delegations: delegationBackend,
       ownership,
       exitStatus: new ObjectExitStatusStore(objects, config.toolsDir),
+      registry,
       spool,
       codec,
       logger,
@@ -250,6 +261,8 @@ export async function openRuntime(
         if (ready !== null) ({ unresolved } = await ready.manager.shutdown(Math.max(0, deadline - Date.now())));
       }
       spool.dispose();
+      // After shutdown, so what it stopped is written as stopped by the shutdown; the next instance adopts the file.
+      registry.release();
       ownership.release();
       return unresolved;
     })();

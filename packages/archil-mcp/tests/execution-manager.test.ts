@@ -17,6 +17,7 @@ import {
   signalledExitReason,
   signalNameOf,
 } from "../src/execution-manager.js";
+import { EARLIER_INSTANCE_EXIT_REASON } from "../src/execution-registry.js";
 import { exitStatusPath } from "../src/exit-status.js";
 import { DiagnosticLogger } from "../src/logging.js";
 import { renderResult } from "../src/response-text.js";
@@ -3714,5 +3715,200 @@ describe("exit-status evidence", () => {
     const settled = await h.manager.readProcess(read(started.executionId));
     expect(settled).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "unverified" } });
     expect(await active(h)).toBe(1);
+  });
+});
+
+describe("earlier and other instances", () => {
+  const LATER = "srv-fedcba9876543210";
+  const stateDirs: string[] = [];
+  afterEach(() => {
+    for (const directory of stateDirs.splice(0)) rmSync(directory, { recursive: true, force: true });
+  });
+  function shared(): string {
+    const directory = mkdtempSync(join(tmpdir(), "archil-mcp-state-"));
+    stateDirs.push(directory);
+    return directory;
+  }
+  /**
+   * End an instance as an orderly server close does: shut the manager down, then flush and release its registry.
+   *
+   * @param h - The instance to end
+   */
+  async function close(h: Harness): Promise<void> {
+    await h.manager.shutdown(2000);
+    h.registry.release();
+  }
+  const stopInput = (executionId: string) => ({
+    executionId,
+    waitSeconds: 0,
+    maxOutputBytes: 1024,
+    raw: false,
+    verbose: false,
+  });
+
+  it("lists and reads an earlier instance's executions after a restart, status only", async () => {
+    const stateDir = shared();
+    const earlier = harness({ stateDir });
+    earlier.serverless.onStart = (spec) =>
+      (spec.env[SOURCE_ENV_NAME] ?? "").includes("sleep")
+        ? new FakeProcess().killDisconnects()
+        : new FakeProcess().emit("stdout", "out\n").finishLater({ status: "completed", exitCode: 3, reason: null });
+    const done = (await earlier.manager.execCommand(
+      execInput({ command: "make gate", label: "gate", operationId: "op-gate" }),
+    )) as Execution;
+    const long = (await earlier.manager.execCommand(execInput({ command: "sleep 600", stdin: true }))) as Execution;
+    await until(() => earlier.serverless.starts.length === 2);
+    await close(earlier);
+
+    const later = harness({ stateDir, instanceId: LATER });
+    const active = await later.manager.listProcesses(list({ verbose: false }));
+    expect(active).toMatchObject({ executions: [], hiddenCompleted: 2 });
+    const listing = await later.manager.listProcesses(list({ includeCompleted: true, verbose: false }));
+    const entries = listing.executions as Record<string, unknown>[];
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          executionId: done.executionId,
+          label: "gate",
+          status: "exited",
+          exitCode: 3,
+          earlierInstance: true,
+          outputRetained: false,
+        }),
+        // An orderly shutdown stops what still runs, and the next instance says so.
+        expect.objectContaining({ executionId: long.executionId, status: "exited", stopReason: "shutdown" }),
+      ]),
+    );
+    for (const entry of entries) {
+      expect(entry).not.toHaveProperty("commandSummary");
+      expect(entry).not.toHaveProperty("resources");
+    }
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(listing).success).toBe(true);
+    expect(
+      OUTPUT_SCHEMAS.list_processes.safeParse(await later.manager.listProcesses(list({ includeCompleted: true })))
+        .success,
+    ).toBe(true);
+    expect(renderResult(listing)).not.toContain("undefined");
+
+    const verbose = await later.manager.readProcess(read(done.executionId, { from: "start" }));
+    expect(verbose).toMatchObject({
+      executionId: done.executionId,
+      serverInstanceId: earlier.instanceId,
+      status: "exited",
+      exitCode: 3,
+      earlierInstance: true,
+      outputRetained: false,
+      output: [],
+    });
+    expect(verbose).not.toHaveProperty("commandSummary");
+    expect(verbose).not.toHaveProperty("cwd");
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(verbose).success).toBe(true);
+    const compact = await later.manager.readProcess(
+      read(done.executionId.slice(-8), { verbose: false, waitSeconds: 5 }),
+    );
+    expect(compact).toMatchObject({ executionId: done.executionId, earlierInstance: true, outputRetained: false });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
+    expect(renderResult(compact)).not.toContain("undefined");
+
+    // Labels name this instance's executions only; the earlier one is offered as a candidate.
+    const byLabel = await rejection(later.manager.readProcess(read("gate")));
+    expect(byLabel.code).toBe("EXECUTION_NOT_FOUND");
+    expect(byLabel.context.candidates).toEqual([expect.objectContaining({ executionId: done.executionId })]);
+    const lookup = await later.manager.listProcesses(list({ operationId: "op-gate", verbose: false }));
+    expect(lookup.operation).toMatchObject({
+      status: "found",
+      execution: { executionId: done.executionId, exitCode: 3, earlierInstance: true },
+    });
+    expect(
+      (await rejection(later.manager.readProcess(read(done.executionId, { cursor: String(done.nextCursor) })))).code,
+    ).toBe("CURSOR_INVALID");
+    expect((await rejection(later.manager.writeStdin(write(long.executionId, { data: "x\n" })))).code).toBe(
+      "STDIN_CLOSED",
+    );
+  });
+
+  it("reports what a crashed instance left running as unknown, and a stop on it as not delivered", async () => {
+    const stateDir = shared();
+    const earlier = harness({ stateDir });
+    const process = new FakeProcess();
+    earlier.serverless.onStart = () => process;
+    const running = (await earlier.manager.execCommand(execInput({ command: "sleep 600", stdin: true }))) as Execution;
+    await until(() => earlier.serverless.starts.length === 1);
+    await until(() => earlier.registry.records().some((entry) => entry.status === "running"));
+    // A crash: the registry file stays as last written, and the process holding it is gone.
+    earlier.registry.release();
+
+    const later = harness({ stateDir, instanceId: LATER });
+    const found = await later.manager.readProcess(read(running.executionId, { verbose: false }));
+    expect(found).toMatchObject({
+      status: "unknown",
+      exitReason: EARLIER_INSTANCE_EXIT_REASON,
+      earlierInstance: true,
+      outputRetained: false,
+    });
+    const stopped = await later.manager.terminateProcess(stopInput(running.executionId));
+    expect(stopped).toMatchObject({ status: "unknown", stopRequested: "user", stopDelivery: "notDelivered" });
+    expect(process.killed).toBe(0);
+    expect(later.registry.records().find((entry) => entry.executionId === running.executionId)).toMatchObject({
+      status: "unknown",
+      stopReason: null,
+    });
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("settles an adopted unknown execution from the file its command left in its own instance's directory", async () => {
+    const stateDir = shared();
+    const earlier = harness({ stateDir });
+    earlier.serverless.onStart = () => new FakeProcess();
+    const running = (await earlier.manager.execCommand(execInput({ command: "sleep 600", stdin: true }))) as Execution;
+    await until(() => earlier.registry.records().some((entry) => entry.status === "running"));
+    earlier.registry.release();
+
+    const later = harness({ stateDir, instanceId: LATER });
+    later.exitStatus.write(earlier.instanceId, running.executionId, { exitCode: 0, exitedAt: Date.now() });
+    expect(await later.manager.readProcess(read(running.executionId))).toMatchObject({
+      status: "exited",
+      exitCode: 0,
+      earlierInstance: true,
+    });
+    expect(later.exitStatus.reads).toContain(`${earlier.instanceId}/${running.executionId}`);
+    await until(() =>
+      later.registry.records().some((entry) => entry.executionId === running.executionId && entry.status === "exited"),
+    );
+  });
+
+  it("shows another live instance's executions read-only and never stops them", async () => {
+    const stateDir = shared();
+    const peer = harness({ stateDir });
+    const process = new FakeProcess();
+    peer.serverless.onStart = () => process;
+    const running = (await peer.manager.execCommand(
+      execInput({ command: "sleep 600", stdin: true, label: "peer" }),
+    )) as Execution;
+    await until(() => peer.serverless.starts.length === 1);
+    peer.registry.flush();
+    const self = harness({ stateDir, instanceId: LATER });
+    const listing = await self.manager.listProcesses(list({ includeCompleted: true, verbose: false }));
+    expect(listing.executions).toEqual([
+      expect.objectContaining({ executionId: running.executionId, status: "running", outputRetained: false }),
+    ]);
+    expect((listing.executions as Record<string, unknown>[])[0]).not.toHaveProperty("earlierInstance");
+    const stopped = await self.manager.terminateProcess(stopInput(running.executionId));
+    expect(stopped).toMatchObject({ stopDelivery: "notDelivered" });
+    expect(process.killed).toBe(0);
+    expect((await peer.manager.readProcess(read(running.executionId))).status).toBe("running");
+    expect(self.registry.records().map((entry) => entry.executionId)).not.toContain(running.executionId);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("answers STALE_HANDLE only for an ID with another instance's tag found nowhere", async () => {
+    const stateDir = shared();
+    const earlier = harness({ stateDir });
+    const done = (await earlier.manager.execCommand(execInput())) as Execution;
+    await close(earlier);
+    const later = harness({ stateDir, instanceId: LATER });
+    expect((await later.manager.readProcess(read(done.executionId))).status).toBe("exited");
+    const unknownTwin = `${done.executionId.slice(0, -16)}ffffffffffffffff`;
+    expect((await rejection(later.manager.readProcess(read(unknownTwin)))).code).toBe("STALE_HANDLE");
   });
 });

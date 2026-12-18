@@ -65,6 +65,12 @@ import {
 } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
 import { type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
+import {
+  EARLIER_INSTANCE_EXIT_REASON,
+  type ExecutionRegistry,
+  type PersistedDurability,
+  type PersistedExecution,
+} from "./execution-registry.js";
 import type { ExitStatus, ExitStatusStore } from "./exit-status.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
@@ -106,6 +112,10 @@ const EVIDENCE_GRACE_MS = 60_000;
 const EVIDENCE_PROBE_INTERVAL_MS = 5_000;
 /** Longest a call waits for exit-status probes before it answers; one budget covers a whole listing. */
 const EVIDENCE_BUDGET_MS = 2_000;
+/** What a record read from the registry says about cleanup, which its own instance's ledger owns. */
+const GHOST_CLEANUP_DETAIL = "Cleanup belongs to the server instance that ran the execution.";
+/** What a record read from the registry says about durability, whose detail is not persisted. */
+const GHOST_DURABILITY_DETAIL = "Recorded by the server instance that ran the execution; its detail was not kept.";
 /** How often stale exit-status files of every instance are swept from the disk. */
 const EXIT_STATUS_SWEEP_INTERVAL_MS = 3_600_000;
 /** How long a finished task's record stays pinned past its last status answer. */
@@ -255,7 +265,7 @@ const OUTPUT_TRUNCATED_NOTICE = "[output truncated]";
 export type ExecutionStatus = "starting" | "running" | "exited" | "failedToStart" | "unknown";
 export type StopReason = "user" | "timeout" | "shutdown" | "interrupted";
 type CleanupStatus = "notRequired" | "notRequested" | "inProgress" | "confirmed" | "unverified" | "failed";
-type DurabilityStatus = "pending" | "confirmed" | "notApplicable" | "unverified" | "failed";
+type DurabilityStatus = PersistedDurability;
 type DeliveryStatus = "queued" | "handedOff" | "failed" | "indeterminate";
 /**
  * Whether a stop reached the command: `delivered` when the provider accepted
@@ -323,6 +333,15 @@ interface TaskBinding {
 
 interface ExecutionRecord {
   executionId: string;
+  /** The server instance that started the execution. */
+  serverInstanceId: string;
+  /**
+   * Where a record read from the persisted registry came from: `adopted` from
+   * an earlier instance this one adopted, `peer` from another live instance,
+   * which is never written. Null for this instance's own executions. A record
+   * with an origin has no output, no command text and no resources.
+   */
+  origin: "adopted" | "peer" | null;
   /** Server-internal 32-bit handle embedded in cursors instead of the long execution ID. */
   cursorHandle: number;
   operationId: string;
@@ -526,6 +545,11 @@ export interface ManagerDependencies {
    * settles an `unknown` execution. Without it such an execution stays unknown.
    */
   exitStatus?: ExitStatusStore;
+  /**
+   * The persisted registry: this instance's executions are written to it,
+   * and the records of earlier and other live instances are read from it.
+   */
+  registry?: ExecutionRegistry;
   spool: TranscriptSpool;
   codec: TokenCodec;
   logger: Logger;
@@ -586,6 +610,8 @@ export const EXECUTION_LABEL = "goodfoot-archil-mcp-execution";
 
 export class ExecutionManager {
   private readonly records = new Map<string, ExecutionRecord>();
+  /** Read-only records hydrated from the registry, keyed by ID, so listing order and cursors stay stable. */
+  private readonly ghosts = new Map<string, ExecutionRecord>();
   private readonly operations = new Map<string, string>();
   private readonly tombstones = new Set<string>();
   private readonly listings: ContinuationStore<number>;
@@ -981,6 +1007,8 @@ export class ExecutionManager {
     });
     const record: ExecutionRecord = {
       executionId,
+      serverInstanceId: this.deps.instanceId,
+      origin: null,
       cursorHandle,
       operationId,
       fingerprint,
@@ -1998,6 +2026,7 @@ export class ExecutionManager {
         if (record.terminal || chunk.stream === "stderr") record.errorTail = keepTail(record.errorTail, data);
         record.lastOutputAt = Date.now();
         record.lastContactAt = record.lastOutputAt;
+        this.persist(record);
         this.appendOutput(record, stream, data);
         this.providerOffsets.set(record.executionId, Math.max(expected, chunk.offset + chunk.data.byteLength));
         this.notify(record);
@@ -2331,7 +2360,8 @@ export class ExecutionManager {
    */
   private async probeEvidence(record: ExecutionRecord, budgetMs = EVIDENCE_BUDGET_MS): Promise<void> {
     const store = this.deps.exitStatus;
-    if (store === undefined || record.status !== "unknown") return;
+    // Another live instance probes and settles its own executions.
+    if (store === undefined || record.status !== "unknown" || record.origin === "peer") return;
     const now = Date.now();
     if (now >= record.deadlineAt + EVIDENCE_GRACE_MS) return;
     if (record.evidenceProbe === null) {
@@ -2357,7 +2387,7 @@ export class ExecutionManager {
   private async readEvidence(store: ExitStatusStore, record: ExecutionRecord): Promise<void> {
     let evidence: ExitStatus | null;
     try {
-      evidence = await store.read(this.deps.instanceId, record.executionId);
+      evidence = await store.read(record.serverInstanceId, record.executionId);
     } catch (error) {
       this.deps.logger.event("execution.evidence_probe_failed", {
         executionId: record.executionId,
@@ -2404,7 +2434,7 @@ export class ExecutionManager {
     const store = this.deps.exitStatus;
     if (store === undefined) return;
     try {
-      await store.remove(this.deps.instanceId, record.executionId);
+      await store.remove(record.serverInstanceId, record.executionId);
     } catch (error) {
       this.deps.logger.event("execution.exit_status_remove_failed", {
         executionId: record.executionId,
@@ -2620,6 +2650,12 @@ export class ExecutionManager {
   async writeStdin(input: WriteInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const calledAt = Date.now();
     const record = this.resolveHandle(input.executionId);
+    if (record.origin !== null)
+      throw new DomainError(
+        "STDIN_CLOSED",
+        "Standard input is closed: this execution belongs to another server instance, whose connection to it this instance does not hold.",
+        { context: { executionId: record.executionId } },
+      );
     const limits = this.deps.config.limits;
     const bytes = decodeContent(input.data, input.encoding);
     if (bytes.byteLength > limits.inputBytes)
@@ -2795,6 +2831,7 @@ export class ExecutionManager {
           if (write.bytes.byteLength > 0) await process.sendInput(write.bytes);
           if (write.closeStdin) await process.closeStdin();
           record.lastContactAt = Date.now();
+          this.persist(record);
           this.settleWrite(
             record,
             write,
@@ -2876,7 +2913,8 @@ export class ExecutionManager {
             : record.transcript.latestPageStart(record.terminal);
     // A cursor read wakes for unread output already past it; every other read waits for output new to this call.
     const wakeAt = input.cursor === undefined ? latestAtCall : start;
-    const waitSeconds = this.cappedWait(input.waitSeconds);
+    // A record from another instance has no output and no state this instance can see change.
+    const waitSeconds = record.origin === null ? this.cappedWait(input.waitSeconds) : 0;
     const initialVersion = record.stateVersion;
     if (untilExit) await this.waitFor(record, waitSeconds * 1000, signal, () => this.resting(record));
     else
@@ -2916,11 +2954,19 @@ export class ExecutionManager {
     await this.probeEvidence(record);
     const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "terminate");
     const start = opened === undefined ? record.transcript.earliest : opened.position;
-    const waitSeconds = this.cappedWait(input.waitSeconds);
     const finished = record.status === "exited" || record.status === "failedToStart";
+    const waitSeconds = record.origin === null ? this.cappedWait(input.waitSeconds) : 0;
     const awaitsCleanup = record.cleanup.status !== "confirmed";
-    this.requestStop(record);
-    if (record.route === "serverless") {
+    if (record.origin !== null) {
+      // No provider endpoint cancels a command another instance started, so the stop reaches nothing.
+      if (!finished) {
+        record.stopRequested ??= "user";
+        record.stopDelivery ??= "notDelivered";
+      }
+    } else this.requestStop(record);
+    if (record.origin !== null) {
+      // Nothing to wait for.
+    } else if (record.route === "serverless") {
       if (!finished)
         // An execution whose outcome is unknown has no connection left to stop and will not change.
         await this.waitFor(
@@ -2984,7 +3030,11 @@ export class ExecutionManager {
     };
     if (input.operationId !== undefined) {
       const executionId = this.operations.get(input.operationId);
-      const record = executionId === undefined ? undefined : this.records.get(executionId);
+      const record =
+        (executionId === undefined ? undefined : this.records.get(executionId)) ??
+        this.syncGhosts()
+          .filter((ghost) => ghost.operationId === input.operationId)
+          .sort((a, b) => b.createdAt - a.createdAt)[0];
       if (record !== undefined) await this.probeAll([record]);
       operation =
         record !== undefined
@@ -3006,11 +3056,17 @@ export class ExecutionManager {
       input.continuationToken === undefined
         ? -1
         : this.listings.resolve("list_processes", query, input.continuationToken);
-    const labelled = [...this.records.values()].filter((record) => label === undefined || record.label === label);
+    const labelled = [...this.records.values(), ...this.syncGhosts()].filter(
+      (record) => label === undefined || record.label === label,
+    );
     // Settled before the filter runs, so a record its evidence finishes is listed as what it now is.
     await this.probeAll(labelled);
+    // Other instances' records are history to this one: listed only with includeCompleted.
     const listed = (record: ExecutionRecord): boolean =>
-      input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld || this.stillHolding(record);
+      input.includeCompleted ||
+      (record.origin === null && (!this.completionConfirmed(record) || record.slotHeld)) ||
+      // A checkout still releasing is listed whoever ran it, including an earlier instance whose ledger this one inherited.
+      this.stillHolding(record);
     // Counted over every retained record the label filter keeps, so each page says what includeCompleted leaves out.
     const hiddenCompleted = labelled.filter((record) => !listed(record)).length;
     const hidden = hiddenCompleted > 0 ? { hiddenCompleted } : {};
@@ -3395,12 +3451,7 @@ export class ExecutionManager {
     const tailMark = preview === undefined ? request.tailShownFrom : Number(preview.tail.from);
     return {
       ...this.compactState(record),
-      ...(request.runFacts
-        ? {
-            operationId: record.operationId,
-            resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib },
-          }
-        : {}),
+      ...(request.runFacts ? { operationId: record.operationId, ...this.resourcesOf(record) } : {}),
       ...(live ? { waitedSeconds: tenths(Date.now() - request.calledAt) } : {}),
       ...skipped,
       ...(transcript.latest > head.next ? { unreadBytes: transcript.latest - head.next } : {}),
@@ -3476,11 +3527,32 @@ export class ExecutionManager {
     return {
       executionId: record.executionId,
       ...(record.label === null ? {} : { label: record.label }),
-      commandSummary: record.commandSummary,
+      ...(record.origin === null ? { commandSummary: record.commandSummary } : {}),
       ...this.compactState(record),
       operationId: record.operationId,
-      resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib },
+      ...this.resourcesOf(record),
     };
+  }
+
+  /**
+   * The resources a run got, which a record from another instance does not carry.
+   *
+   * @param record - Execution being reported
+   * @returns `resources` for this instance's executions; nothing otherwise
+   */
+  private resourcesOf(record: ExecutionRecord): { resources?: { vcpuCount: number; memSizeMib: number } } {
+    return record.origin === null ? { resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib } } : {};
+  }
+
+  /**
+   * What marks a record read from the registry: it came from an earlier instance, and none of its output is here.
+   *
+   * @param record - Execution being reported
+   * @returns `earlierInstance` for an adopted record and `outputRetained: false` for any registry record; nothing for this instance's own
+   */
+  private originFields(record: ExecutionRecord): { earlierInstance?: true; outputRetained?: false } {
+    if (record.origin === null) return {};
+    return { ...(record.origin === "adopted" ? { earlierInstance: true as const } : {}), outputRetained: false };
   }
 
   /**
@@ -3509,6 +3581,7 @@ export class ExecutionManager {
     return {
       status: record.status,
       exitCode: record.exitCode,
+      ...this.originFields(record),
       // A stop is shown only once it is known whether it reached the command.
       ...(record.stopRequested === null || record.stopDelivery === null
         ? {}
@@ -3527,7 +3600,7 @@ export class ExecutionManager {
       ...(record.stdinRequested ? { stdinOpen: this.stdinOpen(record) } : {}),
       elapsedSeconds: this.elapsedSeconds(record),
       ...this.contactGap(record),
-      ...(record.status === "running"
+      ...(record.status === "running" && record.origin === null
         ? { quietSeconds: tenths(Date.now() - quietSince), outputSeen: record.lastOutputAt > 0 }
         : {}),
       ...(startingFor === undefined ? {} : { startingForSeconds: startingFor }),
@@ -3595,13 +3668,13 @@ export class ExecutionManager {
     const startingFor = this.slowStartSeconds(record);
     return {
       operationId: record.operationId,
-      serverInstanceId: this.deps.instanceId,
+      serverInstanceId: record.serverInstanceId,
       accepted: true,
       status: record.status,
+      ...this.originFields(record),
       label: record.label,
-      commandSummary: record.commandSummary,
-      cwd: record.cwd,
-      resources: { vcpuCount: record.vcpuCount, memSizeMib: record.memSizeMib },
+      ...(record.origin === null ? { commandSummary: record.commandSummary, cwd: record.cwd } : {}),
+      ...this.resourcesOf(record),
       createdAt: iso(record.createdAt),
       startedAt: iso(record.startedAt),
       exitedAt: iso(record.exitedAt),
@@ -3800,7 +3873,7 @@ export class ExecutionManager {
   private resolveHandle(reference: string): ExecutionRecord {
     let match: HandleMatch<ExecutionRecord>;
     try {
-      match = resolveHandleReference(reference, [...this.records.values()], [], (record) =>
+      match = resolveHandleReference(reference, [...this.records.values()], this.syncGhosts(), (record) =>
         this.handleCandidate(record),
       );
     } catch (error) {
@@ -3828,12 +3901,13 @@ export class ExecutionManager {
       executionId: record.executionId,
       label: record.label,
       status: record.status,
-      serverInstanceId: this.deps.instanceId,
+      serverInstanceId: record.serverInstanceId,
     };
   }
 
   private lookup(executionId: string): ExecutionRecord {
-    const record = this.records.get(executionId);
+    const record =
+      this.records.get(executionId) ?? this.syncGhosts().find((ghost) => ghost.executionId === executionId);
     if (record !== undefined) return record;
     const tag = /^exe-([0-9a-z]+)-/u.exec(executionId)?.[1];
     if (tag !== undefined && tag !== this.instanceTag)
@@ -3845,11 +3919,224 @@ export class ExecutionManager {
     });
   }
 
+  // ── persisted registry ───────────────────────────────────────────────────
+
+  /**
+   * Write an execution's persisted fields to the registry; the registry skips
+   * unchanged records and coalesces writes, so this is called on every change.
+   * Another live instance's records are never written.
+   *
+   * @param record - Execution whose state may have changed
+   */
+  private persist(record: ExecutionRecord): void {
+    const registry = this.deps.registry;
+    if (registry === undefined || record.origin === "peer") return;
+    registry.upsert({
+      executionId: record.executionId,
+      serverInstanceId: record.serverInstanceId,
+      label: record.label,
+      operationId: record.operationId,
+      route: record.route,
+      status: record.status,
+      exitCode: record.exitCode,
+      exitReason: record.exitReason === EARLIER_INSTANCE_EXIT_REASON ? EARLIER_INSTANCE_EXIT_REASON : null,
+      stopReason: record.stopReason,
+      durability: record.durability.status,
+      createdAt: record.createdAt,
+      startedAt: record.startedAt,
+      exitedAt: record.exitedAt,
+      completedAt: record.completedAt,
+      deadlineAt: record.deadlineAt,
+      lastContactAt: record.lastContactAt,
+    });
+  }
+
+  /**
+   * Bring the read-only records of earlier and other live instances up to
+   * date with the registry: hydrate new ones, refresh known ones and drop
+   * those the registry no longer holds. This instance's own executions are
+   * never among them, even once evicted from memory.
+   *
+   * @returns The records, adopted ones first
+   */
+  private syncGhosts(): ExecutionRecord[] {
+    const registry = this.deps.registry;
+    if (registry === undefined) return [];
+    const entries = new Map<string, { entry: PersistedExecution; origin: "adopted" | "peer" }>();
+    const foreign = (entry: PersistedExecution): boolean =>
+      entry.serverInstanceId !== this.deps.instanceId && !this.records.has(entry.executionId);
+    for (const entry of registry.records())
+      if (foreign(entry)) entries.set(entry.executionId, { entry, origin: "adopted" });
+    for (const entry of registry.liveRecords())
+      if (foreign(entry) && !entries.has(entry.executionId)) entries.set(entry.executionId, { entry, origin: "peer" });
+    for (const [id, ghost] of this.ghosts)
+      if (!entries.has(id)) {
+        ghost.transcript.dispose();
+        this.ghosts.delete(id);
+      }
+    const ghosts: ExecutionRecord[] = [];
+    for (const { entry, origin } of entries.values()) {
+      const known = this.ghosts.get(entry.executionId);
+      const ghost = known === undefined ? this.hydrate(entry, origin) : this.refreshGhost(known, entry, origin);
+      this.ghosts.set(entry.executionId, ghost);
+      ghosts.push(ghost);
+    }
+    return ghosts;
+  }
+
+  /**
+   * A read-only execution record built from a persisted one: no output, no
+   * command text, no resources, no live connection.
+   *
+   * @param entry - The persisted record
+   * @param origin - Whether this instance adopted it or reads it from a live peer
+   * @returns The record
+   */
+  private hydrate(entry: PersistedExecution, origin: "adopted" | "peer"): ExecutionRecord {
+    const transcript = this.deps.spool.create(`registry-${entry.executionId}`, 0);
+    transcript.close();
+    const record: ExecutionRecord = {
+      executionId: entry.executionId,
+      serverInstanceId: entry.serverInstanceId,
+      origin,
+      cursorHandle: this.nextCursorHandle++,
+      operationId: entry.operationId,
+      fingerprint: "",
+      route: entry.route,
+      label: entry.label,
+      commandSummary: "",
+      commandSendsSignals: false,
+      cwd: "",
+      vcpuCount: 0,
+      memSizeMib: 0,
+      timeoutSeconds: Math.max(0, Math.round((entry.deadlineAt - entry.createdAt) / 1000)),
+      createdAt: entry.createdAt,
+      startedAt: entry.startedAt,
+      exitedAt: entry.exitedAt,
+      completedAt: entry.completedAt,
+      deadlineAt: entry.deadlineAt,
+      status: entry.status,
+      stopReason: entry.stopReason,
+      exitCode: entry.exitCode,
+      exitReason: entry.exitReason,
+      startError: null,
+      stdinRequested: false,
+      terminal: false,
+      stdinClosed: true,
+      stateVersion: 1,
+      transcript,
+      cleanup: { status: "notRequired", detail: GHOST_CLEANUP_DETAIL },
+      durability: { status: entry.durability, detail: GHOST_DURABILITY_DETAIL },
+      slotHeld: false,
+      writes: new Map(),
+      inputQueue: [],
+      pendingInputBytes: 0,
+      pumping: false,
+      process: null,
+      sandbox: null,
+      stopRequested: null,
+      stopDelivery: null,
+      kill: null,
+      retirement: null,
+      processDone: Promise.resolve(),
+      resolveProcessDone: () => undefined,
+      head: new Uint8Array(0),
+      headState: "output",
+      heldOutput: [],
+      sentinel: "",
+      cleanupSentinel: "",
+      checkoutPaths: [],
+      checkoutRelative: [],
+      delegationIds: [],
+      ledgerRecorded: false,
+      providerExitStatus: null,
+      checkinFailure: null,
+      environmentDeleted: false,
+      cleanupRetryAfter: null,
+      errorTail: new Uint8Array(0),
+      watchdog: null,
+      waiters: new Set(),
+      lastOutputAt: 0,
+      lastContactAt: entry.lastContactAt ?? entry.createdAt,
+      changedAt: entry.lastContactAt ?? entry.createdAt,
+      task: null,
+      evidenceProbedAt: 0,
+      evidenceProbe: null,
+    };
+    this.orderOf(record);
+    return record;
+  }
+
+  /**
+   * Take a known read-only record's persisted fields from the registry's latest copy.
+   *
+   * @param ghost - The record hydrated earlier
+   * @param entry - The registry's current copy
+   * @param origin - Where the copy came from now
+   * @returns The same record, updated
+   */
+  private refreshGhost(ghost: ExecutionRecord, entry: PersistedExecution, origin: "adopted" | "peer"): ExecutionRecord {
+    const before = JSON.stringify([
+      ghost.status,
+      ghost.exitCode,
+      ghost.stopReason,
+      ghost.durability.status,
+      ghost.completedAt,
+    ]);
+    ghost.origin = origin;
+    ghost.label = entry.label;
+    ghost.status = entry.status;
+    ghost.exitCode = entry.exitCode;
+    ghost.exitReason = entry.exitReason ?? (ghost.status === "exited" ? ghost.exitReason : null);
+    ghost.stopReason = entry.stopReason;
+    ghost.durability = { status: entry.durability, detail: GHOST_DURABILITY_DETAIL };
+    ghost.startedAt = entry.startedAt;
+    ghost.exitedAt = entry.exitedAt;
+    ghost.completedAt = entry.completedAt;
+    ghost.deadlineAt = entry.deadlineAt;
+    ghost.lastContactAt = entry.lastContactAt ?? entry.createdAt;
+    if (
+      JSON.stringify([ghost.status, ghost.exitCode, ghost.stopReason, ghost.durability.status, ghost.completedAt]) !==
+      before
+    ) {
+      ghost.stateVersion++;
+      ghost.changedAt = Date.now();
+    }
+    return ghost;
+  }
+
+  /**
+   * Answer `tasks/get` for an ID the registry holds but this instance never
+   * ran: the task is `completed`, its result read as `read_process` reads the
+   * record. Only an exact ID is accepted.
+   *
+   * @param executionId - The task's ID, which is its execution ID
+   * @returns The task, or undefined when this instance runs the ID or the registry does not hold it
+   */
+  persistedTaskView(executionId: string): TaskView | undefined {
+    if (this.records.has(executionId)) return undefined;
+    const ghost = this.syncGhosts().find((record) => record.executionId === executionId);
+    if (ghost === undefined) return undefined;
+    const lastUpdatedAt = Math.max(ghost.createdAt, ghost.lastContactAt, ghost.exitedAt ?? 0, ghost.completedAt ?? 0);
+    const expiresAt = (ghost.completedAt ?? Date.now()) + this.deps.config.limits.retentionSeconds * 1000;
+    const { limits } = this.deps.config;
+    return {
+      executionId,
+      status: "completed",
+      createdAt: ghost.createdAt,
+      lastUpdatedAt,
+      ttlMs: Math.max(0, expiresAt - ghost.createdAt),
+      page: { maxOutputBytes: limits.outputDefaultBytes, raw: false, verbose: false },
+      state: this.compactState(ghost),
+    };
+  }
+
   // ── waiting ──────────────────────────────────────────────────────────────
 
   private touch(record: ExecutionRecord): void {
     record.stateVersion++;
     record.changedAt = Date.now();
+    this.persist(record);
     this.settleTask(record);
     this.notify(record);
   }
