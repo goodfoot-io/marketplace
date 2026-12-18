@@ -333,7 +333,7 @@ describe("internal output schemas", () => {
     }
   });
 
-  it.skip("accepts contentMd5 on reads and writes, and a guarded write refused for a change", async () => {
+  it("accepts contentMd5 on reads and writes, and a guarded write refused for a change", async () => {
     const results: [ToolName, Record<string, unknown>][] = [
       ["read_file", { path: "doc/a.txt" }],
       ["read_file", { path: "doc/a.txt", from: "end" }],

@@ -1071,7 +1071,7 @@ describe("file tool states", () => {
     ).toBe("Directory /mnt/archil/d: modified 2026-12-15T00:00:00.000Z");
   });
 
-  it.skip("renders the Content MD5 of whole-file reads, writes and edits on its own line", () => {
+  it("renders the Content MD5 of whole-file reads, writes and edits on its own line", () => {
     const md5 = "0cc175b9c0f1b6a831c399e269772661";
     const page = {
       resultKind: "file",

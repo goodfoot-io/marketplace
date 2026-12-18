@@ -639,6 +639,10 @@ function parseTextFile(text: string): Result {
       result.etag = line.slice("ETag: ".length);
       continue;
     }
+    if (line.startsWith("Content MD5: ")) {
+      result.contentMd5 = line.slice("Content MD5: ".length);
+      continue;
+    }
     if (line.startsWith("Modified: ")) {
       result.lastModified = line.slice("Modified: ".length);
       continue;
@@ -690,6 +694,7 @@ function parseBase64File(text: string): Result {
   for (const line of lines) {
     if (line.startsWith("Path: ")) result.path = line.slice("Path: ".length);
     else if (line.startsWith("ETag: ")) result.etag = line.slice("ETag: ".length);
+    else if (line.startsWith("Content MD5: ")) result.contentMd5 = line.slice("Content MD5: ".length);
     else if (line.startsWith("Modified: ")) result.lastModified = line.slice("Modified: ".length);
     else if (line.startsWith("Continue with continuationToken ")) {
       result.continuationToken = line.slice("Continue with continuationToken ".length);
@@ -731,6 +736,8 @@ function parseWrittenFile(text: string): Result {
   }
   const etag = /^ETag: (.+)$/mu.exec(text);
   result.etag = etag?.[1] ?? null;
+  const md5 = /^Content MD5: (.+)$/mu.exec(text);
+  if (md5 !== null) result.contentMd5 = md5[1];
   return result;
 }
 
@@ -757,6 +764,8 @@ function parseEditedFile(text: string): Result {
   if (mode) result.mode = Number(mode[1]);
   const etag = /ETag: (.+)$/u.exec(second);
   result.etag = etag?.[1] ?? null;
+  const md5 = /^Content MD5: (.+)$/mu.exec(text);
+  if (md5 !== null) result.contentMd5 = md5[1];
   return result;
 }
 

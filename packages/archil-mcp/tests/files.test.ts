@@ -60,6 +60,7 @@ describe("read_file", () => {
       sizeBytes: 7,
       etag: "etag-7",
       lastModified: "2026-12-09T01:21:33.000Z",
+      contentMd5: createHash("md5").update("\uFEFFhé\n").digest("hex"),
       startLine: 1,
       endLine: 1,
       totalLines: 1,
@@ -1168,7 +1169,7 @@ describe("content-MD5 write guard", () => {
     return caught;
   };
 
-  it.skip("accepts the Content MD5 read_file reported after a mount write left the ETag stale", async () => {
+  it("accepts the Content MD5 read_file reported after a mount write left the ETag stale", async () => {
     s3.put("g.txt", "abc", null, md5("abc"));
     const object = s3.objects.get("g.txt");
     if (object === undefined) throw new Error("missing test object");
@@ -1251,7 +1252,7 @@ describe("content-MD5 write guard", () => {
     });
   });
 
-  it.skip("reports contentMd5 only for reads that saw the whole file", async () => {
+  it("reports contentMd5 only for reads that saw the whole file", async () => {
     s3.put("whole.txt", "a\nb\nc\n");
     expect(await files.readFile({ path: "whole.txt", encoding: "utf8" })).toMatchObject({
       contentMd5: md5("a\nb\nc\n"),
@@ -1501,6 +1502,7 @@ describe("read_file tail", () => {
       sizeBytes: Buffer.byteLength(text),
       etag: `etag-${Buffer.byteLength(text)}`,
       lastModified: "2026-12-09T01:21:33.000Z",
+      contentMd5: createHash("md5").update(text).digest("hex"),
       startByte: text.indexOf("line 8"),
       endByte: Buffer.byteLength(text),
       startLine: 8,

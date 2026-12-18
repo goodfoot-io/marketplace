@@ -15,6 +15,7 @@
  * @summary The seven native file tools over the disk's object API with budgeted, paged results
  */
 
+import { createHash } from "node:crypto";
 import type { Limits } from "./config.js";
 import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError } from "./errors.js";
@@ -166,17 +167,24 @@ export class FileTools {
       const pager = new LinePager(options);
       // A file beyond the read limit is read only as far as its page; a smaller one is read whole, to count its lines.
       const large = declared === null || declared > this.limits.fileBytes;
+      // Only a whole read of a declared size within the limit yields the guard value; nothing partial passes as one.
+      const hash = large ? null : new ContentHash(declared ?? 0);
       return {
         write: (chunk: Uint8Array): boolean => {
           pager.write(chunk);
+          hash?.update(chunk);
           if (pager.bytesRead >= TEXT_SCAN_BYTES) return false;
           return !(large && pager.settled);
         },
-        finish: (complete: boolean): LinePage => pager.finish(complete),
+        finish: (complete: boolean): { page: LinePage; contentMd5: string | null } => ({
+          page: pager.finish(complete),
+          contentMd5: complete ? (hash?.digest() ?? null) : null,
+        }),
       };
     });
     if (read.kind === "notFound") throw await this.missingFile(path, budget);
-    const page = read.value;
+    const page = read.value.page;
+    const { contentMd5 } = read.value;
     if (page.endLine < page.startLine && page.totalLines === null)
       throw new DomainError(
         "FILE_TOO_LARGE",
@@ -195,6 +203,7 @@ export class FileTools {
       endLine: page.endLine,
       totalLines: page.totalLines,
       truncated: page.truncated,
+      ...(contentMd5 === null ? {} : { contentMd5 }),
       ...(page.nextOffset === null ? {} : { nextOffset: page.nextOffset }),
       ...(page.nextLineCharOffset === null ? {} : { nextLineCharOffset: page.nextLineCharOffset }),
       ...(page.cutLine === null ? {} : { cutLine: page.cutLine }),
@@ -618,6 +627,7 @@ export class FileTools {
     };
     const pageOptions = { limit: options.limit, lineNumbers: options.lineNumbers, budgetBytes, subject: path.absolute };
     let totalLines: number | null = null;
+    let contentMd5: string | null = null;
     if (size <= this.limits.fileBytes) {
       // A file within the read limit is read whole in one request, so its lines are numbered and counted
       // from a single version of it; stitching ranges could join bytes of two versions.
@@ -630,6 +640,7 @@ export class FileTools {
           throw shrankDuringTail(path, `is now ${size} bytes, before byte ${beforeByte}`);
         window = { bytes: whole.bytes.subarray(0, beforeByte ?? size), start: 0, firstLine: 1 };
         totalLines = countLines(whole.bytes);
+        contentMd5 = md5Hex(whole.bytes);
       }
       // A file that grew past the limit meanwhile keeps the first read, uncounted.
     }
@@ -653,6 +664,7 @@ export class FileTools {
       sizeBytes: size,
       etag: metadata.etag,
       lastModified: metadata.lastModified,
+      ...(contentMd5 === null ? {} : { contentMd5 }),
       startByte: page.startByte,
       endByte: page.endByte,
       startLine,
@@ -687,6 +699,8 @@ export class FileTools {
       throw changedDuringRead(path);
     const nextOffset = offset + read.bytes.byteLength;
     const more = totalBytes !== null ? nextOffset < totalBytes : read.bytes.byteLength === chunkBytes;
+    // Chunks are served statelessly, so only a file read whole in one chunk has a guard value.
+    const whole = offset === 0 && !more && totalBytes === read.bytes.byteLength;
     const result = {
       resultKind: "file",
       path: path.absolute,
@@ -695,6 +709,7 @@ export class FileTools {
       sizeBytes: totalBytes ?? nextOffset,
       etag: read.metadata.etag,
       lastModified: read.metadata.lastModified,
+      ...(whole ? { contentMd5: md5Hex(read.bytes) } : {}),
       offsetBytes: offset,
       truncated: more,
       ...(more
@@ -1352,6 +1367,28 @@ function excludedReport(prefixes: readonly string[]): { excluded?: { count: numb
   return {
     excluded: { count: unique.length, directories: unique.slice(0, EXCLUDED_REPORTED).map(absoluteFromKey) },
   };
+}
+
+/** Incremental MD5 of a streamed body that yields a value only when exactly the declared bytes arrived. */
+class ContentHash {
+  private readonly hash = createHash("md5");
+  private received = 0;
+
+  constructor(private readonly declaredBytes: number) {}
+
+  update(chunk: Uint8Array): void {
+    this.received += chunk.byteLength;
+    this.hash.update(chunk);
+  }
+
+  /**
+   * The hex digest, once.
+   *
+   * @returns The MD5 when the bytes seen match the declared size, else null
+   */
+  digest(): string | null {
+    return this.received === this.declaredBytes ? this.hash.digest("hex") : null;
+  }
 }
 
 /**

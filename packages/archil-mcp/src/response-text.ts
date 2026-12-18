@@ -888,6 +888,7 @@ function renderTextFile(result: Result): string {
   lines.push(size === undefined ? range : `${range}, ${size}`);
   const etag = str(result, "etag");
   if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  lines.push(...contentMd5Line(result));
   const modified = str(result, "lastModified");
   if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
   if (result.truncated === true) lines.push(...fileContinuationLines(result));
@@ -928,7 +929,7 @@ function renderTailPage(result: Result): string {
   if (etag !== undefined) seen.push(`ETag ${etag}`);
   const modified = str(result, "lastModified");
   if (modified !== undefined) seen.push(`modified ${modified}`);
-  const lines = [`Path: ${path}`, `${where}: ${range}`, `Read at: ${seen.join(", ")}`];
+  const lines = [`Path: ${path}`, `${where}: ${range}`, `Read at: ${seen.join(", ")}`, ...contentMd5Line(result)];
   const previous = isObj(result.previous) ? result.previous : undefined;
   if (previous !== undefined) {
     const beforeByte = num(previous, "beforeByte");
@@ -980,6 +981,7 @@ function renderBase64File(result: Result): string {
   else lines.push(`Base64: bytes ${offset}-${offset + chunkBytes - 1} of ${size}`);
   const etag = str(result, "etag");
   if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  lines.push(...contentMd5Line(result));
   const modified = str(result, "lastModified");
   if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
   const token = str(result, "continuationToken");
@@ -999,6 +1001,7 @@ function renderWrittenFile(result: Result): string {
   const lines = [`Wrote ${bytesPhrase(size)} to ${path}${mode === undefined ? "" : `; ${formatMode(mode)}`}`];
   const etag = str(result, "etag");
   if (etag !== null && etag !== undefined) lines.push(`ETag: ${etag}`);
+  lines.push(...contentMd5Line(result));
   return lines.join("\n");
 }
 
@@ -1027,7 +1030,19 @@ function renderEditFile(result: Result): string {
   const etag = str(result, "etag");
   if (etag !== null && etag !== undefined) bits.push(`ETag: ${etag}`);
   if (bits.length > 0) lines.push(bits.join("; "));
+  lines.push(...contentMd5Line(result));
   return lines.join("\n");
+}
+
+/**
+ * The line naming a file's content MD5, the value expectedEtag takes.
+ *
+ * @param result - A read or write result
+ * @returns `Content MD5: <hex>` when the result carries one, else nothing
+ */
+function contentMd5Line(result: Result): string[] {
+  const md5 = str(result, "contentMd5");
+  return md5 === undefined ? [] : [`Content MD5: ${md5}`];
 }
 
 function renderStatFile(result: Result): string {
