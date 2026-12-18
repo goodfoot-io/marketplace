@@ -10,6 +10,7 @@ import {
   MAX_CHECKOUT_PATHS,
   normalizeCheckoutPaths,
   renderHolders,
+  requestedPathsText,
 } from "../src/checkout.js";
 import { DomainError } from "../src/errors.js";
 
@@ -148,5 +149,17 @@ describe("renderHolders", () => {
 
   it("says another client when no holder could be identified", () => {
     expect(renderHolders({ holders: [], otherClients: 0 }, 5)).toEqual({ text: "another client", terminate: "" });
+  });
+});
+
+describe("requestedPathsText", () => {
+  it("names every path that fits, quoted as spelled", () => {
+    expect(requestedPathsText(["./a/", "b"])).toBe('"./a/", "b"');
+  });
+
+  it("always names the first path and counts the rest once the budget is spent", () => {
+    const long = Array.from({ length: 6 }, (_, index) => `p${index}/${"s".repeat(189)}`);
+    expect(requestedPathsText(long)).toBe(`${JSON.stringify(long[0])} and 5 more paths`);
+    expect(requestedPathsText([`a${"x".repeat(150)}`, `b${"x".repeat(150)}`])).toMatch(/ and 1 more path$/u);
   });
 });

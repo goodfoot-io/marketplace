@@ -40,6 +40,7 @@ import {
   normalizeCheckoutPaths,
   overlaps,
   renderHolders,
+  requestedPathsText,
 } from "./checkout.js";
 import {
   CHECKOUTS_SHOWN,
@@ -1534,7 +1535,8 @@ export class ExecutionManager {
    * provider does not say which path failed, so each requested path is
    * checked on the disk in parallel, briefly; only a path found definitely
    * missing is named, and a path that could not be checked is never
-   * claimed missing.
+   * claimed missing. Path lists name the first few and count the rest, so
+   * the recovery fits the error bound.
    *
    * @param record - Serverless execution whose mount initialization failed with checkout paths
    * @param detail - The provider's failure text, kept at the end of the message
@@ -1555,8 +1557,8 @@ export class ExecutionManager {
             ),
       ),
     );
-    const spelled = (index: number): string =>
-      JSON.stringify(record.checkoutRequested[index] ?? record.checkoutPaths[index]);
+    const requested = (index: number): string => record.checkoutRequested[index] ?? record.checkoutPaths[index] ?? "";
+    const spelled = (index: number): string => JSON.stringify(requested(index));
     const missing = found.flatMap((exists, index) => (exists === false ? [index] : []));
     const unchecked = found.flatMap((exists, index) => (exists === undefined ? [index] : []));
     const provider = ` Archil said: ${detail}`;
@@ -1566,14 +1568,14 @@ export class ExecutionManager {
       const others = rest === 0 ? "" : ` (${rest} more requested path${rest === 1 ? " is" : "s are"} missing too)`;
       return {
         message: `Archil could not set up the checkout: ${spelled(first)} does not exist on the disk${others}. ${MISSING_CHECKOUT_RECOVERY}${provider}`,
-        path: record.checkoutRequested[first] ?? record.checkoutPaths[first] ?? "",
+        path: requested(first),
       };
     }
-    const all = record.checkoutPaths.map((_, index) => spelled(index)).join(", ");
+    const all = requestedPathsText(record.checkoutPaths.map((_, index) => requested(index)));
     const check =
       unchecked.length === 0
         ? "and every requested path exists on the disk"
-        : `and whether ${unchecked.map(spelled).join(", ")} ${unchecked.length === 1 ? "exists" : "exist"} could not be checked; check with stat_file, and if one is missing, ${MISSING_CHECKOUT_RECOVERY.charAt(0).toLowerCase()}${MISSING_CHECKOUT_RECOVERY.slice(1)}`;
+        : `and whether ${requestedPathsText(unchecked.map(requested))} ${unchecked.length === 1 ? "exists" : "exist"} could not be checked; check with stat_file, and if one is missing, ${MISSING_CHECKOUT_RECOVERY.charAt(0).toLowerCase()}${MISSING_CHECKOUT_RECOVERY.slice(1)}`;
     return {
       message: `Archil could not set up the checkout of ${all}; it did not name a path, ${check}${unchecked.length === 0 ? "." : ""}${provider}`,
     };
@@ -1581,7 +1583,7 @@ export class ExecutionManager {
 
   /**
    * The start error of a checkout that could not be acquired: the requested
-   * paths as the caller spelled them, who holds the overlapping checkouts,
+   * paths as the caller spelled them (the first few, the rest counted), who holds the overlapping checkouts,
    * what the caller can do, then the overlapping checkout paths. The
    * provider's or guest's own text names raw inode and client IDs, so it goes
    * to the `checkout.conflict` event only.
@@ -1602,8 +1604,8 @@ export class ExecutionManager {
     const named = record.checkoutPaths
       .map((path, index) => ({ path, requested: record.checkoutRequested[index] ?? path }))
       .filter(({ path }) => blocked.size === 0 || blocked.has(path))
-      .map(({ requested }) => JSON.stringify(requested));
-    const subject = `${named.length === 1 ? "Checkout path" : "Checkout paths"} ${named.join(", ")}`;
+      .map(({ requested }) => requested);
+    const subject = `${named.length === 1 ? "Checkout path" : "Checkout paths"} ${requestedPathsText(named)}`;
     const shown = listed.slice(0, CONFLICT_BLOCKERS_SHOWN).map((path) => {
       const state = checkouts.get(path);
       const notes = [...(state?.orphaned ? ["orphaned"] : []), ...(state?.pending ? ["pending"] : [])];

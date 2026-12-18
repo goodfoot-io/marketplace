@@ -1335,4 +1335,36 @@ describe("holder naming boundaries", () => {
     expect(message).toMatch(/^Checkout path "project" overlaps a checkout held by another client\. /u);
     expect(message).not.toContain("other clients");
   });
+
+  const longPaths = Array.from({ length: 6 }, (_, index) => `p${index}/${"s".repeat(189)}`);
+
+  it("keeps the conflict recovery whole when many long paths are requested", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("conflict", "delegation held by another client");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: longPaths }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).not.toMatch(/\(truncated\)$/u);
+    expect(message).toContain("held by another client.");
+    expect(message).toContain(
+      "Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it.",
+    );
+    expect(message).toContain(JSON.stringify(longPaths[0]));
+    expect(message).toMatch(/ and \d more paths overlap/u);
+  });
+
+  it("keeps the missing-checkout recovery whole when many long paths are requested", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("invalid", "container_failed: Exec failed: initialization failed");
+    };
+    const result = await h.manager.execCommand(execInput({ checkoutPaths: longPaths }));
+    const message = (result.startError as { message: string }).message;
+    expect(message).not.toMatch(/\(truncated\)$/u);
+    expect(message).toContain(
+      "check with stat_file, and if one is missing, create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.",
+    );
+    expect(message).toMatch(/Archil said: container_failed: Exec failed: initialization failed$/u);
+  });
 });

@@ -164,6 +164,34 @@ export function renderHolders(report: HolderReport, limit: number): RenderedHold
   return { text, terminate };
 }
 
+/** Most UTF-8 bytes of requested paths one start error names before it counts the rest; the first is always named. */
+const REQUESTED_PATHS_BYTES = 240;
+
+/**
+ * Requested checkout paths as a start error names them: each as the caller
+ * spelled it, JSON-quoted, while they fit {@link REQUESTED_PATHS_BYTES}
+ * (always the first), then a count of the rest. Sixteen paths of up to 200
+ * characters each, which a call may name, would otherwise push the holders
+ * and the recovery past the 900-byte error bound. A path is never cut,
+ * since half a path reads like a real one.
+ *
+ * @param spelled - The paths as the caller spelled them, in order
+ * @returns The named paths joined with commas, and `and N more path(s)` when some are left out
+ */
+export function requestedPathsText(spelled: readonly string[]): string {
+  const shown: string[] = [];
+  let bytes = 0;
+  for (const path of spelled) {
+    const quoted = JSON.stringify(path);
+    const next = bytes + (shown.length === 0 ? 0 : 2) + Buffer.byteLength(quoted, "utf8");
+    if (shown.length > 0 && next > REQUESTED_PATHS_BYTES) break;
+    shown.push(quoted);
+    bytes = next;
+  }
+  const rest = spelled.length - shown.length;
+  return rest === 0 ? shown.join(", ") : `${shown.join(", ")} and ${rest} more path${rest === 1 ? "" : "s"}`;
+}
+
 function holderPhrase(holder: CheckoutHolder): string {
   const label = holder.label === undefined ? "" : ` "${holder.label}"`;
   const notes = [`${holder.status} for ${holder.runningSeconds} s`];
