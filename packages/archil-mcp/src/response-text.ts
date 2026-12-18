@@ -26,6 +26,32 @@ export const GREP_EMPTY_MATCHES = "No matches";
 export const LIST_EMPTY_EXECUTIONS = "Executions: none";
 /** Header used when list_processes has executions. */
 export const LIST_EXECUTIONS_HEADER = "Executions:";
+/**
+ * What a caller should do about each durability state short of its expected
+ * outcome, appended after ` — ` to the compact `Durability` line.
+ */
+export const DURABILITY_ACTIONS: Readonly<Record<"pending" | "unverified" | "failed", string>> = Object.freeze({
+  pending: 'read again with the cursor on line 1; until: "exit" waits for it',
+  unverified:
+    "files this command wrote may be incomplete; check them with stat_file or read_file before relying on them",
+  failed: "some of its writes are missing; check the files and write them again before relying on them",
+});
+
+/**
+ * Render the first line of a `list_processes` result without an operation lookup.
+ *
+ * @param serverInstanceId - This server instance, whose executions are listed
+ * @param listed - Entries on this page
+ * @param hidden - Retained executions left out only because completed runs were not asked for
+ * @returns The header line
+ * @throws {Error} Always, until implemented
+ */
+export function renderListingHeader(serverInstanceId: string, listed: number, hidden: number): string {
+  void serverInstanceId;
+  void listed;
+  void hidden;
+  throw new Error("Not Implemented");
+}
 
 /**
  * Render one tool result as plain text.

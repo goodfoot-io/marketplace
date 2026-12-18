@@ -77,7 +77,7 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   ],
   ["exec_command", "checkoutWaitSeconds", ["DELEGATION_CONFLICT", "timeoutSeconds", "300"]],
   ["exec_command", "operationId", ["list_processes", "changes state", "OPERATION_CONFLICT"]],
-  ["exec_command", "label", ["list_processes", "verbose", "not in compact results"]],
+  ["exec_command", "label", ["list_processes", "verbose", "first line of compact results"]],
   ["exec_command", "env", ["PATH", "refused", "export PATH", "path setting"]],
   [
     "edit_file",

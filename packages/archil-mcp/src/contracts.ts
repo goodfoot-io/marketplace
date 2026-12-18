@@ -104,7 +104,7 @@ const outputCursor = z
   .max(4096)
   .optional()
   .describe(
-    'Cursor to continue from, usually the previous result\'s Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead.',
+    'Cursor to continue from, usually the one on the latest result\'s first line. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead.',
   );
 const readFrom = z
   .enum(["start", "end"])
@@ -216,7 +216,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(128)
           .optional()
           .describe(
-            "Short label shown in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; not in compact results.",
+            "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder.",
           ),
         cwd: z
           .string()
@@ -637,7 +637,7 @@ const startingForSeconds = z
   .min(0)
   .optional()
   .describe(
-    "Present while status is starting and the start has taken 30 seconds or more: seconds since the execution was accepted. Archil has not confirmed that the command started, so a start this slow is likely a provider fault rather than a bad request.",
+    "Present while status is starting and the start has taken 30 seconds or more: seconds since the execution was accepted. Archil has not confirmed that the command started.",
   );
 /**
  * State fields of the default, compact execution page and listing entry, in
@@ -667,20 +667,51 @@ const compactState = {
   durability: durabilityState.optional(),
   outputLoss: outputLoss.optional(),
   totalOutputBytes: count,
+  resting: z
+    .literal(true)
+    .optional()
+    .describe("Present when nothing more will change for this execution without a new request."),
+  quietSeconds: z
+    .number()
+    .min(0)
+    .optional()
+    .describe("Present while running: seconds since output last arrived, or since the start when none has."),
+  outputSeen: z.boolean().optional().describe("Present while running: whether any output has arrived."),
+  operationId: z.string().optional(),
 };
+/** What a run got: present on the first result a caller gets for it and on every listing entry. */
+const resources = z.object({ vcpuCount: z.number().int(), memSizeMib: z.number().int() }).strict();
 const unreadBytes = count
   .optional()
   .describe("Retained bytes after this page that it did not return; pass nextCursor to read them.");
 const skippedBytes = count
   .optional()
   .describe('Retained bytes before this page that it did not return; from: "start" reads them.');
+const compactOutput = z.array(z.object({ stream: outputStream, data: z.string() }).strict());
 const compactPage = {
   ...compactState,
+  resources: resources.optional(),
+  waitedSeconds: z
+    .number()
+    .min(0)
+    .optional()
+    .describe("Present while starting or running: seconds this call waited before answering."),
   skippedBytes,
   unreadBytes,
+  shownFrom: count.optional().describe("Transcript position of the first byte of the page."),
+  shownTo: count.optional().describe("Transcript position just past the head page; nextCursor continues from it."),
+  outputEnd: count.optional().describe("Transcript position just past the latest retained byte."),
+  outputStart: count
+    .optional()
+    .describe("Transcript position of the earliest retained byte; above zero once output was dropped."),
   hasMoreOutput: z.boolean(),
   nextCursor: z.string(),
-  output: z.array(z.object({ stream: outputStream, data: z.string() }).strict()),
+  output: compactOutput,
+  tail: z
+    .object({ from: count, to: count, output: compactOutput, lineBreakAdded: z.boolean() })
+    .strict()
+    .optional()
+    .describe("The end of an ended run's output, carried on a first look whose head page leaves bytes unread."),
 };
 
 /**
@@ -693,6 +724,7 @@ const compactSummary = z
     label: z.string().optional(),
     commandSummary: z.string(),
     ...compactState,
+    resources: resources.optional(),
   })
   .strict();
 
@@ -707,7 +739,7 @@ const executionSummary = {
   label: z.string().nullable(),
   commandSummary: z.string(),
   cwd: z.string(),
-  resources: z.object({ vcpuCount: z.number().int(), memSizeMib: z.number().int() }).strict(),
+  resources,
   createdAt: z.string(),
   startedAt: z.string().nullable(),
   exitedAt: z.string().nullable(),
@@ -759,6 +791,7 @@ const compactExecution = z
   .object({
     resultKind: z.literal("execution"),
     executionId: z.string(),
+    label: z.string().optional(),
     replayed: z.literal(true).optional(),
     ...compactPage,
   })
@@ -769,6 +802,7 @@ const compactInput = z
   .object({
     resultKind: z.literal("input"),
     executionId: z.string(),
+    label: z.string().optional(),
     writeId: z.string(),
     deliveryStatus,
     replayed: z.literal(true).optional(),
@@ -833,6 +867,9 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
         )
         .strict()
         .optional(),
+      hiddenCompleted: count
+        .optional()
+        .describe("Retained executions left out only because includeCompleted is false; present when above zero."),
       executions: z.array(entry),
       operation: z
         .object({

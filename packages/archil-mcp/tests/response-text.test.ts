@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import { signalExitReason, signalledExitReason } from "../src/execution-manager.js";
-import { renderResult, renderStatusLine } from "../src/response-text.js";
+import { DURABILITY_ACTIONS, renderListingHeader, renderResult, renderStatusLine } from "../src/response-text.js";
 import { resultBytes, textBytes } from "../src/result-budget.js";
 import { parseToolText } from "./live/plain-text.js";
 
@@ -1360,3 +1360,295 @@ describe("budget accounting", () => {
     expect(resultBytes(result)).toBeGreaterThan(text.length - 1);
   });
 });
+
+describe("result headers", () => {
+  const HANDLE = `Execution ${EXECUTION_ID} is the handle for this run; `;
+  const NEXT = `next: read_process executionId=${EXECUTION_ID} cursor=${CURSOR}`;
+  const END_CALL = `end: read_process executionId=${EXECUTION_ID} from: "end"`;
+  const firstLine = (result: Record<string, unknown>): string => renderResult(result).split("\n")[0] ?? "";
+
+  it.skip.each([
+    ["starting", { status: "starting", exitCode: null }, `${NEXT} (until: "exit" waits for the end)`],
+    ["running", { status: "running", exitCode: null }, `${NEXT} (until: "exit" waits for the end)`],
+    [
+      "ended but still settling",
+      { durability: { status: "pending", detail: "Not yet known." } },
+      `${NEXT} (until: "exit" waits for the final state)`,
+    ],
+    [
+      "resting with output after the page unread",
+      { resting: true, unreadBytes: 40, hasMoreOutput: true },
+      `final result; the rest: read_process executionId=${EXECUTION_ID} cursor=${CURSOR}`,
+    ],
+    ["resting after a head page that holds everything", { resting: true }, "final result; nothing after this page"],
+    [
+      "resting after a read of the end",
+      { resting: true, skippedBytes: 900, shownFrom: 900, shownTo: 1000, outputEnd: 1000, outputStart: 0 },
+      "final result; nothing after this page",
+    ],
+  ])("names the next call or the final result when %s", (_name, extra, ending) => {
+    const result = execution(extra);
+    expect(firstLine(result)).toBe(`${HANDLE}${ending}`);
+    const text = renderResult(result);
+    expect(text).not.toContain("Next cursor");
+    expect(text.split(CURSOR).length).toBeLessThanOrEqual(2);
+  });
+
+  it.skip("puts the label and the replay on the handle line", () => {
+    expect(firstLine(execution({ label: "build", replayed: true, resting: true }))).toBe(
+      `Execution ${EXECUTION_ID} (label: build) (replayed) is the handle for this run; final result; nothing after this page`,
+    );
+  });
+
+  it.skip("opens a write_stdin result with the handle line, then the input line", () => {
+    const text = renderResult({
+      resultKind: "input",
+      executionId: EXECUTION_ID,
+      writeId: "w1",
+      deliveryStatus: "handedOff",
+      ...compactState({ stdinOpen: true, elapsedSeconds: 0.7 }),
+    });
+    expect(text.split("\n").slice(0, 2)).toEqual([
+      `${HANDLE}${NEXT} (until: "exit" waits for the end)`,
+      "Input w1 handed off; still running (0.7s elapsed), stdin open",
+    ]);
+  });
+
+  it.skip("shows the run's resources and operationId on a Run line, and only when the result carries them", () => {
+    const facts = { operationId: "op-5f1c", resources: { vcpuCount: 2, memSizeMib: 4096 } };
+    const first = renderResult(execution({ resting: true, ...facts })).split("\n");
+    expect(first[2]).toBe("Run: 2 vCPU, 4096 MiB; operationId op-5f1c");
+    expect(renderResult(execution({ resting: true }))).not.toContain("Run:");
+    // A compact result with an operationId stays compact.
+    expect(renderResult(execution({ resting: true, ...facts }))).not.toContain("Record:");
+    const listing = renderResult({
+      resultKind: "listing",
+      serverInstanceId: "srv-1",
+      executions: [
+        { executionId: "exe-1", commandSummary: "make", ...compactState({ status: "exited", exitCode: 0 }), ...facts },
+      ],
+    });
+    expect(listing.split("\n").slice(1)).toEqual([
+      "- exe-1: make",
+      "  exited with code 0 in 2s",
+      "  Run: 2 vCPU, 4096 MiB; operationId op-5f1c",
+    ]);
+  });
+
+  it.skip.each([
+    [
+      "bytes after the page unread",
+      { unreadBytes: 73728, shownFrom: 0, shownTo: 24576, outputEnd: 98304, outputStart: 0 },
+      `Shown: bytes 0–24576 of 98304; 73728 bytes after are unread; rest: the call on line 1; ${END_CALL}`,
+    ],
+    [
+      "earlier bytes skipped",
+      { skippedBytes: 30000, shownFrom: 30000, shownTo: 30412, outputEnd: 30412, outputStart: 0 },
+      'Shown: bytes 30000–30412 of 30412; the 30000 earlier bytes are not shown (from: "start" reads them)',
+    ],
+    [
+      "output dropped before the retained start",
+      { shownFrom: 1048576, shownTo: 1073152, outputEnd: 1073152, outputStart: 1048576 },
+      "Shown: bytes 1048576–1073152 of 1073152; output before byte 1048576 was dropped (see Output loss)",
+    ],
+    [
+      "skipped and dropped together",
+      { skippedBytes: 11424, shownFrom: 1060000, shownTo: 1073152, outputEnd: 1073152, outputStart: 1048576 },
+      'Shown: bytes 1060000–1073152 of 1073152; the 11424 earlier retained bytes are not shown (from: "start" reads them); output before byte 1048576 was dropped (see Output loss)',
+    ],
+  ])("states the window when %s", (_name, extra, line) => {
+    const lines = renderResult(execution({ resting: true, ...extra })).split("\n");
+    expect(lines).toContain(line);
+  });
+
+  it.skip("prints no window line for a cursor page that starts past byte 0 and holds the rest", () => {
+    const text = renderResult(
+      execution({ resting: true, shownFrom: 4096, shownTo: 8000, outputEnd: 8000, outputStart: 0 }),
+    );
+    expect(text).not.toContain("Shown:");
+    expect(text).not.toContain("earlier");
+  });
+
+  it.skip("announces the tail marker on the window line and puts it on its own line", () => {
+    const base = {
+      resting: true,
+      unreadBytes: 13843,
+      hasMoreOutput: true,
+      shownFrom: 0,
+      shownTo: 18432,
+      outputEnd: 32275,
+      outputStart: 0,
+    };
+    const ended = renderResult(
+      execution({
+        ...base,
+        output: [{ stream: "stdout", data: "head\n" }],
+        tail: { from: 26131, to: 32275, output: [{ stream: "stdout", data: "tail\n" }], lineBreakAdded: false },
+      }),
+    );
+    expect(ended).toContain(
+      `Shown: bytes 0–18432 of 32275, then the last 6144 bytes (26131–32275) after the "[… 7699 bytes not shown …]" marker; rest: the call on line 1; ${END_CALL}`,
+    );
+    expect(ended.endsWith("Output:\nhead\n[… 7699 bytes not shown …]\ntail\n")).toBe(true);
+    const midLine = renderResult(
+      execution({
+        ...base,
+        output: [{ stream: "stdout", data: "head without newline" }],
+        tail: { from: 26131, to: 32275, output: [{ stream: "stdout", data: "tail\n" }], lineBreakAdded: true },
+      }),
+    );
+    expect(midLine).toContain('after the "[… 7699 bytes not shown; line break added …]" marker');
+    expect(
+      midLine.endsWith("Output:\nhead without newline\n[… 7699 bytes not shown; line break added …]\ntail\n"),
+    ).toBe(true);
+  });
+
+  it.skip("labels each stream of the tail after the marker when streams are interleaved", () => {
+    const text = renderResult(
+      execution({
+        resting: true,
+        unreadBytes: 100,
+        shownFrom: 0,
+        shownTo: 300,
+        outputEnd: 600,
+        outputStart: 0,
+        output: [{ stream: "stdout", data: "out\n" }],
+        tail: { from: 500, to: 600, output: [{ stream: "stderr", data: "err\n" }], lineBreakAdded: false },
+      }),
+    );
+    expect(text.endsWith("Output:\n[stdout]\nout\n[… 200 bytes not shown …]\n[stderr]\nerr\n")).toBe(true);
+  });
+
+  it.skip("says how long a running call waited and how long the command has been quiet", () => {
+    const running = execution({
+      status: "running",
+      exitCode: null,
+      elapsedSeconds: 42,
+      waitedSeconds: 10,
+      quietSeconds: 31.2,
+      outputSeen: true,
+    });
+    expect(renderResult(running).split("\n")[1]).toBe(
+      "Running for 42s; waited 10s; quiet for 31.2s (output redirected to a file is not shown here; read_file reads it)",
+    );
+    const silent = execution({
+      status: "running",
+      exitCode: null,
+      elapsedSeconds: 5,
+      waitedSeconds: 5,
+      quietSeconds: 5,
+      outputSeen: false,
+    });
+    expect(renderResult(silent).split("\n")[1]).toBe(
+      "Running for 5s; waited 5s; no output yet (output redirected to a file is not shown here; read_file reads it)",
+    );
+    expect(renderStatusLine({ status: "running", elapsedSeconds: 42, quietSeconds: 31.2, outputSeen: true })).toBe(
+      "Running for 42s; quiet for 31.2s",
+    );
+  });
+
+  it.skip("heads a listing with this server instance, the count and the completed runs it hides", () => {
+    expect(renderListingHeader("srv-1", 0, 0)).toBe("Executions on this server instance (srv-1): none");
+    expect(renderListingHeader("srv-1", 2, 0)).toBe("Executions on this server instance (srv-1): 2 listed");
+    expect(renderListingHeader("srv-1", 0, 3)).toBe(
+      "Executions on this server instance (srv-1): none; 3 completed hidden (includeCompleted: true)",
+    );
+    expect(renderResult({ resultKind: "listing", serverInstanceId: "srv-1", executions: [], hiddenCompleted: 3 })).toBe(
+      "Executions on this server instance (srv-1): none; 3 completed hidden (includeCompleted: true)",
+    );
+    const running = renderResult({
+      resultKind: "listing",
+      serverInstanceId: "srv-1",
+      hiddenCompleted: 1,
+      executions: [
+        {
+          executionId: "exe-1",
+          label: "build",
+          commandSummary: "yarn test",
+          ...compactState({ elapsedSeconds: 42, quietSeconds: 31.2, outputSeen: true, totalOutputBytes: 18213 }),
+        },
+      ],
+    });
+    expect(running.split("\n")).toEqual([
+      "Executions on this server instance (srv-1): 1 listed; 1 completed hidden (includeCompleted: true)",
+      "- exe-1 (build): yarn test",
+      "  running for 42s, quiet for 31.2s, 18213 bytes output",
+    ]);
+    const lookup = (status: string) =>
+      renderResult({
+        resultKind: "listing",
+        serverInstanceId: "srv-1",
+        executions: [],
+        operation: { operationId: "op-1", status },
+      });
+    expect(lookup("notFound")).toBe(
+      "Operation op-1: not found on this server instance (a missing record does not prove the command never ran)",
+    );
+    expect(lookup("expired")).toBe(
+      "Operation op-1: expired on this server instance (its record was discarded; this does not prove the command never ran)",
+    );
+  });
+
+  it.skip("states what a start outcome means without guessing a cause", () => {
+    expect(renderStatusLine({ status: "starting", elapsedSeconds: 31, startingForSeconds: 31 })).toBe(
+      "Still starting after 31s",
+    );
+    expect(
+      renderStatusLine({
+        status: "failedToStart",
+        exitCode: null,
+        elapsedSeconds: 0.4,
+        startError: { code: "PROVIDER_REJECTED", message: "bad image" },
+      }),
+    ).toBe("Failed to start: PROVIDER_REJECTED — bad image; the command did not run");
+    expect(
+      renderStatusLine({
+        status: "unknown",
+        exitCode: null,
+        elapsedSeconds: 3,
+        exitReason: "The connection closed before Archil confirmed the start.",
+        operationId: "op-7",
+      }),
+    ).toBe(
+      "Outcome unknown after 3s: The connection closed before Archil confirmed the start; the command may have run — look it up with list_processes operationId=op-7 before running it again",
+    );
+  });
+
+  it.skip("appends what to do to each durability state that needs it, in results, listings and verbose records", () => {
+    const states = [
+      ["pending", "Not yet known."],
+      ["unverified", "The command was stopped before completing."],
+      ["failed", "Archil reported a commit failure."],
+    ] as const;
+    for (const [status, detail] of states) {
+      const compact = renderResult(execution({ durability: { status, detail } }));
+      expect(compact).toContain(`Durability ${status}: ${lowerArticle(detail)} — ${DURABILITY_ACTIONS[status]}`);
+      const listing = renderResult({
+        resultKind: "listing",
+        serverInstanceId: "srv-1",
+        executions: [
+          { executionId: "exe-1", commandSummary: "make", ...compactState({ durability: { status, detail } }) },
+        ],
+      });
+      expect(listing).toContain(`  Durability ${status}: ${lowerArticle(detail)} — `);
+      expect(listing).not.toContain("cursor on line 1");
+    }
+    expect(DURABILITY_ACTIONS.pending).toBe('read again with the cursor on line 1; until: "exit" waits for it');
+    expect(
+      renderResult(
+        execution({
+          serverInstanceId: "srv-1",
+          operationId: "op-1",
+          durability: { status: "pending", detail: "Not yet known." },
+        }),
+      ),
+    ).toContain(
+      'Durability pending: Not yet known. — read again with the latest Next cursor; until: "exit" waits for it',
+    );
+    expect(renderResult(execution({ durability: { status: "confirmed", detail: "Confirmed." } }))).not.toContain(" — ");
+  });
+});
+
+function lowerArticle(text: string): string {
+  return text.replace(/^(The|A|An) /u, (article) => article.toLowerCase());
+}

@@ -193,6 +193,10 @@ export function signalExitReason(code: number, killedSelf = false): string | nul
  */
 const SENDS_SIGNALS = /(?:^|[\s;&|(){}`])\\?(?:[^\s;&|(){}`]*\/)?(?:kill|pkill|killall)(?=[\s;&|)]|$)/u;
 const HEAD_BYTES = 512;
+/** Largest tail preview an ended run's first page carries. */
+export const TAIL_MAX_BYTES = 8192;
+/** Smallest tail preview worth carrying; a page whose quarter is smaller carries none. */
+export const TAIL_MIN_BYTES = 256;
 /** How much of the end of a command's error output is kept to look for Archil's commit notice. */
 const ERROR_TAIL_BYTES = 2048;
 /**
@@ -373,6 +377,15 @@ interface PageRequest {
   verbose: boolean;
   /** The wait limit that applied to the call, reported in verbose results. */
   effectiveWait: number;
+  /** When the call building this page began, in epoch milliseconds; compact results report the wait since. */
+  calledAt: number;
+  /** Report the run's resources and operationId, as the first result a caller gets for a run does. */
+  runFacts: boolean;
+  /**
+   * Whether an ended run's first page may carry the end of its output as a
+   * tail preview; false for write_stdin, whose page answers one input.
+   */
+  tailPreview: boolean;
 }
 
 /** Where a response's output page begins, captured when the call starts. */
@@ -392,6 +405,11 @@ export interface ReadOptions {
    * quiet, so the shell can stream output while it arrives.
    */
   returnOnFirstOutput?: boolean;
+  /**
+   * Report the run's resources and operationId, for a reader whose result is
+   * the first one its caller sees for the run, such as a completed task.
+   */
+  runFacts?: boolean;
 }
 
 export interface ManagerConfig {
@@ -544,10 +562,11 @@ export class ExecutionManager {
    * @returns The inline result, or the execution now bound to a task
    */
   async execCommandOrTask(input: ExecInput, signal?: AbortSignal): Promise<ExecOutcome> {
+    const calledAt = Date.now();
     const { record, effectiveWait, replayed } = await this.admit(input, signal);
     const inline = (): ExecOutcome => ({
       kind: "result",
-      result: this.view(record, this.firstPage(record, input, effectiveWait), replayed),
+      result: this.view(record, this.firstPage(record, input, effectiveWait, calledAt), replayed),
     });
     if (record.stdinRequested || this.resting(record) || signal?.aborted === true) return inline();
     const { executionId } = record;
@@ -706,8 +725,9 @@ export class ExecutionManager {
   // ── exec_command ─────────────────────────────────────────────────────────
 
   async execCommand(input: ExecInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const calledAt = Date.now();
     const { record, effectiveWait, replayed } = await this.admit(input, signal);
-    return this.view(record, this.firstPage(record, input, effectiveWait), replayed);
+    return this.view(record, this.firstPage(record, input, effectiveWait, calledAt), replayed);
   }
 
   /**
@@ -953,9 +973,10 @@ export class ExecutionManager {
    * @param record - Execution just started or replayed
    * @param input - The exec_command arguments
    * @param effectiveWait - The wait limit that applied to the call
+   * @param calledAt - When the exec_command call began, in epoch milliseconds
    * @returns The page request for the first result
    */
-  private firstPage(record: ExecutionRecord, input: ExecInput, effectiveWait: number): PageRequest {
+  private firstPage(record: ExecutionRecord, input: ExecInput, effectiveWait: number, calledAt: number): PageRequest {
     return {
       position: record.transcript.earliest,
       tail: false,
@@ -964,6 +985,9 @@ export class ExecutionManager {
       raw: input.raw,
       verbose: input.verbose,
       effectiveWait,
+      calledAt,
+      runFacts: true,
+      tailPreview: true,
     };
   }
 
@@ -2148,6 +2172,7 @@ export class ExecutionManager {
   // ── input ────────────────────────────────────────────────────────────────
 
   async writeStdin(input: WriteInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const calledAt = Date.now();
     const record = this.lookup(input.executionId);
     const limits = this.deps.config.limits;
     const bytes = decodeContent(input.data, input.encoding);
@@ -2176,7 +2201,7 @@ export class ExecutionManager {
           throw new DomainError("WRITE_CONFLICT", `writeId ${input.writeId} was used with different input.`, {
             context: { executionId: record.executionId },
           });
-        return this.respondToWrite(record, existing, true, input, start, signal);
+        return this.respondToWrite(record, existing, true, input, { ...start, calledAt }, signal);
       }
     }
     if (!record.stdinRequested)
@@ -2224,7 +2249,7 @@ export class ExecutionManager {
     while (!write.settled && Date.now() < deadline)
       await this.waitFor(record, deadline - Date.now(), undefined, () => write.settled);
     this.trimWrites(record);
-    return this.respondToWrite(record, write, false, input, start, signal);
+    return this.respondToWrite(record, write, false, input, { ...start, calledAt }, signal);
   }
 
   /**
@@ -2235,7 +2260,7 @@ export class ExecutionManager {
    * @param write - The write being reported, new or replayed
    * @param replayed - Whether a repeated writeId matched this write
    * @param input - The write_stdin arguments
-   * @param start - Transcript position the page starts at
+   * @param start - Transcript position the page starts at, and when the call began
    * @param signal - Request abort signal; aborting ends only the wait
    * @returns The input result
    */
@@ -2244,7 +2269,7 @@ export class ExecutionManager {
     write: WriteRecord,
     replayed: boolean,
     input: WriteInput,
-    start: PageOrigin,
+    start: PageOrigin & { calledAt: number },
     signal: AbortSignal | undefined,
   ): Promise<Record<string, unknown>> {
     const waitSeconds = write.deliveryStatus === "handedOff" ? this.cappedWait(input.waitSeconds) : 0;
@@ -2267,6 +2292,9 @@ export class ExecutionManager {
       raw: input.raw,
       verbose: input.verbose,
       effectiveWait: waitSeconds,
+      calledAt: start.calledAt,
+      runFacts: false,
+      tailPreview: false,
     };
     return this.fittedPage(record, page, (fields) =>
       input.verbose
@@ -2360,6 +2388,7 @@ export class ExecutionManager {
     signal?: AbortSignal,
     options: ReadOptions = {},
   ): Promise<Record<string, unknown>> {
+    const calledAt = Date.now();
     const record = this.lookup(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
@@ -2406,10 +2435,14 @@ export class ExecutionManager {
       raw: input.raw,
       verbose: input.verbose,
       effectiveWait: waitSeconds,
+      calledAt,
+      runFacts: options.runFacts === true,
+      tailPreview: true,
     });
   }
 
   async terminateProcess(input: TerminateInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const calledAt = Date.now();
     const record = this.lookup(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
@@ -2439,6 +2472,9 @@ export class ExecutionManager {
       raw: input.raw,
       verbose: input.verbose,
       effectiveWait: waitSeconds,
+      calledAt,
+      runFacts: false,
+      tailPreview: true,
     });
   }
 

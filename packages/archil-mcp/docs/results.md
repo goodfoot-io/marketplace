@@ -21,9 +21,9 @@ This page is for anyone writing an agent or client against `archil-mcp`. It expl
 
 Every tool returns one plain-text block in MCP `content[0].text`. Results do not include `structuredContent` and are not JSON. Codex wraps the text with its `Wall time: …` header and `Output:` line before the model sees it; other clients show the text as returned. A result starts with the handle or resource it concerns and groups related facts on natural lines:
 
-- `exec_command`, `read_process` and `terminate_process` start with `Execution: <id>`, followed by a status line, any warnings and output.
-- `write_stdin` starts with `Execution: <id>` and an `Input <writeId> …` line, followed by the same state and output lines.
-- `list_processes` starts with `Executions:`, or `Operation <id>: …` for a lookup, with optional `Workspace root:`, `Contract:`, `Defaults:`, `Capabilities:` and `Limits:` lines.
+- `exec_command`, `read_process` and `terminate_process` start with a handle line, `Execution <id> … is the handle for this run; …`, which gives the next call or says the result is final. A status line, a `Run:` line on the first result for a run, a `Shown:` line when output was left out, any warnings and output follow.
+- `write_stdin` starts with the same handle line and an `Input <writeId> …` line, followed by the same state and output lines.
+- `list_processes` prints `Executions on this server instance (<srv>): …`, or `Operation <id>: …` for a lookup, after optional `Workspace root:`, `Contract:`, `Defaults:`, `Capabilities:` and `Limits:` lines.
 - `read_file`, `write_file`, `edit_file` and `stat_file` print a line describing the file, followed by metadata lines and, for reads, `Content:` and the raw file content.
 - `list_files` and `glob` print a heading, one item per line, any `Excluded …` notice, and continuation information.
 - Errors print `Error CODE: message`, then `Recovery: …` and any context lines.
@@ -42,24 +42,41 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28, for example
 
 - **When.** `exec_command` returns a task when the command is still running at the end of its wait (`waitSeconds`, 10 by default) and has neither `stdin` nor `terminal` set. A command that ends within the wait, or whose outcome is already unknown, answers inline. While 64 tasks are outstanding, a further command answers inline too.
 - **Identity.** The task ID is the execution ID. `read_process`, `list_processes` and `terminate_process` accept it, and replaying the `operationId` while the command runs returns the same task.
-- **Status.** While the command runs, `tasks/get` reports `working` with the compact status line as its `statusMessage` (`Starting for 1.2s`, `Running for 42.0s`, `Still starting after … (likely provider fault)`). It never contains the command. `pollIntervalMs` suggests polling every 2 seconds at first, growing with the task's age to a twentieth of it and at most 30 seconds, and never more than a quarter of the 10-minute retention window.
-- **Result.** Once the command has ended and its cleanup has finished, or has stopped short of confirmation (a deletion that could not be confirmed, for example), the task is `completed`. That verdict does not change afterwards, even if a later cleanup retry succeeds. Its result is exactly the text `read_process` with `until: "exit"` and `waitSeconds: 0` returns at that moment, without waiting, using the call's `maxOutputBytes`, `raw` and `verbose`. A non-zero exit, a failed start and an unknown outcome are `completed` too, with `isError` set exactly when the tool would set it. `failed` is never used: it is reserved for a request that failed as a request.
+- **Status.** While the command runs, `tasks/get` reports `working` with the compact status line as its `statusMessage` (`Starting for 1.2s`, `Running for 42.0s; quiet for 31.2s`, `Still starting after 31.0s`). A running task's status message says how long the command has been quiet, or `no output yet`. It never contains the command. `pollIntervalMs` suggests polling every 2 seconds at first, growing with the task's age to a twentieth of it and at most 30 seconds, and never more than a quarter of the 10-minute retention window.
+- **Result.** Once the command has ended and its cleanup has finished, or has stopped short of confirmation (a deletion that could not be confirmed, for example), the task is `completed`. That verdict does not change afterwards, even if a later cleanup retry succeeds. Its result is exactly the text `read_process` with `until: "exit"` and `waitSeconds: 0` returns at that moment, without waiting, using the call's `maxOutputBytes`, `raw` and `verbose`, plus the `Run:` line, because a task client never sees the first `exec_command` result. A non-zero exit, a failed start and an unknown outcome are `completed` too, with `isError` set exactly when the tool would set it. `failed` is never used: it is reserved for a request that failed as a request.
 - **Cancel.** `tasks/cancel` stops the command as `terminate_process` does and answers at once. The task stays `working` until the stop is confirmed, then ends `cancelled` with `Stopped on request after …`. If the command had already ended, ended on its own before the stop took effect, or was stopped but its cleanup could not be confirmed, the task ends `completed`. Either way the output stays readable with `read_process`.
 - **Not found.** An ID that this server never bound to a task, an execution from another server instance, and a task whose record has been discarded all answer `tasks/get` and `tasks/cancel` with `-32602` ("Task not found"), never a guessed status. See [Retries and retention](#retries-and-retention) for how long a task is kept.
 - **Progress.** A call that returns a task sends no more progress notifications; follow the task instead.
 
 ## Execution results
 
-`exec_command`, `read_process` and `terminate_process` return the same compact plain-text report. `write_stdin` adds an input line before the same state lines.
+`exec_command`, `read_process` and `terminate_process` return the same compact plain-text report. `write_stdin` adds an input line after the first line.
 
-The first line is `Execution: <id>`. A replayed `operationId` adds `(replayed)`; nothing new was started.
+```text
+Execution exe-1a2b-0123456789abcdef (label: build) is the handle for this run; next: read_process executionId=exe-1a2b-0123456789abcdef cursor=AQEAAAAA… (until: "exit" waits for the end)
+Running for 42.0s; waited 10.0s; quiet for 31.2s (output redirected to a file is not shown here; read_file reads it)
+Run: 2 vCPU, 4096 MiB; operationId op-5f1c9e2a7b3d4c10
+Output:
+…
+```
 
-The next line is a grouped state line. Its leading phrase depends on the execution:
+**Handle line.** The first line is `Execution <id>`, then ` (label: <label>)` when the command was given a label, then ` (replayed)` for a replayed `operationId` (nothing new was started), then ` is the handle for this run; ` and exactly one of:
+
+| Ending | When |
+|---|---|
+| `next: read_process executionId=<id> cursor=<cursor> (until: "exit" waits for the end)` | The command is starting or running. |
+| `next: read_process executionId=<id> cursor=<cursor> (until: "exit" waits for the final state)` | The command has ended, but cleanup or durability is still settling. |
+| `final result; the rest: read_process executionId=<id> cursor=<cursor>` | Nothing about the run will change, and output after this page is unread. |
+| `final result; nothing after this page` | Nothing about the run will change, and nothing after this page is unread. A read of the end can still leave earlier bytes out; the `Shown:` line names them. |
+
+The cursor appears only on this line. Pass it as `cursor` to continue exactly where the page ended.
+
+**Status line.** The next line is a grouped state line. Its leading phrase depends on the execution:
 
 | State | Leading phrase |
 |---|---|
 | starting | `Starting for <elapsed>` |
-| starting at 30 seconds or more | `Still starting after <elapsed> (likely provider fault)` |
+| starting at 30 seconds or more | `Still starting after <elapsed>` |
 | running | `Running for <elapsed>` |
 | exited with a code | `Exited with code <n> in <elapsed>` |
 | exited with 128+N, a signal Bash names | `Exited with code <n> in <elapsed>: Killed by SIG<NAME> (signal <N>), reported as exit code <n>` |
@@ -68,24 +85,39 @@ The next line is a grouped state line. Its leading phrase depends on the executi
 | stopped by timeout | `Stopped on timeout after <elapsed>` |
 | stopped by server shutdown | `Stopped by server shutdown after <elapsed>` |
 | stopped unexpectedly | `Stopped unexpectedly after <elapsed>` |
-| failed to start | `Failed to start: <CODE> — <message>` |
-| outcome unknown | `Outcome unknown after <elapsed>: <reason>` |
+| failed to start | `Failed to start: <CODE> — <message>; the command did not run` |
+| outcome unknown | `Outcome unknown after <elapsed>: <reason>; the command may have run — look it up with list_processes operationId=<op> before running it again` |
 
 A status of 129 to 159 is Bash's report of signal 1 to 31, named from the Linux numbering when the signal ends a process by default. SIGCHLD, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, SIGURG and SIGWINCH do not, so 145 to 151 and 156 stay ordinary exit codes with no reason. `141` (SIGPIPE) adds `: a pipeline stage wrote after its reader, such as head, closed, and pipefail makes that the pipeline's status`. A stop on timeout, request or shutdown keeps its stop phrase and names no signal. For exit code -1 the reason is `A signal ended the command, and Archil reports this as exit code -1 without naming the signal`. When the command's text holds `kill`, `pkill` or `killall` as a whole word, even as an argument such as `xargs kill`, either reason except SIGPIPE's ends with ` (the command ran kill, pkill or killall, which may have stopped its own shell)`. A signal reason holds no semicolon and no closing period, so the state facts that follow it after `; ` stay separable.
 
-A still-running or still-starting execution reports no exit code. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), `stdin open` or `stdin closed` (for a running execution started with input), `<n> earlier bytes skipped (from: "start" reads them)` (a read of the end of output, or a read without a position that returns only new output), and `<n> bytes unread` (more output is already retained after this page).
+A still-running or still-starting execution reports no exit code. A running execution adds `waited <w>`, how long this call waited before answering, and `quiet for <q>`, how long since its last output, or `no output yet`; either is followed by `(output redirected to a file is not shown here; read_file reads it)`, since a command that writes only to a file looks quiet here. Additional state facts follow on the same line, separated by `; `, only when they apply: `timeout reached`, `stop requested: <reason>` (when no stop reason is confirmed yet), and `stdin open` or `stdin closed` (for a running execution started with input).
 
-Warnings and stop details appear on their own lines after the state line:
+**Run line.** The first result a caller gets for a run, the inline `exec_command` result (first or replayed) and a completed task's result, carries `Run: <v> vCPU, <m> MiB; operationId <op>`: the resources the run got and the `operationId` to look it up or replay it with. Every `list_processes` entry carries it too. Later `read_process`, `write_stdin` and `terminate_process` results leave it out.
+
+**Window line.** When the page leaves output out, a `Shown:` line says which bytes it holds and how to read the rest. Positions are byte offsets from the command's first output byte:
+
+```text
+Shown: bytes 0–18432 of 32275, then the last 6144 bytes (26131–32275) after the "[… 7699 bytes not shown …]" marker; rest: the call on line 1; end: read_process executionId=<id> from: "end"
+Shown: bytes 0–24576 of 98304; 73728 bytes after are unread; rest: the call on line 1; end: read_process executionId=<id> from: "end"
+Shown: bytes 30000–30412 of 30412; the 30000 earlier bytes are not shown (from: "start" reads them)
+Shown: bytes 1060000–1073152 of 1073152; the 11424 earlier retained bytes are not shown (from: "start" reads them); output before byte 1048576 was dropped (see Output loss)
+```
+
+- `the <n> earlier bytes are not shown (from: "start" reads them)` appears for a read of the end of output, and for a read without a position, which returns only new output. A cursor read that continues past byte 0 has skipped nothing and does not say it.
+- `output before byte <n> was dropped (see Output loss)` appears once retained output was discarded; the earlier-bytes count then says `retained`.
+- `<n> bytes after are unread; rest: the call on line 1; end: read_process executionId=<id> from: "end"` appears when output follows the page.
+
+**End of the output.** The first look at an ended run's output, the `exec_command` result or a `read_process` with `from: "start"`, carries the end of the output when the whole page cannot hold it, since summaries and errors are usually there. The head page is shortened by up to a quarter (at most 8 KiB), and the end of the output follows it after a marker line, `[… <n> bytes not shown …]`. The marker always starts on its own line: when the head page does not end with a newline, one is added and the marker reads `[… <n> bytes not shown; line break added …]`. The `Shown:` line names the marker by its exact text, so it cannot be mistaken for command output. The tail starts at a whole line and never overlaps the head. The cursor on the first line still continues from the end of the head page, so reading the rest returns the tail's bytes again once. Cursor continuation pages, reads of the end, `write_stdin` results and pages too small for a 256-byte tail never carry one.
+
+**Warnings.** Warnings and stop details appear on their own lines:
 
 - `Cleanup <status>: <detail>` while cleanup is in progress, unrequested, unverified or failed.
-- `Durability <status>: <detail>` while durability is pending after the command ended, unverified or failed.
+- `Durability <status>: <detail> — <action>` while durability is pending after the command ended, unverified or failed; see [Cleanup and durability](#cleanup-and-durability) for the actions.
 - `Output loss: [~]<n> bytes dropped (<reason>)` when output was discarded; `~` marks an approximate count.
-
-A `Next cursor: <cursor>` line appears when another observation can continue: while starting or running, when output remains unread, or while cleanup or durability is still settling. A finished result with complete output omits the cursor and all false/default filler. A compact result is final when it has no `Next cursor:` line and no `Cleanup` or `Durability` warning.
 
 Output follows an `Output:` line as raw text. A single stream appears without a label; when stdout, stderr and terminal output are interleaved, each run of one stream starts with a `[stdout]`, `[stderr]` or `[terminal]` label. Empty output omits the `Output:` line.
 
-`write_stdin` adds another line after `Execution:`:
+`write_stdin` adds another line after the handle line:
 
 - `Input <writeId> handed off; still running (0.7s elapsed), stdin open` while the execution continues. The elapsed part is present for a running or starting execution.
 - A repeated `writeId` adds `(replayed)`.
@@ -107,7 +139,7 @@ Pass `verbose: true` to any of the four tools for labeled lines covering the ful
 | `Start error: <CODE> — <message>` | A start failure if the status phrase did not already carry it. |
 | `Flags: …` | Present facts only: `terminal output`, `output closed`, `completion confirmed`, `invalid UTF-8 observed`. |
 | `Cleanup <status>: <detail>` | Cleanup state and detail (always present in verbose results). See [Cleanup and durability](#cleanup-and-durability). |
-| `Durability <status>: <detail>` | Durability state and detail (always present in verbose results). |
+| `Durability <status>: <detail>` | Durability state and detail (always present in verbose results), with the same action as compact results for `unverified` and `failed`; `pending` says `read again with the latest Next cursor`, meaning the `next` cursor on the latest `Page:` line. |
 | `Output loss: [~]<n> bytes dropped (<reason>)` | Present only when output was discarded. |
 | `Retention: <n>s; expires <time>` | The retention target, expiry once completed, and `expired` if it has expired. |
 | `Page: …` | Total and page bytes, the read-from, next, earliest and latest cursors, skipped or unread bytes when nonzero, `wait up to <n>s` when nonzero, and `observation complete` when true. |
@@ -124,11 +156,11 @@ starting ──► running ──► exited
 
 | Status | Meaning |
 |---|---|
-| `starting` | Accepted. The environment is being prepared, or the command was submitted. Once a start has taken 30 seconds, the result says `Still starting after … (likely provider fault)`; Archil has not confirmed the start, and a start this slow is likely a provider fault rather than a bad request. |
+| `starting` | Accepted. The environment is being prepared, or the command was submitted. Once a start has taken 30 seconds, the result says `Still starting after …`: Archil has not confirmed the start. |
 | `running` | Archil reported that the command started |
 | `exited` | The command ended. Check the exit code or stop wording, and any timeout or stop-request fact. This state alone says nothing about cleanup or durability. |
-| `failedToStart` | The command never ran. The `Failed to start` line says why. |
-| `unknown` | The server lost track of the outcome, for example when submission failed without a clear answer. It does not resubmit. Check the disk before running the command again. |
+| `failedToStart` | The command never ran. The `Failed to start` line says why and that the command did not run. |
+| `unknown` | The server lost track of the outcome, for example when submission failed without a clear answer. It does not resubmit. The result says the command may have run and names the `list_processes` lookup by `operationId`; check it and the disk before running the command again. |
 
 ### Start errors
 
@@ -178,20 +210,30 @@ starting ──► running ──► exited
 | `failed` | **Serverless:** stderr ends with `archil: command output may not have been durably committed`, which Archil prints when committing the command's writes failed; the command then exits nonzero. Some of its writes may be missing. |
 | `notApplicable` (`not applicable`) | The command never ran |
 
+Results append what to do after ` — ` on the `Durability` line for the three states that need action:
+
+| Status | Action |
+|---|---|
+| `pending` | `read again with the cursor on line 1; until: "exit" waits for it` |
+| `unverified` | `files this command wrote may be incomplete; check them with stat_file or read_file before relying on them` |
+| `failed` | `some of its writes are missing; check the files and write them again before relying on them` |
+
+A verbose result's `pending` action says `read again with the latest Next cursor` instead, and a listing entry's says `read it with read_process`; `confirmed` and `notApplicable` carry no action.
+
 A stopped or timed-out command reports `Durability unverified` even after a clean stop, because the command itself may have been interrupted mid-write. A serverless command's result arrives as soon as Archil returns it: no flush or extra request follows the command. Host-side revocation of orphaned checkout delegations is a forced release; it runs only after the client is gone and after a clean stop has flushed the sandbox, and it cannot recover unsent writes.
 
 **Stopping.** `terminate_process` stops any running execution, and so do shutdown and, for a budget over 1800 seconds, the deadline. The stop is abrupt: the command gets no signal it could handle. A serverless execution is stopped by closing its connection, after which Archil sends no exit status, so the result says `Stopped on request` (or the applicable stop reason) with no exit code. If the stop itself could not be sent, the result reports `Outcome unknown` instead. A stop requested while the command is still starting is applied as soon as Archil has started it.
 
 ## Following output
 
-Output is kept on the machine running the server: up to 256 MiB per execution and 2 GiB in total. A compact result prints `Output:` followed by raw text when there is any output, and adds `<n> bytes unread` on the state line when retained output follows the returned page. A verbose result prints the page as labeled `Output:` events with `sequence`, `stream` and byte `offset`, plus a `Page:` line.
+Output is kept on the machine running the server: up to 256 MiB per execution and 2 GiB in total. A compact result prints `Output:` followed by raw text when there is any output, and a `Shown:` line that says `<n> bytes after are unread` when retained output follows the returned page. A verbose result prints the page as labeled `Output:` events with `sequence`, `stream` and byte `offset`, plus a `Page:` line.
 
 **Reading:**
 
 - Reading does not consume output. Any cursor can be read again.
-- A `read_process` call without `cursor`, `from` or `until: "exit"` starts at the current end: it waits for output that arrives after the call begins and returns only that. The state line says `<n> earlier bytes skipped (from: "start" reads them)` when earlier output is retained, so an ended command read this way shows an empty page and that count. `from: "start"` reads from the earliest retained byte instead.
-- Copy the value from `Next cursor:` and pass it as `cursor` to continue. While the result has no `Next cursor:`, the page is complete and no further observation is needed.
-- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when the result reports unread bytes. On `read_process` it waits for output past the current end. The result then says `<n> earlier bytes skipped (from: "start" reads them)`; it cannot be combined with `cursor`.
+- A `read_process` call without `cursor`, `from` or `until: "exit"` starts at the current end: it waits for output that arrives after the call begins and returns only that. The `Shown:` line says `the <n> earlier bytes are not shown (from: "start" reads them)` when earlier output is retained, so an ended command read this way shows an empty page and that count. `from: "start"` reads from the earliest retained byte instead.
+- The first line gives the call that continues: `next: read_process executionId=<id> cursor=<cursor>` while the run can still change, `final result; the rest: …` when it will not but output after the page is unread. `final result; nothing after this page` means no further observation is needed.
+- `from: "end"` on `read_process` or `terminate_process` reads the last `maxOutputBytes` of retained output instead, starting at the first line that begins inside that window (or at a character boundary when there is none). Failures and summaries are usually there, so read the end first when the result reports unread bytes. On `read_process` it waits for output past the current end. The `Shown:` line then says `the <n> earlier bytes are not shown (from: "start" reads them)`; it cannot be combined with `cursor`.
 - `terminate_process` reads the end of the output by default, since a caller stopping a command has usually seen the rest; `from: "start"` or a `cursor` reads from there instead.
 - A page holds up to `maxOutputBytes` bytes: 24 KiB by default, at most 64 KiB, and at most 256 events, further reduced as needed so the rendered plain-text result fits `resultBytes` (default 40,000 bytes). The page ends at a byte boundary before the budget and the next cursor continues exactly from the returned bytes; a request for more than the budget allows still returns the largest lossless page that fits.
 - Pages never split a multi-byte UTF-8 character.
@@ -209,7 +251,7 @@ Output is kept on the machine running the server: up to 256 MiB per execution an
 
 With `until: "exit"` only the last applies: the read waits through output and state changes until the command has ended and its result is final, or `waitSeconds` passes. Without `cursor` or `from` it then returns the end of the output, as `from: "end"` does, so following a long command costs a few reads that each return its latest lines.
 
-Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. A read with no cursor or `from` waits for output that arrives after the call begins and returns only that, so earlier output never ends the wait or reappears in the page. A `from: "start"` read returns its page from the earliest retained byte but likewise waits for output new to the call. A cursor read returns at once when unread output already follows the cursor, and otherwise waits for output past it. A `from: "end"` read waits for output past the current end. When output is already retained after the page, the state line says how many bytes are unread; continue with its cursor to read them.
+Collecting until the output goes quiet means one read returns a whole burst of output, not just its first line. A read with no cursor or `from` waits for output that arrives after the call begins and returns only that, so earlier output never ends the wait or reappears in the page. A `from: "start"` read returns its page from the earliest retained byte but likewise waits for output new to the call. A cursor read returns at once when unread output already follows the cursor, and otherwise waits for output past it. A `from: "end"` read waits for output past the current end. When output is already retained after the page, the `Shown:` line says how many bytes are unread; continue with the cursor on the first line to read them.
 
 Once a command has ended, its cleanup and durability pass through several steps. A read does not return for each of them: it returns when both are final, so one read after the last output normally reports the complete result.
 
@@ -217,13 +259,13 @@ Once a command has ended, its cleanup and durability pass through several steps.
 
 A wait that times out, or an MCP request cancellation, ends only the wait, never the command.
 
-**Cursors.** Cursors are short opaque strings bound to this server instance and one execution. A cursor from another execution or server, or beyond the retained output, returns `CURSOR_INVALID` with an `executionId: …` context line; to continue, pass the `Next cursor` from the latest result for this execution, or read with `from`. If old output was discarded, a cursor from before the earliest retained output returns `CURSOR_EXPIRED` with a `restartCursor: …` line and `outputLoss` context lines naming the reason, dropped bytes and whether the count is exact.
+**Cursors.** Cursors are short opaque strings bound to this server instance and one execution. A cursor from another execution or server, or beyond the retained output, returns `CURSOR_INVALID` with an `executionId: …` context line; to continue, pass the cursor on the latest result's first line for this execution, or read with `from`. If old output was discarded, a cursor from before the earliest retained output returns `CURSOR_EXPIRED` with a `restartCursor: …` line and `outputLoss` context lines naming the reason, dropped bytes and whether the count is exact.
 
 ## Sending input
 
 `write_stdin` works only for executions started with `stdin: true` or `terminal: true`. `data` is text, sent as UTF-8 exactly as given: control characters can be written as JSON string escapes, such as `"\u0003"` for Ctrl-C and `"\u0004"` for Ctrl-D. With `encoding: "base64"` it is raw bytes instead, for bytes that are not valid UTF-8 or a client that strips control characters from strings (`Aw==` is Ctrl-C, `BA==` is Ctrl-D).
 
-Once the input is handed off, the call waits as `read_process` does, up to `waitSeconds` (1 by default), and returns the output that follows, so one call covers one exchange with an interactive program. Without `cursor` the page starts where the output stood when the input was accepted; pass the previous cursor (from `Next cursor:`) to include output you have not read yet. The result begins with `Execution: <id>` and an `Input <writeId> …` line combining delivery, replay, elapsed time and open stdin, then the compact state and output lines. A repeated `writeId` adds `(replayed)`. A delivery that was not handed off prints its detail after the status. With `verbose: true`, the input line also includes accepted bytes and `close stdin` when set, and the summary lines follow before the output page.
+Once the input is handed off, the call waits as `read_process` does, up to `waitSeconds` (1 by default), and returns the output that follows, so one call covers one exchange with an interactive program. Without `cursor` the page starts where the output stood when the input was accepted; pass the previous cursor (from the latest result's first line) to include output you have not read yet. The result begins with the handle line and an `Input <writeId> …` line combining delivery, replay, elapsed time and open stdin, then the compact state and output lines. A repeated `writeId` adds `(replayed)`. A delivery that was not handed off prints its detail after the status. With `verbose: true`, the input line also includes accepted bytes and `close stdin` when set, and the summary lines follow before the output page.
 
 | Delivery status | Meaning |
 |---|---|
@@ -242,17 +284,20 @@ Once the input is handed off, the call waits as `read_process` does, up to `wait
 
 ## Listing executions
 
-`list_processes` prints a plain-text listing. By default each execution is one bullet with its identity and command, followed by an indented state line and any indented warnings:
+`list_processes` prints a plain-text listing of this server instance's executions. A header line names the instance and counts the entries; by default each execution is one bullet with its identity and command, followed by an indented state line, a `Run:` line and any indented warnings:
 
 ```text
-Executions:
+Executions on this server instance (srv-7f3a1c9e2b4d5678): 1 listed; 3 completed hidden (includeCompleted: true)
 - exe-7f3a1c9e2b4d-9a8b7c6d5e4f3a2b (dev server): npm run dev
-  running for 12.4s, stdin open, 812 bytes output
+  running for 12.4s, quiet for 3.1s, stdin open, 812 bytes output
+  Run: 2 vCPU, 4096 MiB; operationId op-5f1c9e2a7b3d4c10
 ```
 
-The bullet is `- <executionId> (<label>): <commandSummary>`; the label is omitted when none was given, and `commandSummary` is the command's first line, cut at 160 characters, with ` …` when the command has more lines. The indented state line carries the same facts as a compact execution state line, in lowercase and comma-separated: status, elapsed time, stdin availability, output size, stop and failure facts, and output-loss facts. Indented `Cleanup …` and `Durability …` lines appear when they are not the expected outcome. Entries carry no output and no cursor; read one with `read_process`.
+The header says `<n> listed` for the entries on this page, or `none`. `; <n> completed hidden (includeCompleted: true)` follows when completed executions were left out because `includeCompleted` is false, so a listing never says `none` while it hides finished runs. The listing covers only this server instance; another instance's executions are not in it.
 
-An empty listing prints `Executions: none`. When more summaries remain, the result ends with `Continue with continuationToken <token>`; pass that token back with the same `includeCompleted` and `limit` arguments. Changing them returns `CURSOR_INVALID`.
+The bullet is `- <executionId> (<label>): <commandSummary>`; the label is omitted when none was given, and `commandSummary` is the command's first line, cut at 160 characters, with ` …` when the command has more lines. The indented state line carries the same facts as a compact execution state line, in lowercase and comma-separated: status, elapsed time, quiet time while running, stdin availability, output size, stop and failure facts, and output-loss facts. The `Run:` line gives the vCPU, memory and `operationId` the run got. Indented `Cleanup …` and `Durability …` lines appear when they are not the expected outcome. Entries carry no output and no cursor; read one with `read_process`.
+
+When more summaries remain, the result ends with `Continue with continuationToken <token>`; pass that token back with the same `includeCompleted` and `limit` arguments. Changing them returns `CURSOR_INVALID`.
 
 With `includeServerInfo: true`, the result starts with labeled lines:
 
@@ -262,7 +307,7 @@ With `includeServerInfo: true`, the result starts with labeled lines:
 - `Capabilities: stdin; terminal 80x24` (facts the server provides)
 - `Limits: <name> <value>, …` for concurrency (maximum and currently active), wait caps, command, environment, output (default and maximum page), result byte budget, input and file limits, and retention. To check for a tool in the image, run `command -v <tool>`.
 
-With `operationId`, the result starts with an `Operation <id>: …` line instead of `Executions:`. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
+With `operationId`, the result has an `Operation <id>: … on this server instance` line instead of the `Executions` header. `found` is followed by the entry; `not found` and `expired` warn that a missing record does not prove the command never ran (`expired` means the record was retained and later discarded).
 
 With `verbose: true`, each entry is a bullet followed by indented labeled lines from the full record (`Status:`, `Record:`, `CWD:`, `Resources:`, `Times:`, `Flags:`, `Cleanup …`, `Durability …`, `Retention:`, …), without its output page.
 
@@ -577,7 +622,7 @@ Each code and its default recovery text:
 | `STALE_HANDLE` | The handle was issued by a different server instance, for example before a restart. | Use list_processes on this instance. |
 | `OPERATION_CONFLICT` | The `operationId` was already used with different arguments. | Use a new operationId. |
 | `WRITE_CONFLICT` | The `writeId` was already used with different input. | Use a new writeId. |
-| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the Next cursor from the latest result for this execution, or use from (write_stdin: omit cursor). | Use a cursor from a previous response. |
+| `CURSOR_INVALID` | The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the cursor on the latest result's first line for this execution, or use from (write_stdin: omit cursor). | Use a cursor from a previous response. |
 | `CURSOR_EXPIRED` | The cursor points at output or listing state that is no longer retained. | Continue from the restart cursor. |
 | `STDIN_UNAVAILABLE` | The execution was started without `stdin` or `terminal`. | Start the command with stdin or terminal set to true. |
 | `STDIN_CLOSED` | Standard input was already closed. | Observe the execution with read_process. |
@@ -633,47 +678,45 @@ These are illustrative: identifiers, cursors and timestamps are shortened, and m
 
 ```text
 → exec_command {"command": "npm test", "operationId": "ci-run-1"}
-← Execution: exe-…
+← Execution exe-… is the handle for this run; final result; nothing after this page
   Exited with code 0 in 4.2s
+  Run: 2 vCPU, 4096 MiB; operationId ci-run-1
   Output:
   …
 ```
 
-**A failing build with long output, read from the end:**
+**A failing build with long output, its end shown in the first result:**
 
 ```text
 → exec_command {"command": "make"}
-← Execution: exe-…
-  Exited with code 2 in 8.1s; 285866 bytes unread
-  Next cursor: c1
+← Execution exe-… is the handle for this run; final result; the rest: read_process executionId=exe-… cursor=c1
+  Exited with code 2 in 8.1s
+  Run: 2 vCPU, 4096 MiB; operationId op-…
+  Shown: bytes 0–18432 of 304298, then the last 6141 bytes (298157–304298) after the "[… 279725 bytes not shown …]" marker; rest: the call on line 1; end: read_process executionId=exe-… from: "end"
   Output:
   …
-→ read_process {"executionId": "exe-…", "from": "end"}
-← Execution: exe-…
-  Exited with code 2 in 8.1s; 286013 earlier bytes skipped (from: "start" reads them)
-  Output:
+  [… 279725 bytes not shown …]
   …error: undefined reference to `main'
 ```
 
 **A long command, followed with cursors and then stopped:**
 
 ```text
-→ exec_command {"command": "./train.sh", "timeoutSeconds": 3600}
-← Execution: exe-…
-  Running for 0.8s
-  Next cursor: c1
+→ exec_command {"command": "./train.sh", "timeoutSeconds": 3600, "label": "train"}
+← Execution exe-… (label: train) is the handle for this run; next: read_process executionId=exe-… cursor=c1 (until: "exit" waits for the end)
+  Running for 10.8s; waited 10.0s; quiet for 0.4s (output redirected to a file is not shown here; read_file reads it)
+  Run: 2 vCPU, 4096 MiB; operationId op-…
   Output:
   epoch 1 …
 → read_process {"executionId": "exe-…", "cursor": "c1", "waitSeconds": 50}
-← Execution: exe-…
-  Running for 50.2s
-  Next cursor: c2
+← Execution exe-… (label: train) is the handle for this run; next: read_process executionId=exe-… cursor=c2 (until: "exit" waits for the end)
+  Running for 60.9s; waited 50.0s; quiet for 1.2s (output redirected to a file is not shown here; read_file reads it)
   Output:
   epoch 2 …
 → terminate_process {"executionId": "exe-…", "cursor": "c2", "waitSeconds": 20}
-← Execution: exe-…
-  Stopped on request after 51.7s
-  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost.
+← Execution exe-… (label: train) is the handle for this run; final result; nothing after this page
+  Stopped on request after 62.4s
+  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost. — files this command wrote may be incomplete; check them with stat_file or read_file before relying on them
   Output:
   epoch 3 …
 ```
@@ -682,20 +725,19 @@ These are illustrative: identifiers, cursors and timestamps are shortened, and m
 
 ```text
 → exec_command {"command": "python3 -i", "stdin": true}
-← Execution: exe-…
-  Running for 0.9s; stdin open
-  Next cursor: c1
+← Execution exe-… is the handle for this run; next: read_process executionId=exe-… cursor=c1 (until: "exit" waits for the end)
+  Running for 0.9s; waited 0.9s; quiet for 0.1s (output redirected to a file is not shown here; read_file reads it); stdin open
+  Run: 2 vCPU, 4096 MiB; operationId op-…
   Output:
   Python 3.12 …
   >>>
 → write_stdin {"executionId": "exe-…", "data": "print(6*7)\n", "writeId": "w1"}
-← Execution: exe-…
+← Execution exe-… is the handle for this run; next: read_process executionId=exe-… cursor=c2 (until: "exit" waits for the end)
   Input w1 handed off; still running (1.0s elapsed), stdin open
-  Next cursor: c2
   Output:
   42
   >>>
 → write_stdin {"executionId": "exe-…", "closeStdin": true, "writeId": "w2"}
-← Execution: exe-…
+← Execution exe-… is the handle for this run; final result; nothing after this page
   Input w2 handed off; exited with code 0 in 1.2s
 ```

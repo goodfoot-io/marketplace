@@ -18,6 +18,7 @@ import {
   signalNameOf,
 } from "../src/execution-manager.js";
 import { DiagnosticLogger } from "../src/logging.js";
+import { renderResult } from "../src/response-text.js";
 import { resultBytes as renderedBytes } from "../src/result-budget.js";
 import { SOURCE_ENV_NAME } from "../src/runtime.js";
 import {
@@ -2727,5 +2728,220 @@ describe("terminal output", () => {
       new FakeProcess().emit("stdout", text).finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = await h.manager.execCommand(execInput());
     expect(outputText(result)).toBe(text);
+  });
+});
+
+describe("result headers", () => {
+  type Tail = { from: number; to: number; output: { stream: string; data: string }[]; lineBreakAdded: boolean };
+  const numbered = (count: number): string =>
+    Array.from({ length: count }, (_, index) => `line ${String(index).padStart(5, "0")}\n`).join("");
+  function exited(h: Harness, text: string): void {
+    h.serverless.onStart = () =>
+      new FakeProcess().emit("stdout", text).finishLater({ status: "completed", exitCode: 0, reason: null });
+  }
+  const tailText = (result: Record<string, unknown>): string =>
+    (result.tail as Tail).output.map((event) => event.data).join("");
+
+  it.skip("reports how long the call waited on both exec paths, measured from the call", async () => {
+    const h = harness();
+    h.serverless.onStart = () => new FakeProcess().killDisconnects();
+    const before = Date.now();
+    const plain = await h.manager.execCommand(execInput({ verbose: false, waitSeconds: 1 }));
+    const measured = (Date.now() - before) / 1000;
+    expect(plain.status).toBe("running");
+    expect(plain.waitedSeconds).toBeGreaterThanOrEqual(0.9);
+    expect(plain.waitedSeconds).toBeLessThanOrEqual(measured + 0.1);
+    const outcome = await h.manager.execCommandOrTask(execInput({ verbose: false, stdin: true }));
+    if (outcome.kind !== "result") throw new Error("expected an inline result");
+    expect(outcome.result.status).toBe("running");
+    expect(outcome.result.waitedSeconds).toEqual(expect.any(Number));
+    const finished = await h.manager.readProcess(
+      read(String(plain.executionId), { verbose: false, waitSeconds: 0, from: "start" }),
+    );
+    expect(finished.waitedSeconds).toBeLessThan(0.5);
+  });
+
+  it.skip("reports how long a running command has been quiet, and whether it has printed anything", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects();
+    h.serverless.onStart = () => process;
+    const started = await h.manager.execCommand(execInput({ verbose: false, waitSeconds: 0 }));
+    await until(async () => (await h.manager.readProcess(read(String(started.executionId)))).status === "running");
+    const silent = await h.manager.readProcess(read(String(started.executionId), { verbose: false, from: "start" }));
+    expect(silent).toMatchObject({ status: "running", outputSeen: false, quietSeconds: expect.any(Number) });
+    process.emit("stdout", "tick\n");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const quiet = await h.manager.readProcess(read(String(started.executionId), { verbose: false, from: "start" }));
+    expect(quiet.outputSeen).toBe(true);
+    expect(quiet.quietSeconds).toBeGreaterThanOrEqual(0.2);
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(quiet).success).toBe(true);
+  });
+
+  it.skip("gives the run's facts and label on the first result only, and marks a resting result", async () => {
+    const h = harness();
+    const first = await h.manager.execCommand(execInput({ verbose: false, label: "build", operationId: "op-facts" }));
+    expect(first).toMatchObject({
+      label: "build",
+      resting: true,
+      operationId: "op-facts",
+      resources: { vcpuCount: 2, memSizeMib: 4096 },
+    });
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(first).success).toBe(true);
+    const later = await h.manager.readProcess(read(String(first.executionId), { verbose: false, from: "start" }));
+    expect(later).toMatchObject({ label: "build", resting: true });
+    expect(later).not.toHaveProperty("resources");
+    expect(later).not.toHaveProperty("operationId");
+    const forTask = await h.manager.readProcess(
+      read(String(first.executionId), { verbose: false, until: "exit" }),
+      undefined,
+      { runFacts: true },
+    );
+    expect(forTask).toMatchObject({ operationId: "op-facts", resources: { vcpuCount: 2, memSizeMib: 4096 } });
+  });
+
+  it.skip("states the window of a compact page in transcript positions", async () => {
+    const h = harness();
+    exited(h, "0123456789");
+    const started = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 4 }));
+    expect(started).toMatchObject({ shownFrom: 0, shownTo: 4, outputEnd: 10, outputStart: 0, unreadBytes: 6 });
+    const next = await h.manager.readProcess(
+      read(String(started.executionId), { verbose: false, cursor: String(started.nextCursor), maxOutputBytes: 4 }),
+    );
+    expect(next).toMatchObject({ shownFrom: 4, shownTo: 8, outputEnd: 10 });
+    expect(next).not.toHaveProperty("skippedBytes");
+  });
+
+  it.skip("carries the line-aligned end of an ended run's output after a head page, without overlap", async () => {
+    const h = harness();
+    const text = numbered(6000);
+    exited(h, text);
+    const result = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 8192 }));
+    const tail = result.tail as Tail;
+    expect(tail).toBeDefined();
+    expect(result.shownFrom).toBe(0);
+    expect(result.shownTo).toBe(8192 - 2048);
+    expect(outputText(result)).toBe(text.slice(0, 8192 - 2048));
+    expect(tail.to).toBe(text.length);
+    expect(tail.from).toBeGreaterThan(Number(result.shownTo));
+    expect(text[tail.from - 1]).toBe("\n");
+    expect(tail.to - tail.from).toBeLessThanOrEqual(2048);
+    expect(tailText(result)).toBe(text.slice(tail.from));
+    expect(tail.lineBreakAdded).toBe(false);
+    expect(result.unreadBytes).toBe(text.length - (8192 - 2048));
+    expect(OUTPUT_SCHEMAS.exec_command.safeParse(result).success).toBe(true);
+    const fromStart = await h.manager.readProcess(
+      read(String(result.executionId), { verbose: false, from: "start", maxOutputBytes: 8192 }),
+    );
+    expect(fromStart.tail).toEqual(tail);
+  });
+
+  it.skip("says a line break was added when the head page ends mid-line", async () => {
+    const h = harness();
+    const text = `${"a".repeat(10_000)}\n${numbered(2000)}`;
+    exited(h, text);
+    const result = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 8192 }));
+    expect((result.tail as Tail).lineBreakAdded).toBe(true);
+    expect(outputText(result).endsWith("\n")).toBe(false);
+  });
+
+  it.skip.each([
+    ["all output fits, even with a long last line", `short\n${"x".repeat(5000)}`, 32_768],
+    ["the page is too small for a 256-byte tail", numbered(500), 1000],
+  ])("carries no tail when %s", async (_name, text, maxOutputBytes) => {
+    const h = harness();
+    exited(h, text);
+    const result = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes }));
+    expect(result).not.toHaveProperty("tail");
+    expect(outputText(result)).toBe(text.slice(0, Math.min(text.length, maxOutputBytes)));
+  });
+
+  it.skip("carries no tail on cursor continuation pages, reads of the end, running runs or write_stdin", async () => {
+    const h = harness();
+    const text = numbered(6000);
+    exited(h, text);
+    const first = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 8192 }));
+    const id = String(first.executionId);
+    const next = await h.manager.readProcess(
+      read(id, { verbose: false, cursor: String(first.nextCursor), maxOutputBytes: 8192 }),
+    );
+    expect(next).not.toHaveProperty("tail");
+    expect(
+      await h.manager.readProcess(read(id, { verbose: false, from: "end", maxOutputBytes: 8192 })),
+    ).not.toHaveProperty("tail");
+    const process = new FakeProcess().emit("stdout", text);
+    h.serverless.onStart = () => process;
+    const live = await h.manager.execCommand(execInput({ verbose: false, maxOutputBytes: 8192, stdin: true }));
+    expect(live.status).toBe("running");
+    expect(live).not.toHaveProperty("tail");
+    await h.manager.writeStdin(write(String(live.executionId), { data: "x", writeId: "w1", verbose: false }));
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+    await until(async () => (await h.manager.readProcess(read(String(live.executionId)))).completionConfirmed === true);
+    const replay = await h.manager.writeStdin(
+      write(String(live.executionId), {
+        data: "x",
+        writeId: "w1",
+        verbose: false,
+        maxOutputBytes: 8192,
+        cursor: String((await h.manager.readProcess(read(String(live.executionId)))).earliestCursor),
+      }),
+    );
+    expect(replay.shownFrom).toBe(0);
+    expect(replay).not.toHaveProperty("tail");
+  });
+
+  it.skip("fits a full page, header and tail within resultBytes and pages from the head exactly once", async () => {
+    const h = harness({ limits: { resultBytes: 4096 } });
+    const text = numbered(5000);
+    expect(text.length).toBeGreaterThan(60_000);
+    exited(h, text);
+    const first = await h.manager.execCommand(
+      execInput({ verbose: false, maxOutputBytes: 65_536, label: "budget", operationId: "op-budget" }),
+    );
+    const rendered = renderResult(first);
+    expect(renderedBytes(first)).toBeLessThanOrEqual(4096);
+    expect(rendered).toContain("Run: 2 vCPU, 4096 MiB; operationId op-budget");
+    expect(rendered).toMatch(/^Shown: bytes 0–\d+ of \d+, then the last \d+ bytes/mu);
+    expect(rendered).toContain(" bytes not shown …]\n");
+    expect(first.tail).toBeDefined();
+    let result: Record<string, unknown> = first;
+    let collected = "";
+    for (;;) {
+      expect(renderedBytes(result)).toBeLessThanOrEqual(4096);
+      collected += outputText(result);
+      if (result.hasMoreOutput !== true) break;
+      result = await h.manager.readProcess(
+        read(String(first.executionId), { verbose: false, cursor: String(result.nextCursor), maxOutputBytes: 65_536 }),
+      );
+    }
+    expect(collected).toBe(text);
+  });
+
+  it.skip("counts the completed runs a listing hides across all its pages", async () => {
+    const h = harness();
+    const runners: FakeProcess[] = [];
+    h.serverless.onStart = (spec) => {
+      if (!spec.script.includes("sleep"))
+        return new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+      const runner = new FakeProcess();
+      runners.push(runner);
+      return runner;
+    };
+    for (let index = 0; index < 3; index++) await h.manager.execCommand(execInput({ command: `true ${index}` }));
+    await h.manager.execCommand(execInput({ command: "sleep 1" }));
+    await h.manager.execCommand(execInput({ command: "sleep 2" }));
+    const page = await h.manager.listProcesses(list({ limit: 1, verbose: false }));
+    expect(page).toMatchObject({ hiddenCompleted: 3 });
+    expect(page.executions).toHaveLength(1);
+    const second = await h.manager.listProcesses(
+      list({ limit: 1, verbose: false, continuationToken: String(page.continuationToken) }),
+    );
+    expect(second).toMatchObject({ hiddenCompleted: 3 });
+    expect(await h.manager.listProcesses(list({ includeCompleted: true, verbose: false }))).not.toHaveProperty(
+      "hiddenCompleted",
+    );
+    const entry = (page.executions as Record<string, unknown>[])[0];
+    expect(entry).toMatchObject({ operationId: expect.any(String), resources: { vcpuCount: 2, memSizeMib: 4096 } });
+    expect(OUTPUT_SCHEMAS.list_processes.safeParse(page).success).toBe(true);
+    for (const runner of runners) runner.finish({ status: "completed", exitCode: 0, reason: null });
   });
 });

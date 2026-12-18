@@ -51,12 +51,12 @@ describe("generated documentation", () => {
     for (const code of Object.keys(DEFAULT_RECOVERY)) expect(errors).toContain(`| \`${code}\` |`);
   });
 
-  it("points an unusable output cursor at the latest Next cursor, not a replay from the start", () => {
+  it("points an unusable output cursor at the cursor on the latest result's first line, not a replay from the start", () => {
     const row = renderErrors()
       .split("\n")
       .find((line) => line.startsWith("| `CURSOR_INVALID` |"));
     expect(row).toContain("beyond the retained output");
-    expect(row).toContain("Next cursor");
+    expect(row).toContain("the cursor on the latest result's first line");
     expect(row).not.toContain("restartCursor");
   });
 

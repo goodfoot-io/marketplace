@@ -21,7 +21,7 @@
             "description": "Bash source to execute; runs with pipefail on and errexit off."
           },
           "label": {
-            "description": "Short label shown in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; not in compact results.",
+            "description": "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder.",
             "type": "string",
             "minLength": 1,
             "maxLength": 128
@@ -152,7 +152,7 @@
             "description": "Execution ID to inspect."
           },
           "cursor": {
-            "description": "Cursor to continue from, usually the previous result's Next cursor. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: \"exit\" it returns the end of the output instead.",
+            "description": "Cursor to continue from, usually the one on the latest result's first line. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: \"exit\" it returns the end of the output instead.",
             "type": "string",
             "minLength": 1,
             "maxLength": 4096

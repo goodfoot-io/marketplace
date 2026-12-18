@@ -645,6 +645,24 @@ describe("rule 5: task status follows the record", () => {
     );
   });
 
+  it.skip("adds the run's facts to a completed task's result, which a later read_process leaves out", async () => {
+    const { client, tasks, harness } = await declared();
+    const process = running(harness);
+    const task = await startTask(tasks, { maxOutputBytes: 2048, operationId: "op-task-facts" });
+    process.emit("stdout", "done\n").finish({ status: "completed", exitCode: 0, reason: null });
+    const done = textOf(await completedResult(tasks, task.taskId));
+    const read = textOf(
+      (await client.callTool({
+        name: "read_process",
+        arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0, maxOutputBytes: 2048 },
+      })) as ToolResult,
+    );
+    const runLine = "Run: 2 vCPU, 4096 MiB; operationId op-task-facts";
+    expect(done.split("\n")).toContain(runLine);
+    expect(read).not.toContain("Run:");
+    expect(done.split("\n").filter((line) => line !== runLine)).toEqual(read.split("\n"));
+  });
+
   it("completes with the read_process result when the command failed to start", async () => {
     const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
     harness.dedicated.onCreate = (sandbox) => {
