@@ -2882,10 +2882,9 @@ export class ExecutionManager {
 
   /**
    * Every checkout hold Archil lists on the disk, sorted by path, each with
-   * its holder: an execution of this server when evidence ties the entry's
-   * client to it, or when a non-pending entry lies at or beneath the checkout
-   * of a running execution (a granted checkout is exclusive); otherwise
-   * another client. One listing, bounded like the conflict listing.
+   * its holder as {@link attributeClients} decides it, a label for an
+   * unattributed disk-root entry, or otherwise another client. One listing,
+   * bounded like the conflict listing.
    *
    * @returns The listed holds before the cap, or why the listing is unavailable
    */
@@ -2921,11 +2920,14 @@ export class ExecutionManager {
    * The clients this server can attribute to one of its executions in a
    * listing: by evidence (delegations observed at start, or a start
    * failure's requester), including executions whose release is still being
-   * checked; otherwise by an active entry at or beneath the checkout of a
-   * running execution, since a granted checkout is exclusive. A pending
-   * entry is queued, not granted, and an orphaned one has lost its client, so
-   * neither attributes by path, and neither does the disk root, which every
-   * writing mount may take.
+   * checked; otherwise by an active entry exactly at a checkout path of a
+   * running serverless execution, whose start succeeding proves the checkout
+   * granted and exclusive. A dedicated execution is running while its guest
+   * may still queue for the checkout, so only evidence credits it; an entry
+   * beneath a checked-out path is not credited, since nested exclusivity was
+   * never measured. A pending entry is queued, not granted, and an orphaned
+   * one has lost its client, so neither attributes by path, and neither does
+   * the disk root, which every writing mount may take.
    *
    * @param listed - One delegation listing
    * @returns The owning execution's ID and label, by client ID
@@ -2940,15 +2942,14 @@ export class ExecutionManager {
       const owned = new Set(record.delegationIds.map((delegation) => delegation.clientId));
       if (record.requesterClientId !== null) owned.add(record.requesterClientId);
       for (const clientId of owned) owners.set(clientId, { executionId: record.executionId, label: record.label });
-      if (record.status === "running" && record.checkoutPaths.length > 0) running.push(record);
+      if (record.route === "serverless" && record.status === "running" && record.checkoutPaths.length > 0)
+        running.push(record);
     }
     for (const delegation of listed) {
       if (owners.has(delegation.clientId) || delegation.isPending || delegation.isOrphaned) continue;
       const canonical = delegationWorkspacePath(delegation.path);
       if (canonical === undefined || canonical === WORKSPACE_ROOT) continue;
-      const runner = running.find((record) =>
-        record.checkoutPaths.some((held) => canonical === held || canonical.startsWith(`${held}/`)),
-      );
+      const runner = running.find((record) => record.checkoutPaths.includes(canonical));
       if (runner !== undefined)
         owners.set(delegation.clientId, { executionId: runner.executionId, label: runner.label });
     }

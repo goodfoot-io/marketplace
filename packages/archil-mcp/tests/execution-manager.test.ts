@@ -1489,7 +1489,9 @@ describe("checkout hold and holders in listings", () => {
     const h = harness({ limits: { initialObservationSeconds: 0 } });
     const { executionId, process } = await holding(h, ["repo/held"], "long tests");
     h.delegations.delegations = [
-      { clientId: "mine", inodeId: 3, path: "repo/held/src", isPending: false, isOrphaned: false },
+      { clientId: "mine", inodeId: 3, path: "repo/held", isPending: false, isOrphaned: false },
+      // Beneath the checkout, not at it: nested exclusivity is unmeasured, so no path credit.
+      { clientId: "nested", inodeId: 7, path: "repo/held/src", isPending: false, isOrphaned: false },
       { clientId: "other", inodeId: 4, path: "elsewhere", isPending: false, isOrphaned: false },
       { clientId: "waiting", inodeId: 5, path: "repo/held", isPending: true, isOrphaned: false },
       { clientId: "gone", inodeId: 6, path: undefined, isPending: false, isOrphaned: true },
@@ -1499,8 +1501,9 @@ describe("checkout hold and holders in listings", () => {
       status: "listed",
       entries: [
         { path: "/mnt/archil/elsewhere", state: "active", holder: "another client" },
+        { path: "/mnt/archil/repo/held", state: "active", holder: { executionId, label: "long tests" } },
         { path: "/mnt/archil/repo/held", state: "pending", holder: "another client" },
-        { path: "/mnt/archil/repo/held/src", state: "active", holder: { executionId, label: "long tests" } },
+        { path: "/mnt/archil/repo/held/src", state: "active", holder: "another client" },
         { path: "inode 6 (path unresolved)", state: "orphaned", holder: "another client" },
       ],
       more: 0,

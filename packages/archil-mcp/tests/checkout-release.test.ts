@@ -456,3 +456,40 @@ describe("what blocks released", () => {
     monitor.stop();
   });
 });
+
+describe("stopping", () => {
+  it("issues no further revokes from a tick in flight once the monitor is stopped", async () => {
+    const r = rig();
+    r.delegations.delegations = [
+      held({ clientId: "one", inodeId: 1, isOrphaned: true }),
+      held({ clientId: "two", inodeId: 2, isOrphaned: true }),
+    ];
+    const revoked: string[] = [];
+    let release: () => void = () => undefined;
+    const monitor = new CheckoutReleaseMonitor({
+      delegations: {
+        list: () => r.delegations.list(),
+        revoke: (target) => {
+          revoked.push(target.clientId);
+          return new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        },
+      },
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 0, listingMs: 5_000, windowMs: WINDOW_MS },
+    });
+    const later = { checkFrom: START + 1, recordedIds: [] };
+    await monitor.enrol(descriptor({ ...later, executionId: "exe-1", ownedClientIds: ["one"] }));
+    await monitor.enrol(descriptor({ ...later, executionId: "exe-2", ownedClientIds: ["two"] }));
+    r.clock.now = START + 1;
+    const tick = monitor.tick();
+    await until(() => revoked.length === 1);
+    monitor.stop();
+    release();
+    await tick;
+    expect(revoked).toEqual(["one"]);
+  });
+});

@@ -1073,3 +1073,78 @@ describe("holds of this server's other executions", () => {
     expect(await shown()).toContain(executionId);
   });
 });
+
+describe("path attribution needs a granted checkout at the exact path", () => {
+  const listAll = { includeServerInfo: false, limit: 100, verbose: false, includeCompleted: true } as const;
+
+  it("never credits a hold to a dedicated execution still queued for it, so a no-evidence release stays unconfirmed", async () => {
+    // Up to 120 s runs serverless; B's 600 s runs on a dedicated sandbox.
+    const h = harness({
+      releaseTiming: { ...FAST_RELEASE, windowMs: 400 },
+      limits: { initialObservationSeconds: 0, serverlessMaxSeconds: 120 },
+    });
+    const first = new FakeProcess();
+    h.serverless.onStart = () => {
+      h.delegations.listFailure = new Error("listing down at start");
+      return first;
+    };
+    const a = (await h.manager.execCommand(execInput({ timeoutSeconds: 60, checkoutPaths: ["project"] }))) as Record<
+      string,
+      unknown
+    >;
+    const aId = a.executionId as string;
+    await until(() => h.logger.events.some((event) => event.name === "checkout.observe_failed"));
+    h.delegations.listFailure = null;
+    h.delegations.delegations = [{ clientId: "a", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
+    const queued = new FakeProcess();
+    h.dedicated.onCreate = (sandbox) => {
+      sandbox.pendingRefreshes = 0;
+      sandbox.onRun = () => queued;
+    };
+    const b = (await h.manager.execCommand(
+      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"], label: "queued" }),
+    )) as Record<string, unknown>;
+    const bId = b.executionId as string;
+    await until(async () => (await h.manager.readProcess(read(bId, { waitSeconds: 0 }))).status === "running");
+    first.finish({ status: "completed", exitCode: 0, reason: null });
+    let page: Record<string, unknown> = {};
+    await until(async () => {
+      page = await h.manager.readProcess(read(aId, { waitSeconds: 0 }));
+      return page.status === "exited" && checkoutOf(page).hold?.state === "releasing";
+    });
+    const listing = await h.manager.listProcesses({ ...listAll, includeCheckouts: true });
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil/project", state: "active", holder: "another client" }],
+      more: 0,
+    });
+    await until(async () => {
+      page = await h.manager.readProcess(read(aId, { waitSeconds: 0 }));
+      return checkoutOf(page).hold?.state !== "releasing";
+    }, 5000);
+    expect(checkoutOf(page).hold).toMatchObject({ state: "releaseUnconfirmed" });
+    expect(h.delegations.revokes).toEqual([]);
+    queued.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("does not credit an entry beneath a granted serverless checkout's path to it", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    const holder = new FakeProcess();
+    h.serverless.onStart = () => holder;
+    const b = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Record<string, unknown>;
+    await until(
+      async () => (await h.manager.readProcess(read(b.executionId as string, { waitSeconds: 0 }))).status === "running",
+    );
+    await until(() => h.delegations.listCalls > 0);
+    h.delegations.delegations = [
+      { clientId: "x", inodeId: 2, path: "project/sub", isPending: false, isOrphaned: false },
+    ];
+    const listing = await h.manager.listProcesses({ ...listAll, includeCheckouts: true });
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil/project/sub", state: "active", holder: "another client" }],
+      more: 0,
+    });
+    holder.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});

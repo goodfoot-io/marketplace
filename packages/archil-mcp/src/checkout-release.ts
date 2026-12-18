@@ -288,6 +288,8 @@ export class CheckoutReleaseMonitor {
       try {
         const listing = await this.list();
         for (const check of due) {
+          // A tick in flight issues nothing more once the monitor is stopped.
+          if (this.stopped) break;
           if (this.checks.get(check.descriptor.executionId) !== check) continue;
           await this.check(check, listing);
         }
@@ -368,7 +370,7 @@ export class CheckoutReleaseMonitor {
         if (entry !== undefined)
           blocking.push({ path: delegationDisplayPath(entry), state: delegationState(entry), holder: "execution" });
         const left = until - performance.now();
-        if (left <= 0) continue;
+        if (left <= 0 || this.stopped) continue;
         try {
           await bounded(this.options.delegations.revoke(target), Math.min(this.timing.listingMs, left));
           check.revoked++;
