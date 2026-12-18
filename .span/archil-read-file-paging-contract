@@ -1,15 +1,15 @@
-packages/archil-mcp/docs/results.md#L320-L389 rk64:814781d11b57c10c
-packages/archil-mcp/scripts/docs/guide.ts#L51-L57 rk64:0a3d731abdd1f266
+packages/archil-mcp/docs/results.md#L320-L389 rk64:30a6fc76d10333e6
+packages/archil-mcp/scripts/docs/guide.ts#L51-L57 rk64:cbc3aed2e6bdaf80
 packages/archil-mcp/src/contracts.ts#L48-L48 rk64:4dd7856b3ae68b1d
 packages/archil-mcp/src/contracts.ts#L469-L528 rk64:a04454db3fa0a8c0
-packages/archil-mcp/src/contracts.ts#L899-L957 rk64:3feb5806a1768133
-packages/archil-mcp/src/files.ts#L131-L203 rk64:526023ca1d2f30ec
-packages/archil-mcp/src/files.ts#L542-L614 rk64:bfe055ccde051f5b
-packages/archil-mcp/src/files.ts#L616-L662 rk64:1c2e774fd770a983
+packages/archil-mcp/src/contracts.ts#L899-L957 rk64:552b44ef4644d36f
+packages/archil-mcp/src/files.ts#L131-L203 rk64:173edb24ac751db1
+packages/archil-mcp/src/files.ts#L542-L614 rk64:17fca1d4e8bc8396
+packages/archil-mcp/src/files.ts#L616-L662 rk64:609f10eb6e9dd634
 packages/archil-mcp/src/files.ts#L1499-L1534 rk64:57c0e27883911c99
 packages/archil-mcp/src/files.ts#L1628-L1665 rk64:0cf632f45681711a
 packages/archil-mcp/src/line-pages.ts rk64:58f1321777d54a98
-packages/archil-mcp/src/response-text.ts#L868-L993 rk64:4b98e6bb316922f2
+packages/archil-mcp/src/response-text.ts#L868-L993 rk64:19cb67dfb27cfdd1
 packages/archil-mcp/src/tail-pages.ts rk64:6c2ec2732493ea96
 
 The read_file model-facing contract in the renderer, the tool description and schemas, docs/results.md and the guide states the plain-text forward-page, tail-page and base64 continuation labels implemented by files.ts, line-pages.ts and tail-pages.ts: Continue with offset/lineCharOffset and cut-line text for lossless forward text pages sized to the rendered result budget; End of file or Before byte ranges, Read at stamps and Earlier lines calls (a forward offset and limit, or from "end" with beforeByte past 1 MiB) for tail pages that fail with FILE_CHANGED when the file shrinks; and Base64 byte ranges with Continue with continuationToken chunks that resume with FILE_CHANGED detection. The implementation is authoritative, and generated-docs freshness tests check only mechanical rendering, so changing a paging label, budget rule or resume semantic without updating these model-facing descriptions leaves callers with the wrong recovery instructions.

@@ -1,19 +1,19 @@
-packages/archil-mcp/docs/results.md rk64:e5063dfadd333033
-packages/archil-mcp/scripts/docs/guide.ts rk64:30321fd0b11f523e
-packages/archil-mcp/src/adapters/archil.ts rk64:f914faa622e8be36
-packages/archil-mcp/src/adapters/types.ts rk64:64c3afc76e18fe17
-packages/archil-mcp/src/checkout.ts rk64:24cad2960f91d737
-packages/archil-mcp/src/contracts.ts rk64:6356ba39fd7bbd99
-packages/archil-mcp/src/delegation-cleanup.ts rk64:f4077137a97ec85c
-packages/archil-mcp/src/execution-manager.ts rk64:b15df7c1f2bc62ff
+packages/archil-mcp/docs/results.md rk64:b3ffbcdffe4b5015
+packages/archil-mcp/scripts/docs/guide.ts rk64:e35617612d0ee317
+packages/archil-mcp/src/adapters/archil.ts rk64:f0b8f6f6be36c486
+packages/archil-mcp/src/adapters/types.ts rk64:96a58b6c02a4e48c
+packages/archil-mcp/src/checkout.ts rk64:f0ae748b60f59355
+packages/archil-mcp/src/contracts.ts rk64:d2b8d261f3fee7cf
+packages/archil-mcp/src/delegation-cleanup.ts rk64:248dca681c3d497d
+packages/archil-mcp/src/execution-manager.ts rk64:1d54150022df3a06
 packages/archil-mcp/src/instructions.ts rk64:c49058220cbea45c
-packages/archil-mcp/src/ownership-store.ts rk64:b67070d2ec08ec60
-packages/archil-mcp/src/runtime.ts rk64:1798fe7bf02b8016
-packages/archil-mcp/tests/adapters-checkout.test.ts rk64:de7269ef3929f4a0
-packages/archil-mcp/tests/checkout-manager.test.ts rk64:1aa7604db56ad95c
-packages/archil-mcp/tests/checkout.test.ts rk64:28bcc0fba16df214
-packages/archil-mcp/tests/delegation-cleanup.test.ts rk64:7ee34f9a7e19ac38
-packages/archil-mcp/tests/live/checkout.test.ts rk64:04bc4ed0b7b3cae2
-packages/archil-mcp/tests/runtime.test.ts rk64:659f6386970d8b51
+packages/archil-mcp/src/ownership-store.ts rk64:372a39610c7f7188
+packages/archil-mcp/src/runtime.ts rk64:c342649d69226e01
+packages/archil-mcp/tests/adapters-checkout.test.ts rk64:2f1ff398c893c7c7
+packages/archil-mcp/tests/checkout-manager.test.ts rk64:d94a3357d8e8d8cf
+packages/archil-mcp/tests/checkout.test.ts rk64:15200c8f385c5381
+packages/archil-mcp/tests/delegation-cleanup.test.ts rk64:5e663a495899e2c0
+packages/archil-mcp/tests/live/checkout.test.ts rk64:98331a0fea81e798
+packages/archil-mcp/tests/runtime.test.ts rk64:389f97f79818095f
 
 exec_command checkoutPaths takes exclusive Archil delegations over normalized paths under /mnt/archil: the serverless route passes mount checkout options, while the dedicated root bootstrap runs archil checkout and checkin with a one-time CLI install under one shared conflict wait budget, and the ownership ledger plus delegation fallback releases only orphaned delegations after the client is gone. Tool schema prose, server instructions, guide text, results docs and the runtime, manager and live tests all state the same path rules, the checkoutWaitSeconds acquisition wait (5 seconds by default, at most 600, counted against timeoutSeconds), fail-closed start errors, exclusive write lock and cleanup reporting, so a semantic change must move the implementation, documentation and live evidence together.
