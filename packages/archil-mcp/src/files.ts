@@ -16,9 +16,10 @@
  */
 
 import { createHash } from "node:crypto";
+import { type HolderReport, renderHolders } from "./checkout.js";
 import type { Limits } from "./config.js";
 import { applyEdits, type TextEdit } from "./edit.js";
-import { DomainError } from "./errors.js";
+import { DomainError, ERROR_DETAIL_BYTES, errorMessage } from "./errors.js";
 import { compileGlob } from "./glob.js";
 import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
@@ -177,7 +178,20 @@ export interface FileToolOptions {
   logger?: Logger;
   /** Sleep between conflict retries; defaults to a timer that the request's signal cancels. For tests. */
   sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
+  /**
+   * Who holds a checkout over a path, so a final write conflict can name
+   * them; undefined, a rejection or no answer within {@link HOLDER_LOOKUP_MS}
+   * leaves the conflict naming "another client".
+   */
+  describeHolders?: (absolutePath: string) => Promise<HolderReport | undefined>;
 }
+
+/** Longest a final write conflict waits for {@link FileToolOptions.describeHolders}. */
+export const HOLDER_LOOKUP_MS = 3000;
+/** Most holders a write conflict names before counting the rest. */
+const CONFLICT_HOLDERS_SHOWN = 5;
+/** Characters of the caller's path a conflict message repeats before abbreviating it. */
+const CONFLICT_PATH_CHARS = 200;
 
 export class FileTools {
   /** One store for both tools, so they share the token, byte and idle bounds. */
@@ -185,6 +199,7 @@ export class FileTools {
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
   private readonly logger: Logger | undefined;
+  private readonly describeHolders: FileToolOptions["describeHolders"];
 
   constructor(
     private readonly objects: ObjectClient,
@@ -198,6 +213,7 @@ export class FileTools {
     });
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? abortableSleep;
+    this.describeHolders = options.describeHolders;
     this.logger = options.logger;
   }
 
@@ -318,7 +334,8 @@ export class FileTools {
         `The decoded content is ${bytes.byteLength} bytes; writes are limited to ${this.limits.fileBytes} bytes.`,
       );
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
-    return this.withConflictWait("write_file", path, input.checkoutWaitSeconds ?? 0, signal, async (budget) => {
+    const wait = { requested: input.path, seconds: input.checkoutWaitSeconds ?? 0 };
+    return this.withConflictWait("write_file", path, wait, signal, async (budget) => {
       // An unguarded write reads nothing, so it has no prior content or ETag to settle against.
       const prior = expected === undefined ? undefined : await this.guardedRead(path, expected, budget);
       const { etag } = await putOrConflict(
@@ -364,7 +381,8 @@ export class FileTools {
   ): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
-    return this.withConflictWait("edit_file", path, input.checkoutWaitSeconds ?? 0, signal, (budget) =>
+    const wait = { requested: input.path, seconds: input.checkoutWaitSeconds ?? 0 };
+    return this.withConflictWait("edit_file", path, wait, signal, (budget) =>
       this.editOnce(path, input.edits, expected, input.mode, budget),
     );
   }
@@ -446,19 +464,22 @@ export class FileTools {
    *
    * @param tool - The tool writing, for the diagnostic event
    * @param path - File being written
-   * @param waitSeconds - How long the caller lets conflicts be retried
+   * @param wait - The path as the caller passed it, and how long the caller lets conflicts be retried
+   * @param wait.requested - The path argument, named in the final conflict
+   * @param wait.seconds - checkoutWaitSeconds; 0 fails at the first conflict
    * @param signal - The request's cancellation; it stops a wait and returns the last conflict
    * @param attempt - One whole attempt with its operation budget
    * @returns The attempt's result
-   * @throws {DomainError} The last DELEGATION_CONFLICT, with `waitedSeconds` and `attempts` once a wait ran, or any other failure at once
+   * @throws {DomainError} The last DELEGATION_CONFLICT naming the holders, with `waitedSeconds` and `attempts` once a wait ran, or any other failure at once
    */
   private async withConflictWait(
     tool: "write_file" | "edit_file",
     path: WorkspacePath,
-    waitSeconds: number,
+    wait: { requested: string; seconds: number },
     signal: AbortSignal | undefined,
     attempt: (budget: OperationBudget) => Promise<Record<string, unknown>>,
   ): Promise<Record<string, unknown>> {
+    const waitSeconds = wait.seconds;
     const waitMs = waitSeconds * 1000;
     const budgetMs = this.objects.operationBudgetMs;
     const start = this.now();
@@ -492,25 +513,94 @@ export class FileTools {
         }
         conflict = error.conflict;
       }
-      if (waitMs === 0) throw conflict;
+      if (waitMs === 0) throw await this.namedConflict(tool, path, wait.requested, conflict, {});
       conflicted = true;
       const resumeAt = this.now() + pauseMs;
-      const waited = (): DomainError =>
-        new DomainError(conflict.code, conflict.message, {
-          recovery: conflict.recovery,
-          context: { ...conflict.context, waitedSeconds: (this.now() - start) / 1000, attempts },
+      const waited = (): Promise<DomainError> =>
+        this.namedConflict(tool, path, wait.requested, conflict, {
+          waitedSeconds: (this.now() - start) / 1000,
+          attempts,
         });
       if (resumeAt >= start + waitMs || deadline - resumeAt < CONFLICT_RETRY_RESERVE_MS) {
         report("conflict");
-        throw waited();
+        throw await waited();
       }
       try {
         await this.sleep(pauseMs, signal);
       } catch {
         report("cancelled");
-        throw waited();
+        throw await waited();
       }
       pauseMs = Math.min(pauseMs * 2, CONFLICT_MAX_PAUSE_MS);
+    }
+  }
+
+  /**
+   * The final write conflict in agent terms: the path as the caller passed
+   * it, who holds the checkout (named executions, marked when started
+   * through this server, or "another client"), and a recovery naming only
+   * what works, offering terminate_process only for an own running holder.
+   * The service's text stays in `context.detail`. The holder lookup is best
+   * effort and bounded; when it fails the message says "another client" and
+   * the recovery is the same.
+   *
+   * @param tool - The tool writing, for the diagnostic event
+   * @param path - File being written
+   * @param requested - The path argument as the caller passed it
+   * @param conflict - The PUT's DELEGATION_CONFLICT
+   * @param waited - `waitedSeconds` and `attempts` once a wait ran; empty otherwise
+   * @param waited.waitedSeconds - Seconds spent waiting behind the checkout
+   * @param waited.attempts - Attempts made, the first included
+   * @returns DELEGATION_CONFLICT with the holders named
+   */
+  private async namedConflict(
+    tool: "write_file" | "edit_file",
+    path: WorkspacePath,
+    requested: string,
+    conflict: DomainError,
+    waited: { waitedSeconds?: number; attempts?: number },
+  ): Promise<DomainError> {
+    const report = (await this.lookUpHolders(tool, path)) ?? { holders: [], otherClients: 0 };
+    const shown = requested.length > CONFLICT_PATH_CHARS ? `${requested.slice(0, CONFLICT_PATH_CHARS)}…` : requested;
+    const wait = waited.attempts === undefined ? "checkoutWaitSeconds" : "a longer checkoutWaitSeconds";
+    let message = "";
+    let terminate = "";
+    for (let limit = CONFLICT_HOLDERS_SHOWN; limit >= 0; limit--) {
+      const rendered = renderHolders(report, limit);
+      message = `${JSON.stringify(shown)} is checked out by ${rendered.text}. Nothing was written.`;
+      terminate = rendered.terminate;
+      if (Buffer.byteLength(message, "utf8") <= ERROR_DETAIL_BYTES) break;
+    }
+    return new DomainError(conflict.code, message, {
+      recovery: `Wait and retry, pass ${wait} to wait behind the holder (write_file and edit_file take it), or write a path outside the checkout.${terminate}`,
+      context: { ...conflict.context, ...waited },
+    });
+  }
+
+  /**
+   * Ask who holds a checkout over `path`, within {@link HOLDER_LOOKUP_MS}.
+   *
+   * @param tool - The tool writing, for the diagnostic event
+   * @param path - File being written
+   * @returns The report, or undefined when there is no lookup, it failed or it was too slow
+   */
+  private async lookUpHolders(
+    tool: "write_file" | "edit_file",
+    path: WorkspacePath,
+  ): Promise<HolderReport | undefined> {
+    const describe = this.describeHolders;
+    if (describe === undefined) return undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`no answer within ${HOLDER_LOOKUP_MS} ms`)), HOLDER_LOOKUP_MS);
+    });
+    try {
+      return await Promise.race([describe(path.absolute), late]);
+    } catch (error) {
+      this.logger?.event("file.holders_unavailable", { tool, path: path.absolute, reason: errorMessage(error) });
+      return undefined;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

@@ -398,7 +398,12 @@ describe("ObjectClient", () => {
     };
     const error = await failure(client.put("lock/new.txt", Buffer.from("x"), 0o644));
     expect(error.code).toBe("DELEGATION_CONFLICT");
-    expect(error.message).toContain("write delegation");
+    // The service's own wording, with whatever client and inode IDs it names, is for operators.
+    expect(error.message).not.toContain("write delegation");
+    expect(error.message).toContain("checkout");
+    expect(error.context.detail).toBe(
+      "OperationAborted: The path /lock cannot be written because another client holds a write delegation. Release the delegation before retrying.",
+    );
   });
 
   it("maps a delegation conflict without forcing a checkout", async () => {
@@ -408,7 +413,10 @@ describe("ObjectClient", () => {
       return true;
     };
     expect((await failure(client.getBounded("a", 10))).code).toBe("DELEGATION_CONFLICT");
-    expect((await failure(client.put("a", Buffer.from("x"), 0o644))).code).toBe("DELEGATION_CONFLICT");
+    const refused = await failure(client.put("a", Buffer.from("x"), 0o644));
+    expect(refused.code).toBe("DELEGATION_CONFLICT");
+    expect(refused.message).not.toContain("held by a mounted client");
+    expect(refused.context.detail).toBe("DelegationConflict: held by a mounted client");
     expect(s3.requests).toHaveLength(2);
   });
 

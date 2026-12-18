@@ -1385,17 +1385,10 @@ export class ObjectClient {
         },
       );
     if (response.status === 409 && code === "OperationAborted" && /delegation/iu.test(message))
-      return new DomainError(
-        "DELEGATION_CONFLICT",
-        `${subject} is held by a conflicting mounted-client delegation (${code}): ${message}`,
-      );
+      return delegationConflict(subject, code, message);
     if (response.status === 409 && code === "OperationAborted")
       return new DomainError("IS_DIRECTORY", `${subject} names an existing directory.`);
-    if (response.status === 409)
-      return new DomainError(
-        "DELEGATION_CONFLICT",
-        `${subject} is held by a conflicting mounted-client delegation (${code || "conflict"}): ${message} No forced checkout was attempted.`,
-      );
+    if (response.status === 409) return delegationConflict(subject, code || "conflict", message);
     if (response.status === 400 && /reserved/iu.test(message))
       return new DomainError("RESERVED_PATH", `${subject} is in the reserved .archil namespace.`);
     if (response.status === 413 || code === "EntityTooLarge")
@@ -1470,6 +1463,25 @@ function decodeXml(value: string): string {
     if (entity.startsWith("#")) return String.fromCodePoint(Number.parseInt(entity.slice(1), 10));
     return { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" }[entity] ?? "";
   });
+}
+
+/**
+ * A request refused because a mounted client holds a checkout over the key.
+ * The service's own text, which names raw client and inode IDs, goes to
+ * `context.detail` for operators; the message says only what an agent can
+ * use. The file tools rebuild message and recovery with the holders' names.
+ *
+ * @param subject - The key as shown to the user
+ * @param code - The S3 error code
+ * @param message - The S3 error message
+ * @returns DELEGATION_CONFLICT carrying `detail`
+ */
+function delegationConflict(subject: string, code: string, message: string): DomainError {
+  return new DomainError(
+    "DELEGATION_CONFLICT",
+    `${subject} is inside a checkout another client holds, so the object service refused the request. No forced checkout was attempted.`,
+    { context: { detail: `${code}: ${message}` } },
+  );
 }
 
 function unquote(etag: string | null): string | null {

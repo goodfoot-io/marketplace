@@ -178,6 +178,39 @@ describe("openRuntime preparation gate", () => {
     }
   });
 
+  it("lets a write refused by a checkout ask the execution manager who holds it", async () => {
+    serve({ status: 200, body: DISK }, null, 0);
+    const runtime = await openRuntime(serverConfig(), "shell");
+    try {
+      runtime.prepare();
+      const { manager, files } = await runtime.backend();
+      const asked: (readonly string[])[] = [];
+      const describe = manager.describeHolders.bind(manager);
+      manager.describeHolders = async (paths) => {
+        asked.push(paths);
+        return describe(paths);
+      };
+      const control = server.intercept;
+      server.intercept = (request, response, recorded) => {
+        if (recorded.method !== "PUT") return control?.(request, response, recorded) ?? false;
+        response.writeHead(409, { "content-type": "application/xml" });
+        response.end(
+          "<Error><Code>OperationAborted</Code><Message>another client holds a write delegation</Message></Error>",
+        );
+        return true;
+      };
+      const error = await files
+        .writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420 })
+        .catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(DomainError);
+      expect((error as DomainError).code).toBe("DELEGATION_CONFLICT");
+      expect((error as DomainError).message).toMatch(/^"proj\/a\.txt" is checked out by /u);
+      expect(asked).toEqual([["/mnt/archil/proj/a.txt"]]);
+    } finally {
+      await runtime.close(1000);
+    }
+  });
+
   it("keeps a definitive failure without checking again", async () => {
     serve({ status: 401, body: { success: false, error: "unauthorized" } }, null, 0);
     const runtime = await openRuntime(serverConfig(), "shell");

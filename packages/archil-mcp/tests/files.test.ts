@@ -8,9 +8,10 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { CheckoutHolder } from "../src/checkout.js";
 import { DEFAULT_LIMITS, type Limits } from "../src/config.js";
 import { buildInputSchemas } from "../src/contracts.js";
-import { DomainError } from "../src/errors.js";
+import { DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 import { decodeContent, type FileToolOptions, FileTools, TEXT_SCAN_BYTES } from "../src/files.js";
 import { ObjectClient } from "../src/object-client.js";
 import { renderResult } from "../src/response-text.js";
@@ -2447,6 +2448,126 @@ describe("waiting behind a checkout", () => {
 
   const puts = () => s3.requests.filter((request) => request.method === "PUT").length;
 
+  const own = (overrides: Partial<CheckoutHolder> = {}): CheckoutHolder => ({
+    executionId: "exe-0123456789ab-0011223344556677",
+    label: "Build the site",
+    status: "running",
+    runningSeconds: 42,
+    own: true,
+    ...overrides,
+  });
+  const RECOVERY =
+    "Wait and retry, pass checkoutWaitSeconds to wait behind the holder (write_file and edit_file take it), or write a path outside the checkout.";
+
+  it("names an own running holder by ID and label, with the path as passed, and offers terminate_process", async () => {
+    holdWrites({ value: true });
+    const asked: string[] = [];
+    const named = tools(
+      {},
+      {
+        describeHolders: async (absolutePath) => {
+          asked.push(absolutePath);
+          return { holders: [own()], otherClients: 0 };
+        },
+      },
+    );
+    const error = await failure(named.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420 }));
+    expect(error.code).toBe("DELEGATION_CONFLICT");
+    expect(asked).toEqual(["/mnt/archil/proj/a.txt"]);
+    expect(error.message).toBe(
+      '"proj/a.txt" is checked out by exe-0123456789ab-0011223344556677 "Build the site" (running for 42 s; started through this server). Nothing was written.',
+    );
+    expect(error.recovery).toBe(
+      `${RECOVERY} If you no longer need exe-0123456789ab-0011223344556677, stop it with terminate_process.`,
+    );
+    expect(error.context.detail).toContain("write delegation");
+  });
+
+  it("says another client, with no raw IDs, for a holder it cannot map, and waits rather than stop a settling one", async () => {
+    holdWrites({ value: true });
+    s3.put("proj/b.txt", "one\n");
+    const unmapped = tools({}, { describeHolders: async () => ({ holders: [], otherClients: 1 }) });
+    const other = await failure(
+      unmapped.editFile({
+        path: "/mnt/archil/proj/b.txt",
+        edits: [{ oldText: "one", newText: "two", replaceAll: false }],
+      }),
+    );
+    expect(other.message).toBe('"/mnt/archil/proj/b.txt" is checked out by another client. Nothing was written.');
+    expect(other.recovery).toBe(RECOVERY);
+    expect(other.message).not.toMatch(/inode|client [0-9a-f-]{8,}|delegation/iu);
+    const settling = tools(
+      {},
+      { describeHolders: async () => ({ holders: [own({ status: "unknown", runningSeconds: 5 })], otherClients: 0 }) },
+    );
+    const waiting = await failure(
+      settling.writeFile({ path: "proj/c.txt", content: "x", encoding: "utf8", mode: 420 }),
+    );
+    expect(waiting.recovery).not.toContain("terminate_process");
+    expect(waiting.recovery).toContain("cleanup is still being confirmed");
+  });
+
+  it("falls back to another client, with the same recovery, when the holder lookup fails or is absent", async () => {
+    holdWrites({ value: true });
+    const logger = new SilentLogger();
+    const failing = tools(
+      {},
+      {
+        logger,
+        describeHolders: async () => {
+          throw new Error("listing exploded");
+        },
+      },
+    );
+    for (const candidate of [failing, files, tools({}, { describeHolders: async () => undefined })]) {
+      const error = await failure(
+        candidate.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420 }),
+      );
+      expect(error.code).toBe("DELEGATION_CONFLICT");
+      expect(error.message).toBe('"proj/a.txt" is checked out by another client. Nothing was written.');
+      expect(error.recovery).toBe(RECOVERY);
+    }
+    expect(logger.events.find((event) => event.name === "file.holders_unavailable")?.fields).toMatchObject({
+      tool: "write_file",
+      path: "/mnt/archil/proj/a.txt",
+      reason: "listing exploded",
+    });
+  });
+
+  it("keeps waitedSeconds and attempts beside the holder once a wait ran out, and asks for a longer wait", async () => {
+    holdWrites({ value: true });
+    const clock = { now: 1_000_000 };
+    const waiting = tools(
+      {},
+      {
+        now: () => clock.now,
+        sleep: async (ms) => {
+          clock.now += ms;
+        },
+        describeHolders: async () => ({ holders: [own()], otherClients: 0 }),
+      },
+    );
+    const error = await failure(
+      waiting.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420, checkoutWaitSeconds: 4 }),
+    );
+    expect(error.context).toMatchObject({ waitedSeconds: 3, attempts: 3 });
+    expect(error.context.detail).toContain("write delegation");
+    expect(error.message).toContain("exe-0123456789ab-0011223344556677");
+    expect(error.recovery).toContain("pass a longer checkoutWaitSeconds");
+  });
+
+  it("keeps the message within the error bound however many long-labelled holders there are", async () => {
+    holdWrites({ value: true });
+    const holders = Array.from({ length: 8 }, (_, index) =>
+      own({ executionId: `exe-0123456789ab-00112233445566${String(index).padStart(2, "0")}`, label: "L".repeat(128) }),
+    );
+    const many = tools({}, { describeHolders: async () => ({ holders, otherClients: 2 }) });
+    const error = await failure(many.writeFile({ path: "proj/a.txt", content: "x", encoding: "utf8", mode: 420 }));
+    expect(Buffer.byteLength(error.message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(Buffer.byteLength(error.recovery, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(error.message).toMatch(/more executions and 2 other clients\. Nothing was written\.$/u);
+  });
+
   it("fails at once without retrying when checkoutWaitSeconds is 0", async () => {
     holdWrites({ value: true });
     const { waiting, slept } = waitingTools();
@@ -2578,7 +2699,11 @@ describe("waiting behind a checkout", () => {
     expect(Math.max(...slept)).toBe(4_000);
     expect(clock.now - start).toBeLessThanOrEqual(40_000);
     expect(puts()).toBe(slept.length + 1);
-    expect(error.context).toEqual({ waitedSeconds: (clock.now - start) / 1000, attempts: slept.length + 1 });
+    expect(error.context).toEqual({
+      waitedSeconds: (clock.now - start) / 1000,
+      attempts: slept.length + 1,
+      detail: expect.stringContaining("write delegation"),
+    });
     expect(logger.events.find((event) => event.name === "file.conflict_wait")?.fields).toMatchObject({
       outcome: "conflict",
     });

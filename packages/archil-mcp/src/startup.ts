@@ -207,7 +207,11 @@ export async function openRuntime(
       inheritedReleases: inherited,
       ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
     });
-    const files = new FileTools(objects, config.limits, codec, { logger });
+    // A write refused by a checkout names its holders in the same terms as a refused command start.
+    const files = new FileTools(objects, config.limits, codec, {
+      logger,
+      describeHolders: (absolutePath) => manager.describeHolders([absolutePath]),
+    });
     return { manager, files, objects };
   };
 
