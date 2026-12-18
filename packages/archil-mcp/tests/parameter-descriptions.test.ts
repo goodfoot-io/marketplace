@@ -19,11 +19,13 @@ import {
   TOOL_NAMES,
   type ToolName,
 } from "../src/contracts.js";
+import { MIN_SUFFIX_LENGTH } from "../src/execution-handles.js";
 
 const DEFAULTS: StartupDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
 const CLI_DEFAULTS: StartupDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 };
 const CAP = String(MAX_WAIT_SECONDS);
 const DEDICATED = String(DEFAULT_LIMITS.serverlessMaxSeconds);
+const SUFFIX = `at least ${MIN_SUFFIX_LENGTH} characters`;
 
 interface JsonProperty {
   description?: string;
@@ -77,7 +79,23 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   ],
   ["exec_command", "checkoutWaitSeconds", ["DELEGATION_CONFLICT", "timeoutSeconds", "300"]],
   ["exec_command", "operationId", ["list_processes", "changes state", "OPERATION_CONFLICT"]],
-  ["exec_command", "label", ["list_processes", "verbose", "first line of compact results"]],
+  [
+    "exec_command",
+    "label",
+    ["list_processes", "verbose", "first line of compact results", "handle", "state directory", "secret"],
+  ],
+  ["read_process", "executionId", ["full ID", "exact label", "suffix", SUFFIX, "EXECUTION_AMBIGUOUS", "candidates"]],
+  [
+    "write_stdin",
+    "executionId",
+    ["full ID", "exact label", "suffix", SUFFIX, "EXECUTION_AMBIGUOUS", "nothing is sent"],
+  ],
+  [
+    "terminate_process",
+    "executionId",
+    ["full ID", "exact label", "suffix", SUFFIX, "EXECUTION_AMBIGUOUS", "nothing is stopped", "no-op"],
+  ],
+  ["list_processes", "label", ["exactly", "includeCompleted", "not with operationId"]],
   ["exec_command", "env", ["PATH", "refused", "export PATH", "path setting"]],
   ["read_file", "lineCharOffset", ["line", "from 0", "not a file offset"]],
 ];

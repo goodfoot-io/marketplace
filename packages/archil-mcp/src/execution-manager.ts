@@ -64,6 +64,7 @@ import {
   releaseOrphanedDelegations,
 } from "./delegation-cleanup.js";
 import { boundErrorDetail, DomainError, errorMessage } from "./errors.js";
+import { type HandleCandidate, type HandleMatch, resolveHandleReference } from "./execution-handles.js";
 import { decodeContent } from "./files.js";
 import type { Logger } from "./logging.js";
 import { cleanTerminalText } from "./output/terminal.js";
@@ -2438,7 +2439,7 @@ export class ExecutionManager {
 
   async writeStdin(input: WriteInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const calledAt = Date.now();
-    const record = this.lookup(input.executionId);
+    const record = this.resolveHandle(input.executionId);
     const limits = this.deps.config.limits;
     const bytes = decodeContent(input.data, input.encoding);
     if (bytes.byteLength > limits.inputBytes)
@@ -2669,7 +2670,7 @@ export class ExecutionManager {
     options: ReadOptions = {},
   ): Promise<Record<string, unknown>> {
     const calledAt = Date.now();
-    const record = this.lookup(input.executionId);
+    const record = this.resolveHandle(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
     const untilExit = input.until === "exit";
@@ -2726,7 +2727,7 @@ export class ExecutionManager {
 
   async terminateProcess(input: TerminateInput, signal?: AbortSignal): Promise<Record<string, unknown>> {
     const calledAt = Date.now();
-    const record = this.lookup(input.executionId);
+    const record = this.resolveHandle(input.executionId);
     if (input.cursor !== undefined && input.from !== undefined)
       throw new DomainError("INVALID_ARGUMENT", "cursor cannot be combined with from.");
     const opened = input.cursor === undefined ? undefined : this.openCursor(record, input.cursor, "terminate");
@@ -2814,17 +2815,19 @@ export class ExecutionManager {
         });
       return result;
     }
-    const query = JSON.stringify([input.includeCompleted, input.limit]);
+    const label = input.label;
+    const query = JSON.stringify([input.includeCompleted, input.limit, label ?? null]);
     const after =
       input.continuationToken === undefined
         ? -1
         : this.listings.resolve("list_processes", query, input.continuationToken);
+    const labelled = [...this.records.values()].filter((record) => label === undefined || record.label === label);
     const listed = (record: ExecutionRecord): boolean =>
       input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld || this.stillHolding(record);
-    // Counted over every retained record, so each page says what the filter leaves out.
-    const hiddenCompleted = [...this.records.values()].filter((record) => !listed(record)).length;
+    // Counted over every retained record the label filter keeps, so each page says what includeCompleted leaves out.
+    const hiddenCompleted = labelled.filter((record) => !listed(record)).length;
     const hidden = hiddenCompleted > 0 ? { hiddenCompleted } : {};
-    const candidates = [...this.records.values()]
+    const candidates = labelled
       .filter(listed)
       .map((record) => ({ record, order: this.orderOf(record) }))
       .filter(({ order }) => order > after)
@@ -3571,6 +3574,51 @@ export class ExecutionManager {
   private remainingSeconds(record: ExecutionRecord): number {
     const remainingMs = record.deadlineAt - Date.now();
     return remainingMs <= 0 ? 0 : Math.ceil(remainingMs / 1000);
+  }
+
+  /**
+   * Find the execution a caller's reference names, by the rules of
+   * {@link resolveHandleReference}: an exact ID, else exactly one execution
+   * matching by label or by an ID suffix of at least six characters. Task IDs
+   * never come here; they resolve by exact ID through {@link lookup}.
+   *
+   * @param reference - Full execution ID, exact label, or unique ID suffix
+   * @returns The one execution the reference names
+   * @throws {DomainError} `EXECUTION_AMBIGUOUS` when several executions match; `STALE_HANDLE` for a full ID carrying another instance's tag that matches nothing; `EXECUTION_NOT_FOUND` otherwise, with near misses as candidates
+   */
+  private resolveHandle(reference: string): ExecutionRecord {
+    let match: HandleMatch<ExecutionRecord>;
+    try {
+      match = resolveHandleReference(reference, [...this.records.values()], [], (record) =>
+        this.handleCandidate(record),
+      );
+    } catch (error) {
+      if (error instanceof DomainError && error.code === "EXECUTION_NOT_FOUND") {
+        const tag = /^exe-([0-9a-z]+)-[0-9a-f]{16}$/u.exec(reference)?.[1];
+        if (tag !== undefined && tag !== this.instanceTag)
+          throw new DomainError("STALE_HANDLE", `${reference} belongs to a different server instance.`, {
+            context: { executionId: reference },
+          });
+      }
+      throw error;
+    }
+    this.deps.logger.event("execution.handle_resolved", { executionId: match.target.executionId, kind: match.kind });
+    return match.target;
+  }
+
+  /**
+   * What handle resolution and its error candidates show of an execution.
+   *
+   * @param record - Execution being described
+   * @returns Its ID, label, status and owning instance
+   */
+  private handleCandidate(record: ExecutionRecord): HandleCandidate {
+    return {
+      executionId: record.executionId,
+      label: record.label,
+      status: record.status,
+      serverInstanceId: this.deps.instanceId,
+    };
   }
 
   private lookup(executionId: string): ExecutionRecord {

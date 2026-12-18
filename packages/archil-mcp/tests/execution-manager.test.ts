@@ -3232,3 +3232,143 @@ describe("result header review findings", () => {
     expect(text).toContain("Starting the execution got no clear answer: connection reset");
   });
 });
+
+describe("execution handles", () => {
+  const stop = (executionId: string): Parameters<Harness["manager"]["terminateProcess"]>[0] => ({
+    executionId,
+    waitSeconds: 2,
+    maxOutputBytes: 1024,
+    raw: false,
+    verbose: true,
+  });
+  const resolvedKinds = (h: Harness): unknown[] =>
+    h.logger.events.filter((event) => event.name === "execution.handle_resolved").map((event) => event.fields.kind);
+
+  it("reads, writes to and stops an execution by its label or a unique ID suffix of six characters", async () => {
+    const h = harness();
+    const process = new FakeProcess().killDisconnects();
+    h.serverless.onStart = (spec) =>
+      (spec.env[SOURCE_ENV_NAME] ?? "").includes("cat")
+        ? process
+        : new FakeProcess().emit("stdout", "ok\n").finishLater({ status: "completed", exitCode: 0, reason: null });
+    const done = (await h.manager.execCommand(execInput({ label: "build" }))) as Execution;
+    const open = (await h.manager.execCommand(execInput({ command: "cat", stdin: true, label: "repl" }))) as Execution;
+    await until(() => h.serverless.starts.length === 2);
+
+    expect(await h.manager.readProcess(read("build", { from: "start" }))).toMatchObject({
+      executionId: done.executionId,
+      status: "exited",
+    });
+    expect(await h.manager.readProcess(read(done.executionId.slice(-6), { from: "start" }))).toMatchObject({
+      executionId: done.executionId,
+    });
+    expect(await h.manager.writeStdin(write("repl", { data: "x\n" }))).toMatchObject({
+      executionId: open.executionId,
+      deliveryStatus: "handedOff",
+    });
+    expect(process.inputs).toEqual(["x\n"]);
+    expect(await h.manager.terminateProcess(stop(open.executionId.slice(-7)))).toMatchObject({
+      executionId: open.executionId,
+      status: "exited",
+      stopReason: "user",
+    });
+    expect(resolvedKinds(h)).toEqual(["label", "suffix", "label", "suffix"]);
+    await h.manager.readProcess(read(done.executionId));
+    expect(resolvedKinds(h).at(-1)).toBe("exact");
+  });
+
+  it("refuses a suffix shorter than six characters and names the near misses of an unknown reference", async () => {
+    const h = harness();
+    const done = (await h.manager.execCommand(execInput({ label: "nightly-build" }))) as Execution;
+    const short = await rejection(h.manager.readProcess(read(done.executionId.slice(-5))));
+    expect(short.code).toBe("EXECUTION_NOT_FOUND");
+
+    // One character off in the random part, as a mistyped ID is.
+    const last = done.executionId.at(-1) === "0" ? "1" : "0";
+    const typo = `${done.executionId.slice(0, -1)}${last}`;
+    const missing = await rejection(h.manager.readProcess(read(typo)));
+    expect(missing.code).toBe("EXECUTION_NOT_FOUND");
+    expect(missing.context.candidates).toEqual([
+      { executionId: done.executionId, label: "nightly-build", status: "exited", serverInstanceId: h.instanceId },
+    ]);
+    const misspelt = await rejection(h.manager.readProcess(read("nightly-buidl")));
+    expect(misspelt.context.candidates).toEqual([expect.objectContaining({ executionId: done.executionId })]);
+    expect(resolvedKinds(h)).toEqual([]);
+  });
+
+  it("fails closed with every candidate when a label or a suffix matches more than one execution", async () => {
+    const h = harness();
+    const first = (await h.manager.execCommand(execInput({ label: "tests" }))) as Execution;
+    const second = (await h.manager.execCommand(execInput({ label: "tests" }))) as Execution;
+    const twice = await rejection(h.manager.readProcess(read("tests")));
+    expect(twice.code).toBe("EXECUTION_AMBIGUOUS");
+    expect(twice.context.candidates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ executionId: first.executionId, label: "tests" }),
+        expect.objectContaining({ executionId: second.executionId, label: "tests" }),
+      ]),
+    );
+    expect(twice.context.candidates).toHaveLength(2);
+
+    // A label of one execution that is also the ID suffix of another names two executions.
+    const suffix = first.executionId.slice(-8);
+    await h.manager.execCommand(execInput({ label: suffix }));
+    const crossed = await rejection(h.manager.terminateProcess(stop(suffix)));
+    expect(crossed.code).toBe("EXECUTION_AMBIGUOUS");
+    expect(crossed.context.candidates).toHaveLength(2);
+    expect(resolvedKinds(h)).toEqual([]);
+  });
+
+  it("keeps task IDs exact: a label or suffix finds no task", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const outcome = await h.manager.execCommandOrTask(execInput({ command: "sleep 30", label: "job", waitSeconds: 0 }));
+    if (outcome.kind !== "task") throw new Error("expected a task");
+    expect(h.manager.taskView(outcome.executionId)).toMatchObject({ status: "working" });
+    expect(h.manager.taskView("job")).toBeUndefined();
+    expect(h.manager.taskView(outcome.executionId.slice(-8))).toBeUndefined();
+    expect(h.manager.cancelTask("job")).toBe(false);
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("lists only executions with exactly the label asked for, and keys continuations by it", async () => {
+    const h = harness();
+    const running = new FakeProcess();
+    h.serverless.onStart = (spec) =>
+      (spec.env[SOURCE_ENV_NAME] ?? "").includes("sleep")
+        ? running
+        : new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
+    const done = (await h.manager.execCommand(execInput({ command: "true", label: "gate" }))) as Execution;
+    const active = (await h.manager.execCommand(execInput({ command: "sleep 9", label: "gate" }))) as Execution;
+    await h.manager.execCommand(execInput({ command: "true", label: "gate-2" }));
+    await h.manager.execCommand(execInput({ command: "true" }));
+    const ids = (result: Record<string, unknown>): string[] =>
+      (result.executions as Execution[]).map((execution) => execution.executionId);
+
+    const active_ = await h.manager.listProcesses(list({ label: "gate" }));
+    expect(ids(active_)).toEqual([active.executionId]);
+    // Only the hidden executions that carry the label are counted.
+    expect(active_.hiddenCompleted).toBe(1);
+    expect(ids(await h.manager.listProcesses(list({ label: "gate", includeCompleted: true })))).toEqual([
+      done.executionId,
+      active.executionId,
+    ]);
+    expect(ids(await h.manager.listProcesses(list({ label: "nothing", includeCompleted: true })))).toEqual([]);
+
+    const page = await h.manager.listProcesses(list({ label: "gate", includeCompleted: true, limit: 1 }));
+    const token = String(page.continuationToken);
+    expect(
+      ids(
+        await h.manager.listProcesses(
+          list({ label: "gate", includeCompleted: true, limit: 1, continuationToken: token }),
+        ),
+      ),
+    ).toEqual([active.executionId]);
+    const unlabelled = await rejection(
+      h.manager.listProcesses(list({ includeCompleted: true, limit: 1, continuationToken: token })),
+    );
+    expect(unlabelled.code).toBe("CURSOR_INVALID");
+    running.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});

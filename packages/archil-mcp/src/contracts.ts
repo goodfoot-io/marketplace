@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { CHECKOUT_QUEUE_MS, MAX_CHECKOUT_WAIT_SECONDS } from "./checkout.js";
 import { DEFAULT_LIMITS } from "./config.js";
+import { MIN_SUFFIX_LENGTH } from "./execution-handles.js";
 import { PATH_OVERRIDE_RECOVERY, PATH_REFUSAL_REASON } from "./runtime.js";
 
 export const TOOL_NAMES = [
@@ -90,6 +91,8 @@ export interface StartupDefaults {
 export const MAX_WAIT_SECONDS = 50;
 
 const identity = (description: string) => z.string().min(1).max(128).describe(description);
+/** How every tool that takes an execution reference says which forms it accepts. */
+const HANDLE_FORMS = `its full ID, its exact label, or a unique ID suffix of at least ${MIN_SUFFIX_LENGTH} characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates`;
 const executionId = (description: string) => z.string().min(1).max(128).describe(description);
 const outputBytes = z
   .number()
@@ -250,7 +253,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .regex(ONE_LINE, "label must not contain control characters or line breaks.")
           .optional()
           .describe(
-            "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text.",
+            "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text. It is also a handle: read_process, write_stdin and terminate_process accept it in place of the executionId. Labels are kept in the server's state directory, so never put a secret in one.",
           ),
         cwd: z
           .string()
@@ -338,7 +341,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .strict(),
     read_process: z
       .object({
-        executionId: executionId("Execution ID to inspect."),
+        executionId: executionId(`Execution to inspect: ${HANDLE_FORMS}.`),
         cursor: outputCursor,
         from: readFrom,
         waitSeconds: waitSeconds(
@@ -360,7 +363,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .meta(oneStartMeta),
     write_stdin: z
       .object({
-        executionId: executionId("Execution ID with open standard input."),
+        executionId: executionId(`Execution with open standard input: ${HANDLE_FORMS}; nothing is sent then.`),
         data: z.string().max(87_384).default("").describe("Text to send, including any newline the program expects."),
         encoding: z
           .enum(["utf8", "base64"])
@@ -396,7 +399,9 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       }),
     terminate_process: z
       .object({
-        executionId: executionId("Execution ID to stop; stopping a finished execution is a no-op."),
+        executionId: executionId(
+          `Execution to stop: ${HANDLE_FORMS}; nothing is stopped then. Stopping a finished execution is a no-op.`,
+        ),
         cursor: stopCursor,
         from: stopFrom,
         waitSeconds: z
@@ -428,6 +433,14 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         operationId: identity(
           "Retry ID to look up, including completed results; not found does not prove the command never ran.",
         ).optional(),
+        label: z
+          .string()
+          .min(1)
+          .max(128)
+          .optional()
+          .describe(
+            "List only executions with exactly this label; combines with includeCompleted, not with operationId.",
+          ),
         limit: z.number().int().min(1).max(100).default(100).describe("Maximum execution records to return."),
         continuationToken: previousPageToken.optional(),
         verbose: z.boolean().default(false).describe("Return full records, including timestamps."),
@@ -436,12 +449,22 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .refine((value) => value.operationId === undefined || value.continuationToken === undefined, {
         message: "operationId cannot be combined with continuationToken.",
       })
+      .refine((value) => value.operationId === undefined || value.label === undefined, {
+        message: "operationId cannot be combined with label.",
+      })
       .meta({
-        not: {
-          required: ["operationId", "continuationToken"],
-          type: "object",
-          properties: { operationId: {}, continuationToken: {} },
-        },
+        allOf: [
+          {
+            not: {
+              required: ["operationId", "continuationToken"],
+              type: "object",
+              properties: { operationId: {}, continuationToken: {} },
+            },
+          },
+          {
+            not: { required: ["operationId", "label"], type: "object", properties: { operationId: {}, label: {} } },
+          },
+        ],
       }),
     read_file: z
       .object({

@@ -383,7 +383,7 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `command` | string, 1–65,536 chars | **required** | Bash source to execute; runs with pipefail on and errexit off. |
-| `label` | string, 1–128 chars | — | Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text. |
+| `label` | string, 1–128 chars | — | Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text. It is also a handle: read_process, write_stdin and terminate_process accept it in place of the executionId. Labels are kept in the server's state directory, so never put a secret in one. |
 | `cwd` | string, 1–4,096 chars | — | Defaults to the configured workdir; relative paths resolve from /mnt/archil. |
 | `env` | object of string values, up to 128 entries, names match `^(?!PATH$)(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: extend it inside the command (export PATH=/dir:$PATH) or ask the operator to use the path setting. A SHELLOPTS set here stays exported, so child Bash scripts inherit pipefail too. |
 | `vcpuCount` | integer, 1–32 | server default, initially `2` | Virtual CPUs; defaults to 2. Set independently of memSizeMib: more memory does not add CPUs. |
@@ -413,7 +413,7 @@ Results are compact by default. The first line names the execution ID as the han
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution ID to inspect. |
+| `executionId` | string, 1–128 chars | **required** | Execution to inspect: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates. |
 | `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the one on the latest result's first line (in a verbose result, next on its Page: line). Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead. |
 | `from` | `"start"` or `"end"` | — | "start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: "exit", the end of the output. |
 | `waitSeconds` | integer, 0–50 | `10` | Longest wait in seconds; defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). The read returns sooner as until describes. Waiting does not extend the execution deadline. |
@@ -436,7 +436,7 @@ Input written before the environment is ready is queued and delivered in order. 
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution ID with open standard input. |
+| `executionId` | string, 1–128 chars | **required** | Execution with open standard input: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates; nothing is sent then. |
 | `data` | string, up to 87,384 chars | `""` | Text to send, including any newline the program expects. |
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Use base64 for control characters or non-UTF-8 bytes. |
 | `closeStdin` | boolean | `false` | Close stdin after sending data; nonterminal executions only. |
@@ -461,7 +461,7 @@ The stop is a hard one: the command receives no signal it could handle, so it ca
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
-| `executionId` | string, 1–128 chars | **required** | Execution ID to stop; stopping a finished execution is a no-op. |
+| `executionId` | string, 1–128 chars | **required** | Execution to stop: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates; nothing is stopped then. Stopping a finished execution is a no-op. |
 | `cursor` | string, 1–4,096 chars | — | Output cursor from a previous result. |
 | `from` | `"start"` or `"end"` | — | Where the returned page starts without a cursor: "end" is the latest output, "start" the earliest retained; defaults to "end". |
 | `waitSeconds` | integer, 0–50 | `10` | Wait for stop and cleanup confirmation, in seconds; defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). Zero returns after requesting the stop. |
@@ -489,11 +489,10 @@ A page fits the result byte budget; when the result ends with `Continue with con
 | `includeServerInfo` | boolean | `false` | Include server defaults, capabilities and limits. |
 | `includeCheckouts` | boolean | `false` | Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder: an execution of this server, another client, or for the disk-root delegation a writing mount takes, this server's running executions or the implicit mount root. A failed listing is reported as unavailable, never as no holds. |
 | `operationId` | string, 1–128 chars | — | Retry ID to look up, including completed results; not found does not prove the command never ran. |
+| `label` | string, 1–128 chars | — | List only executions with exactly this label; combines with includeCompleted, not with operationId. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
 | `verbose` | boolean | `false` | Return full records, including timestamps. |
-
-Do not combine `operationId` and `continuationToken`.
 
 ### `read_file`
 

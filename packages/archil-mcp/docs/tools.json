@@ -21,7 +21,7 @@
             "description": "Bash source to execute; runs with pipefail on and errexit off."
           },
           "label": {
-            "description": "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text.",
+            "description": "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text. It is also a handle: read_process, write_stdin and terminate_process accept it in place of the executionId. Labels are kept in the server's state directory, so never put a secret in one.",
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
@@ -150,7 +150,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Execution ID to inspect."
+            "description": "Execution to inspect: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates."
           },
           "cursor": {
             "description": "Cursor to continue from, usually the one on the latest result's first line (in a verbose result, next on its Page: line). Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: \"exit\" it returns the end of the output instead.",
@@ -237,7 +237,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Execution ID with open standard input."
+            "description": "Execution with open standard input: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates; nothing is sent then."
           },
           "data": {
             "default": "",
@@ -349,7 +349,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128,
-            "description": "Execution ID to stop; stopping a finished execution is a no-op."
+            "description": "Execution to stop: its full ID, its exact label, or a unique ID suffix of at least 6 characters; a reference that matches more than one execution fails with EXECUTION_AMBIGUOUS and lists the candidates; nothing is stopped then. Stopping a finished execution is a no-op."
           },
           "cursor": {
             "description": "Output cursor from a previous result.",
@@ -445,6 +445,12 @@
             "maxLength": 128,
             "description": "Retry ID to look up, including completed results; not found does not prove the command never ran."
           },
+          "label": {
+            "description": "List only executions with exactly this label; combines with includeCompleted, not with operationId.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
           "limit": {
             "default": 100,
             "description": "Maximum execution records to return.",
@@ -465,17 +471,34 @@
           }
         },
         "additionalProperties": false,
-        "not": {
-          "required": [
-            "operationId",
-            "continuationToken"
-          ],
-          "type": "object",
-          "properties": {
-            "operationId": {},
-            "continuationToken": {}
+        "allOf": [
+          {
+            "not": {
+              "required": [
+                "operationId",
+                "continuationToken"
+              ],
+              "type": "object",
+              "properties": {
+                "operationId": {},
+                "continuationToken": {}
+              }
+            }
+          },
+          {
+            "not": {
+              "required": [
+                "operationId",
+                "label"
+              ],
+              "type": "object",
+              "properties": {
+                "operationId": {},
+                "label": {}
+              }
+            }
           }
-        }
+        ]
       }
     },
     {

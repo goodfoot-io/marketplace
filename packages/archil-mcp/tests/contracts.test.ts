@@ -161,6 +161,12 @@ describe("runtime-enforced constructs", () => {
     expect(schemas.list_processes.safeParse({ continuationToken: "t" }).success).toBe(true);
   });
 
+  it("list_processes refuses operationId with label, and pages a label filter (not)", () => {
+    expect(schemas.list_processes.safeParse({ operationId: "o", label: "l" }).success).toBe(false);
+    expect(schemas.list_processes.safeParse({ label: "l", continuationToken: "t" }).success).toBe(true);
+    expect(schemas.list_processes.safeParse({ label: "l", includeCompleted: true }).success).toBe(true);
+  });
+
   it("exec_command env enforces reserved names, name syntax and maxProperties", () => {
     const parse = (env: Record<string, string>) => schemas.exec_command.safeParse({ command: "x", env }).success;
     expect(parse({ ARCHIL_MCP_INTERNAL_X: "1" })).toBe(false);
