@@ -98,13 +98,20 @@ const outputBytes = z
 const WAIT_CAP = `at most ${MAX_WAIT_SECONDS} (the server's --max-wait-seconds can lower it)`;
 const waitSeconds = (defaultSeconds: number, description: string) =>
   z.number().int().min(0).max(MAX_WAIT_SECONDS).default(defaultSeconds).describe(description);
+/**
+ * Text without control characters or line breaks, which would split a
+ * rendered line. Explicit ranges rather than `\p{Cc}`, so the published JSON
+ * Schema pattern works in validators without the `u` flag.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the pattern exists to reject them
+const ONE_LINE = /^[^\u0000-\u001f\u007f-\u009f\u2028\u2029]*$/;
 const outputCursor = z
   .string()
   .min(1)
   .max(4096)
   .optional()
   .describe(
-    'Cursor to continue from, usually the one on the latest result\'s first line. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead.',
+    'Cursor to continue from, usually the one on the latest result\'s first line (in a verbose result, next on its Page: line). Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead.',
   );
 const readFrom = z
   .enum(["start", "end"])
@@ -214,9 +221,10 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .string()
           .min(1)
           .max(128)
+          .regex(ONE_LINE, "label must not contain control characters or line breaks.")
           .optional()
           .describe(
-            "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder.",
+            "Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text.",
           ),
         cwd: z
           .string()
@@ -698,6 +706,9 @@ const compactPage = {
     .describe("Present while starting or running: seconds this call waited before answering."),
   skippedBytes,
   unreadBytes,
+  unreadShownBefore: count
+    .optional()
+    .describe("Of the unread bytes, how many at the end an earlier result already showed as its tail preview."),
   shownFrom: count.optional().describe("Transcript position of the first byte of the page."),
   shownTo: count.optional().describe("Transcript position just past the head page; nextCursor continues from it."),
   outputEnd: count.optional().describe("Transcript position just past the latest retained byte."),

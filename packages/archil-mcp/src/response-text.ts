@@ -39,7 +39,7 @@ const LISTING_PENDING_ACTION = 'read it with read_process; until: "exit" waits f
 /** Where a line is rendered, which decides how a pending durability tells the caller to read again. */
 type LineContext = "result" | "verbose" | "listing";
 /** Hint on a running result's quiet time: output sent to a file never reaches the transcript. */
-const REDIRECT_HINT = "(output redirected to a file is not shown here; read_file reads it)";
+const REDIRECT_HINT = "(output redirected to a file is not shown here: read it with read_file)";
 
 /**
  * Render the first line of a `list_processes` result without an operation lookup.
@@ -332,7 +332,11 @@ function windowLine(result: Result): string | undefined {
     );
   if (start > 0) clauses.push(`output before byte ${start} was dropped (see Output loss)`);
   if (tail !== undefined) clauses.push("rest: the call on line 1");
-  else if (unread > 0) clauses.push(`${unread} bytes after are unread; rest: the call on line 1`);
+  else if (unread > 0) {
+    const shownBefore = num(result, "unreadShownBefore") ?? 0;
+    const earlier = shownBefore > 0 ? ` (the last ${shownBefore} of them were shown as an earlier result's tail)` : "";
+    clauses.push(`${unread} bytes after are unread${earlier}; rest: the call on line 1`);
+  }
   if (tail !== undefined || unread > 0)
     clauses.push(`end: read_process executionId=${str(result, "executionId") ?? ""} from: "end"`);
   return clauses.join("; ");
@@ -358,6 +362,8 @@ interface StatusOptions {
   paging: boolean;
   /** Add the redirected-output hint to a running result's quiet time. */
   hints: boolean;
+  /** Name the list_processes lookup on an unknown outcome; a listing is that lookup, so it omits it. */
+  lookup: boolean;
 }
 
 /** A compact result's status line. */
@@ -367,6 +373,7 @@ const STATUS_RESULT: StatusOptions = {
   includeOutputBytes: false,
   paging: false,
   hints: true,
+  lookup: true,
 };
 /** The task status message: the status line without hints. */
 const STATUS_PLAIN: StatusOptions = { ...STATUS_RESULT, hints: false };
@@ -377,6 +384,7 @@ const STATUS_LISTING: StatusOptions = {
   includeOutputBytes: true,
   paging: false,
   hints: false,
+  lookup: false,
 };
 /** A verbose record's `Status:` line. */
 const STATUS_VERBOSE: StatusOptions = { ...STATUS_PLAIN, paging: true };
@@ -419,13 +427,13 @@ function statusParts(result: Result, options: StatusOptions): string[] {
     parts.push(`${phrase}; the command did not run`);
   } else if (status === "unknown") {
     const operation = str(result, "operationId");
-    const lookup =
-      operation === undefined
-        ? "check before running it again"
-        : `look it up with list_processes operationId=${operation} before running it again`;
-    parts.push(
-      `Outcome unknown after ${elapsed}${exitReason === undefined ? "" : `: ${withoutFinalStop(exitReason)}`}; the command may have run — ${lookup}`,
-    );
+    let phrase = `Outcome unknown after ${elapsed}${exitReason === undefined ? "" : `: ${withoutFinalStop(exitReason)}`}; the command may have run`;
+    if (options.lookup)
+      phrase +=
+        operation === undefined
+          ? " — check before running it again"
+          : ` — look it up with list_processes operationId=${operation} before running it again`;
+    parts.push(phrase);
   } else {
     if (stopReason !== undefined) {
       let phrase: string;
@@ -510,8 +518,8 @@ function durabilityLine(durability: Result, context: LineContext): string {
           ? VERBOSE_PENDING_ACTION
           : DURABILITY_ACTIONS.pending;
   else if (key === "unverified" || key === "failed") action = DURABILITY_ACTIONS[key];
-  const text = `Durability ${humanWords(key)}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`;
-  return action === undefined ? text : `${text} — ${action}`;
+  if (action === undefined) return `Durability ${humanWords(key)}${detail ? `: ${lowerLeadingArticle(detail)}` : ""}`;
+  return `Durability ${humanWords(key)}${detail ? `: ${withoutFinalStop(lowerLeadingArticle(detail))}` : ""} — ${action}`;
 }
 
 function compactOutputSection(result: Result): string | undefined {
@@ -629,7 +637,9 @@ function verboseLines(result: Result, indent: string, context: LineContext): str
   if (exitedAt !== undefined) times.push(`exited ${exitedAt ?? "not yet"}`);
   if (deadlineAt !== undefined) times.push(`deadline ${deadlineAt ?? "unknown"}`);
   if (times.length > 0) lines.push(`${indent}Times: ${times.join("; ")}`);
-  lines.push(`${indent}Status: ${statusLine(result, STATUS_VERBOSE)}`);
+  lines.push(
+    `${indent}Status: ${statusLine(result, context === "listing" ? { ...STATUS_VERBOSE, lookup: false } : STATUS_VERBOSE)}`,
+  );
   const exitReason = str(result, "exitReason");
   const status = str(result, "status");
   const exitCode = nullableNum(result, "exitCode");

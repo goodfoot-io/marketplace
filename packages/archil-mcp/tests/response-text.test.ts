@@ -140,7 +140,7 @@ describe("v2 plain-text examples", () => {
       [
         FINAL,
         "Stopped on request after 1.8s",
-        `Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost. — ${DURABILITY_ACTIONS.unverified}`,
+        `Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost — ${DURABILITY_ACTIONS.unverified}`,
         "Output:",
         "working",
         "",
@@ -347,7 +347,7 @@ describe("compact execution states", () => {
         RUNNING(CURSOR, "the final state"),
         "Exited with code 0 in 0.2s",
         "Cleanup in progress: Stopping the execution environment.",
-        `Durability pending: Shared-disk finalization is not yet observed. — ${DURABILITY_ACTIONS.pending}`,
+        `Durability pending: Shared-disk finalization is not yet observed — ${DURABILITY_ACTIONS.pending}`,
       ].join("\n"),
     );
   });
@@ -749,7 +749,9 @@ describe("verbose results", () => {
     );
     expect(text).toContain("Status: Running for 1s; stdin open");
     expect(text).toContain("Cleanup not requested: the execution environment is active.");
-    expect(text).toContain("Durability pending: Shared-disk finalization is not yet observed.");
+    expect(text).toContain(
+      "Durability pending: Shared-disk finalization is not yet observed — read again with the latest Next cursor",
+    );
     expect(text).toContain(
       "Page: total 4 bytes; page 0 bytes; read from c0; next c1; earliest c0; latest c1; unread 4 bytes; wait up to 2s",
     );
@@ -861,7 +863,7 @@ describe("list_processes states", () => {
         "Executions on this server instance (srv): 1 listed",
         "- exe-1: sleep 100",
         "  stopped on request after 1.8s",
-        `  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost. — ${DURABILITY_ACTIONS.unverified}`,
+        `  Durability unverified: the command was stopped before completing; writes it had not flushed with fsync may be lost — ${DURABILITY_ACTIONS.unverified}`,
         "  Output loss: 12 bytes dropped (spool write failed)",
       ].join("\n"),
     );
@@ -1580,7 +1582,7 @@ describe("result headers", () => {
       outputSeen: true,
     });
     expect(renderResult(running).split("\n")[1]).toBe(
-      "Running for 42s; waited 10s; quiet for 31.2s (output redirected to a file is not shown here; read_file reads it)",
+      "Running for 42s; waited 10s; quiet for 31.2s (output redirected to a file is not shown here: read it with read_file)",
     );
     const silent = execution({
       status: "running",
@@ -1591,7 +1593,7 @@ describe("result headers", () => {
       outputSeen: false,
     });
     expect(renderResult(silent).split("\n")[1]).toBe(
-      "Running for 5s; waited 5s; no output yet (output redirected to a file is not shown here; read_file reads it)",
+      "Running for 5s; waited 5s; no output yet (output redirected to a file is not shown here: read it with read_file)",
     );
     expect(renderStatusLine({ status: "running", elapsedSeconds: 42, quietSeconds: 31.2, outputSeen: true })).toBe(
       "Running for 42s; quiet for 31.2s",
@@ -1673,7 +1675,9 @@ describe("result headers", () => {
     ] as const;
     for (const [status, detail] of states) {
       const compact = renderResult(execution({ durability: { status, detail } }));
-      expect(compact).toContain(`Durability ${status}: ${lowerArticle(detail)} — ${DURABILITY_ACTIONS[status]}`);
+      expect(compact).toContain(
+        `Durability ${status}: ${lowerArticle(detail).replace(/\.$/u, "")} — ${DURABILITY_ACTIONS[status]}`,
+      );
       const listing = renderResult({
         resultKind: "listing",
         serverInstanceId: "srv-1",
@@ -1681,7 +1685,7 @@ describe("result headers", () => {
           { executionId: "exe-1", commandSummary: "make", ...compactState({ durability: { status, detail } }) },
         ],
       });
-      expect(listing).toContain(`  Durability ${status}: ${lowerArticle(detail)} — `);
+      expect(listing).toContain(`  Durability ${status}: ${lowerArticle(detail).replace(/\.$/u, "")} — `);
       expect(listing).not.toContain("cursor on line 1");
     }
     expect(DURABILITY_ACTIONS.pending).toBe('read again with the cursor on line 1; until: "exit" waits for it');
@@ -1694,7 +1698,7 @@ describe("result headers", () => {
         }),
       ),
     ).toContain(
-      'Durability pending: Not yet known. — read again with the latest Next cursor; until: "exit" waits for it',
+      'Durability pending: Not yet known — read again with the latest Next cursor; until: "exit" waits for it',
     );
     expect(renderResult(execution({ durability: { status: "confirmed", detail: "Confirmed." } }))).not.toContain(" — ");
   });
@@ -1703,3 +1707,50 @@ describe("result headers", () => {
 function lowerArticle(text: string): string {
   return text.replace(/^(The|A|An) /u, (article) => article.toLowerCase());
 }
+
+describe("result header review findings", () => {
+  it("leaves the lookup advice out of listing entries, which are that lookup", () => {
+    const unknown = {
+      status: "unknown",
+      exitCode: null,
+      elapsedSeconds: 3,
+      exitReason: "The connection closed.",
+      operationId: "op-7",
+    };
+    const listing = renderResult({
+      resultKind: "listing",
+      serverInstanceId: "srv-1",
+      executions: [],
+      operation: {
+        operationId: "op-7",
+        status: "found",
+        execution: { executionId: "exe-1", commandSummary: "make", ...compactState(unknown) },
+      },
+    });
+    expect(listing.split("\n")).toContain(
+      "  outcome unknown after 3s: The connection closed; the command may have run",
+    );
+    expect(listing).not.toContain("list_processes");
+    expect(renderResult(execution({ ...unknown, resting: true }))).toContain(
+      "look it up with list_processes operationId=op-7",
+    );
+  });
+
+  it("keeps the redirected-output hint inside one status part", () => {
+    const line = renderResult(
+      execution({
+        status: "running",
+        exitCode: null,
+        elapsedSeconds: 4,
+        waitedSeconds: 1,
+        quietSeconds: 2,
+        outputSeen: true,
+      }),
+    ).split("\n")[1];
+    expect(line?.split("; ")).toEqual([
+      "Running for 4s",
+      "waited 1s",
+      "quiet for 2s (output redirected to a file is not shown here: read it with read_file)",
+    ]);
+  });
+});

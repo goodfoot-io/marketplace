@@ -408,7 +408,7 @@ function parseStatusText(line: string, result: Result): void {
       return "";
     },
     (text, target) => {
-      const match = /^outcome unknown after ([\d.]+)s(?:: (.*?))?; the command may have run — /iu.exec(text);
+      const match = /^outcome unknown after ([\d.]+)s(?:: (.*?))?; the command may have run(?: — |$)/iu.exec(text);
       if (match === null) return undefined;
       target.status = "unknown";
       target.exitCode = null;

@@ -1181,7 +1181,7 @@ describe("observation", () => {
     expect(written.code).toBe("CURSOR_INVALID");
     expect(written.context.restartCursor).toBeUndefined();
     expect(written.recovery).toBe(
-      "The input was not sent. Retry with the cursor on the latest result's first line for this execution, or omit cursor.",
+      "The input was not sent. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or omit cursor.",
     );
     expect(process.inputs).toEqual([]);
 
@@ -1198,7 +1198,7 @@ describe("observation", () => {
     expect(stopped.code).toBe("CURSOR_INVALID");
     expect(stopped.context.restartCursor).toBeUndefined();
     expect(stopped.recovery).toBe(
-      "The stop was not requested. Retry with the cursor on the latest result's first line for this execution, or with from.",
+      "The stop was not requested. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
     );
     expect(process.killed).toBe(0);
     const after = await h.manager.readProcess(read(started.executionId, { from: "start" }));
@@ -1222,7 +1222,7 @@ describe("observation", () => {
     expect(crossed.context.restartCursor).toBeUndefined();
     expect(crossed.context.executionId).toBe(a.executionId);
     expect(crossed.recovery).toBe(
-      "Pass the cursor on the latest result's first line for this execution, or read with from.",
+      "Pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or read with from.",
     );
     expect((await rejection(h.manager.readProcess(read(a.executionId, { cursor: "forged.token" })))).code).toBe(
       "CURSOR_INVALID",
@@ -2963,5 +2963,68 @@ describe("result headers", () => {
     expect(entry).toMatchObject({ operationId: expect.any(String), resources: { vcpuCount: 2, memSizeMib: 4096 } });
     expect(OUTPUT_SCHEMAS.list_processes.safeParse(page).success).toBe(true);
     for (const runner of runners) runner.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+});
+
+describe("result header review findings", () => {
+  type Tail = { from: number; to: number; output: { stream: string; data: string }[] };
+  const body = `${Array.from({ length: 7500 }, (_, index) => `row ${String(index).padStart(5, "0")}\n`).join("")}ERROR at end\n`;
+
+  it("carries the tail on the cursor read that first reports the run as ended, and not on the pages after it", async () => {
+    const h = harness();
+    const process = new FakeProcess().emit("stdout", "start\n");
+    h.serverless.onStart = () => process;
+    const started = await h.manager.execCommand(execInput({ verbose: false, waitSeconds: 0 }));
+    const id = String(started.executionId);
+    await until(async () => outputText(await h.manager.readProcess(read(id, { from: "start" }))) === "start\n");
+    const running = await h.manager.readProcess(read(id, { verbose: false, from: "start" }));
+    expect(running.status).toBe("running");
+    setTimeout(() => process.emit("stdout", body).finish({ status: "completed", exitCode: 3, reason: null }), 20);
+    const ended = await h.manager.readProcess(
+      read(id, {
+        verbose: false,
+        cursor: String(running.nextCursor),
+        until: "exit",
+        waitSeconds: 2,
+        maxOutputBytes: 24_576,
+      }),
+    );
+    expect(ended).toMatchObject({ status: "exited", exitCode: 3, resting: true });
+    const tail = ended.tail as Tail;
+    expect(tail).toBeDefined();
+    expect(tail.output.map((event) => event.data).join("")).toMatch(/ERROR at end\n$/u);
+    expect(renderResult(ended)).toContain("ERROR at end");
+    // The next cursor page is not a first look: no tail, and its unread count says what the tail already showed.
+    const next = await h.manager.readProcess(
+      read(id, { verbose: false, cursor: String(ended.nextCursor), maxOutputBytes: 4096 }),
+    );
+    expect(next).not.toHaveProperty("tail");
+    const unread = Number(next.unreadBytes);
+    expect(next.unreadShownBefore).toBe(Number(next.outputEnd) - tail.from);
+    expect(renderResult(next)).toContain(
+      `${unread} bytes after are unread (the last ${String(next.unreadShownBefore)} of them were shown as an earlier result's tail)`,
+    );
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(next).success).toBe(true);
+  });
+
+  it("points a verbose caller with a foreign cursor at the Page: line's next cursor", async () => {
+    const h = harness();
+    const first = (await h.manager.execCommand(execInput())) as Execution;
+    const second = (await h.manager.execCommand(execInput())) as Execution;
+    const error = await rejection(
+      h.manager.readProcess(read(second.executionId, { cursor: String(first.nextCursor), verbose: true })),
+    );
+    expect(error.code).toBe("CURSOR_INVALID");
+    expect(error.recovery).toContain("next on its Page: line when verbose");
+  });
+
+  it("says an unknown start outcome once", async () => {
+    const h = harness();
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    const text = renderResult(await h.manager.execCommand(execInput({ verbose: false })));
+    expect(text.match(/unknown/giu)).toHaveLength(1);
+    expect(text).toContain("Starting the execution got no clear answer: connection reset");
   });
 });

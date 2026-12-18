@@ -383,7 +383,7 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `command` | string, 1–65,536 chars | **required** | Bash source to execute; runs with pipefail on and errexit off. |
-| `label` | string, 1–128 chars | — | Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder. |
+| `label` | string, 1–128 chars | — | Short label shown with the execution ID on the first line of compact results and in list_processes entries, verbose records, progress notifications and a DELEGATION_CONFLICT that names this execution as the holder; one line of text. |
 | `cwd` | string, 1–4,096 chars | — | Defaults to the configured workdir; relative paths resolve from /mnt/archil. |
 | `env` | object of string values, up to 128 entries, names match `^(?!PATH$)(?!ARCHIL_MCP_INTERNAL_)[A-Za-z_][A-Za-z0-9_]*$` | `{}` | Merged over server defaults; the MCP host's environment is not forwarded. PATH is refused: extend it inside the command (export PATH=/dir:$PATH) or ask the operator to use the path setting. A SHELLOPTS set here stays exported, so child Bash scripts inherit pipefail too. |
 | `vcpuCount` | integer, 1–32 | server default, initially `2` | Virtual CPUs; defaults to 2. Set independently of memSizeMib: more memory does not add CPUs. |
@@ -414,7 +414,7 @@ Results are compact by default. The first line names the execution ID as the han
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `executionId` | string, 1–128 chars | **required** | Execution ID to inspect. |
-| `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the one on the latest result's first line. Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead. |
+| `cursor` | string, 1–4,096 chars | — | Cursor to continue from, usually the one on the latest result's first line (in a verbose result, next on its Page: line). Without cursor or from, the read starts at the current end and returns only output that arrives during the call; with until: "exit" it returns the end of the output instead. |
 | `from` | `"start"` or `"end"` | — | "start" reads from the earliest retained output; "end" reads the last part of it. Omit both this and cursor to read only output new to the call, or, with until: "exit", the end of the output. |
 | `waitSeconds` | integer, 0–50 | `10` | Longest wait in seconds; defaults to 10, at most 50 (the server's --max-wait-seconds can lower it). The read returns sooner as until describes. Waiting does not extend the execution deadline. |
 | `until` | `"output"` or `"exit"` | — | Defaults to "output", which returns after a burst of output, on a state change, or when waitSeconds passes. "exit" keeps waiting until the command ends or waitSeconds passes and, without cursor or from, returns the end of the output. |

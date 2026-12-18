@@ -92,11 +92,11 @@ const CONFLICT_BLOCKERS_SHOWN = 5;
  * from the earliest retained output would replay it all, so each points at the latest cursor.
  */
 const CURSOR_INVALID_RECOVERY = {
-  read: "Pass the cursor on the latest result's first line for this execution, or read with from.",
+  read: "Pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or read with from.",
   write:
-    "The input was not sent. Retry with the cursor on the latest result's first line for this execution, or omit cursor.",
+    "The input was not sent. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or omit cursor.",
   terminate:
-    "The stop was not requested. Retry with the cursor on the latest result's first line for this execution, or with from.",
+    "The stop was not requested. Retry with the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or with from.",
 } as const;
 /** Reserve for a continuation token when sizing a page; sealed tokens are much shorter. */
 const TOKEN_PLACEHOLDER = "x".repeat(256);
@@ -357,6 +357,10 @@ interface ExecutionRecord {
   changedAt: number;
   /** The task following this execution, or null when none was returned. */
   task: TaskBinding | null;
+  /** Whether a result has already reported the execution as ended, so a later page is not a first look. */
+  endReported: boolean;
+  /** Where the tail preview an earlier result carried began, or null when none was carried. */
+  tailShownFrom: number | null;
 }
 
 /** Which part of the output a result carries and in what form. */
@@ -921,6 +925,8 @@ export class ExecutionManager {
       lastOutputAt: 0,
       changedAt: now,
       task: null,
+      endReported: false,
+      tailShownFrom: null,
     };
     this.records.set(executionId, record);
     this.orderOf(record);
@@ -1055,7 +1061,7 @@ export class ExecutionManager {
     } catch (error) {
       const failure = asProviderError(error);
       if (failure.kind === "transport") {
-        this.markUnknown(record, `Starting the execution failed with an unknown outcome: ${failure.message}`);
+        this.markUnknown(record, `Starting the execution got no clear answer: ${failure.message}`);
         record.durability = { status: "unverified", detail: "The execution may have run; its writes are unconfirmed." };
         if (checkout)
           this.markServerlessCheckoutPending(
@@ -1420,7 +1426,7 @@ export class ExecutionManager {
     } catch (error) {
       const failure = asProviderError(error);
       if (failure.kind === "transport") {
-        this.markUnknown(record, `Starting the command had an unknown outcome: ${failure.message}`);
+        this.markUnknown(record, `Starting the command got no clear answer: ${failure.message}`);
         record.stopReason = "interrupted";
       } else {
         this.failStart(record, startErrorCode(failure), failure.message);
@@ -2696,6 +2702,28 @@ export class ExecutionManager {
     request: PageRequest,
     assemble: (fields: Record<string, unknown>) => Record<string, unknown>,
   ): Record<string, unknown> {
+    const result = this.fitPage(record, request, assemble);
+    // Recorded only for the result returned, never for the candidates measured on the way.
+    if (this.ended(record)) record.endReported = true;
+    const tail = result.tail as { from?: unknown } | undefined;
+    if (typeof tail?.from === "number") record.tailShownFrom = tail.from;
+    return result;
+  }
+
+  /**
+   * Find the largest page that fits, as {@link fittedPage} describes.
+   *
+   * @param record - Execution being reported
+   * @param request - Requested page and form
+   * @param assemble - Wraps the page fields in the result's other fixed fields
+   * @returns The largest page that fits the result budget
+   * @throws {DomainError} RESOURCE_UNAVAILABLE when even the fixed metadata exceeds the budget
+   */
+  private fitPage(
+    record: ExecutionRecord,
+    request: PageRequest,
+    assemble: (fields: Record<string, unknown>) => Record<string, unknown>,
+  ): Record<string, unknown> {
     const limit = this.deps.config.limits.resultBytes;
     const build = (maxOutputBytes: number): Record<string, unknown> =>
       assemble(
@@ -2776,6 +2804,11 @@ export class ExecutionManager {
     const preview = this.tailPreview(record, request, position, page);
     const head = preview?.head ?? page;
     const live = record.status === "starting" || record.status === "running";
+    // Bytes after this page that an earlier result already showed as its tail preview.
+    const shownBefore =
+      preview === undefined && record.tailShownFrom !== null && transcript.latest > head.next
+        ? transcript.latest - Math.max(head.next, record.tailShownFrom)
+        : 0;
     return {
       ...this.compactState(record),
       ...(request.runFacts
@@ -2787,6 +2820,7 @@ export class ExecutionManager {
       ...(live ? { waitedSeconds: tenths(Date.now() - request.calledAt) } : {}),
       ...skipped,
       ...(transcript.latest > head.next ? { unreadBytes: transcript.latest - head.next } : {}),
+      ...(shownBefore > 0 ? { unreadShownBefore: shownBefore } : {}),
       shownFrom: position,
       shownTo: head.next,
       outputEnd: transcript.latest,
@@ -2800,7 +2834,11 @@ export class ExecutionManager {
 
   /**
    * Split a first look at an ended run's output into a shorter head page and
-   * the end of the output, when the full page leaves bytes unread. The tail
+   * the end of the output, when the full page leaves bytes unread. A first
+   * look is a page from the earliest retained byte (exec_command's first
+   * page, `from: "start"`) or the first result of any kind to report the run
+   * as ended, such as a cursor read that waited for the exit; later cursor
+   * pages of a run already reported ended carry no tail. The tail
    * starts at a whole line after the head, and is carried only when it
    * reaches the end of the output with a gap before it; otherwise the full
    * page is returned as it is. The cursor stays with the head.
@@ -2819,7 +2857,8 @@ export class ExecutionManager {
   ): { head: TranscriptPage; tail: Record<string, unknown> } | undefined {
     const transcript = record.transcript;
     if (request.tail || request.reportSkipped || !request.tailPreview || !this.ended(record)) return undefined;
-    if (position > transcript.earliest || full.next >= transcript.latest) return undefined;
+    const firstLook = position <= transcript.earliest || !record.endReported;
+    if (!firstLook || full.next >= transcript.latest) return undefined;
     const tailBytes = Math.min(TAIL_MAX_BYTES, Math.floor(request.maxOutputBytes / 4));
     if (tailBytes < TAIL_MIN_BYTES) return undefined;
     const head = this.readPage(record, position, request.maxOutputBytes - tailBytes, request.raw);
