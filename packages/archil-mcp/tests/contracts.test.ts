@@ -84,10 +84,11 @@ describe("native read contracts", () => {
   it("refuses an unknown key with the nearest accepted key and the full list", () => {
     const guideFor = createArgumentGuide(schemas);
     const issuesOf = (result: { error?: { issues: unknown[] } }) => (result.error?.issues ?? []) as ArgumentIssue[];
-    expect(nearestKey("form", Object.keys(schemas.read_file.shape))).toBe("from");
-    const tail = guideFor("read_file")(issuesOf(schemas.read_file.safeParse({ path: "a", form: "end" }))).message;
-    expect(tail).toContain('"from"');
-    expect(tail).toContain("beforeByte");
+    expect(nearestKey("before_byte", Object.keys(schemas.read_file.shape))).toBe("beforeByte");
+    const tail = guideFor("read_file")(issuesOf(schemas.read_file.safeParse({ path: "a", beforeBytes: 9 }))).message;
+    expect(tail).toContain('did you mean "beforeByte"?');
+    expect(tail).toContain("read_file accepts:");
+    expect(tail).toContain("from");
     const grep = guideFor("grep")(issuesOf(schemas.grep.safeParse({ pattern: "x", zzzzzzzz: 1 })));
     expect(grep.message).toContain("grep accepts:");
     expect(grep.message).toContain("continuationToken");

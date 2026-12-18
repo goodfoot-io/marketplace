@@ -449,7 +449,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
             value.beforeByte === undefined),
         {
           message:
-            "offset, limit, lineNumbers, lineCharOffset, from and beforeByte apply only to encoding utf8; a base64 read advances with continuationToken.",
+            "offset, limit, lineNumbers, lineCharOffset, from and beforeByte are utf8-only; base64 advances with continuationToken.",
         },
       )
       .refine((value) => value.encoding === "base64" || value.continuationToken === undefined, {

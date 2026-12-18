@@ -322,7 +322,7 @@ Content:
 - `Earlier lines:` is the call that reads the page before this one: an ordinary forward read for a numbered page, or `from: "end"` with `beforeByte` set to the page's first byte. It is omitted when the page starts at the beginning of the file. Byte positions stay valid while a log grows, because appends never move earlier bytes, so paging back through a growing log neither repeats nor skips a line.
 - A line longer than the page is returned in pieces from its end: the page starts inside the line, says `(the first line starts before byte <n>)`, and `beforeByte <n>` continues inside it, so paging back is lossless.
 - A file that shrank under the read, or below the `beforeByte` given, returns `FILE_CHANGED`: paging back assumes earlier bytes do not change, as in a log. Start again from the end.
-- `lineNumbers: true` numbers a counted page; past 1 MiB it adds no prefixes. `from: "end"` cannot be combined with `offset`, `charOffset` or base64, and `beforeByte` needs `from: "end"`.
+- `lineNumbers: true` numbers a counted page; past 1 MiB it adds no prefixes. `from: "end"` cannot be combined with `offset`, `lineCharOffset` or base64, and `beforeByte` needs `from: "end"`.
 - Lines end at `\n`, `\r` stays part of its line, and a final line without `\n` counts, as in forward pages. Only the returned bytes must be valid UTF-8; invalid bytes return `INVALID_ENCODING` naming their byte range.
 
 ### `read_file` base64 chunks
