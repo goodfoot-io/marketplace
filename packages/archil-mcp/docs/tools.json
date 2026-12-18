@@ -436,7 +436,7 @@
           },
           "includeCheckouts": {
             "default": false,
-            "description": "Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder, an execution of this server or another client. A failed listing is reported as unavailable, never as no holds.",
+            "description": "Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder: an execution of this server, another client, or for the disk-root delegation a writing mount takes, this server's running executions or the implicit mount root. A failed listing is reported as unavailable, never as no holds.",
             "type": "boolean"
           },
           "operationId": {

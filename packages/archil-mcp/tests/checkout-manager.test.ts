@@ -921,3 +921,155 @@ describe("restart handoff", () => {
     expect(h.delegations.revokes).toEqual([{ clientId: "old", inodeId: 1 }]);
   });
 });
+
+describe("holds of this server's other executions", () => {
+  const listAll = { includeServerInfo: false, limit: 100, verbose: false } as const;
+
+  it("settles a quick checkout as released when a later execution of this server takes the path", async () => {
+    const h = harness({
+      releaseTiming: { ...FAST_RELEASE, tickMs: 3_600_000 },
+      limits: { initialObservationSeconds: 0 },
+    });
+    const first = new FakeProcess();
+    h.serverless.onStart = () => first;
+    const a = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"], label: "a" }))) as Record<
+      string,
+      unknown
+    >;
+    const aId = a.executionId as string;
+    await until(async () => (await h.manager.readProcess(read(aId, { waitSeconds: 0 }))).status === "running");
+    expect(h.ledger.events).not.toContain(`delegations:${aId}`);
+    const second = new FakeProcess();
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [{ clientId: "b", inodeId: 4, path: "project", isPending: false, isOrphaned: false }];
+      return second;
+    };
+    const b = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"], label: "b" }))) as Record<
+      string,
+      unknown
+    >;
+    const bId = b.executionId as string;
+    await until(async () => (await h.manager.readProcess(read(bId, { waitSeconds: 0 }))).status === "running");
+    first.finish({ status: "completed", exitCode: 0, reason: null });
+    let page: Record<string, unknown> = {};
+    await until(async () => {
+      page = await h.manager.readProcess(read(aId, { waitSeconds: 0 }));
+      return (
+        page.status === "exited" &&
+        checkoutOf(page).hold?.state !== undefined &&
+        checkoutOf(page).hold?.state !== "held"
+      );
+    });
+    expect(checkoutOf(page).hold).toEqual({ state: "released" });
+    expect(h.delegations.revokes).toEqual([]);
+    const listing = await h.manager.listProcesses({ ...listAll, includeCompleted: true, includeCheckouts: true });
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil/project", state: "active", holder: { executionId: bId, label: "b" } }],
+      more: 0,
+    });
+    second.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("names the implicit root delegation as this server's while one of its executions runs, never another client", async () => {
+    const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
+    const writer = new FakeProcess();
+    h.serverless.onStart = () => writer;
+    const started = (await h.manager.execCommand(execInput())) as Record<string, unknown>;
+    await until(
+      async () =>
+        (await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }))).status === "running",
+    );
+    h.delegations.delegations = [{ clientId: "w", inodeId: 1, path: "/", isPending: false, isOrphaned: false }];
+    const listing = await h.manager.listProcesses({ ...listAll, includeCompleted: true, includeCheckouts: true });
+    expect(listing.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil", state: "active", holder: "this server's running executions" }],
+      more: 0,
+    });
+    writer.finish({ status: "completed", exitCode: 0, reason: null });
+    await until(
+      async () =>
+        (await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }))).status === "exited",
+    );
+    const after = await h.manager.listProcesses({ ...listAll, includeCompleted: true, includeCheckouts: true });
+    expect(after.checkouts).toEqual({
+      status: "listed",
+      entries: [{ path: "/mnt/archil", state: "active", holder: "implicit mount-root delegation" }],
+      more: 0,
+    });
+  });
+
+  it("leaves the root out of a commit failure's sentence while another execution of this server writes", async () => {
+    const h = harness({ limits: { initialObservationSeconds: 0 } });
+    const writer = new FakeProcess();
+    h.serverless.onStart = () => writer;
+    const running = (await h.manager.execCommand(execInput())) as Record<string, unknown>;
+    await until(
+      async () =>
+        (await h.manager.readProcess(read(running.executionId as string, { waitSeconds: 0 }))).status === "running",
+    );
+    h.delegations.delegations = [
+      { clientId: "w", inodeId: 1, path: "/", isPending: false, isOrphaned: false },
+      { clientId: "implicit", inodeId: 9, path: "logs", isPending: false, isOrphaned: false },
+    ];
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stderr", `${COMMIT_FAILURE_NOTICE}\n`)
+        .finishLater({ status: "completed", exitCode: 1, reason: null });
+    const durabilityOf = async (started: Record<string, unknown>): Promise<string> => {
+      let page: Record<string, unknown> = {};
+      await until(async () => {
+        page = await h.manager.readProcess(read(started.executionId as string, { waitSeconds: 0 }));
+        const durability = page.durability as { status: string; detail: string };
+        // The note follows the failure once the bounded listing answers; both forms start "Archil lists".
+        return durability.status === "failed" && durability.detail.includes("Archil lists");
+      });
+      return (page.durability as { detail: string }).detail;
+    };
+    const detail = await durabilityOf(await h.manager.execCommand(execInput()));
+    expect(detail).toContain(
+      "Archil lists write delegations on /mnt/archil/logs held by another client; list_processes includeCheckouts shows them.",
+    );
+    expect(detail).not.toContain("/mnt/archil,");
+    expect(detail).not.toMatch(/on \/mnt\/archil(?!\/)/u);
+
+    h.delegations.delegations = [{ clientId: "w", inodeId: 1, path: "/", isPending: false, isOrphaned: false }];
+    const rootDetail = await durabilityOf(await h.manager.execCommand(execInput()));
+    expect(rootDetail).not.toContain("another client");
+    expect(rootDetail).toContain(
+      "Archil lists only the implicit delegation a writing mount takes on the disk root, held by this server's running executions; it does not block writes beneath it.",
+    );
+    writer.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("lists a finished execution whose checkout is releasing or releaseUnconfirmed without includeCompleted", async () => {
+    const h = harness({ releaseTiming: { ...FAST_RELEASE, windowMs: 300 }, limits: { initialObservationSeconds: 0 } });
+    const process = new FakeProcess();
+    h.serverless.onStart = () => {
+      h.delegations.delegations = [
+        { clientId: "mine", inodeId: 1, path: "project", isPending: false, isOrphaned: false },
+      ];
+      return process;
+    };
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Record<string, unknown>;
+    const executionId = started.executionId as string;
+    await until(() => h.ledger.events.includes(`delegations:${executionId}`));
+    process.finish({ status: "completed", exitCode: 0, reason: null });
+    let page: Record<string, unknown> = {};
+    await until(async () => {
+      page = await h.manager.readProcess(read(executionId, { waitSeconds: 0 }));
+      return page.status === "exited" && checkoutOf(page).hold?.state === "releasing";
+    });
+    const shown = async (): Promise<string[]> => {
+      const listing = await h.manager.listProcesses({ ...listAll, includeCompleted: false, includeCheckouts: false });
+      return (listing.executions as { executionId: string }[]).map((entry) => entry.executionId);
+    };
+    expect(await shown()).toContain(executionId);
+    await until(async () => {
+      page = await h.manager.readProcess(read(executionId, { waitSeconds: 0 }));
+      return checkoutOf(page).hold?.state === "releaseUnconfirmed";
+    }, 5000);
+    expect(await shown()).toContain(executionId);
+  });
+});

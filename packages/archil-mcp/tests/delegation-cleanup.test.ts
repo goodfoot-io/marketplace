@@ -176,6 +176,66 @@ describe("selection with owned clients", () => {
   });
 });
 
+describe("selection blocks released for every reason it cannot confirm", () => {
+  it("holds an unmatched pathless orphan as unidentified when no owned client is known", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      delegations: [{ clientId: "c9", inodeId: 77, isPending: false, isOrphaned: true }],
+    });
+    expect(selection.targets).toEqual([]);
+    expect(selection.held).toEqual([{ path: "inode 77 (path unresolved)", state: "orphaned", holder: "unidentified" }]);
+    expect(selection.unresolved.join(" ")).toContain("no resolved path");
+  });
+
+  it("leaves another client's pathless orphan alone once an owned client is known", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      ownedClientIds: ["mine"],
+      delegations: [{ clientId: "c9", inodeId: 77, isPending: false, isOrphaned: true }],
+    });
+    expect(selection).toEqual({ targets: [], unresolved: [], held: [] });
+  });
+
+  it("pairs every unresolved reason with a held entry", () => {
+    const cases = [
+      [delegation({ clientId: "c1", inodeId: 1, path: "project", isOrphaned: false })],
+      [{ clientId: "c9", inodeId: 77, isPending: false, isOrphaned: true }],
+      [
+        delegation({ clientId: "c1", inodeId: 1, path: "project" }),
+        delegation({ clientId: "c1", inodeId: 2, path: "/", isOrphaned: false }),
+      ],
+    ];
+    for (const delegations of cases) {
+      const selection = selectOrphanedDelegations({
+        route: "serverless",
+        checkoutPaths: ["/mnt/archil/project"],
+        recordedIds: [],
+        delegations,
+      });
+      expect(selection.unresolved.length).toBeGreaterThan(0);
+      expect(selection.held.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("skips the entries of clients another execution of this server holds", () => {
+    const selection = selectOrphanedDelegations({
+      route: "serverless",
+      checkoutPaths: ["/mnt/archil/project"],
+      recordedIds: [],
+      otherExecutionClientIds: ["theirs"],
+      delegations: [
+        delegation({ clientId: "theirs", inodeId: 5, path: "project", isOrphaned: false }),
+        delegation({ clientId: "theirs", inodeId: 1, path: "/", isOrphaned: false }),
+      ],
+    });
+    expect(selection).toEqual({ targets: [], unresolved: [], held: [] });
+  });
+});
+
 describe("releaseOrphanedDelegations", () => {
   it("revokes only selected orphaned pairs, verifies they are gone and reports success", async () => {
     const backend = new FakeDelegations();

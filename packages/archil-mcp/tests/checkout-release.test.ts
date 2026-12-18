@@ -19,7 +19,7 @@ import {
 } from "../src/checkout-release.js";
 import type { CheckoutHold } from "../src/contracts.js";
 import type { LedgerEntry, LedgerRelease } from "../src/ownership-store.js";
-import { FakeDelegations, SilentLogger } from "./support/fakes.js";
+import { FakeDelegations, SilentLogger, until } from "./support/fakes.js";
 
 const START = Date.parse("2026-12-18T00:00:00.000Z");
 const WINDOW_MS = 20 * 60_000;
@@ -325,5 +325,134 @@ describe("deadlines and inherited entries", () => {
     ).toBe(
       "still held: /mnt/archil/a (active, this execution), inode 6 (path unresolved) (pending, an unidentified client)",
     );
+  });
+});
+
+describe("bounded revoke and inline budget", () => {
+  /**
+   * A monitor over the rig's listing whose revoke never answers.
+   *
+   * @param r - The rig whose listing, ledger, logger and clock it shares
+   * @param timing - Listing bound, inline time and rechecks for the test
+   * @param timing.listingMs - Bound on one listing and one revoke
+   * @param timing.inlineMs - The inline budget on top of one listing bound
+   * @param timing.rechecks - Inline rechecks after the first listing
+   * @returns The monitor
+   */
+  function hungRevoke(r: Rig, timing: { listingMs: number; inlineMs?: number; rechecks?: number }) {
+    return new CheckoutReleaseMonitor({
+      delegations: { list: () => r.delegations.list(), revoke: () => new Promise(() => undefined) },
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 2, windowMs: WINDOW_MS, ...timing },
+      onChange: (executionId, hold, settlement) => r.changes.push({ executionId, hold, settlement }),
+    });
+  }
+
+  it("treats a revoke that never answers as failed, then settles releaseUnconfirmed at the deadline", async () => {
+    const r = rig();
+    r.delegations.delegations = [held({ clientId: "mine", inodeId: 1, isOrphaned: true })];
+    const monitor = hungRevoke(r, { listingMs: 20 });
+    await monitor.enrol(descriptor({ checkFrom: START + 1 }));
+    r.clock.now = START + 1;
+    await monitor.tick();
+    expect(monitor.hold("exe-1")?.state).toBe("releasing");
+    expect(r.logger.events.find((event) => event.name === "checkout.release_revoke_failed")?.fields.reason).toContain(
+      "no answer within",
+    );
+    r.clock.now = START + WINDOW_MS + 1;
+    await monitor.tick();
+    expect(monitor.hold("exe-1")).toMatchObject({ state: "releaseUnconfirmed" });
+    monitor.stop();
+  });
+
+  it("settles the deadline on a later tick while an earlier tick is still stuck", async () => {
+    const r = rig();
+    r.delegations.delegations = [held({ clientId: "mine", inodeId: 1, isOrphaned: true })];
+    const monitor = hungRevoke(r, { listingMs: 60_000 });
+    await monitor.enrol(descriptor({ checkFrom: START + 1 }));
+    r.clock.now = START + 1;
+    void monitor.tick();
+    await until(() => r.delegations.listCalls === 1);
+    r.clock.now = START + WINDOW_MS + 1;
+    const started = Date.now();
+    await monitor.tick();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(monitor.hold("exe-1")).toMatchObject({ state: "releaseUnconfirmed" });
+    expect(monitor.pending).toBe(0);
+    monitor.stop();
+  });
+
+  it("returns from enrol within the inline budget when a revoke never answers", async () => {
+    const r = rig();
+    r.delegations.delegations = [held({ clientId: "mine", inodeId: 1, isOrphaned: true })];
+    const monitor = hungRevoke(r, { listingMs: 1_000, inlineMs: 100 });
+    const started = Date.now();
+    const hold = await monitor.enrol(descriptor());
+    expect(Date.now() - started).toBeLessThan(1_100 + 400);
+    expect(hold.state).toBe("releasing");
+    monitor.stop();
+  });
+
+  it("returns from enrol within the inline budget when the listing does not answer", async () => {
+    const r = rig();
+    const monitor = new CheckoutReleaseMonitor({
+      delegations: { list: () => new Promise(() => undefined), revoke: async () => undefined },
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 2, listingMs: 200, inlineMs: 100, windowMs: WINDOW_MS },
+    });
+    const started = Date.now();
+    const hold = await monitor.enrol(descriptor());
+    // Unbounded, three 200 ms listings would take 600 ms; the budget is 100 ms plus one listing bound.
+    expect(Date.now() - started).toBeLessThan(450);
+    expect(hold.state).toBe("releasing");
+    monitor.stop();
+  });
+});
+
+describe("what blocks released", () => {
+  it("keeps an unmatched pathless orphan releasing when nothing ties a client to the execution", async () => {
+    const r = rig();
+    r.delegations.delegations = [{ clientId: "c9", inodeId: 77, isPending: false, isOrphaned: true }];
+    const hold = await r.monitor.enrol(descriptor({ recordedIds: [], ownedClientIds: [] }));
+    expect(hold.state).toBe("releasing");
+    expect(r.delegations.revokes).toEqual([]);
+    r.monitor.stop();
+  });
+
+  it("does not count another execution of this server's hold against this execution's release", async () => {
+    const r = rig();
+    r.delegations.delegations = [held({ clientId: "theirs", inodeId: 5 })];
+    const monitor = new CheckoutReleaseMonitor({
+      delegations: r.delegations,
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 0, windowMs: WINDOW_MS },
+      holders: () => new Map([["theirs", "exe-2"]]),
+    });
+    const hold = await monitor.enrol(descriptor({ recordedIds: [], ownedClientIds: [] }));
+    expect(hold).toEqual({ state: "released" });
+    expect(r.delegations.revokes).toEqual([]);
+    monitor.stop();
+  });
+
+  it("still holds an entry evidence ties to this execution even when the attribution names another", async () => {
+    const r = rig();
+    r.delegations.delegations = [held({ clientId: "mine", inodeId: 1 })];
+    const monitor = new CheckoutReleaseMonitor({
+      delegations: r.delegations,
+      ledger: r.ledger,
+      logger: r.logger,
+      now: () => r.clock.now,
+      timing: { tickMs: 3_600_000, recheckMs: 1, rechecks: 0, windowMs: WINDOW_MS },
+      holders: () => new Map([["mine", "exe-2"]]),
+    });
+    const hold = await monitor.enrol(descriptor());
+    expect(hold.state).toBe("releasing");
+    monitor.stop();
   });
 });

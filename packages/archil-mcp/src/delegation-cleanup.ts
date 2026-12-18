@@ -51,6 +51,13 @@ export interface DelegationSelectionInput {
    * entry of this client is revoked, whatever its state, since its start failed.
    */
   requesterClientId?: string;
+  /**
+   * Clients this server attributes to its other executions, by evidence or
+   * by a running checkout of the path. Their entries are another execution's
+   * hold: neither revoked nor counted against this one. Evidence tying a
+   * client to this execution takes precedence.
+   */
+  otherExecutionClientIds?: readonly string[];
 }
 
 /** A delegation's lifecycle stage as Archil's listing reports it. */
@@ -117,7 +124,10 @@ export function delegationDisplayPath(delegation: Delegation): string {
  * an orphaned entry at a requested path is revoked with its client's
  * siblings. An active or pending entry of an unidentified client at a
  * requested path is someone else's later hold once any owned client is known;
- * without one it blocks release and is never revoked.
+ * without one it blocks release and is never revoked. So does an unmatched
+ * orphan with no resolved path. Entries of clients attributed to another
+ * execution of this server are skipped. Every reason in `unresolved` has an
+ * entry in `held`, so an empty `held` means nothing blocks release.
  *
  * @param input - Route, checked-out paths, provider delegations and ownership evidence
  * @returns Exact `(clientId, inodeId)` targets that are safe to revoke, reasons cleanup cannot be confirmed, and the entries that block release
@@ -176,6 +186,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
   }
 
   const baseline = new Set(input.baselineClientIds ?? []);
+  for (const clientId of input.otherExecutionClientIds ?? []) if (!owned.has(clientId)) baseline.add(clientId);
   const ignoreActive = input.ignoreActive === true;
   const ownedKnown = owned.size > 0;
   const candidates = input.delegations.filter(
@@ -228,10 +239,12 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
   }
 
   for (const entry of candidates) {
-    if (entry.isOrphaned && entry.path === undefined && !matchedClients.has(entry.clientId)) {
+    // With an owned client known, an unmatched client is not the execution's; without one it may be.
+    if (entry.isOrphaned && entry.path === undefined && !matchedClients.has(entry.clientId) && !ownedKnown) {
       unresolved.add(
         `orphaned delegation ${entry.clientId}/${String(entry.inodeId)} has no resolved path and could not be matched safely`,
       );
+      addHeld(entry, "unidentified");
     }
   }
 

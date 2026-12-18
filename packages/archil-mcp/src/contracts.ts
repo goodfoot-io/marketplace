@@ -423,7 +423,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .boolean()
           .default(false)
           .describe(
-            "Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder, an execution of this server or another client. A failed listing is reported as unavailable, never as no holds.",
+            "Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder: an execution of this server, another client, or for the disk-root delegation a writing mount takes, this server's running executions or the implicit mount root. A failed listing is reported as unavailable, never as no holds.",
           ),
         operationId: identity(
           "Retry ID to look up, including completed results; not found does not prove the command never ran.",
@@ -687,6 +687,19 @@ const checkoutState = z.object({ paths: z.array(z.string()), hold: CHECKOUT_HOLD
  * includeCheckouts` reports it; `unavailable` when the listing failed, never
  * an empty list.
  */
+/**
+ * Who holds a listed delegation: an execution of this server, this server's
+ * running executions as a group (the disk-root delegation a writing mount
+ * takes, which names no execution), the same root delegation with none of
+ * this server's executions running, or another client.
+ */
+const CHECKOUT_HOLDER = z.union([
+  z.object({ executionId: z.string(), label: z.string().optional() }).strict(),
+  z.literal("this server's running executions"),
+  z.literal("implicit mount-root delegation"),
+  z.literal("another client"),
+]);
+export type CheckoutHolder = z.output<typeof CHECKOUT_HOLDER>;
 export const CHECKOUT_LISTING = z.discriminatedUnion("status", [
   z
     .object({
@@ -697,10 +710,7 @@ export const CHECKOUT_LISTING = z.discriminatedUnion("status", [
             /** Canonical path, or `inode <n> (path unresolved)`. */
             path: z.string(),
             state: z.enum(["active", "pending", "orphaned"]),
-            holder: z.union([
-              z.object({ executionId: z.string(), label: z.string().optional() }).strict(),
-              z.literal("another client"),
-            ]),
+            holder: CHECKOUT_HOLDER,
           })
           .strict(),
       ),

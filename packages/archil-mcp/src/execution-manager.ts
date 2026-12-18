@@ -48,6 +48,7 @@ import {
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type {
   CheckoutHold,
+  CheckoutHolder,
   CheckoutListing,
   ExecInput,
   ListInput,
@@ -603,6 +604,8 @@ export class ExecutionManager {
               },
             },
             logger: deps.logger,
+            holders: (listed) =>
+              new Map([...this.attributeClients(listed)].map(([clientId, owner]) => [clientId, owner.executionId])),
             ...(deps.releaseTiming === undefined ? {} : { timing: deps.releaseTiming }),
             onChange: (executionId, hold, settlement, seen) => this.holdChanged(executionId, hold, settlement, seen),
           });
@@ -1505,23 +1508,26 @@ export class ExecutionManager {
       });
       return;
     }
-    const running = [...this.records.values()].filter((other) => other !== record && other.status === "running");
+    const attributed = this.attributeClients(listed);
     const paths = new Set<string>();
+    let root = false;
     for (const delegation of listed) {
-      if (delegation.isPending) continue;
-      if (running.some((other) => other.delegationIds.some((id) => id.clientId === delegation.clientId))) continue;
+      if (delegation.isPending || attributed.has(delegation.clientId)) continue;
       const path = delegationWorkspacePath(delegation.path);
       if (path === undefined) continue;
-      if (running.some((other) => other.checkoutPaths.some((held) => path === held || path.startsWith(`${held}/`))))
-        continue;
-      paths.add(path);
+      // A writing mount's implicit root delegation does not block writes beneath it; it is named only when alone.
+      if (path === WORKSPACE_ROOT) root = true;
+      else paths.add(path);
     }
-    if (paths.size === 0) return;
-    const named = [...paths].sort().slice(0, CONFLICT_BLOCKERS_SHOWN).join(", ");
-    record.durability = {
-      ...record.durability,
-      detail: `${record.durability.detail} Archil lists write delegations on ${named} held by another client; list_processes includeCheckouts shows them.`,
-    };
+    let sentence: string;
+    if (paths.size > 0) {
+      const named = [...paths].sort().slice(0, CONFLICT_BLOCKERS_SHOWN).join(", ");
+      sentence = `Archil lists write delegations on ${named} held by another client; list_processes includeCheckouts shows them.`;
+    } else if (root) {
+      const holder = this.serverlessRunning(record) ? ", held by this server's running executions" : "";
+      sentence = `Archil lists only the implicit delegation a writing mount takes on the disk root${holder}; it does not block writes beneath it.`;
+    } else return;
+    record.durability = { ...record.durability, detail: `${record.durability.detail} ${sentence}` };
     this.touch(record);
   }
 
@@ -2814,7 +2820,7 @@ export class ExecutionManager {
         ? -1
         : this.listings.resolve("list_processes", query, input.continuationToken);
     const listed = (record: ExecutionRecord): boolean =>
-      input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld;
+      input.includeCompleted || !this.completionConfirmed(record) || record.slotHeld || this.stillHolding(record);
     // Counted over every retained record, so each page says what the filter leaves out.
     const hiddenCompleted = [...this.records.values()].filter((record) => !listed(record)).length;
     const hidden = hiddenCompleted > 0 ? { hiddenCompleted } : {};
@@ -2893,6 +2899,38 @@ export class ExecutionManager {
     } catch (error) {
       return { status: "unavailable", reason: boundErrorDetail(errorMessage(error)) };
     }
+    const owners = this.attributeClients(listed);
+    const writing = this.serverlessRunning();
+    const entries = listed.map((delegation) => {
+      const path = delegationDisplayPath(delegation);
+      const state = delegationState(delegation);
+      const owner = owners.get(delegation.clientId);
+      let holder: CheckoutHolder = "another client";
+      if (owner !== undefined)
+        holder = { executionId: owner.executionId, ...(owner.label === null ? {} : { label: owner.label }) };
+      else if (delegationWorkspacePath(delegation.path) === WORKSPACE_ROOT)
+        holder = writing ? "this server's running executions" : "implicit mount-root delegation";
+      return { path, state, holder };
+    });
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const shown = entries.slice(0, CHECKOUTS_SHOWN);
+    return { status: "listed", entries: shown, more: entries.length - shown.length };
+  }
+
+  /**
+   * The clients this server can attribute to one of its executions in a
+   * listing: by evidence (delegations observed at start, or a start
+   * failure's requester), including executions whose release is still being
+   * checked; otherwise by an active entry at or beneath the checkout of a
+   * running execution, since a granted checkout is exclusive. A pending
+   * entry is queued, not granted, and an orphaned one has lost its client, so
+   * neither attributes by path, and neither does the disk root, which every
+   * writing mount may take.
+   *
+   * @param listed - One delegation listing
+   * @returns The owning execution's ID and label, by client ID
+   */
+  private attributeClients(listed: readonly Delegation[]): Map<string, { executionId: string; label: string | null }> {
     const owners = new Map<string, { executionId: string; label: string | null }>();
     for (const descriptor of this.releases?.descriptors() ?? [])
       for (const clientId of descriptor.ownedClientIds)
@@ -2904,31 +2942,42 @@ export class ExecutionManager {
       for (const clientId of owned) owners.set(clientId, { executionId: record.executionId, label: record.label });
       if (record.status === "running" && record.checkoutPaths.length > 0) running.push(record);
     }
-    const holderOf = (owner: { executionId: string; label: string | null }) => ({
-      executionId: owner.executionId,
-      ...(owner.label === null ? {} : { label: owner.label }),
-    });
-    const entries = listed.map((delegation) => {
-      const path = delegationDisplayPath(delegation);
-      const state = delegationState(delegation);
-      const owner = owners.get(delegation.clientId);
-      let holder: { executionId: string; label?: string } | "another client" = "another client";
-      if (owner !== undefined) holder = holderOf(owner);
-      else if (state !== "pending") {
-        const canonical = delegationWorkspacePath(delegation.path);
-        const runner =
-          canonical === undefined
-            ? undefined
-            : running.find((record) =>
-                record.checkoutPaths.some((held) => canonical === held || canonical.startsWith(`${held}/`)),
-              );
-        if (runner !== undefined) holder = holderOf(runner);
-      }
-      return { path, state, holder };
-    });
-    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    const shown = entries.slice(0, CHECKOUTS_SHOWN);
-    return { status: "listed", entries: shown, more: entries.length - shown.length };
+    for (const delegation of listed) {
+      if (owners.has(delegation.clientId) || delegation.isPending || delegation.isOrphaned) continue;
+      const canonical = delegationWorkspacePath(delegation.path);
+      if (canonical === undefined || canonical === WORKSPACE_ROOT) continue;
+      const runner = running.find((record) =>
+        record.checkoutPaths.some((held) => canonical === held || canonical.startsWith(`${held}/`)),
+      );
+      if (runner !== undefined)
+        owners.set(delegation.clientId, { executionId: runner.executionId, label: runner.label });
+    }
+    return owners;
+  }
+
+  /**
+   * Whether a serverless execution of this server is running, whose mount
+   * may hold the implicit root delegation a writing mount takes.
+   *
+   * @param except - An execution not to count, such as the one being reported on
+   * @returns True when one is running
+   */
+  private serverlessRunning(except?: ExecutionRecord): boolean {
+    for (const record of this.records.values())
+      if (record !== except && record.route === "serverless" && record.status === "running") return true;
+    return false;
+  }
+
+  /**
+   * Whether a finished execution may still hold its checkout: its hold is
+   * `releasing` or `releaseUnconfirmed`, so the default listing keeps it.
+   *
+   * @param record - Execution to check
+   * @returns True while the release is unconfirmed
+   */
+  private stillHolding(record: ExecutionRecord): boolean {
+    const state = (record.hold ?? this.releases?.hold(record.executionId))?.state;
+    return state === "releasing" || state === "releaseUnconfirmed";
   }
 
   /**

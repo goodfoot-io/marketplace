@@ -522,16 +522,22 @@ function renderCheckouts(checkouts: unknown): string[] {
 }
 
 /**
- * One line of the `Checkouts` block.
+ * One line of the `Checkouts` block. A pending entry is queued, not held;
+ * the implicit mount-root delegation is described rather than attributed.
  *
  * @param entry - A listed hold: path, state and holder
- * @returns `- <path> (<state>, held by <holder>)`
+ * @returns `- <path> (<state>, held by <holder>)`, `queued by` for a pending entry
  */
 function renderCheckoutEntry(entry: Result): string {
+  const state = str(entry, "state") ?? "unknown";
+  const path = str(entry, "path") ?? "unknown";
+  const named = str(entry, "holder");
+  if (named === "implicit mount-root delegation")
+    return `- ${path} (${state}, implicit mount-root delegation of a writing mount; does not block the file tools)`;
   const holder = isObj(entry.holder)
     ? `${str(entry.holder, "executionId") ?? "unknown"}${str(entry.holder, "label") === undefined ? "" : ` "${str(entry.holder, "label")}"`}`
-    : (str(entry, "holder") ?? "another client");
-  return `- ${str(entry, "path") ?? "unknown"} (${str(entry, "state") ?? "unknown"}, held by ${holder})`;
+    : (named ?? "another client");
+  return `- ${path} (${state}, ${state === "pending" ? "queued" : "held"} by ${holder})`;
 }
 
 function stateDetailLines(result: Result, indent: string, context: LineContext): string[] {

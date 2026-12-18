@@ -967,6 +967,9 @@ describe("checkout holds", () => {
           { path: "/mnt/archil/a", state: "active", holder: { executionId: "exe-1", label: "long tests" } },
           { path: "/mnt/archil/b", state: "orphaned", holder: "another client" },
           { path: "inode 6 (path unresolved)", state: "pending", holder: "another client" },
+          { path: "/mnt/archil/c", state: "pending", holder: { executionId: "exe-2" } },
+          { path: "/mnt/archil", state: "active", holder: "this server's running executions" },
+          { path: "/mnt/archil", state: "orphaned", holder: "implicit mount-root delegation" },
         ],
         more: 3,
       },
@@ -974,7 +977,13 @@ describe("checkout holds", () => {
     expect(rendered).toContain("Checkouts:");
     expect(rendered).toContain('/mnt/archil/a (active, held by exe-1 "long tests")');
     expect(rendered).toContain("/mnt/archil/b (orphaned, held by another client)");
-    expect(rendered).toContain("inode 6 (path unresolved) (pending, held by another client)");
+    expect(rendered).toContain("inode 6 (path unresolved) (pending, queued by another client)");
+    expect(rendered).toContain("/mnt/archil/c (pending, queued by exe-2)");
+    expect(rendered).toContain("/mnt/archil (active, held by this server's running executions)");
+    expect(rendered).toContain(
+      "/mnt/archil (orphaned, implicit mount-root delegation of a writing mount; does not block the file tools)",
+    );
+    expect(rendered).not.toContain("pending, held by");
     expect(rendered).toContain("3 more");
   });
 

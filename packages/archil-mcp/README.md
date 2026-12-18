@@ -487,7 +487,7 @@ A page fits the result byte budget; when the result ends with `Continue with con
 |---|---|---|---|
 | `includeCompleted` | boolean | `false` | Include recently completed executions. |
 | `includeServerInfo` | boolean | `false` | Include server defaults, capabilities and limits. |
-| `includeCheckouts` | boolean | `false` | Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder, an execution of this server or another client. A failed listing is reported as unavailable, never as no holds. |
+| `includeCheckouts` | boolean | `false` | Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder: an execution of this server, another client, or for the disk-root delegation a writing mount takes, this server's running executions or the implicit mount root. A failed listing is reported as unavailable, never as no holds. |
 | `operationId` | string, 1–128 chars | — | Retry ID to look up, including completed results; not found does not prove the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |

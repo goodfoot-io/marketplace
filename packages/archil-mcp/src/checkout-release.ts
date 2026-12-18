@@ -5,11 +5,15 @@
  * whatever the ending. The first check runs inline, so the expected case
  * (Archil releases within milliseconds of the end) reports `released` in the
  * ending's own result; an entry the listing still shows is checked again a
- * few times 250 ms apart before it is handed to one shared timer. Each timer
- * tick takes a single delegation listing for every pending entry, revokes only
- * what {@link selectOrphanedDelegations} proves is the execution's, and lets
- * the next listing confirm. Checking stops at a fixed deadline, after which
- * the hold is `releaseUnconfirmed` with the last thing seen as its reason.
+ * few times 250 ms apart before it is handed to one shared timer. The inline
+ * check has its own time budget, so a slow Archil never holds up the ending's
+ * result for longer than {@link INLINE_BUDGET_MS} plus one listing bound. Each
+ * timer tick takes a single delegation listing for every pending entry,
+ * revokes only what {@link selectOrphanedDelegations} proves is the
+ * execution's, and lets the next listing confirm. Every listing and revoke is
+ * bounded, and each tick first settles the checks past their deadline, so a
+ * stuck call never stops checking from ending: past the deadline the hold is
+ * `releaseUnconfirmed` with the last thing seen as its reason.
  *
  * The monitor keeps its own descriptor per execution, so record eviction does
  * not drop a pending check, and persists evidence and deadline in the
@@ -38,6 +42,10 @@ export const RELEASE_TICK_MS = 5_000;
 export const RELEASE_LISTING_MS = 3_000;
 /** How long after enrolment checking stops; covers the 17-minute hold seen in d5-03. */
 export const RELEASE_WINDOW_MS = 20 * 60_000;
+/** Longest wait for one revoke, the same bound as a listing; a timeout counts as a failed revoke. */
+export const RELEASE_REVOKE_MS = RELEASE_LISTING_MS;
+/** The inline check's time budget on top of one listing bound: rechecks and revokes stop once it is spent. */
+export const INLINE_BUDGET_MS = 1_000;
 /** Inline rechecks after a first listing that still shows the execution's entries. */
 export const INLINE_RECHECKS = 2;
 /** The pause between inline rechecks. */
@@ -103,7 +111,10 @@ export interface ReleaseLedger {
 
 export interface ReleaseTiming {
   tickMs: number;
+  /** Bound on one listing, and on one revoke. */
   listingMs: number;
+  /** The inline check's budget on top of one listing bound. */
+  inlineMs: number;
   windowMs: number;
   recheckMs: number;
   rechecks: number;
@@ -116,6 +127,13 @@ export interface ReleaseMonitorOptions {
   /** Clock in epoch milliseconds; defaults to `Date.now`. */
   now?: () => number;
   timing?: Partial<ReleaseTiming>;
+  /**
+   * The clients this server attributes to each of its executions in a
+   * listing, by evidence or by a running checkout of the path, mapped to the
+   * execution's ID. An entry of a client attributed to another execution is
+   * that execution's hold and does not keep this one from `released`.
+   */
+  holders?: (delegations: readonly Delegation[]) => ReadonlyMap<string, string>;
   /**
    * Called when an execution is enrolled, after each check that leaves it
    * pending (with what that check saw), and once it settles (with the settlement).
@@ -143,8 +161,8 @@ interface PendingCheck {
   listed: boolean;
   /** The last revoke failure logged for this execution, so a repeat is not logged again. */
   loggedRevokeFailure: string | null;
-  /** The inline check owns the entry; ticks leave it alone. */
-  inline: boolean;
+  /** A check (inline or a tick) is applying a listing to the entry; other ticks leave it alone. */
+  busy: boolean;
 }
 
 type Listing = { ok: true; delegations: Delegation[] } | { ok: false; reason: string };
@@ -155,7 +173,6 @@ export class CheckoutReleaseMonitor {
   private readonly timing: ReleaseTiming;
   private readonly now: () => number;
   private timer: NodeJS.Timeout | null = null;
-  private ticking = false;
   private stopped = false;
   /** The listing failure last logged; cleared by a successful listing, so each new failure is logged once. */
   private loggedListingFailure: string | null = null;
@@ -169,6 +186,7 @@ export class CheckoutReleaseMonitor {
     this.timing = {
       tickMs: RELEASE_TICK_MS,
       listingMs: RELEASE_LISTING_MS,
+      inlineMs: INLINE_BUDGET_MS,
       windowMs: RELEASE_WINDOW_MS,
       recheckMs: INLINE_RECHECK_MS,
       rechecks: INLINE_RECHECKS,
@@ -179,7 +197,8 @@ export class CheckoutReleaseMonitor {
 
   /**
    * Enrol an ended execution and run its inline check: one listing, then up
-   * to {@link INLINE_RECHECKS} more while its entries remain. An entry whose
+   * to {@link INLINE_RECHECKS} more while its entries remain, all within
+   * {@link INLINE_BUDGET_MS} plus one listing bound. An entry whose
    * `checkFrom` is in the future is handed to the timer without a listing.
    *
    * @param descriptor - The execution's paths, evidence, ending and deadline
@@ -191,16 +210,22 @@ export class CheckoutReleaseMonitor {
       this.schedule();
       return check.hold;
     }
-    check.inline = true;
+    // Elapsed time, not the injectable epoch clock, which deadlines use.
+    const until = performance.now() + this.timing.inlineMs + this.timing.listingMs;
+    const left = (): number => until - performance.now();
+    check.busy = true;
     try {
       for (let attempt = 0; attempt <= this.timing.rechecks; attempt++) {
-        if (attempt > 0) await delay(this.timing.recheckMs);
-        if (!this.checks.has(descriptor.executionId)) break;
-        await this.check(check, await this.list());
-        if (!this.checks.has(descriptor.executionId)) break;
+        if (attempt > 0) {
+          if (left() <= this.timing.recheckMs) break;
+          await delay(this.timing.recheckMs);
+        }
+        if (this.checks.get(descriptor.executionId) !== check || left() <= 0) break;
+        await this.check(check, await this.list(Math.min(this.timing.listingMs, left())), until);
+        if (this.checks.get(descriptor.executionId) !== check) break;
       }
     } finally {
-      check.inline = false;
+      check.busy = false;
     }
     this.schedule();
     return this.hold(descriptor.executionId) ?? check.hold;
@@ -245,24 +270,31 @@ export class CheckoutReleaseMonitor {
   }
 
   /**
-   * One timer tick: a single listing for every due entry, then selection,
-   * revocation and settlement. A failed or slow listing leaves entries
-   * `releasing` until their deadline.
+   * One timer tick: settle every check past its deadline, then take a single
+   * listing for every due entry no other check is busy with, and apply
+   * selection, revocation and settlement. A failed or slow listing leaves
+   * entries `releasing` until their deadline; a tick that is still waiting on
+   * a bounded call does not hold up the next one.
    */
   async tick(): Promise<void> {
-    if (this.ticking) return;
-    this.ticking = true;
+    // The next tick is due on time even if this one waits on a bounded call.
+    this.schedule();
     try {
       const now = this.now();
-      const due = [...this.checks.values()].filter((check) => !check.inline && now >= check.descriptor.checkFrom);
+      for (const check of [...this.checks.values()]) if (now >= check.descriptor.checkUntil) this.expire(check);
+      const due = [...this.checks.values()].filter((check) => !check.busy && now >= check.descriptor.checkFrom);
       if (due.length === 0) return;
-      const listing = await this.list();
-      for (const check of due) {
-        if (this.checks.get(check.descriptor.executionId) !== check || check.inline) continue;
-        await this.check(check, listing);
+      for (const check of due) check.busy = true;
+      try {
+        const listing = await this.list();
+        for (const check of due) {
+          if (this.checks.get(check.descriptor.executionId) !== check) continue;
+          await this.check(check, listing);
+        }
+      } finally {
+        for (const check of due) check.busy = false;
       }
     } finally {
-      this.ticking = false;
       this.schedule();
     }
   }
@@ -282,7 +314,7 @@ export class CheckoutReleaseMonitor {
       lastSeen: "no delegation listing was taken before checking stopped",
       listed: false,
       loggedRevokeFailure: null,
-      inline: false,
+      busy: false,
     };
     this.checks.set(descriptor.executionId, check);
     this.settled.delete(descriptor.executionId);
@@ -299,16 +331,21 @@ export class CheckoutReleaseMonitor {
    * Apply one listing to one check: settle it as released when the listing
    * shows none of its entries, otherwise revoke what selection proves is its
    * own and wait for a later listing; settle it unconfirmed past its deadline.
+   * Each revoke is bounded, and none starts past `until`.
    *
    * @param check - The pending check
    * @param listing - A listing taken after any earlier revoke, or why it failed
+   * @param until - When the caller's time budget ends, on the `performance.now()` clock; none for a tick
    */
-  private async check(check: PendingCheck, listing: Listing): Promise<void> {
+  private async check(check: PendingCheck, listing: Listing, until = Number.POSITIVE_INFINITY): Promise<void> {
     const { descriptor } = check;
     if (!listing.ok) {
       check.lastSeen = `the delegation listing was unavailable: ${listing.reason}`;
       check.listed = false;
     } else {
+      const others = [...(this.options.holders?.(listing.delegations) ?? new Map<string, string>())]
+        .filter(([, executionId]) => executionId !== descriptor.executionId)
+        .map(([clientId]) => clientId);
       const selection = selectOrphanedDelegations({
         route: descriptor.route,
         checkoutPaths: descriptor.checkoutPaths,
@@ -318,8 +355,9 @@ export class CheckoutReleaseMonitor {
         // A start that failed definitively never held its paths: an active entry there is the holder that blocked it.
         ...(descriptor.reason === "start_failure" ? { ignoreActive: true } : {}),
         ...(descriptor.requesterClientId === null ? {} : { requesterClientId: descriptor.requesterClientId }),
+        ...(others.length === 0 ? {} : { otherExecutionClientIds: others }),
       });
-      if (selection.targets.length === 0 && selection.held.length === 0) {
+      if (selection.targets.length === 0 && selection.held.length === 0 && selection.unresolved.length === 0) {
         this.settle(check, { state: "released" }, "released");
         return;
       }
@@ -329,8 +367,10 @@ export class CheckoutReleaseMonitor {
         const entry = byKey.get(`${target.clientId}/${String(target.inodeId)}`);
         if (entry !== undefined)
           blocking.push({ path: delegationDisplayPath(entry), state: delegationState(entry), holder: "execution" });
+        const left = until - performance.now();
+        if (left <= 0) continue;
         try {
-          await this.options.delegations.revoke(target);
+          await bounded(this.options.delegations.revoke(target), Math.min(this.timing.listingMs, left));
           check.revoked++;
         } catch (error) {
           const reason = boundErrorDetail(errorMessage(error));
@@ -345,16 +385,22 @@ export class CheckoutReleaseMonitor {
           }
         }
       }
-      check.lastSeen = heldReason(blocking);
+      check.lastSeen = blocking.length > 0 ? heldReason(blocking) : selection.unresolved.join("; ");
       check.listed = true;
     }
-    if (this.now() >= descriptor.checkUntil)
-      this.settle(
-        check,
-        { state: "releaseUnconfirmed", reason: check.lastSeen },
-        check.listed ? "held" : "unconfirmed",
-      );
+    // A check that outlived its deadline (or one a later tick already expired) does not report again.
+    if (this.checks.get(descriptor.executionId) !== check) return;
+    if (this.now() >= descriptor.checkUntil) this.expire(check);
     else this.options.onChange?.(descriptor.executionId, check.hold, null, check.lastSeen);
+  }
+
+  /**
+   * Settle a check past its deadline as `releaseUnconfirmed`, quoting what it last saw.
+   *
+   * @param check - The pending check
+   */
+  private expire(check: PendingCheck): void {
+    this.settle(check, { state: "releaseUnconfirmed", reason: check.lastSeen }, check.listed ? "held" : "unconfirmed");
   }
 
   private settle(check: PendingCheck, hold: CheckoutHold, outcome: ReleaseSettlement["outcome"]): void {
@@ -392,20 +438,12 @@ export class CheckoutReleaseMonitor {
    * One delegation listing, bounded by the listing timeout. A failure is
    * logged once until a listing succeeds again.
    *
+   * @param limitMs - A shorter bound for this listing, within an inline budget
    * @returns The delegations, or why the listing failed
    */
-  private async list(): Promise<Listing> {
-    let timer: NodeJS.Timeout | undefined;
+  private async list(limitMs = this.timing.listingMs): Promise<Listing> {
     try {
-      const delegations = await Promise.race([
-        this.options.delegations.list(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`no answer within ${String(this.timing.listingMs / 1000)} s`)),
-            this.timing.listingMs,
-          );
-        }),
-      ]);
+      const delegations = await bounded(this.options.delegations.list(), limitMs);
       this.loggedListingFailure = null;
       return { ok: true, delegations };
     } catch (error) {
@@ -415,8 +453,6 @@ export class CheckoutReleaseMonitor {
         this.options.logger.event("checkout.release_listing_failed", { reason, pending: this.checks.size });
       }
       return { ok: false, reason };
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -427,6 +463,30 @@ export class CheckoutReleaseMonitor {
       void this.tick();
     }, this.timing.tickMs);
     this.timer.unref();
+  }
+}
+
+/**
+ * Settle with a call's outcome, or reject once it has not answered in time.
+ * The call itself is left to finish on its own.
+ *
+ * @param call - The pending call
+ * @param ms - How long to wait for it
+ * @returns The call's value
+ * @throws {Error} `no answer within <s> s` past the bound, or the call's own error
+ */
+async function bounded<T>(call: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`no answer within ${String(ms / 1000)} s`)), ms);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
