@@ -638,15 +638,10 @@ describe("dedicated execution", () => {
     });
     const launch = launchText(sandbox?.runs[0]);
     expect(launch).not.toContain("sync");
-    const statusFile = exitStatusPath("/mnt/archil/.tools", h.instanceId, started.executionId);
-    const temporary = statusFile.replace(/([^/]+)$/u, ".$1.tmp");
-    const written = (launch.match(/'[^']*\.archil-mcp[^']*'/gu) ?? []).map((quoted) => quoted.slice(1, -1));
-    expect(written).toContain(statusFile);
-    for (const path of written)
-      expect(
-        [statusFile, temporary].some((file) => file.startsWith(path)),
-        path,
-      ).toBe(true);
+    // The writer walks down from the tools directory by name and writes only the file and its temporary.
+    expect(launch).toContain(h.instanceId);
+    expect(launch).toContain(`.${started.executionId}.tmp`);
+    expect(launch).not.toContain(".archil-mcp/");
   });
 
   it("leaves durability unverified when the environment ends without a clean stop", async () => {
@@ -1669,7 +1664,10 @@ describe("startup latency", () => {
     h.serverless.onStart = () =>
       new FakeProcess().emit("stdout", "out\n").finishLater({ status: "completed", exitCode: 0, reason: null });
     const result = (await h.manager.execCommand(execInput())) as Execution;
-    const phases = h.logger.events.filter((event) => event.fields.executionId === result.executionId);
+    const phases = h.logger.events.filter(
+      // The exit-status file's removal runs in the background, outside the phases.
+      (event) => event.fields.executionId === result.executionId && event.name !== "execution.exit_status_removed",
+    );
     expect(phases.map((event) => event.name)).toEqual([
       "execution.accepted",
       "execution.running",
@@ -3599,9 +3597,10 @@ describe("exit-status evidence", () => {
   it("tells the bootstrap where to leave the exit-status file", async () => {
     const h = harness();
     const done = (await h.manager.execCommand(execInput())) as Execution;
-    expect(launchText(h.serverless.starts[0])).toContain(
-      exitStatusPath("/mnt/archil/.tools", h.instanceId, done.executionId).split("/").slice(-3).join("/"),
-    );
+    const launch = launchText(h.serverless.starts[0]);
+    // The writer reaches the file by name, one directory at a time below the tools directory.
+    for (const segment of exitStatusPath("/mnt/archil/.tools", h.instanceId, done.executionId).split("/").slice(-4))
+      expect(launch).toContain(segment);
   });
 
   it("removes the file of a command whose exit frame arrived, in the background", async () => {
@@ -3609,6 +3608,12 @@ describe("exit-status evidence", () => {
     const done = (await h.manager.execCommand(execInput())) as Execution;
     await until(() => h.exitStatus.removals.includes(key(h, done.executionId)));
     expect(h.exitStatus.reads).toEqual([]);
+    // The fake command leaves no file, and the log says so.
+    await until(() => h.logger.events.some((event) => event.name === "execution.exit_status_removed"));
+    expect(h.logger.events).toContainEqual({
+      name: "execution.exit_status_removed",
+      fields: { executionId: done.executionId, existed: false },
+    });
   });
 
   it("settles an unknown execution from its exit-status file on read, and frees its slot through finalization", async () => {

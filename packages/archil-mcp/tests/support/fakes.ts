@@ -440,10 +440,10 @@ export class MemoryExitStatusStore implements ExitStatusStore {
     return file === undefined ? null : { ...file.exitStatus };
   }
 
-  async remove(instanceId: string, executionId: string): Promise<void> {
+  async remove(instanceId: string, executionId: string): Promise<boolean> {
     const key = `${instanceId}/${executionId}`;
     this.removals.push(key);
-    this.files.delete(key);
+    return this.files.delete(key);
   }
 
   async sweep(olderThanMs: number): Promise<number> {

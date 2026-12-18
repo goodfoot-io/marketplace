@@ -2434,7 +2434,8 @@ export class ExecutionManager {
     const store = this.deps.exitStatus;
     if (store === undefined) return;
     try {
-      await store.remove(record.serverInstanceId, record.executionId);
+      const existed = await store.remove(record.serverInstanceId, record.executionId);
+      this.deps.logger.event("execution.exit_status_removed", { executionId: record.executionId, existed });
     } catch (error) {
       this.deps.logger.event("execution.exit_status_remove_failed", {
         executionId: record.executionId,

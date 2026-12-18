@@ -5,11 +5,14 @@
  * @summary Live gates for routing, durability, fresh execution, portability and stdin against real sandboxes
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Archil, Disk } from "disk";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { ArchilServerless } from "../../src/adapters/archil.js";
-import { DEFAULT_BASE_IMAGE } from "../../src/config.js";
-import { exitStatusPath } from "../../src/exit-status.js";
+import { DEFAULT_BASE_IMAGE, REGION_CONTROL_URLS } from "../../src/config.js";
+import { exitStatusPath, ObjectExitStatusStore } from "../../src/exit-status.js";
+import { ObjectClient } from "../../src/object-client.js";
 import { BOOTSTRAP_ENV_BYTES, BOOTSTRAP_ENV_NAME, buildBootstrap } from "../../src/runtime.js";
 import {
   archilClient,
@@ -592,18 +595,34 @@ describe("exit-status files and earlier instances", () => {
     // read_file prints the file's content after its `Content:` line.
     expect(await rawText(server, "read_file", { path: left })).toMatch(/\n7 \d+\n?$/u);
 
-    // Through the server, the file of a command whose exit frame arrived is deleted in the background.
+    // A removal says whether there was a file, which the server's removal log relies on.
+    const store = new ObjectExitStatusStore(
+      new ObjectClient({
+        baseUrl: (REGION_CONTROL_URLS[credentials.region] ?? "").replace(/^https:\/\/control\./u, "https://s3."),
+        diskId: disk.id,
+        apiKey: credentials.apiKey,
+      }),
+      "/mnt/archil/.tools",
+    );
+    expect(await store.remove("srv-livecheck", executionId)).toBe(true);
+    expect(await store.remove("srv-livecheck", executionId)).toBe(false);
+
+    // Through the server, the file of a command whose exit frame arrived is deleted in the background:
+    // the log says the disk held it, and it is gone.
     const started = await server.call("exec_command", { command: "echo normal" });
     const { last } = await server.complete(started);
     expect(last).toMatchObject({ status: "exited", exitCode: 0 });
-    const own = exitStatusPath("/mnt/archil/.tools", String(last.serverInstanceId), String(started.executionId));
+    const removal = (): Record<string, unknown> | undefined =>
+      readFileSync(join(server.stateDir, "diag.jsonl"), "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((event) => event.event === "execution.exit_status_removed" && event.executionId === started.executionId);
     const deadline = Date.now() + 30_000;
-    let stat = await server.call("stat_file", { path: own });
-    while (errorCode(stat) !== "NOT_FOUND" && Date.now() < deadline) {
-      await sleep(1000);
-      stat = await server.call("stat_file", { path: own });
-    }
-    expect(errorCode(stat)).toBe("NOT_FOUND");
+    while (removal() === undefined && Date.now() < deadline) await sleep(500);
+    expect(removal()).toMatchObject({ existed: true });
+    const own = exitStatusPath("/mnt/archil/.tools", String(last.serverInstanceId), String(started.executionId));
+    expect(errorCode(await server.call("stat_file", { path: own }))).toBe("NOT_FOUND");
   });
 
   it("lists and reads, by ID, the executions of an earlier server over the same state directory", async ({

@@ -114,8 +114,9 @@ describe("ObjectExitStatusStore", () => {
     s3.put(`${PREFIX}/srv-a/exe-1`, "0 1\n");
     s3.put(`${PREFIX}/srv-a/exe-2`, "0 1\n");
     const store = new ObjectExitStatusStore(objects, TOOLS);
-    await store.remove("srv-a", "exe-1");
-    await store.remove("srv-a", "exe-1");
+    // Whether the disk held the file is reported, for the diagnostic log.
+    await expect(store.remove("srv-a", "exe-1")).resolves.toBe(true);
+    await expect(store.remove("srv-a", "exe-1")).resolves.toBe(false);
     expect(s3.objects.has(`${PREFIX}/srv-a/exe-1`)).toBe(false);
     expect(s3.objects.has(`${PREFIX}/srv-a/exe-2`)).toBe(true);
   });

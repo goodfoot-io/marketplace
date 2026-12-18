@@ -42,8 +42,8 @@ export interface ExitStatusStore {
    * Failures to reach the disk reject.
    */
   read(instanceId: string, executionId: string): Promise<ExitStatus | null>;
-  /** Delete one execution's file; succeeds when it is already gone. */
-  remove(instanceId: string, executionId: string): Promise<void>;
+  /** Delete one execution's file; succeeds when it is already gone, resolving to whether there was one. */
+  remove(instanceId: string, executionId: string): Promise<boolean>;
   /** Delete every exit-status file, of any instance, last modified more than `olderThanMs` ago; resolves to the number deleted. */
   sweep(olderThanMs: number): Promise<number>;
 }
@@ -116,10 +116,16 @@ export class ObjectExitStatusStore implements ExitStatusStore {
    *
    * @param instanceId - Server instance that started the execution; names the directory
    * @param executionId - Execution whose status the file holds; names the file
+   * @returns False when there was no file to delete
    * @throws {DomainError} When the disk refuses the delete or the budget runs out
    */
-  async remove(instanceId: string, executionId: string): Promise<void> {
-    await this.objects.delete(this.key(instanceId, executionId), this.budget());
+  async remove(instanceId: string, executionId: string): Promise<boolean> {
+    const key = this.key(instanceId, executionId);
+    const budget = this.budget();
+    // The object service answers a delete of a missing object as a success, so whether there was a file is asked first.
+    if ((await this.objects.head(key, budget)) === null) return false;
+    await this.objects.delete(key, budget);
+    return true;
   }
 
   /**
