@@ -22,6 +22,7 @@ import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import { SkillCatalogError } from "@modelcontextprotocol/server/ext/skills";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { ProviderError } from "../src/adapters/types.js";
 import { parseConfig } from "../src/config.js";
 import {
   buildInputSchemas,
@@ -33,6 +34,7 @@ import {
 } from "../src/contracts.js";
 import { DEFAULT_RECOVERY, DomainError } from "../src/errors.js";
 import { renderResult } from "../src/response-text.js";
+import { buildBootstrap } from "../src/runtime.js";
 import { startServer } from "../src/serve.js";
 import type { ServerEra } from "../src/server.js";
 import { BUNDLED_SKILL_URI, bundledSkillsRoot, loadBundledSkills, skillsRootFor } from "../src/skills.js";
@@ -578,6 +580,35 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     await h.manager.shutdown(2000);
     h.dispose();
   }
+
+  // Output past the per-execution limit: the newest bytes are dropped and the result says so.
+  const small = createHarness({ limits: { initialObservationSeconds: 0, transcriptBytesPerExecution: 32 } });
+  try {
+    small.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", "build output line\n".repeat(8))
+        .finishLater({ status: "completed", exitCode: 2, reason: null });
+    const flooded = String((await small.manager.execCommand(execInput(compact))).executionId);
+    await until(async () => (await small.manager.readProcess(read(flooded, {}))).status === "exited");
+    add("read_process", { until: "exit" }, await small.manager.readProcess(read(flooded, { until: "exit" })));
+  } finally {
+    await small.manager.shutdown(2000);
+    small.dispose();
+  }
+
+  // A dedicated start whose sandbox creation had no clear answer: a failed start, replayed by its operationId.
+  const dedicated = createHarness({ limits: { initialObservationSeconds: 0, serverlessMaxSeconds: 0 } });
+  try {
+    dedicated.dedicated.createFailure = new ProviderError("transport", "socket closed");
+    const failed = String(
+      (await dedicated.manager.execCommand(execInput({ ...compact, operationId: "deploy-3" }))).executionId,
+    );
+    await until(async () => (await dedicated.manager.readProcess(read(failed, {}))).status === "failedToStart");
+    add("exec_command", {}, await dedicated.manager.execCommand(execInput({ ...compact, operationId: "deploy-3" })));
+  } finally {
+    await dedicated.manager.shutdown(2000);
+    dedicated.dispose();
+  }
   return rendered;
 }
 
@@ -718,7 +749,7 @@ describe("the manual", () => {
       ).toBe(true);
     }
     const resultText =
-      /^(?:Execution:|Running for|Exited|Ended by signal|Outcome unknown|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier))/u;
+      /^(?:Execution:|Running for|Exited|Ended by signal|Outcome unknown|Failed to start|Output loss|Stopped|Operation |Next cursor|expired \(|not found \(|<n> (?:bytes|earlier))/u;
     for (const token of inline.filter((token) => resultText.test(token))) {
       const pattern = new RegExp(resultPattern(token), "u");
       expect(
@@ -740,6 +771,18 @@ describe("the manual", () => {
     );
     expect(keys("write_file")).toEqual(["content", "encoding", "mode", "path"]);
     expect(Object.values(TOOL_DESCRIPTIONS).join(" ")).not.toMatch(/pipefail/u);
+    // main-24 turns pipefail on in the guest bootstrap; the script every command runs in must not set it yet.
+    const bootstrap = buildBootstrap({
+      executionId: "exe-manual",
+      command: "true",
+      cwd: "/mnt/archil",
+      envOverrides: {},
+      stdinOpen: false,
+      terminal: false,
+      toolsDir: "/mnt/archil/.tools",
+      mountRoot: "/mnt/archil",
+    });
+    expect(bootstrap.script).not.toMatch(/pipefail/u);
   });
 
   it("carries no disk IDs, host paths or project names", () => {
