@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -7,10 +8,11 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename as basenameOf, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   EARLIER_INSTANCE_EXIT_REASON,
@@ -66,8 +68,8 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function open(instanceId: string, limits: RegistryLimits = LIMITS): ExecutionRegistry {
-  const registry = ExecutionRegistry.open(state, instanceId, limits, logger);
+function open(instanceId: string, limits: RegistryLimits = LIMITS, procRoot?: string): ExecutionRegistry {
+  const registry = ExecutionRegistry.open(state, instanceId, limits, logger, procRoot);
   opened.push(registry);
   return registry;
 }
@@ -132,6 +134,52 @@ function leave(pid: number, instanceId: string, records: unknown[]): string {
   mkdirSync(executionsDir(), { recursive: true });
   const file = fileOf(pid, instanceId);
   writeFileSync(file, JSON.stringify({ instanceId, pid, records }));
+  return file;
+}
+
+/**
+ * A process start time as `/proc` reports it, field 22 of its stat line.
+ *
+ * @param pid - Process to ask about
+ * @returns The start time in clock ticks since boot
+ */
+function startOf(pid: number): string {
+  return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.split(" ")[19] ?? "";
+}
+
+/**
+ * Build a procfs stand-in whose `self` names `selfPid` and whose stat lines give each listed process a start time.
+ *
+ * @param selfPid - The PID `self` points at
+ * @param starts - Start time to report per PID
+ * @returns Path of the stand-in root
+ */
+function fakeProc(selfPid: number, starts: Record<number, string>): string {
+  const proc = join(root, `proc-${selfPid}`);
+  mkdirSync(proc, { recursive: true });
+  symlinkSync(String(selfPid), join(proc, "self"));
+  for (const [pid, start] of Object.entries(starts)) {
+    mkdirSync(join(proc, pid));
+    // Field 22 is the start time; fields 3 onward follow the parenthesized name.
+    const fields = Array.from({ length: 50 }, (_, index) => (index === 19 ? start : index === 0 ? "S" : "0"));
+    writeFileSync(join(proc, pid, "stat"), `${pid} (sleep) ${fields.join(" ")}\n`);
+  }
+  return proc;
+}
+
+/**
+ * Leave a registry file that records the start time of the process that wrote it.
+ *
+ * @param name - File name inside the registry directory
+ * @param pid - Owner PID the content records
+ * @param processStart - Start time the content records
+ * @param records - Records to store
+ * @returns Path of the file
+ */
+function leaveStarted(name: string, pid: number, processStart: string, records: unknown[]): string {
+  mkdirSync(executionsDir(), { recursive: true });
+  const file = join(executionsDir(), name);
+  writeFileSync(file, JSON.stringify({ instanceId: name, pid, processStart, records }));
   return file;
 }
 
@@ -349,6 +397,107 @@ describe("ExecutionRegistry", () => {
     } finally {
       stranger.kill();
     }
+  });
+
+  it("keeps a live instance's file when /proc belongs to another PID namespace, whatever start time it shows", () => {
+    const stranger = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const strangerPid = stranger.pid ?? 0;
+      leaveStarted(`${strangerPid}-srv-peer.json`, strangerPid, "1", [
+        record("exe-peer", { serverInstanceId: "srv-peer" }),
+      ]);
+      // This procfs is not this process's: its `self` is another PID, so its start times describe other processes.
+      const foreign = fakeProc(process.pid + 100_000, { [strangerPid]: "999" });
+      const registry = open("srv-2", LIMITS, foreign);
+      expect(registry.records()).toEqual([]);
+      expect(registry.liveRecords().map((entry) => entry.executionId)).toEqual(["exe-peer"]);
+      expect(existsSync(fileOf(strangerPid, "srv-peer"))).toBe(true);
+      // Nor does it record a start time read from such a procfs.
+      expect(saved(process.pid, "srv-2")).toMatchObject({ processStart: null });
+    } finally {
+      stranger.kill();
+    }
+  });
+
+  it("trusts a procfs whose self is this process, wherever it is mounted", () => {
+    const stranger = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const strangerPid = stranger.pid ?? 0;
+      leaveStarted(`${strangerPid}-srv-gone.json`, strangerPid, "1", [
+        record("exe-gone", { serverInstanceId: "srv-gone" }),
+      ]);
+      const own = fakeProc(process.pid, { [process.pid]: "555", [strangerPid]: "999" });
+      const registry = open("srv-2", LIMITS, own);
+      expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-gone"]);
+      expect(saved(process.pid, "srv-2")).toMatchObject({ processStart: "555" });
+    } finally {
+      stranger.kill();
+    }
+  });
+
+  it("leaves a live claimer's claim alone, and takes over one whose claimer's PID was reused", () => {
+    const stranger = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const strangerPid = stranger.pid ?? 0;
+      const dead = deadPid();
+      // A claim keeps the original owner's content, start time included; the claimer's start is in its name.
+      const held = leaveStarted(
+        `${process.ppid}-srv-claimer.from-${startOf(process.ppid)}.${dead}-srv-old.json`,
+        dead,
+        "1",
+        [record("exe-held", { serverInstanceId: "srv-old" })],
+      );
+      leaveStarted(`${strangerPid}-srv-crashed.from-1.${dead}-srv-older.json`, dead, "1", [
+        record("exe-orphan", { serverInstanceId: "srv-older" }),
+      ]);
+      const registry = open("srv-2");
+      expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-orphan"]);
+      expect(existsSync(held)).toBe(true);
+      expect(files()).toEqual([basenameOf(held), `${process.pid}-srv-2.json`].sort());
+    } finally {
+      stranger.kill();
+    }
+  });
+
+  it("names its claim with its own start time, so the claim stays live while it holds it", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const registry = open("srv-2");
+    // A directory where its own file belongs makes the write after the claim fail, leaving the claim on disk.
+    rmSync(fileOf(process.pid, "srv-2"));
+    mkdirSync(join(fileOf(process.pid, "srv-2"), "blocker"), { recursive: true });
+    const dead = deadPid();
+    leave(dead, "srv-dead", [record("exe-a", { serverInstanceId: "srv-dead" })]);
+    vi.setSystemTime(Date.now() + 2001);
+    registry.liveRecords();
+    expect(files()).toContain(`${process.pid}-srv-2.from-${startOf(process.pid)}.${dead}-srv-dead.json`);
+  });
+
+  it("retries a file it could not read for a passing reason, and logs it once", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const blocked = leave(deadPid(), "srv-blocked", [record("exe-blocked", { serverInstanceId: "srv-blocked" })]);
+    chmodSync(blocked, 0o000);
+    const registry = open("srv-2");
+    expect(registry.records()).toEqual([]);
+    vi.setSystemTime(Date.now() + 2001);
+    registry.liveRecords();
+    expect(events("registry.load_failed")).toHaveLength(1);
+    chmodSync(blocked, 0o600);
+    vi.setSystemTime(Date.now() + 2001);
+    registry.liveRecords();
+    expect(registry.records().map((entry) => entry.executionId)).toEqual(["exe-blocked"]);
+    expect(existsSync(blocked)).toBe(false);
+  });
+
+  it("never retries a corrupt file", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const garbage = join(executionsDir(), `${deadPid()}-srv-garbage.json`);
+    mkdirSync(executionsDir(), { recursive: true });
+    writeFileSync(garbage, "{not json");
+    const registry = open("srv-2");
+    vi.setSystemTime(Date.now() + 2001);
+    registry.liveRecords();
+    expect(events("registry.load_failed")).toHaveLength(1);
+    expect(existsSync(garbage)).toBe(true);
   });
 
   it("caches live instances' records for two seconds", () => {

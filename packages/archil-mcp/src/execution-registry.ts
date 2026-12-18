@@ -15,13 +15,16 @@
  * Files of other live instances are only ever read. An instance counts as
  * live while its process runs and, where `/proc` tells, still has the start
  * time its file records, so a PID reused by another process does not keep a
- * file live. Every registry failure is logged and swallowed: the registry
- * never changes a live execution's outcome.
+ * file live. `/proc` tells only when it is this process's own PID namespace:
+ * one mounted from elsewhere describes other processes, so a start time read
+ * from it never makes a live instance look exited. Every registry failure is
+ * logged and swallowed: the registry never changes a live execution's
+ * outcome.
  *
  * @summary Per-instance atomic execution registry with adopt-by-rename across restarts and read-only peer files
  */
 
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { errorMessage } from "./errors.js";
 import type { ExecutionStatus, StopReason } from "./execution-manager.js";
@@ -66,9 +69,18 @@ export interface RegistryLimits {
 }
 
 const DIRECTORY = "executions";
-/** A registry file: `<pid>-<instanceId>.json`, or `<pid>-<instanceId>.from-….json` while it adopts another. */
+/**
+ * A registry file: `<pid>-<instanceId>.json`, or while it adopts another file,
+ * `<pid>-<instanceId>.from-<start>.<that file's name>`.
+ */
 const FILE_NAME = /^(\d+)-[^/]+\.json$/u;
 const CLAIM_MARK = ".from-";
+/**
+ * The claimer's start time in a claim's name, empty where it had none. The
+ * claim's content is still the original owner's, so only the name can say
+ * which process holds it.
+ */
+const CLAIM_START = /\.from-(\d*)\./u;
 /** Upserts within this window after a write share the next one. */
 const WRITE_INTERVAL_MS = 100;
 /** How long another live instance's records are served from the last read. */
@@ -95,8 +107,6 @@ const DURABILITIES: ReadonlySet<unknown> = new Set<PersistedDurability>([
  * `abandonedLedgers()` applies to ownership ledgers.
  */
 const OPEN_IN_THIS_PROCESS = new Set<string>();
-/** This process's start time as `/proc` reports it, recorded in its files; null where there is no `/proc`. */
-const OWN_START = processStart(process.pid);
 
 export class ExecutionRegistry {
   private readonly entries = new Map<string, PersistedExecution>();
@@ -105,8 +115,12 @@ export class ExecutionRegistry {
   private lastWriteAt = 0;
   private cancelPending: (() => void) | undefined;
   private liveCache: { readAt: number; records: PersistedExecution[] } | undefined;
-  /** Leftover files already found unreadable, so each is logged once. */
-  private readonly unreadable = new Set<string>();
+  /** Leftover files found corrupt, never read again. */
+  private readonly corrupt = new Set<string>();
+  /** Leftover files whose read failure is already logged, so each is logged once. */
+  private readonly reported = new Set<string>();
+  /** This process's start time, recorded in its files; null where `/proc` cannot tell it. */
+  private readonly ownStart: string | null;
 
   private constructor(
     private readonly directory: string,
@@ -114,7 +128,11 @@ export class ExecutionRegistry {
     private readonly instanceId: string,
     private readonly limits: RegistryLimits,
     private readonly logger: Logger,
-  ) {}
+    /** Where start times are read, or null when no procfs describes this process's PID namespace. */
+    private readonly proc: string | null,
+  ) {
+    this.ownStart = proc === null ? null : processStart(proc, process.pid);
+  }
 
   /**
    * Open this instance's registry file, adopting the files of instances that
@@ -125,12 +143,26 @@ export class ExecutionRegistry {
    * @param instanceId - This server instance's ID, used with its PID to name its file
    * @param limits - Retention by age and by count of completed records
    * @param logger - Receives `registry.loaded`, `registry.load_failed` and `registry.write_failed`
+   * @param procRoot - Where procfs is mounted; its start times are used only when its `self` is this process
    * @returns The registry holding this instance's and every adopted record
    */
-  static open(stateDir: string, instanceId: string, limits: RegistryLimits, logger: Logger): ExecutionRegistry {
+  static open(
+    stateDir: string,
+    instanceId: string,
+    limits: RegistryLimits,
+    logger: Logger,
+    procRoot = "/proc",
+  ): ExecutionRegistry {
     const directory = join(stateDir, DIRECTORY);
     const ownName = `${process.pid}-${instanceId}`;
-    const registry = new ExecutionRegistry(directory, join(directory, `${ownName}.json`), instanceId, limits, logger);
+    const registry = new ExecutionRegistry(
+      directory,
+      join(directory, `${ownName}.json`),
+      instanceId,
+      limits,
+      logger,
+      ownProc(procRoot),
+    );
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
     } catch (error) {
@@ -230,7 +262,7 @@ export class ExecutionRegistry {
       for (const name of this.fileNames()) {
         const path = join(this.directory, name);
         // A claim file's records are about to land in its claimant's own file.
-        if (path === this.file || name.includes(CLAIM_MARK) || !fileLive(this.directory, name)) continue;
+        if (path === this.file || name.includes(CLAIM_MARK) || !fileLive(this.directory, name, this.proc)) continue;
         try {
           records.push(...loadRecords(path));
         } catch (error) {
@@ -243,21 +275,21 @@ export class ExecutionRegistry {
   }
 
   /**
-   * Adopt every readable file left by an exited instance; an unreadable one is logged once and left in place.
+   * Adopt every readable file left by an exited instance. A corrupt one is
+   * logged once and left in place for good; one that could not be read for
+   * another reason, such as a permission or a descriptor limit, is logged
+   * once and tried again on the next adoption.
    *
    * @returns How many files were adopted
    */
   private adoptAbandoned(): number {
-    const ownName = `${process.pid}-${this.instanceId}`;
+    // The claim names this process's start, so others see the claim live while this process holds it.
+    const claimPrefix = `${process.pid}-${this.instanceId}${CLAIM_MARK}${this.ownStart ?? ""}.`;
     let count = 0;
     for (const name of this.abandonedFiles()) {
-      if (this.unreadable.has(name)) continue;
       // Read before it is claimed, so a corrupt file is skipped untouched.
-      if (!this.readable(name)) {
-        this.unreadable.add(name);
-        continue;
-      }
-      if (this.adopt(name, join(this.directory, `${ownName}${CLAIM_MARK}${name}`))) count++;
+      if (this.corrupt.has(name) || !this.readable(name)) continue;
+      if (this.adopt(name, join(this.directory, `${claimPrefix}${name}`))) count++;
     }
     return count;
   }
@@ -302,7 +334,8 @@ export class ExecutionRegistry {
   }
 
   /**
-   * Whether a leftover can be adopted, logging it when it is corrupt.
+   * Whether a leftover can be adopted now. A failure is logged the first
+   * time; a file read whole that is not a valid registry is marked corrupt.
    *
    * @param name - File name of the leftover
    * @returns True when the file holds a valid registry
@@ -313,14 +346,20 @@ export class ExecutionRegistry {
       return true;
     } catch (error) {
       // Another starting instance claimed it a moment ago.
-      if (!isCode(error, "ENOENT")) this.loadFailed(name, error);
+      if (isCode(error, "ENOENT")) return false;
+      // Every failure to reach the file carries a system error code; only a file read whole and found invalid lacks one.
+      if (!hasCode(error)) this.corrupt.add(name);
+      if (!this.reported.has(name)) {
+        this.reported.add(name);
+        this.loadFailed(name, error);
+      }
       return false;
     }
   }
 
   private abandonedFiles(): string[] {
     return this.fileNames()
-      .filter((name) => join(this.directory, name) !== this.file && !fileLive(this.directory, name))
+      .filter((name) => join(this.directory, name) !== this.file && !fileLive(this.directory, name, this.proc))
       .sort();
   }
 
@@ -381,7 +420,7 @@ export class ExecutionRegistry {
     try {
       writeFileSync(
         temporary,
-        `${JSON.stringify({ instanceId: this.instanceId, pid: process.pid, processStart: OWN_START, records: [...this.entries.values()] }, null, 2)}\n`,
+        `${JSON.stringify({ instanceId: this.instanceId, pid: process.pid, processStart: this.ownStart, records: [...this.entries.values()] }, null, 2)}\n`,
         { mode: 0o600 },
       );
       renameSync(temporary, this.file);
@@ -415,29 +454,53 @@ export class ExecutionRegistry {
  * holds it open. Another PID counts while a process has it, unless the file
  * records a start time that `/proc` shows the process with that PID now does
  * not have: then the PID was reused, by a server or anything else, after the
- * owner exited. Without `/proc` (or without a recorded start) a reused PID
- * keeps the file live until that process exits too.
+ * owner exited. Without a procfs of this PID namespace (or without a recorded
+ * start) a reused PID keeps the file live until that process exits too.
  *
  * @param directory - The registry directory
  * @param name - File name, starting with the owner's PID
+ * @param proc - Procfs root of this PID namespace, or null when there is none
  * @returns True while the owning process runs
  */
-function fileLive(directory: string, name: string): boolean {
+function fileLive(directory: string, name: string, proc: string | null): boolean {
   const pid = Number(FILE_NAME.exec(name)?.[1]);
   if (pid === process.pid) return OPEN_IN_THIS_PROCESS.has(join(directory, name));
   if (!processAlive(pid)) return false;
-  const recorded = recordedStart(join(directory, name));
-  const current = recorded === null ? null : processStart(pid);
+  if (proc === null) return true;
+  const recorded = recordedStart(directory, name);
+  const current = recorded === null ? null : processStart(proc, pid);
   return recorded === null || current === null || recorded === current;
 }
 
 /**
- * The process start time a registry file records.
+ * The procfs root whose start times describe this process's PID namespace.
+ * A procfs mounted from another namespace, as a host's `/proc` inside a
+ * container, resolves `self` to another PID or to nothing.
  *
- * @param file - Registry file
- * @returns The recorded start, or null when the file records none or cannot be read
+ * @param root - Where procfs is mounted
+ * @returns The root, or null when it is missing or is not this namespace's
  */
-function recordedStart(file: string): string | null {
+function ownProc(root: string): string | null {
+  try {
+    return readlinkSync(join(root, "self")) === String(process.pid) ? root : null;
+  } catch {
+    // No procfs there: no start times are known, so PID reuse goes undetected as on a system without /proc.
+    return null;
+  }
+}
+
+/**
+ * The start time of the process that holds a registry file: from a claim's
+ * name, since a claim's content is still the original owner's, and from any
+ * other file's content.
+ *
+ * @param directory - The registry directory
+ * @param name - File name, starting with the holder's PID
+ * @returns The recorded start, or null when none is recorded or the file cannot be read
+ */
+function recordedStart(directory: string, name: string): string | null {
+  if (name.includes(CLAIM_MARK)) return CLAIM_START.exec(name)?.[1] || null;
+  const file = join(directory, name);
   try {
     const parsed = parseJson(readFileSync(file, "utf8"));
     if (typeof parsed !== "object" || parsed === null || !("processStart" in parsed)) return null;
@@ -449,14 +512,15 @@ function recordedStart(file: string): string | null {
 }
 
 /**
- * A process's start time in clock ticks since boot, field 22 of `/proc/<pid>/stat`.
+ * A process's start time in clock ticks since boot, field 22 of `<proc>/<pid>/stat`.
  *
+ * @param proc - Procfs root of this PID namespace
  * @param pid - Process to ask about
- * @returns The start time as the kernel prints it, or null without `/proc` or such a process
+ * @returns The start time as the kernel prints it, or null without such a process
  */
-function processStart(pid: number): string | null {
+function processStart(proc: string, pid: number): string | null {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const stat = readFileSync(join(proc, String(pid), "stat"), "utf8");
     // The command name (field 2) is parenthesized and may hold spaces; fields from 3 on follow the last ')'.
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? null;
   } catch {
@@ -578,5 +642,9 @@ function nullableNumber(value: unknown): boolean {
 }
 
 function isCode(error: unknown, code: string): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === code;
+  return hasCode(error) && error.code === code;
+}
+
+function hasCode(error: unknown): error is { code: string } {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string";
 }
