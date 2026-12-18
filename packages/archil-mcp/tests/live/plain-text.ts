@@ -417,7 +417,8 @@ function parseStatusText(line: string, result: Result): void {
     else if (part === "stdin open") result.stdinOpen = true;
     else if (part === "stdin closed") result.stdinOpen = false;
     else {
-      const skipped = /^(\d+) earlier bytes skipped$/u.exec(part);
+      // The count may carry the hint on how to read the skipped bytes.
+      const skipped = /^(\d+) earlier bytes skipped(?: \(from: "start" reads them\))?$/u.exec(part);
       if (skipped) result.skippedBytes = Number(skipped[1]);
       const unread = /^(\d+) bytes unread$/u.exec(part);
       if (unread) result.unreadBytes = Number(unread[1]);

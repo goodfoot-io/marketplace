@@ -363,6 +363,14 @@ describe("compact execution states", () => {
       const text = renderResult(execution({ exitCode, elapsedSeconds: 2, exitReason, unreadBytes: 12 }));
       expect(parseToolText("exec_command", text, false)).toMatchObject({ exitCode, exitReason, unreadBytes: 12 });
     }
+    // A tail read reports its skipped bytes with a hint, which the parser must still count.
+    const tail = renderResult(execution({ exitCode: 3, elapsedSeconds: 2, skippedBytes: 40, unreadBytes: 12 }));
+    expect(tail).toContain('40 earlier bytes skipped (from: "start" reads them)');
+    expect(parseToolText("read_process", tail, false)).toMatchObject({
+      exitCode: 3,
+      skippedBytes: 40,
+      unreadBytes: 12,
+    });
     expect(
       renderResult(
         execution({
