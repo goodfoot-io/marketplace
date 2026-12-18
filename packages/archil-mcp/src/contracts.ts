@@ -185,7 +185,11 @@ export function buildInputSchemas(defaults: StartupDefaults) {
   return {
     exec_command: z
       .object({
-        command: z.string().min(1).max(65_536).describe("Bash source to execute; runs with pipefail on and errexit off."),
+        command: z
+          .string()
+          .min(1)
+          .max(65_536)
+          .describe("Bash source to execute; runs with pipefail on and errexit off."),
         label: z
           .string()
           .min(1)

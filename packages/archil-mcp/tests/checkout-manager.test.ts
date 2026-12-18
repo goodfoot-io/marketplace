@@ -380,7 +380,7 @@ describe("dedicated checkout ownership", () => {
     h.dedicated.onCreate = (sandbox) => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
-        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
         return process
           .emit("stdout", "command out\n")
           .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
@@ -409,7 +409,7 @@ describe("dedicated checkout ownership", () => {
     h.dedicated.onCreate = (sandbox) => {
       sandbox.pendingRefreshes = 0;
       sandbox.onRun = () => {
-        const { cleanupSentinel } = sentinels(sandbox.runs[0]?.script ?? "");
+        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
         return process
           .emit("stdout", "command out\n")
           .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
