@@ -39,7 +39,7 @@ const EXPECTED_ETAG =
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&.',
+    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&. At most maxConcurrentExecutions (list_processes includeServerInfo) hold a slot at once; a slot frees once the command has ended, its output is closed and its cleanup confirmed, or 60 s after the deadline of a serverless execution whose outcome is unknown. Reading the result does not matter. CAPACITY_EXCEEDED names the holders.',
   read_process: "Wait for output or a state change from an execution and return a page; reading consumes nothing.",
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
   terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",

@@ -379,7 +379,7 @@ A client that declares the MCP Tasks extension (protocol 2026-07-28) gets a task
 
 **Description** sent to the model, with title "Shell" (changes state, destructive, not idempotent):
 
-> Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&.
+> Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&. At most maxConcurrentExecutions (list_processes includeServerInfo) hold a slot at once; a slot frees once the command has ended, its output is closed and its cleanup confirmed, or 60 s after the deadline of a serverless execution whose outcome is unknown. Reading the result does not matter. CAPACITY_EXCEEDED names the holders.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|

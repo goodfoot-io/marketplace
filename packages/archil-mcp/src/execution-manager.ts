@@ -141,6 +141,14 @@ const INTERACTIVE_WAIT_SECONDS = 1;
 const REATTACH_ATTEMPTS = 3;
 /** Longest wait for the delegation listing that explains a checkout conflict. */
 const CONFLICT_LISTING_MS = 3_000;
+/** How long after its deadline a serverless execution with an unknown outcome keeps its slot. */
+const UNKNOWN_SLOT_GRACE_MS = 60_000;
+/** Most slot holders a capacity refusal names in its message, and lists in its context. */
+const CAPACITY_HOLDERS_SHOWN = 3;
+const CAPACITY_HOLDERS_LISTED = 5;
+/** What a caller refused for capacity can do; a stop is offered only where one frees a slot. */
+const CAPACITY_RECOVERY =
+  "Use list_processes to see every execution. If you no longer need a running execution started through this server, stop it with terminate_process; an ended one, or one whose outcome is unknown, frees its slot by itself. Retry once a slot is free.";
 /** Most blocking checkouts, and most holders, one conflict message names. */
 const CONFLICT_BLOCKERS_SHOWN = 5;
 /** What a command start blocked by another checkout can do; only actions some tool performs. */
@@ -989,12 +997,8 @@ export class ExecutionManager {
       }
     }
 
-    const active = [...this.records.values()].filter((record) => record.slotHeld).length;
-    if (active >= config.maxConcurrentExecutions)
-      throw new DomainError(
-        "CAPACITY_EXCEEDED",
-        `${active} executions are active or unresolved; the limit is ${config.maxConcurrentExecutions}. No execution was created.`,
-      );
+    const holding = [...this.records.values()].filter((record) => record.slotHeld);
+    if (holding.length >= config.maxConcurrentExecutions) throw this.capacityError(holding);
 
     if (this.nextCursorHandle > 0xffff_ffff)
       throw new DomainError("RESOURCE_UNAVAILABLE", "This server has reached its execution limit; restart it.");
@@ -1334,6 +1338,38 @@ export class ExecutionManager {
       await this.enrolCheckout(record, reason);
     }
     this.finalize(record);
+  }
+
+  /**
+   * The refusal of a start at capacity: how many executions hold slots, the
+   * first few by ID, label, status and why each still holds its slot, and
+   * what "unresolved" means. The context lists a few more with the same
+   * facts.
+   *
+   * @param holding - The executions holding slots, at least the limit
+   * @returns The CAPACITY_EXCEEDED error to throw
+   */
+  private capacityError(holding: readonly ExecutionRecord[]): DomainError {
+    const now = Date.now();
+    const limit = this.deps.config.maxConcurrentExecutions;
+    const slots = holding.map((record) => ({ ...this.holderOf(record, now), slot: slotReason(record) }));
+    const lead = `${holding.length} executions hold this server's slots (limit ${limit}); no execution was created.`;
+    const meaning = ` An execution holds its slot while it runs and after it ends until its output is closed and its cleanup confirmed ("unresolved"); one whose outcome is unknown holds it until ${UNKNOWN_SLOT_GRACE_MS / 1000} s after its deadline (serverless) or until its environment is deleted (dedicated).`;
+    let message = "";
+    for (let shown = CAPACITY_HOLDERS_SHOWN; shown >= 0; shown--) {
+      const named = slots.slice(0, shown).map((slot) => {
+        const label = slot.label === undefined ? "" : ` "${slot.label}"`;
+        return `${slot.executionId}${label} (${slot.status} for ${slot.runningSeconds} s, ${SLOT_REASON_TEXT[slot.slot]})`;
+      });
+      const more = slots.length - named.length;
+      const list = named.length === 0 ? "" : ` Holding: ${named.join("; ")}${more > 0 ? ` and ${more} more` : ""}.`;
+      message = `${lead}${list}${meaning}`;
+      if (Buffer.byteLength(message, "utf8") <= ERROR_DETAIL_BYTES) break;
+    }
+    return new DomainError("CAPACITY_EXCEEDED", message, {
+      recovery: CAPACITY_RECOVERY,
+      context: { holders: slots.slice(0, CAPACITY_HOLDERS_LISTED) },
+    });
   }
 
   /**
@@ -2512,7 +2548,7 @@ export class ExecutionManager {
   /**
    * An unknown serverless outcome still ends at the provider's deadline; free the slot then.
    *
-   * @param record - Execution whose outcome is unknown; its slot is freed 60 seconds after its deadline
+   * @param record - Execution whose outcome is unknown; its slot is freed {@link UNKNOWN_SLOT_GRACE_MS} after its deadline
    */
   private releaseUnknownAtDeadline(record: ExecutionRecord): void {
     const timer = setTimeout(
@@ -2524,7 +2560,7 @@ export class ExecutionManager {
           this.touch(record);
         }
       },
-      Math.max(0, record.deadlineAt - Date.now()) + 60_000,
+      Math.max(0, record.deadlineAt - Date.now()) + UNKNOWN_SLOT_GRACE_MS,
     );
     timer.unref();
     this.touch(record);
@@ -4946,6 +4982,22 @@ function serverlessStartErrorCode(record: ExecutionRecord, failure: ProviderErro
   if (failure.kind === "conflict") return "DELEGATION_CONFLICT";
   if (failure.kind === "invalid" && record.checkoutPaths.length > 0) return "INVALID_ARGUMENT";
   return startErrorCode(failure);
+}
+
+/** Why an execution still holds a concurrency slot. */
+type SlotReason = "running" | "cleanupPending" | "unknownUntilDeadline" | "unknownUntilDeleted";
+const SLOT_REASON_TEXT: Readonly<Record<SlotReason, string>> = {
+  running: "running",
+  cleanupPending: "ended, cleanup not yet confirmed",
+  unknownUntilDeadline: `outcome unknown, held until ${UNKNOWN_SLOT_GRACE_MS / 1000} s after its deadline`,
+  unknownUntilDeleted: "outcome unknown, held until its environment is deleted",
+};
+
+function slotReason(record: ExecutionRecord): SlotReason {
+  if (record.status === "starting" || record.status === "running") return "running";
+  if (record.status === "unknown")
+    return record.route === "serverless" ? "unknownUntilDeadline" : "unknownUntilDeleted";
+  return "cleanupPending";
 }
 
 function serverlessStartErrorMessage(record: ExecutionRecord, failure: ProviderError): string {

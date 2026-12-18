@@ -6,7 +6,7 @@ import { classify } from "../src/adapters/archil.js";
 import { ProviderError } from "../src/adapters/types.js";
 import { contractVersion } from "../src/contract-version.js";
 import { type ExecInput, type ListInput, OUTPUT_SCHEMAS, type ReadInput, type WriteInput } from "../src/contracts.js";
-import { DomainError } from "../src/errors.js";
+import { DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 import {
   COMMIT_FAILURE_NOTICE,
   collapseRedraws,
@@ -286,6 +286,75 @@ describe("admission", () => {
     const error = await rejection(h.manager.execCommand(execInput({ command: "echo second" })));
     expect(error.code).toBe("CAPACITY_EXCEEDED");
     expect(h.serverless.starts).toHaveLength(1);
+  });
+
+  it("names each slot holder and why it still holds its slot when refusing at capacity", async () => {
+    const h = harness({ config: { maxConcurrentExecutions: 2 }, limits: { initialObservationSeconds: 0 } });
+    const running = new FakeProcess();
+    h.serverless.onStart = () => running;
+    const live = (await h.manager.execCommand(execInput({ command: "sleep 100", label: "dev server" }))) as Execution;
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    const lost = (await h.manager.execCommand(execInput({ command: "make" }))) as Execution;
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo third" })));
+    expect(error.code).toBe("CAPACITY_EXCEEDED");
+    expect(error.message).toMatch(
+      new RegExp(
+        `^2 executions hold this server's slots \\(limit 2\\); no execution was created\\. Holding: ${live.executionId} "dev server" \\(running for \\d+ s, running\\); ${lost.executionId} \\(unknown for \\d+ s, outcome unknown, held until 60 s after its deadline\\)\\. An execution holds its slot while it runs and after it ends until its output is closed and its cleanup confirmed \\("unresolved"\\)`,
+        "u",
+      ),
+    );
+    expect(error.recovery).toBe(
+      "Use list_processes to see every execution. If you no longer need a running execution started through this server, stop it with terminate_process; an ended one, or one whose outcome is unknown, frees its slot by itself. Retry once a slot is free.",
+    );
+    expect(error.context.holders).toEqual([
+      expect.objectContaining({
+        executionId: live.executionId,
+        label: "dev server",
+        status: "running",
+        own: true,
+        slot: "running",
+      }),
+      expect.objectContaining({ executionId: lost.executionId, status: "unknown", slot: "unknownUntilDeadline" }),
+    ]);
+    running.finish({ status: "completed", exitCode: 0, reason: null });
+  });
+
+  it("names an ended execution whose cleanup is unconfirmed as holding its slot", async () => {
+    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
+    h.dedicated.onCreate = (created) => {
+      created.deleteIneffective = true;
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(async () => {
+      const result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
+      return (result.cleanup as { status: string }).status === "unverified";
+    });
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo next" })));
+    expect(error.message).toMatch(
+      new RegExp(`${started.executionId} \\(exited for \\d+ s, ended, cleanup not yet confirmed\\)`, "u"),
+    );
+    expect(error.context.holders).toEqual([expect.objectContaining({ slot: "cleanupPending" })]);
+  });
+
+  it("keeps a capacity refusal within the error bound with long labels", async () => {
+    const h = harness({ config: { maxConcurrentExecutions: 6 }, limits: { initialObservationSeconds: 0 } });
+    const processes: FakeProcess[] = [];
+    h.serverless.onStart = () => {
+      const process = new FakeProcess();
+      processes.push(process);
+      return process;
+    };
+    for (let index = 0; index < 6; index++)
+      await h.manager.execCommand(execInput({ command: "sleep 100", label: `${index}${"y".repeat(127)}` }));
+    const error = await rejection(h.manager.execCommand(execInput({ command: "echo next" })));
+    expect(Buffer.byteLength(error.message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
+    expect(error.message).not.toContain("(truncated)");
+    expect(error.message).toMatch(/ and \d more\. An execution holds its slot/u);
+    expect(error.message).toContain("until its environment is deleted (dedicated).");
+    expect(error.context.holders).toHaveLength(5);
+    for (const process of processes) process.finish({ status: "completed", exitCode: 0, reason: null });
   });
 
   it.each([
