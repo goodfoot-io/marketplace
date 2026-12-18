@@ -154,7 +154,7 @@ The client may restart the server, for example on `Connection closed`. The new s
     exited with code 0 in 412.0s, from an earlier server instance, no output kept
 ```
 
-`read_process` on that ID (or an ID suffix) gives the status only: the output stayed with the earlier server. Read the command's own log or result files with `read_file`. A run the earlier server stopped at shutdown reads `Stopped by server shutdown`; one that was still running when it died reads `Outcome unknown after …: The server instance ended while it was running`. Records of another server that is still running on the same state directory say `from another live server instance` and cannot be stopped from here.
+`read_process` on that ID (or an ID suffix) gives the status only: the output stayed with the earlier server. Read the command's own log or result files with `read_file`. A run the earlier server stopped at shutdown reads `Stopped by server shutdown`; one that was still running when it died reads `Outcome unknown after …: The server instance ended while it was running`. Records of another server that is still running on the same state directory say `from another live server instance` and cannot be stopped from here. A server that started while the earlier one was still shutting down finds its executions a few seconds after it exits.
 
 ## Outcome unknown
 
