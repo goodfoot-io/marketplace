@@ -4,9 +4,10 @@
  * @summary Unit tests for the bounded object API client
  */
 
+import type { ServerResponse } from "node:http";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DomainError } from "../src/errors.js";
-import { ObjectClient, OperationBudget, parseListing } from "../src/object-client.js";
+import { md5Hex, ObjectClient, OperationBudget, parseListing } from "../src/object-client.js";
 import { FakeS3 } from "./helpers/fake-s3.js";
 
 let s3: FakeS3;
@@ -740,6 +741,284 @@ describe("verified write settlement", () => {
     expect(await bounded.put("a", Buffer.from("x"), 0o644)).toEqual({ etag: "etag-1" });
     expect(s3.requestsFor("PUT")).toHaveLength(1);
     expect(s3.requestsFor("GET")).toHaveLength(1);
+  });
+});
+
+describe("proof-bounded write settlement", () => {
+  const bytes = (text: string): Uint8Array => new Uint8Array(Buffer.from(text, "utf8"));
+  const md5 = (text: string): string => md5Hex(bytes(text));
+
+  /**
+   * A client whose diagnostics are kept, with the settlement events split out.
+   *
+   * @param options - Client settings
+   * @param options.budgetMs - Operation budget in milliseconds
+   * @param options.writeAttempts - Most PUTs one write may send
+   * @returns The client, every logged event, and the fields of each `write.settled` event
+   */
+  function logged(options: { budgetMs?: number; writeAttempts?: number } = {}) {
+    const events: { name: string; fields: Record<string, unknown> }[] = [];
+    const client = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      operationBudgetMs: options.budgetMs ?? 5000,
+      ...(options.writeAttempts === undefined ? {} : { writeAttempts: options.writeAttempts }),
+      logger: {
+        event: (name, fields) => {
+          events.push({ name, fields: fields === undefined ? {} : { ...fields } });
+        },
+        notice: () => {},
+        close: () => {},
+      },
+    });
+    const settled = (): Record<string, unknown>[] =>
+      events.filter((event) => event.name === "write.settled").map((event) => event.fields);
+    return { client, events, settled };
+  }
+
+  /**
+   * Answer a request with an S3 503.
+   *
+   * @param response - Response to write
+   * @param retryAfter - Retry-After header value, or null to send none
+   */
+  function busy(response: ServerResponse, retryAfter: string | null = "0"): void {
+    response.writeHead(503, {
+      "content-type": "application/xml",
+      ...(retryAfter === null ? {} : { "retry-after": retryAfter }),
+    });
+    response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+  }
+
+  /**
+   * Fail the first `count` PUTs with 503, optionally running `during` as each one fails.
+   *
+   * @param count - PUTs to fail before letting the rest through
+   * @param options - Failure details
+   * @param options.retryAfter - Retry-After header value, or null for none
+   * @param options.during - Runs as each failing PUT is answered, to change the store
+   * @returns The number of PUTs seen so far
+   */
+  function failPuts(count: number, options: { retryAfter?: string | null; during?: () => void } = {}): () => number {
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      if (puts > count) return false;
+      options.during?.();
+      busy(response, options.retryAfter === undefined ? "0" : options.retryAfter);
+      return true;
+    };
+    return () => puts;
+  }
+
+  it.skip("resends a guarded write that its prior proves did not apply, and logs it as resent", async () => {
+    s3.put("a", "old");
+    const { client, settled } = logged();
+    const puts = failPuts(1);
+    await client.put("a", bytes("new"), 0o644, client.budget(), {
+      prior: bytes("old"),
+      tool: "write_file",
+      guarded: true,
+    });
+    expect(puts()).toBe(2);
+    expect(s3.objects.get("a")?.body.toString()).toBe("new");
+    expect(settled()).toEqual([
+      { tool: "write_file", outcome: "resent", resends: 1, statuses: "503", guarded: true, hadPrior: true },
+    ]);
+  });
+
+  it.skip("reports a 503 whose PUT applied as landed without a resend", async () => {
+    const { client, settled } = logged();
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      s3.put("a", "new");
+      busy(response);
+      return true;
+    };
+    expect(await client.put("a", bytes("new"), 0o644, client.budget(), { tool: "edit_file" })).toEqual({
+      etag: "etag-3",
+    });
+    expect(puts).toBe(1);
+    expect(settled()).toEqual([
+      { tool: "edit_file", outcome: "applied", resends: 0, statuses: "503", guarded: false, hadPrior: false },
+    ]);
+  });
+
+  it.skip("keeps resending while each read-back proves the write did not apply, up to the bound", async () => {
+    s3.put("a", "old");
+    const { client, settled } = logged({ writeAttempts: 4 });
+    const puts = failPuts(3);
+    await client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), tool: "edit_file" });
+    expect(puts()).toBe(4);
+    expect(s3.objects.get("a")?.body.toString()).toBe("new");
+    expect(s3.requestsFor("GET")).toHaveLength(3);
+    expect(settled()).toEqual([
+      { tool: "edit_file", outcome: "resent", resends: 3, statuses: "503,503,503", guarded: false, hadPrior: true },
+    ]);
+  });
+
+  it.skip("returns WRITE_NOT_APPLIED with the attempts made and the wait once the bound is spent", async () => {
+    s3.put("a", "old");
+    const { client, settled } = logged({ writeAttempts: 3 });
+    const puts = failPuts(Number.POSITIVE_INFINITY);
+    const error = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), tool: "write_file", guarded: true }),
+    );
+    expect(error.code).toBe("WRITE_NOT_APPLIED");
+    expect(puts()).toBe(3);
+    expect(error.context).toMatchObject({ retryable: true, status: 503, attempts: 3 });
+    expect(error.context.waitSeconds).toEqual(expect.any(Number));
+    expect(error.recovery).toContain("safe");
+    expect(error.recovery).toContain("expectedEtag");
+    expect(s3.objects.get("a")?.body.toString()).toBe("old");
+    expect(settled()).toEqual([
+      {
+        tool: "write_file",
+        outcome: "notApplied",
+        resends: 2,
+        statuses: "503,503,503",
+        guarded: true,
+        hadPrior: true,
+      },
+    ]);
+  });
+
+  it.skip("backs off exponentially between resends when no Retry-After is sent", async () => {
+    s3.put("a", "old");
+    const { client } = logged({ writeAttempts: 3 });
+    const times: number[] = [];
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      times.push(Date.now());
+      puts++;
+      if (puts > 2) return false;
+      busy(response, null);
+      return true;
+    };
+    await client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old") });
+    const [first = 0, second = 0, third = 0] = times;
+    expect(second - first).toBeGreaterThanOrEqual(450);
+    expect(third - second).toBeGreaterThanOrEqual(950);
+  });
+
+  it.skip("does not resend when Retry-After exceeds the remaining budget, and says how long to wait", async () => {
+    s3.put("a", "old");
+    const { client } = logged();
+    const puts = failPuts(1, { retryAfter: "7" });
+    const error = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old") }));
+    expect(error.code).toBe("WRITE_NOT_APPLIED");
+    expect(puts()).toBe(1);
+    expect(error.context).toMatchObject({ attempts: 1, waitSeconds: 7, retryAfter: "7" });
+    expect(error.recovery).toContain("7 seconds");
+  });
+
+  it.skip("never resends an unknown outcome: a third-party change, a failed read-back or a spent budget", async () => {
+    s3.put("a", "old");
+    const changed = logged();
+    failPuts(1, { during: () => s3.put("a", "theirs") });
+    const third = await failure(
+      changed.client.put("a", bytes("new"), 0o644, changed.client.budget(), { prior: bytes("old") }),
+    );
+    expect(third.code).toBe("OUTCOME_UNKNOWN");
+    expect(third.context).toMatchObject({
+      sentMd5: md5("new"),
+      beforeMd5: md5("old"),
+      observedState: "content",
+      observedMd5: md5("theirs"),
+      observedSizeBytes: 6,
+    });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+    expect(changed.settled()).toEqual([
+      { tool: null, outcome: "unknown", resends: 0, statuses: "503", guarded: false, hadPrior: true },
+    ]);
+
+    s3.requests.length = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method === "PUT" || recorded.method === "GET") {
+        busy(response);
+        return true;
+      }
+      return false;
+    };
+    const unreadable = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old") }));
+    expect(unreadable.code).toBe("OUTCOME_UNKNOWN");
+    expect(unreadable.context).toMatchObject({ observedState: "unreadable" });
+    expect(String(unreadable.context.observedReason)).toContain("verification read failed");
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+
+    s3.requests.length = 0;
+    s3.intercept = () => true; // never answer, so the PUT aborts on its budget
+    const slow = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      operationBudgetMs: 40,
+    });
+    const spent = await failure(slow.put("a", bytes("new"), 0o644, slow.budget(), { prior: bytes("old") }));
+    expect(spent.code).toBe("OUTCOME_UNKNOWN");
+    expect(spent.context).toMatchObject({ observedState: "unreadable" });
+    expect(s3.requestsFor("PUT")).toHaveLength(1);
+  });
+
+  it.skip("gives OUTCOME_UNKNOWN the fingerprints to compare, bounded intact, and a recovery that fits the call", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "theirs") });
+    const guarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), tool: "edit_file", guarded: true }),
+    );
+    expect(guarded.result()).toMatchObject({
+      sentMd5: md5("new"),
+      beforeMd5: md5("old"),
+      observedState: "content",
+      observedMd5: md5("theirs"),
+    });
+    expect(guarded.recovery).toContain("read_file");
+    expect(guarded.recovery).toContain("Content MD5");
+    expect(guarded.recovery).toContain("same expectedEtag");
+    // stat_file's ETag is offered only once a live run proves a PUT's ETag is its MD5.
+    expect(guarded.recovery).not.toContain("stat_file");
+
+    const unguarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("theirs"), tool: "edit_file" }),
+    );
+    expect(unguarded.recovery).toContain("beforeMd5");
+    expect(unguarded.recovery).not.toContain("same expectedEtag");
+
+    const blind = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { tool: "write_file" }));
+    expect(blind.context).toMatchObject({ sentMd5: md5("new"), observedState: "content" });
+    expect(blind.context).not.toHaveProperty("beforeMd5");
+    expect(blind.recovery).toContain("expectedEtag");
+
+    const same = await failure(
+      client.put("a", bytes("theirs"), 0o644, client.budget(), { prior: bytes("theirs"), tool: "write_file" }),
+    );
+    expect(same.recovery).toContain("either way");
+  });
+
+  it.skip("logs one write.settled event per ambiguous write, without content, and none for a clean write", async () => {
+    const { client, settled, events } = logged();
+    await client.put("clean", bytes("secret-content"), 0o644, client.budget(), { tool: "write_file" });
+    expect(settled()).toEqual([]);
+    failPuts(1);
+    await client.put("a", bytes("secret-content"), 0o644, client.budget(), { tool: "write_file" });
+    expect(settled()).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain("secret-content");
+    expect(JSON.stringify(events)).not.toContain(md5("secret-content"));
+  });
+
+  it.skip("never replays a budgetless byte PUT", async () => {
+    const { client, settled } = logged();
+    const puts = failPuts(Number.POSITIVE_INFINITY);
+    const error = await failure(client.putObject("a", bytes("x"), { mode: 0o644, signal: AbortSignal.timeout(5000) }));
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(puts()).toBe(1);
+    expect(s3.requestsFor("GET")).toHaveLength(0);
+    expect(settled()).toEqual([]);
   });
 });
 

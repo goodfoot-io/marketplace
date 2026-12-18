@@ -1143,6 +1143,175 @@ describe("edit_file", () => {
   });
 });
 
+describe("content-MD5 write guard", () => {
+  const md5 = (text: string | Buffer): string => createHash("md5").update(text).digest("hex");
+  const write = (path: string, content: string, expectedEtag?: string) =>
+    files.writeFile({
+      path,
+      content,
+      encoding: "utf8",
+      mode: 420,
+      ...(expectedEtag === undefined ? {} : { expectedEtag }),
+    });
+  const edit = (path: string, oldText: string, newText: string, expectedEtag?: string) =>
+    files.editFile({
+      path,
+      edits: [{ oldText, newText, replaceAll: false }],
+      ...(expectedEtag === undefined ? {} : { expectedEtag }),
+    });
+  const refusal = async (promise: Promise<unknown>): Promise<DomainError> => {
+    const caught = await promise.catch((error: unknown) => error);
+    if (!(caught instanceof DomainError)) throw new Error(`expected a DomainError, got ${String(caught)}`);
+    return caught;
+  };
+
+  it.skip("accepts the Content MD5 read_file reported after a mount write left the ETag stale", async () => {
+    s3.put("g.txt", "abc", null, md5("abc"));
+    const object = s3.objects.get("g.txt");
+    if (object === undefined) throw new Error("missing test object");
+    object.body = Buffer.from("abcd");
+    const read = await files.readFile({ path: "g.txt", encoding: "utf8" });
+    expect(read).toMatchObject({ etag: md5("abc"), contentMd5: md5("abcd") });
+    await write("g.txt", "next", String(read.contentMd5));
+    expect(s3.objects.get("g.txt")?.body.toString()).toBe("next");
+    s3.put("h.txt", "abc", null, md5("abc"));
+    (s3.objects.get("h.txt") as { body: Buffer }).body = Buffer.from("abcd");
+    expect(await edit("h.txt", "abcd", "x", md5("abcd"))).toMatchObject({ replacements: 1 });
+  });
+
+  it.skip("accepts a file whose ETag is not an MD5, quoted or in upper case", async () => {
+    s3.put("m.txt", "mount", null, "opaque-etag-1");
+    await write("m.txt", "object", `"${md5("mount").toUpperCase()}"`);
+    expect(s3.objects.get("m.txt")?.body.toString()).toBe("object");
+    s3.put("n.txt", "mount", null, "opaque-etag-2");
+    expect(await edit("n.txt", "mount", "edited", md5("mount"))).toMatchObject({ replacements: 1 });
+  });
+
+  it.skip("refuses any content change with FILE_CHANGED carrying the value to pass, writing nothing", async () => {
+    s3.put("c.txt", "theirs\n");
+    for (const attempt of [write("c.txt", "mine", md5("ours\n")), edit("c.txt", "theirs", "mine", md5("ours\n"))]) {
+      const error = await refusal(attempt);
+      expect(error.code).toBe("FILE_CHANGED");
+      expect(error.result()).toMatchObject({ contentMd5: md5("theirs\n"), sizeBytes: 7 });
+      expect(error.recovery).toContain("expectedEtag");
+      expect(error.recovery).not.toContain("without expectedEtag");
+      expect(error.message).not.toContain("without expectedEtag");
+    }
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    expect(s3.objects.get("c.txt")?.body.toString()).toBe("theirs\n");
+  });
+
+  it.skip("refuses a guarded write to a file that no longer exists, for both tools", async () => {
+    for (const attempt of [write("gone.txt", "x", md5("x")), edit("gone.txt", "x", "y", md5("x"))]) {
+      const error = await refusal(attempt);
+      expect(error.code).toBe("FILE_CHANGED");
+      expect(error.message).toContain("no longer exists");
+      expect(error.recovery).not.toContain("without expectedEtag");
+    }
+    expect(s3.requestsFor("PUT")).toEqual([]);
+    // Unguarded, a missing file is still NOT_FOUND for an edit and a new file for a write.
+    expect(await code(edit("gone.txt", "x", "y"))).toBe("NOT_FOUND");
+    s3.mkdir("dir");
+    expect(await code(write("dir", "x", md5("x")))).toBe("IS_DIRECTORY");
+  });
+
+  it.skip("refuses a guarded write over a file larger than the write limit before sending anything", async () => {
+    files = tools({ fileBytes: 16 });
+    s3.put("big.txt", "x".repeat(17));
+    expect(await code(write("big.txt", "small", md5("x".repeat(17))))).toBe("FILE_TOO_LARGE");
+    expect(s3.requestsFor("PUT")).toEqual([]);
+  });
+
+  it.skip("refuses a value that is not an MD5 as INVALID_ARGUMENT without revealing the content's", async () => {
+    s3.put("v.txt", "abc");
+    for (const value of ["etag-3", "abc", `${md5("abc")}0`, `"${md5("abc").slice(1)}"`]) {
+      const error = await refusal(write("v.txt", "x", value));
+      expect(error.code, value).toBe("INVALID_ARGUMENT");
+      expect(error.recovery).toContain("Content MD5");
+      expect(`${error.message} ${error.recovery}`).not.toContain(md5("abc"));
+    }
+    expect(s3.requestsFor("PUT")).toEqual([]);
+  });
+
+  it.skip("accepts a guarded write of the bytes the file already holds", async () => {
+    s3.put("same.txt", "same");
+    expect(await write("same.txt", "same", md5("same"))).toMatchObject({ contentMd5: md5("same") });
+  });
+
+  it.skip("reports contentMd5 on write and edit results, so a chain of writes needs no re-read", async () => {
+    const written = await write("chain.txt", "one\n");
+    expect(written).toMatchObject({ contentMd5: md5("one\n") });
+    const edited = await edit("chain.txt", "one", "two", String(written.contentMd5));
+    expect(edited).toMatchObject({ contentMd5: md5("two\n") });
+    expect(await write("chain.txt", "three\n", String(edited.contentMd5))).toMatchObject({
+      contentMd5: md5("three\n"),
+    });
+  });
+
+  it.skip("reports contentMd5 only for reads that saw the whole file", async () => {
+    s3.put("whole.txt", "a\nb\nc\n");
+    expect(await files.readFile({ path: "whole.txt", encoding: "utf8" })).toMatchObject({
+      contentMd5: md5("a\nb\nc\n"),
+    });
+    // A page of lines from a file read whole still reports the whole file's MD5.
+    expect(await files.readFile({ path: "whole.txt", encoding: "utf8", limit: 1 })).toMatchObject({
+      contentMd5: md5("a\nb\nc\n"),
+    });
+    expect(await files.readFile({ path: "whole.txt", encoding: "utf8", from: "end" })).toMatchObject({
+      contentMd5: md5("a\nb\nc\n"),
+    });
+    s3.put("small.bin", Buffer.from([0, 1, 2]));
+    expect(await files.readFile({ path: "small.bin", encoding: "base64" })).toMatchObject({
+      contentMd5: md5(Buffer.from([0, 1, 2])),
+    });
+    const multi = Buffer.alloc(100_000, 7);
+    s3.put("multi.bin", multi);
+    const first = await files.readFile({ path: "multi.bin", encoding: "base64" });
+    expect(first.truncated).toBe(true);
+    expect(first).not.toHaveProperty("contentMd5");
+    const next = await files.readFile({
+      path: "multi.bin",
+      encoding: "base64",
+      continuationToken: String(first.continuationToken),
+    });
+    expect(next).not.toHaveProperty("contentMd5");
+    files = tools({ fileBytes: 8 });
+    s3.put("over.txt", "0123456789\n");
+    expect(await files.readFile({ path: "over.txt", encoding: "utf8" })).not.toHaveProperty("contentMd5");
+    expect(await files.readFile({ path: "over.txt", encoding: "utf8", from: "end" })).not.toHaveProperty("contentMd5");
+  });
+
+  it.skip("resends a guarded write once its prior proves the first attempt did not apply", async () => {
+    s3.put("r.txt", "old\n");
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      puts++;
+      if (puts > 1) return false;
+      response.writeHead(503, { "content-type": "application/xml", "retry-after": "0" });
+      response.end("<Error><Code>SlowDown</Code><Message>busy</Message></Error>");
+      return true;
+    };
+    expect(await write("r.txt", "new\n", md5("old\n"))).toMatchObject({ contentMd5: md5("new\n") });
+    expect(puts).toBe(2);
+    expect(s3.objects.get("r.txt")?.body.toString()).toBe("new\n");
+  });
+
+  it.skip("points an unguarded write's unknown outcome at the guarded form", async () => {
+    s3.put("u.txt", "old\n");
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method !== "PUT") return false;
+      response.writeHead(503, { "content-type": "application/xml" });
+      response.end("<Error><Code>InternalError</Code><Message>failed</Message></Error>");
+      return true;
+    };
+    const error = await refusal(write("u.txt", "new\n"));
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(error.result()).toMatchObject({ sentMd5: md5("new\n"), observedState: "content" });
+    expect(error.recovery).toContain("expectedEtag");
+  });
+});
+
 describe("exclusions", () => {
   const DEFAULT = [".git", "node_modules"];
   const keys = [

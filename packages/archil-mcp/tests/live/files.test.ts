@@ -3,13 +3,19 @@
  * still appending to and paging back through a log past the counted size,
  * grep over a tree with build output, empty, large and linked entries, and
  * every file tool against a real `.agents/skills -> ../.claude/skills` link.
- * Assertions are made on the plain text the model receives.
+ * Also the write guard and settlement: whether a PUT's ETag is the MD5 of
+ * the bytes sent (the gate on offering stat_file's ETag in OUTCOME_UNKNOWN
+ * recoveries), the content-MD5 guard around writes through the mount, and how
+ * injected 503s settle against the real object service. Assertions are made
+ * on the plain text the model receives.
  *
- * @summary Live suite for read_file tail pages, grep and symbolic-link reporting
+ * @summary Live suite for read_file tail pages, grep, symbolic-link reporting and the write guard
  */
 
 import type { Archil, Disk } from "disk";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { REGION_CONTROL_URLS } from "../../src/config.js";
+import { md5Hex, ObjectClient } from "../../src/object-client.js";
 import {
   archilClient,
   type Credentials,
@@ -262,5 +268,111 @@ describe("symbolic links", () => {
     const searched = await call("grep", { pattern: "skill body", directory: "proj" });
     expect(searched.text).toContain("; skipped 1 empty files, symlinks or special files\n");
     expect(searched.text).toContain("\n/mnt/archil/proj/.claude/skills/demo/SKILL.md:1:skill body");
+  });
+});
+
+/**
+ * The value of one `Label: value` line in a rendered result.
+ *
+ * @param text - Rendered result
+ * @param label - Line label, such as `ETag` or `Content MD5`
+ * @returns The value, or undefined when the line is absent
+ */
+function lineValue(text: string, label: string): string | undefined {
+  return new RegExp(`^${label}: (.+)$`, "mu").exec(text)?.[1];
+}
+
+describe.skip("write guard and settlement", () => {
+  it("returns a PUT ETag equal to the MD5 of the bytes sent, at 0 bytes, 1 byte and 1 MiB", async () => {
+    for (const size of [0, 1, 1024 * 1024]) {
+      const bytes = Buffer.alloc(size, 0x61);
+      const path = `etag/${size}.bin`;
+      const written = await call("write_file", { path, content: bytes.toString("base64"), encoding: "base64" });
+      expect(written.isError, written.text).toBe(false);
+      expect(lineValue(written.text, "Content MD5"), path).toBe(md5Hex(bytes));
+      expect(lineValue(written.text, "ETag"), path).toBe(md5Hex(bytes));
+      const stat = await call("stat_file", { path });
+      expect(lineValue(stat.text, "ETag"), path).toBe(md5Hex(bytes));
+    }
+  });
+
+  it("accepts the Content MD5 across writes through the mount, and refuses once the content changes", async () => {
+    const written = await call("write_file", { path: "guard/a.txt", content: "one\n" });
+    const first = lineValue(written.text, "Content MD5") ?? "";
+    expect(first).toBe(md5Hex(Buffer.from("one\n")));
+    // Rewrite the same bytes in place through the mount: the content, and so the guard, is unchanged.
+    await run("cd /mnt/archil && cp guard/a.txt /tmp/a && cat /tmp/a > guard/a.txt");
+    const same = await call("write_file", { path: "guard/a.txt", content: "two\n", expectedEtag: first });
+    expect(same.isError, same.text).toBe(false);
+    await run("cd /mnt/archil && echo three >> guard/a.txt");
+    const stale = await call("write_file", {
+      path: "guard/a.txt",
+      content: "four\n",
+      expectedEtag: lineValue(same.text, "Content MD5"),
+    });
+    expect(stale.text).toMatch(/^Error FILE_CHANGED: /u);
+    expect(stale.text).not.toContain("without expectedEtag");
+    const reread = await call("read_file", { path: "guard/a.txt" });
+    const current = lineValue(reread.text, "Content MD5");
+    expect(current).toBe(md5Hex(Buffer.from("two\nthree\n")));
+    const retried = await call("write_file", { path: "guard/a.txt", content: "four\n", expectedEtag: current });
+    expect(retried.isError, retried.text).toBe(false);
+    // A file created through the mount carries a non-MD5 ETag; its Content MD5 still guards an edit.
+    await run("cd /mnt/archil && echo made > guard/mount.txt");
+    const made = await call("read_file", { path: "guard/mount.txt" });
+    const edited = await call("edit_file", {
+      path: "guard/mount.txt",
+      edits: [{ oldText: "made", newText: "edited" }],
+      expectedEtag: lineValue(made.text, "Content MD5"),
+    });
+    expect(edited.isError, edited.text).toBe(false);
+  });
+
+  it("settles injected 503s before and after the PUT reaches the service, and prints the outcomes", async () => {
+    const control = REGION_CONTROL_URLS[credentials.region] ?? "";
+    const s3BaseUrl = control.replace(/^https:\/\/control\./u, "https://s3.");
+    // Each PUT takes the next fault: "before" answers 503 without forwarding, "after" forwards, then answers 503.
+    const faults: ("before" | "after")[] = [];
+    const faulty: typeof fetch = async (input, init) => {
+      const fault = init?.method === "PUT" ? faults.shift() : undefined;
+      if (fault === undefined) return fetch(input, init);
+      if (fault === "after") await (await fetch(input, init)).arrayBuffer();
+      return new Response("<Error><Code>SlowDown</Code><Message>injected</Message></Error>", {
+        status: 503,
+        headers: { "content-type": "application/xml", "retry-after": "0" },
+      });
+    };
+    const settled: Record<string, unknown>[] = [];
+    const client = new ObjectClient({
+      baseUrl: s3BaseUrl,
+      diskId: disk.id,
+      apiKey: credentials.apiKey,
+      fetch: faulty,
+      logger: {
+        event: (name, fields) => {
+          if (name === "write.settled") settled.push({ ...fields });
+        },
+        notice: () => {},
+        close: () => {},
+      },
+    });
+    const plans: ("before" | "after")[][] = [["before"], ["after"], ["before", "before"], ["before", "after"]];
+    let prior = Buffer.from("start\n");
+    await client.put("settle/a.txt", prior, 0o644);
+    for (const [index, plan] of plans.entries()) {
+      const next = Buffer.from(`write ${index}\n`);
+      expect(next.equals(prior)).toBe(false);
+      faults.push(...plan);
+      await client
+        .put("settle/a.txt", next, 0o644, client.budget(), { prior, tool: "write_file", guarded: true })
+        .catch((error: unknown) => settled.push({ error: String(error) }));
+      faults.length = 0;
+      // The next write's prior is whatever the file holds now, whether or not this one landed.
+      const current = await client.getBounded("settle/a.txt", 1024);
+      if (current.kind === "ok") prior = Buffer.from(current.bytes);
+    }
+    console.log(`write.settled outcomes: ${JSON.stringify(settled)}`);
+    expect(settled).toHaveLength(plans.length);
+    for (const event of settled) expect(["applied", "resent", "notApplied"]).toContain(event.outcome);
   });
 });

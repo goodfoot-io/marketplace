@@ -109,6 +109,21 @@ describe("pinned parameter descriptions", () => {
   });
 });
 
+/** The guard both write tools share, pinned once the descriptions name the Content MD5. */
+const GUARD_TOKENS = ["Content MD5", "read_file", "FILE_CHANGED", "nothing is written", "conditional", "overwritten"];
+
+describe("pinned guard descriptions", () => {
+  it.skip.each([["write_file"], ["edit_file"]] as const)(
+    "%s expectedEtag names the content MD5 and its limits",
+    (tool) => {
+      const text = description(tool, "expectedEtag");
+      for (const token of GUARD_TOKENS) expect(text, token).toContain(token);
+      expect(text).not.toContain("without expectedEtag");
+      expect(text).not.toMatch(/omit it/u);
+    },
+  );
+});
+
 describe("description length", () => {
   it.each(TOOL_NAMES.map((tool) => [tool]))("keeps every %s parameter description within 600 characters", (tool) => {
     const schema = z.toJSONSchema(buildInputSchemas(DEFAULTS)[tool], { io: "input" }) as {

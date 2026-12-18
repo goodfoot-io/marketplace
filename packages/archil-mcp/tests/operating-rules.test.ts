@@ -57,6 +57,16 @@ describe("pinned rules", () => {
   });
 });
 
+describe("pinned write-guard rules", () => {
+  it.skip("write tools say what expectedEtag compares and that a write between check and PUT is not caught", () => {
+    for (const tool of ["write_file", "edit_file"] as const)
+      for (const token of ["expectedEtag", "Content MD5", "FILE_CHANGED"])
+        expect(TOOL_DESCRIPTIONS[tool], `${tool} ${token}`).toContain(token);
+    expect(TOOL_DESCRIPTIONS.stat_file).toContain("Content MD5");
+    expect(TOOL_DESCRIPTIONS.stat_file).not.toMatch(/ETag for expectedEtag/u);
+  });
+});
+
 describe("pinned parameter rules", () => {
   it("read_process cursor says what omitting it does", () => {
     const schema = z.toJSONSchema(buildInputSchemas(DEFAULTS).read_process, { io: "input" }) as {

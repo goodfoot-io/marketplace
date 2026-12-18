@@ -86,8 +86,11 @@ export type WriteObservation =
 export interface Settlement {
   outcome: "applied" | "resent" | "notApplied" | "unknown";
   resends: number;
-  /** HTTP status of each ambiguous failure in order; null for a transport failure or abort. */
-  statuses: (number | null)[];
+  /**
+   * HTTP status of each ambiguous failure in order, comma-separated, with
+   * `transport` for a failure that had no response; a log field holds one value.
+   */
+  statuses: string;
 }
 
 /** Context a byte write carries into settlement. */

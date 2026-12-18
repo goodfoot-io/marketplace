@@ -1071,6 +1071,88 @@ describe("file tool states", () => {
     ).toBe("Directory /mnt/archil/d: modified 2026-12-15T00:00:00.000Z");
   });
 
+  it.skip("renders the Content MD5 of whole-file reads, writes and edits on its own line", () => {
+    const md5 = "0cc175b9c0f1b6a831c399e269772661";
+    const page = {
+      resultKind: "file",
+      path: "/mnt/archil/a",
+      encoding: "utf8",
+      content: "a",
+      sizeBytes: 1,
+      etag: "etag-1",
+      lastModified: null,
+      contentMd5: md5,
+      startLine: 1,
+      endLine: 1,
+      totalLines: 1,
+      truncated: false,
+    };
+    expect(renderResult(page)).toBe(
+      ["Path: /mnt/archil/a", "Line 1 of 1, 1 byte", "ETag: etag-1", `Content MD5: ${md5}`, "Content:", "a"].join("\n"),
+    );
+    const tail = renderResult({
+      ...page,
+      from: "end",
+      startByte: 0,
+      endByte: 1,
+      startLine: 1,
+      endLine: 1,
+      totalLines: 1,
+      truncated: undefined,
+    });
+    expect(tail.split("\n")).toContain(`Content MD5: ${md5}`);
+    const chunk = renderResult({
+      resultKind: "file",
+      path: "/mnt/archil/a",
+      encoding: "base64",
+      content: "YQ==",
+      sizeBytes: 1,
+      etag: null,
+      lastModified: null,
+      contentMd5: md5,
+      offsetBytes: 0,
+      truncated: false,
+    });
+    expect(chunk.split("\n")).toContain(`Content MD5: ${md5}`);
+    expect(
+      renderResult({ resultKind: "file", path: "/mnt/archil/a", sizeBytes: 1, mode: 420, etag: "e", contentMd5: md5 }),
+    ).toBe(["Wrote 1 byte to /mnt/archil/a; mode 420 (0644)", "ETag: e", `Content MD5: ${md5}`].join("\n"));
+    const edited = renderResult({
+      resultKind: "file",
+      path: "/mnt/archil/a",
+      sizeBytes: 1,
+      mode: 420,
+      etag: "e",
+      contentMd5: md5,
+      replacements: 1,
+      changedLines: [[1, 1]],
+    });
+    expect(edited).toBe(
+      [
+        "Edited /mnt/archil/a: 1 replacement, changed line 1",
+        "1 byte; mode 420 (0644); ETag: e",
+        `Content MD5: ${md5}`,
+      ].join("\n"),
+    );
+    for (const [tool, text] of [
+      ["read_file", renderResult(page)],
+      ["read_file", chunk],
+      [
+        "write_file",
+        renderResult({
+          resultKind: "file",
+          path: "/mnt/archil/a",
+          sizeBytes: 1,
+          mode: 420,
+          etag: "e",
+          contentMd5: md5,
+        }),
+      ],
+      ["edit_file", edited],
+    ] as const)
+      expect(parseToolText(tool, text, false), tool).toMatchObject({ contentMd5: md5 });
+  });
+
   it("renders recursive listings with exclusions and continuation", () => {
     expect(
       renderResult({

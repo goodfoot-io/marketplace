@@ -618,6 +618,51 @@ describe("native read metrics", () => {
   });
 });
 
+describe("write settlement logs", () => {
+  it.skip("records an unsettled write's error code in tool.call beside its write.settled event", async () => {
+    const s3 = new FakeS3();
+    await s3.start();
+    try {
+      s3.put("notes.txt", "old\n");
+      s3.intercept = (_request, response, recorded) => {
+        if (recorded.method !== "PUT") return false;
+        s3.put("notes.txt", "theirs\n");
+        response.writeHead(503, { "content-type": "application/xml" });
+        response.end("<Error><Code>InternalError</Code><Message>failed</Message></Error>");
+        return true;
+      };
+      const harness = createHarness();
+      const objects = new ObjectClient({
+        baseUrl: s3.baseUrl,
+        diskId: s3.diskId,
+        apiKey: "key-test",
+        logger: harness.logger,
+      });
+      const files = new FileTools(objects, DEFAULT_LIMITS, new TokenCodec());
+      const { client } = await connectServer({ harness, backend: async () => ({ manager: harness.manager, files }) });
+      const result = await call(client, "write_file", { path: "notes.txt", content: "new\n" });
+      expect(result.isError).toBe(true);
+      const names = harness.logger.events.map((event) => event.name);
+      expect(names.indexOf("write.settled")).toBeLessThan(names.indexOf("tool.call"));
+      expect(harness.logger.events.find((event) => event.name === "write.settled")?.fields).toEqual({
+        tool: "write_file",
+        outcome: "unknown",
+        resends: 0,
+        statuses: "503",
+        guarded: false,
+        hadPrior: false,
+      });
+      expect(harness.logger.events.find((event) => event.name === "tool.call")?.fields).toMatchObject({
+        tool: "write_file",
+        outcome: "error",
+        code: "OUTCOME_UNKNOWN",
+      });
+    } finally {
+      await s3.stop();
+    }
+  });
+});
+
 describe("2025-era sessions", () => {
   it("initialize, list tools, resources and templates, and call a tool without errors", async () => {
     const { client, harness } = await connect();

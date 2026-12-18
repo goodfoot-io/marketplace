@@ -319,6 +319,30 @@ describe("internal output schemas", () => {
     }
   });
 
+  it.skip("accepts contentMd5 on reads and writes, and a guarded write refused for a change", async () => {
+    const results: [ToolName, Record<string, unknown>][] = [
+      ["read_file", { path: "doc/a.txt" }],
+      ["read_file", { path: "doc/a.txt", from: "end" }],
+      ["read_file", { path: "doc/bin", encoding: "base64" }],
+      ["write_file", { path: "out/md5.txt", content: "x" }],
+      ["edit_file", { path: "out/md5.txt", edits: [{ oldText: "x", newText: "y" }] }],
+    ];
+    for (const [name, args] of results) {
+      const { isError: _isError, ...result } = await call(name, args);
+      expect(result, `${name} ${JSON.stringify(args)}`).toHaveProperty("contentMd5");
+      const parsed = OUTPUT_SCHEMAS[name].safeParse(result);
+      expect(parsed.success, parsed.success ? "" : JSON.stringify(parsed.error.issues)).toBe(true);
+    }
+    const { isError, ...refused } = await call("write_file", {
+      path: "doc/a.txt",
+      content: "x",
+      expectedEtag: "00000000000000000000000000000000",
+    });
+    expect(isError).toBe(true);
+    expect((refused.error as { code: string }).code).toBe("FILE_CHANGED");
+    expect(OUTPUT_SCHEMAS.write_file.safeParse(refused).success).toBe(true);
+  });
+
   it("rejects a result with a field outside the contract", () => {
     expect(
       OUTPUT_SCHEMAS.stat_file.safeParse({
