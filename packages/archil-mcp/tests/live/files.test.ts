@@ -149,20 +149,50 @@ describe("grep", () => {
     ]);
   });
 
-  it("searches a log a running command is appending to up to the size it first saw, and says it grew", async () => {
-    await run("mkdir -p live && { echo 'FAIL early'; seq 1 2000000 | sed 's/^/row /'; } > live/job.log");
-    const writer: Result = await server.call("exec_command", {
-      command: 'for i in $(seq 1 600); do echo "tick $i" >> live/job.log; sleep 0.05; done',
-      waitSeconds: 0,
-      label: "append to job log",
-    });
-    await sleep(3000);
-    const result = await call("grep", { pattern: "FAIL", directory: "live" });
-    expect(result.isError).toBe(false);
-    expect(result.text).toContain("\n/mnt/archil/live/job.log:1:FAIL early");
-    expect(result.text).toMatch(/\n- \/mnt\/archil\/live\/job\.log: grew from \d+ to \d+ bytes during the search;/u);
-    expect(result.text).not.toContain("Search complete");
-    await server.complete(writer, 600_000);
+  it("searches a log appended to between pages up to the size it first saw, and restarts one rewritten longer", async () => {
+    const write = "{ echo 'FAIL early'; seq 1 2000000 | sed 's/^/row /'; echo 'FAIL late'; } > live/job.log";
+    await run(`mkdir -p live && ${write}`);
+    /**
+     * Follow a limit-1 search from a token to its end.
+     *
+     * @param token - The first page's token
+     * @returns Every later page's text, joined
+     */
+    const rest = async (token: string | undefined): Promise<string> => {
+      const texts: string[] = [];
+      while (token !== undefined) {
+        const page = await call("grep", { pattern: "FAIL", directory: "live", limit: 1, continuationToken: token });
+        expect(page.isError).toBe(false);
+        texts.push(page.text);
+        token = /\nContinue with continuationToken (\S+)$/u.exec(page.text)?.[1];
+      }
+      return texts.join("\n");
+    };
+    const firstPage = async (): Promise<string | undefined> => {
+      const page = await call("grep", { pattern: "FAIL", directory: "live", limit: 1 });
+      expect(page.text).toContain("\n/mnt/archil/live/job.log:1:FAIL early");
+      return /\nContinue with continuationToken (\S+)$/u.exec(page.text)?.[1];
+    };
+
+    // An append between pages: the search ends at the size it first saw and says the file grew.
+    const appendedToken = await firstPage();
+    await run("echo 'FAIL appended' >> live/job.log");
+    const appended = await rest(appendedToken);
+    expect(appended).toContain("\n/mnt/archil/live/job.log:2000002:FAIL late");
+    expect(appended).toMatch(/\n- \/mnt\/archil\/live\/job\.log: grew from \d+ to \d+ bytes during the search;/u);
+    expect(appended).not.toContain("FAIL appended");
+    expect(appended).not.toContain("Search complete");
+    expect(appended).not.toContain("Restarted:");
+
+    // A longer rewrite between pages, as a rerun of the command makes: searched again from line 1, never "grew".
+    await run(write);
+    const rewrittenToken = await firstPage();
+    await run("{ echo 'FAIL early'; seq 1 2100000 | sed 's/^/again /'; echo 'FAIL rewritten'; } > live/job.log");
+    const rewritten = await rest(rewrittenToken);
+    expect(rewritten).toContain("\nRestarted: /mnt/archil/live/job.log changed during the search");
+    expect(rewritten).toContain("\n/mnt/archil/live/job.log:2100002:FAIL rewritten");
+    expect(rewritten).not.toContain("FAIL late");
+    expect(rewritten).not.toContain("grew from");
   });
 
   it("searches build output with exclude [], matches a regular expression and pages with a token", async () => {

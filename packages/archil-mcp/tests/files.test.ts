@@ -1959,3 +1959,95 @@ describe("grep across pages of changing and partly searched files", () => {
     });
   });
 });
+
+describe("grep tells an append from a longer rewrite", () => {
+  const schemas = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 });
+  const grep = (args: Record<string, unknown>, tool = files) => tool.grep(schemas.grep.parse(args));
+  type Match = { path: string; line: number; text: string };
+  const texts = (result: Record<string, unknown>) => (result.matches as Match[]).map((match) => match.text);
+  const reasons = (result: Record<string, unknown>) =>
+    ((result.unsearched as { files: { reason: string }[] } | undefined)?.files ?? []).map((file) => file.reason);
+  // The same first lines, as a rerun of `cmd > out.log` prints, then a different run.
+  const header = "build banner\n".repeat(1000);
+  const oldRun = `${header}old hit 1\n${"old row\n".repeat(300_000)}old hit 2\n`;
+  const newRun = `${header}new hit 1\n${"new row, longer\n".repeat(300_000)}new hit 2\n`;
+
+  /**
+   * Follow a limit-1 search from a token to its end.
+   *
+   * @param token - Token of the page before
+   * @returns Every match text, whether any page restarted the file, and the last page's unsearched reasons
+   */
+  async function rest(token: unknown): Promise<{ texts: string[]; restarted: boolean; reasons: string[] }> {
+    const all: string[] = [];
+    let restarted = false;
+    let next = token as string | undefined;
+    let last: Record<string, unknown> = {};
+    while (next !== undefined) {
+      last = await grep({ pattern: "hit", directory: "out", limit: 1, continuationToken: next });
+      all.push(...texts(last));
+      restarted ||= last.restartedFile !== undefined;
+      next = last.continuationToken as string | undefined;
+    }
+    return { texts: all, restarted, reasons: reasons(last) };
+  }
+
+  it("restarts, never reporting growth, when a longer rewrite replaces the file between pages", async () => {
+    expect(Buffer.byteLength(oldRun)).toBeGreaterThan(2 * 1_048_576);
+    expect(Buffer.byteLength(newRun)).toBeGreaterThan(Buffer.byteLength(oldRun));
+    s3.put("out/run.log", oldRun);
+    const first = await grep({ pattern: "hit", directory: "out", limit: 1 });
+    expect(texts(first)).toEqual(["old hit 1"]);
+    s3.put("out/run.log", newRun);
+    expect(await rest(first.continuationToken)).toEqual({
+      texts: ["new hit 1", "new hit 2"],
+      restarted: true,
+      reasons: [],
+    });
+  });
+
+  it("still reports a true append between pages as growth", async () => {
+    s3.put("out/run.log", oldRun);
+    const first = await grep({ pattern: "hit", directory: "out", limit: 1 });
+    s3.put("out/run.log", `${oldRun}appended hit\n`);
+    expect(await rest(first.continuationToken)).toEqual({ texts: ["old hit 2"], restarted: false, reasons: ["grew"] });
+  });
+
+  it("tells a longer rewrite from an append between the ranges of one page", async () => {
+    for (const [replacement, expected] of [
+      [newRun, { restarted: true, texts: ["new hit 1", "new hit 2"], reasons: [] as string[] }],
+      [`${oldRun}appended hit\n`, { restarted: false, texts: ["old hit 1", "old hit 2"], reasons: ["grew"] }],
+    ] as const) {
+      s3.put("out/run.log", oldRun);
+      let gets = 0;
+      s3.intercept = (request) => {
+        if (request.method === "GET" && request.url?.endsWith("/out/run.log") && ++gets === 2)
+          s3.put("out/run.log", replacement);
+        return false;
+      };
+      const result = await grep({ pattern: "hit", directory: "out" });
+      s3.intercept = undefined;
+      expect(result.restartedFile !== undefined, replacement.slice(-20)).toBe(expected.restarted);
+      expect(texts(result)).toEqual(expected.texts);
+      expect(reasons(result)).toEqual(expected.reasons);
+    }
+  });
+
+  it("counts a file with a long line once when it is searched again after a change", async () => {
+    const wide = `hit\n${"z".repeat(1_100_000)}\n${"row\n".repeat(300_000)}hit\n`;
+    s3.put("wide/a.js", wide, null, "etag-1");
+    let ranged = 0;
+    s3.intercept = (request) => {
+      if (request.method === "GET" && request.url?.endsWith("/wide/a.js") && ++ranged === 3)
+        s3.put("wide/a.js", wide.replace("row", "ROW"), null, "etag-2");
+      return false;
+    };
+    const result = await grep({ pattern: "hit", directory: "wide" });
+    expect(result.restartedFile).toBe("/mnt/archil/wide/a.js");
+    expect(result.unsearched).toEqual({
+      count: 1,
+      earlier: 0,
+      files: [{ path: "/mnt/archil/wide/a.js", reason: "longLine" }],
+    });
+  });
+});

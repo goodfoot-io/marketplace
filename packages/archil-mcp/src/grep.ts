@@ -25,6 +25,7 @@
  * @summary Object-API content search with ordered, capped, continuable pages and a regex watchdog
  */
 
+import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import type { Limits } from "./config.js";
 import { DomainError, errorMessage } from "./errors.js";
@@ -43,6 +44,8 @@ export const GREP_FILE_BYTES = 1_048_576;
 export const GREP_RANGE_BYTES = 1_048_576;
 /** A longer line is not searched; the lines after it are, and the file is named. */
 export const GREP_LINE_BYTES = 1_048_576;
+/** Bytes of each anchor that confirms growth as an append: the file's first bytes, and those before the search's position. */
+export const GREP_ANCHOR_BYTES = 4096;
 /** Files named in a page's unsearched report; the count covers the rest. */
 export const GREP_UNSEARCHED_LISTED = 10;
 /** No new fetch starts once a call has started fetching this many bytes. */
@@ -117,6 +120,23 @@ export interface RangeOffset {
   sizeBytes: number | null;
   /** The largest size seen past `sizeBytes`, or null when the file has not grown. */
   grownTo: number | null;
+  /** Fingerprints of bytes already searched, re-read to confirm that growth is an append; null before the first read. */
+  anchors: Anchors | null;
+}
+
+/**
+ * SHA-256 fingerprints of two runs of bytes a search has read: the file's
+ * first bytes and the bytes just before how far it has read. A file that grew
+ * is taken as appended to only when both still hold. A rewrite that keeps both
+ * runs intact, changing only bytes between them, is not detected.
+ */
+export interface Anchors {
+  headBytes: number;
+  head: string;
+  /** Offset just after the tail run. */
+  tailEnd: number;
+  tailBytes: number;
+  tail: string;
 }
 
 /**
@@ -234,7 +254,14 @@ interface Resume {
 type RangedEnd = { kind: "finished" } | { kind: "stopped" | "stoppedAtEnd"; resume: Resume };
 
 const FRESH: Resume = Object.freeze({ line: 1, etag: null, offset: null });
-const START: RangeOffset = Object.freeze({ byte: 0, line: 1, skipping: false, sizeBytes: null, grownTo: null });
+const START: RangeOffset = Object.freeze({
+  byte: 0,
+  line: 1,
+  skipping: false,
+  sizeBytes: null,
+  grownTo: null,
+  anchors: null,
+});
 
 /** What one page has done so far, shared by its listing, fetching and matching steps. */
 interface PageRun {
@@ -539,17 +566,20 @@ export class Grep {
   ): Promise<RangedEnd> {
     const { page, matcher, budget, run, mayRequest } = context;
     const path = absoluteFromKey(entry.key);
-    const mark = page.mark();
     let from: RangeOffset = resumed.offset ?? START;
     // Lines before this one were reported by an earlier page.
     let reportFrom = resumed.offset === null ? 1 : resumed.line;
     // A file read whole on an earlier page and stopped in has grown past the whole-file limit: its lines are
     // searched again from line 1, and the page says so rather than repeat them silently.
     if (resumed.offset === null && resumed.line > 1) page.restarted(path);
+    const mark = page.mark();
     let expected = resumed.offset === null ? null : resumed.etag;
     let changes = 0;
-    let longLine = false;
     pass: for (;;) {
+      let longLine = false;
+      let anchors = from.anchors;
+      // Growth is confirmed as an append once per page; later growth on the page is read the same way.
+      let appendConfirmed = false;
       let position = from.byte;
       let line = from.line;
       let skipping = from.skipping;
@@ -577,6 +607,7 @@ export class Grep {
             skipping,
             sizeBytes: total,
             grownTo,
+            anchors,
           },
         },
       });
@@ -620,7 +651,23 @@ export class Grep {
         // Growth past the size first seen is an append, as in a log a command is writing: the search ends at
         // that size, with ranges bounded by it, and names the file as grown. A file that shrank, or changed
         // without growing, has no such reading.
-        const grew = total !== null && read.totalBytes > total && read.bytes.byteLength === end - position;
+        let grew = total !== null && read.totalBytes > total && read.bytes.byteLength === end - position;
+        if (grew && !appendConfirmed) {
+          // A longer rewrite, such as a rerun of `cmd > out.log`, also grows: trust growth only while the
+          // bytes already searched are still there.
+          let holds: boolean;
+          try {
+            holds = anchors !== null && (await this.anchorsHold(entry.key, anchors, { page, run, budget }));
+          } catch (error) {
+            if (run.progress && isTimeout(error)) {
+              page.stop("budget");
+              return stopped();
+            }
+            throw error;
+          }
+          appendConfirmed = holds;
+          grew = holds;
+        }
         if (grew) grownTo = Math.max(grownTo ?? 0, read.totalBytes);
         const moved =
           !grew &&
@@ -646,6 +693,7 @@ export class Grep {
         total = size;
         position += read.bytes.byteLength;
         let bytes = read.bytes;
+        anchors = advanceAnchors(anchors, read.bytes, position);
         if (first && from.byte === 0 && bytes.subarray(0, GREP_SNIFF_BYTES).includes(0)) {
           page.rollback(mark);
           page.skip("binary");
@@ -717,6 +765,37 @@ export class Grep {
         line = portionEnd + 1;
       }
     }
+  }
+
+  /**
+   * Whether both anchors still hold: each run re-read with a bounded GET has
+   * its recorded length and fingerprint.
+   *
+   * @param key - Object key of the file
+   * @param anchors - The fingerprints recorded while searching it
+   * @param context - The page, its bookkeeping and the call's budget
+   * @param context.page - The page, which counts the bytes read
+   * @param context.run - The page's bookkeeping, which counts the bytes started
+   * @param context.budget - The call's operation budget
+   * @returns True when the file still starts and continues up to the tail anchor as it did
+   */
+  private async anchorsHold(
+    key: string,
+    anchors: Anchors,
+    context: { page: GrepPage; run: PageRun; budget: OperationBudget },
+  ): Promise<boolean> {
+    for (const [start, bytes, fingerprint] of [
+      [0, anchors.headBytes, anchors.head],
+      [anchors.tailEnd - anchors.tailBytes, anchors.tailBytes, anchors.tail],
+    ] as const) {
+      if (bytes === 0) continue;
+      context.run.startedBytes += bytes;
+      const read = await this.objects.readSlice(key, start, start + bytes, context.budget);
+      if (read.kind === "notFound") return false;
+      context.page.read(read.bytes.byteLength);
+      if (read.bytes.byteLength !== bytes || digest(read.bytes) !== fingerprint) return false;
+    }
+    return true;
   }
 
   /**
@@ -795,6 +874,37 @@ function decodeLines(bytes: Uint8Array): string[] | null {
   return lines.map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
 }
 
+function digest(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("base64url");
+}
+
+/**
+ * The anchors after one more range was read: the head from the file's first
+ * range, and the tail as the last {@link GREP_ANCHOR_BYTES} read, extended
+ * from the previous tail when the range is shorter.
+ *
+ * @param anchors - Anchors before this range, or null before the file's first
+ * @param bytes - The range just read
+ * @param end - Offset just after it
+ * @returns The anchors including this range
+ */
+function advanceAnchors(anchors: Anchors | null, bytes: Uint8Array, end: number): Anchors {
+  const start = end - bytes.byteLength;
+  const head =
+    anchors ??
+    (() => {
+      const run = bytes.subarray(0, Math.min(GREP_ANCHOR_BYTES, bytes.byteLength));
+      return { headBytes: run.byteLength, head: digest(run) };
+    })();
+  if (bytes.byteLength >= GREP_ANCHOR_BYTES || anchors === null || anchors.tailEnd !== start) {
+    const run = bytes.subarray(Math.max(0, bytes.byteLength - GREP_ANCHOR_BYTES));
+    return { headBytes: head.headBytes, head: head.head, tailEnd: end, tailBytes: run.byteLength, tail: digest(run) };
+  }
+  // A range shorter than an anchor: its fingerprint must cover earlier bytes this call no longer holds, so
+  // the tail stays where it was, still bytes the search read.
+  return anchors;
+}
+
 function isTimeout(error: unknown): boolean {
   return error instanceof DomainError && error.code === "FILE_OPERATION_TIMEOUT";
 }
@@ -813,6 +923,14 @@ function isHighSurrogate(unit: number): boolean {
 
 function isLowSurrogate(unit: number): boolean {
   return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
+/** What a page held at one point, so a file's additions can be withdrawn. */
+interface PageMark {
+  matches: number;
+  usedBytes: number;
+  unsearchedCount: number;
+  unsearchedListed: number;
 }
 
 /** The page being built: matches within the limit and the result byte budget, and what was scanned. */
@@ -880,17 +998,27 @@ class GrepPage {
   }
 
   /**
-   * Where the page's matches end, to withdraw a file's matches if it must be searched again.
+   * Where the page's matches and unsearched report end, to withdraw what a
+   * file added if it must be searched again.
    *
-   * @returns The current match count and bytes used
+   * @returns The current matches, unsearched entries and the bytes they use
    */
-  mark(): { matches: number; usedBytes: number } {
-    return { matches: this.matches.length, usedBytes: this.usedBytes };
+  mark(): PageMark {
+    return {
+      matches: this.matches.length,
+      usedBytes: this.usedBytes,
+      unsearchedCount: this.unsearchedCount,
+      unsearchedListed: this.unsearchedFiles.length,
+    };
   }
 
-  rollback(mark: { matches: number; usedBytes: number }): void {
+  rollback(mark: PageMark): void {
     this.matches.length = mark.matches;
     this.usedBytes = mark.usedBytes;
+    this.unsearchedCount = mark.unsearchedCount;
+    // Withdrawn names give back the room they took; a restart line, which stays, keeps its share.
+    for (const file of this.unsearchedFiles.splice(mark.unsearchedListed))
+      this.budgetBytes += textBytes(renderUnsearchedFile(file)) + 1;
   }
 
   /**
