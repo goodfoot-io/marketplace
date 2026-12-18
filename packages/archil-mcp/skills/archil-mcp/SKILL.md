@@ -19,7 +19,7 @@ Read this once per session. Tables and rarer detail are in the files under `refe
 - Do not start daemons, `nohup` jobs or `&` jobs expecting them to outlive the call. `pgrep` and `pkill` see only the current command's processes.
 - Run tools directly. `bash -l` resets `PATH` and drops the toolchain.
 - `PATH` comes from the server's `path` setting and project-wide variables from its `env` setting. A command's own `env` replaces a variable of the same name, so never pass `PATH` there: extend it inside the command (`export PATH="$PATH:/mnt/archil/bin"`).
-- npm, uv, Cargo installs, corepack and the Yarn cache live in the tools directory on the disk and stay warm. Caches under `$HOME` or `/tmp` (pip, Go, Gradle, `~/.cache`) start cold every time; caches inside the repository, under `/mnt/archil`, persist.
+- npm, uv, Cargo installs, corepack and the global cache of Yarn 2 and later live in the tools directory on the disk and stay warm. Yarn Classic's `~/.cache/yarn` does not. Caches under `$HOME` or `/tmp` (pip, Go, Gradle, `~/.cache`) start cold every time; caches inside the repository, under `/mnt/archil`, persist.
 - Each command also starts with a cold file cache, so batch related steps into one command.
 - Read files with `read_file`, `glob`, `list_files` and `stat_file`, not `cat`, `ls` or `find`: they start no compute.
 
@@ -29,9 +29,10 @@ Read this once per session. Tables and rarer detail are in the files under `refe
 - If your client is waiting on an MCP task for the command, wait for the task's result.
 - If `exec_command` returned `Running for …` with an execution ID, follow it with `read_process`:
   `read_process {"executionId": "exe-…", "until": "exit", "waitSeconds": 50}`, repeated until the state line says the command ended.
-- That `until: "exit"` page, like a task's result, is the end of the output. It says `<n> earlier bytes skipped (from: "start" reads them)` when there was more: read the earlier output with `from: "start"`, then each `Next cursor`.
+- That `until: "exit"` page, like a task's result, is the end of the retained output. It says `<n> earlier bytes skipped (from: "start" reads them)` when there was more: read the earlier output with `from: "start"`, then each `Next cursor`.
 - A read with no `cursor`, `from` or `until` starts at the current end and returns only new output.
-- `<n> bytes unread` on an exited result is not truncation. Page it with the `Next cursor`, or read the summary with `read_process {"executionId": "exe-…", "from": "end"}`. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`.
+- `<n> bytes unread` on an exited result is not truncation. Page it with the `Next cursor`, or read the summary with `read_process {"executionId": "exe-…", "from": "end"}`. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`, and has no `Output loss: <n> bytes dropped (<reason>)` line.
+- `Output loss` means the server stopped keeping output (past 256 MiB for one command, or 2 GiB across commands) and dropped the newest, so the end, where failures and summaries are, was never kept. Run the command again with its output sent to a log under `/mnt/archil` (`> log 2>&1`, or `| tee log` under `set -o pipefail`) and read the log's end with `tail`.
 - `read_process` sees only the command's own stdout and stderr. Output redirected to a file is invisible to it. Print the summary lines to stdout at the end, or `tee` the log.
 - To check a log's progress from outside, run a short `exec_command` with `tail -n 50 <log>` at 1 vCPU and 256 MiB. Keep such a log outside any checkout.
 
@@ -62,9 +63,9 @@ Git worktrees, logs and holders: [references/checkouts-and-git.md](references/ch
 - Set `operationId` and `label` on every command that changes state or runs long.
 - After `Connection closed`, a timeout in the client, `OUTCOME_UNKNOWN` or `STALE_HANDLE`, look the command up with `list_processes`, its `operationId` and `includeCompleted` set, before running it again:
   `list_processes {"operationId": "build-42", "includeCompleted": true}`.
-  - `found`: follow it with `read_process`.
+  - `found`: follow it with `read_process`. If it shows `Failed to start`, sending it again with the same `operationId` returns the same failure: check its effects, then retry with a new `operationId`.
   - `expired`: its record is gone. Check its effects on disk (files, `git log`, its log under `/mnt/archil`) before running it again.
-  - `not found`: the server never saw it, or has restarted since. Running it again starts a new execution, so check its effects first.
+  - `not found`: the server never saw it, has restarted since, or discarded it so long ago that it no longer remembers the ID. Running it again starts a new execution, so check its effects first.
 - Calling `exec_command` again with the same `operationId` and arguments returns the original execution only while `list_processes` still finds it.
 - A state line `Outcome unknown after <t>` means the command may have run to the end. `read_process` will show nothing more: check its effects before running it again.
 - Copy execution IDs and cursors exactly. A guessed ID gives `EXECUTION_NOT_FOUND`.

@@ -9,7 +9,7 @@
 | `cursor` (the previous `Next cursor`) | exactly where the last page stopped | read everything in order |
 | `from: "start"` | the earliest retained byte | replay from the beginning |
 | `from: "end"` | the last `maxOutputBytes` of output | read failures and summaries |
-| `until: "exit"` alone | the end of the output, once the command ends or `waitSeconds` passes | wait for the result; a task's result is this page |
+| `until: "exit"` alone | the end of the retained output, once the command ends or `waitSeconds` passes | wait for the result; a task's result is this page |
 | nothing | the current end; only output new to this call | watch live progress |
 
 `cursor` cannot be combined with `from`. A read that skips earlier output says `<n> earlier bytes skipped (from: "start" reads them)`, so an ended command read with no position shows an empty page and that count.
@@ -44,7 +44,7 @@ A client waiting on an MCP task does this waiting itself. The task's result is t
 
 ## Reading the rest of the output
 
-The `until: "exit"` page is the end of the output. `<n> earlier bytes skipped` and `<n> bytes unread` both mean more output is retained than the page shows. Nothing was lost. Read it instead of running the command again:
+The `until: "exit"` page is the end of the retained output. `<n> earlier bytes skipped` and `<n> bytes unread` both mean more output is retained than the page shows. Read it instead of running the command again:
 
 ```text
 → read_process {"executionId": "exe-…", "from": "start"}
@@ -56,7 +56,19 @@ The `until: "exit"` page is the end of the output. `<n> earlier bytes skipped` a
 → read_process {"executionId": "exe-…", "cursor": "c3"}
 ```
 
-Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`.
+Pass each `Next cursor` in turn. `from: "end"` reads the last page again. A result is whole only when it reports neither `bytes unread` nor `earlier bytes skipped`, and has no `Output loss` line.
+
+## When output was dropped
+
+The server keeps up to 256 MiB of output per command and 2 GiB across all commands. Past either limit it drops the newest output and adds a line such as `Output loss: <n> bytes dropped (<reason>)`. Paging cannot recover it: the end of the output, with the failures and the summary, was never kept, and the page you have is the end of what was kept. Run the command again with its output sent to a log under `/mnt/archil`, print only what you need to stdout, and read the log's end with `tail` in a short `exec_command`:
+
+```bash
+set -o pipefail
+cd /mnt/archil/repo
+yarn build > /mnt/archil/logs/build.log 2>&1; status=$?
+tail -n 40 /mnt/archil/logs/build.log
+exit "$status"
+```
 
 ## Keeping the answer on stdout
 
@@ -85,9 +97,9 @@ Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log` under `se
 
 The server keeps operations in memory, so what the lookup says depends on what it still holds:
 
-- `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs.
+- `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs. That includes a record that shows `Failed to start`, even `Failed to start: OUTCOME_UNKNOWN`: sending it again returns the same failure. Check its effects on disk, then retry with a new `operationId`.
 - `expired (its record was discarded; this does not prove the command never ran)`: the command ran long enough ago that its record is gone. Check its effects on disk (the files it writes, `git log`, its log under `/mnt/archil`) before running it again.
-- `not found (a missing record does not prove the command never ran)`: the server never saw it, or has restarted since. Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
+- `not found (a missing record does not prove the command never ran)`: the server never saw it, has restarted since, or discarded the record so long ago that it no longer remembers the ID (it remembers the last 1,024 discarded operations). Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
 
 The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line.
 

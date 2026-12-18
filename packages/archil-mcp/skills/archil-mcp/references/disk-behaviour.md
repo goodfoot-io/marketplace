@@ -34,9 +34,15 @@ Workaround: open such a store from one execution at a time. For a cache that eve
 
 ## Git lock files and the shared .git
 
-Exclusive file creation is not reliably exactly-once on the disk, so git can fail with `Unable to create '.git/index.lock': File exists` (or `HEAD.lock`) on its first attempt. Nothing else protects a `.git` shared by several worktrees across executions.
+Exclusive file creation is not reliably exactly-once on the disk, so git can fail with `Unable to create '.git/index.lock': File exists` (or `HEAD.lock`) on its first attempt. The empty lock that failure leaves behind is never removed by anything. A git command stopped by `timeoutSeconds` or `terminate_process` can also leave a lock, with content in it. Nothing else protects a `.git` shared by several worktrees across executions.
 
-Workaround: delete the lock only when no execution on this disk can be running git in that repository: check `list_processes`, and check that the lock file is empty (`wc -c`). If other agents share the repository, wait and retry instead of deleting it. Keep one writer per worktree, and commit on the main checkout from one execution at a time.
+Workaround: a live git holds a lock for seconds, so do not wait indefinitely for one to go away.
+
+1. Wait a bounded time while watching the lock: `for i in 1 2 3 4 5 6; do stat -c '%s %Y' .git/index.lock 2>/dev/null || break; sleep 10; done`. A lock whose size and modification time stay the same for a minute is stale; one that disappears or changes belongs to a running git.
+2. Check `list_processes` for a command of yours that may still be running git in that repository.
+3. If the lock is stale and nothing of yours runs git there, delete it and retry. This holds for an empty lock and for one with content left by a stopped git. When other agents share the repository and may be running git, ask the user before deleting it instead.
+
+Keep one writer per worktree, and commit on the main checkout from one execution at a time.
 
 ## Metadata-heavy work is slow
 
