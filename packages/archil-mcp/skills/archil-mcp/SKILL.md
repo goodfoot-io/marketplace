@@ -55,7 +55,7 @@ Worked sequences: [references/following-and-recovery.md](references/following-an
 - Never check out a path you are about to change with `edit_file` or `write_file`: they fail with `DELEGATION_CONFLICT` while it is held.
 - A checkout is exclusive even for readers: two commands that check out the same path queue behind each other. A read-only command needs no checkout.
 - Each path must exist before the call. Create it in an earlier call.
-- `EROFS` from a write, or `DELEGATION_CONFLICT` at start, usually means another execution holds the path. `checkoutWaitSeconds` (default 5) sets how long to queue.
+- `EROFS` from a write, or `DELEGATION_CONFLICT` at start, usually means another execution holds the path. `EROFS` inside a command beneath another execution's checkout is a checkout hold, not a read-only disk. The error names the holder. `checkoutWaitSeconds` (default 5) sets how long to queue.
 
 Git worktrees, logs and holders: [references/checkouts-and-git.md](references/checkouts-and-git.md).
 
@@ -76,7 +76,7 @@ Git worktrees, logs and holders: [references/checkouts-and-git.md](references/ch
 - `stop requested: user (not delivered …)` means the stop reached nothing: there was no live connection to the command, or another live server runs it and only that server can stop it.
 - Pass the `Content MD5` from `read_file`, or from your last `write_file` or `edit_file` result, as `expectedEtag` on `write_file` and `edit_file`. A file that changed since is refused with `FILE_CHANGED` and nothing is written: read it again and retry with the `Content MD5` it reports. Never drop the guard to get past a refusal.
 - `WRITE_NOT_APPLIED` means nothing was written: wait `waitSeconds`, then retry the same call.
-- After `OUTCOME_UNKNOWN` from `write_file` or `edit_file`, `read_file` the path and compare its `Content MD5` with the error's `sentMd5` (it landed) and `beforeMd5` (it did not). A call made with `expectedEtag` can simply be retried with the same value: it is refused if the first attempt landed.
+- After `OUTCOME_UNKNOWN` from `write_file` or `edit_file`, if the error carries `preWriteEtag`, `stat_file` the path: the same ETag means it did not land. Otherwise `read_file` the path and compare its `Content MD5` with the error's `sentMd5` (it landed) and `beforeMd5` (it did not). A call made with `expectedEtag` can simply be retried with the same value: it is refused if the first attempt landed.
 
 Calls for each step: [references/following-and-recovery.md](references/following-and-recovery.md).
 

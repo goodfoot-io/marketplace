@@ -306,7 +306,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .max(16)
           .optional()
           .describe(
-            "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. Reading only takes the same hold, so a read-only command needs one only for speed. While held, other executions' writes beneath fail with EROFS, and your write_file and edit_file with DELEGATION_CONFLICT. A git write in a linked worktree also writes the main repository's .git/worktrees/<name>/. A command that ends on its own has its writes committed once its result is final, unless its durability says otherwise; a stopped one may lose unflushed writes.",
+            "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. A read-only command needs one only for speed. While held, other executions' writes beneath fail with EROFS (a hold, not a read-only disk), and your write_file and edit_file with DELEGATION_CONFLICT. A git write in a linked worktree also writes the main repository's .git/worktrees/<name>/. A command that ends on its own has its writes committed once its result is final, unless its durability says otherwise; a stopped one may lose unflushed writes.",
           ),
         checkoutWaitSeconds: z
           .number()

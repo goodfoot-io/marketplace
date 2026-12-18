@@ -120,7 +120,8 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
     '`expectedEtag` did not match the MD5 of the file\'s current content, or the file no longer exists (nothing was written; `contentMd5` context is the current value), a file changed between base64 chunks, or a file shrank under a `from: "end"` read or below its `beforeByte`.',
   EDIT_NO_MATCH: "An edit's `oldText` does not occur; context has `editIndex` and `nearestLines`. Nothing was written.",
   EDIT_AMBIGUOUS: "An edit's `oldText` matches more than once; context has `matchLines`. Nothing was written.",
-  EXECUTION_NOT_FOUND: "No retained execution has this handle. It may have been evicted.",
+  EXECUTION_NOT_FOUND:
+    "No retained execution has this handle. It may have been evicted, or the handle may be a near miss: context has `candidates`, and `suggestedExecutionId` when exactly one is strictly nearest.",
   EXECUTION_AMBIGUOUS:
     "The reference matches more than one execution by label or ID suffix; context lists the candidates.",
   STALE_HANDLE:
@@ -128,21 +129,22 @@ export const ERROR_MEANINGS: Readonly<Record<ErrorCode, string>> = Object.freeze
   OPERATION_CONFLICT: "The `operationId` was already used with different arguments.",
   WRITE_CONFLICT: "The `writeId` was already used with different input.",
   CURSOR_INVALID:
-    "The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or use from (write_stdin: omit cursor).",
+    "The cursor or continuation token was not issued for this execution or query, or the cursor is beyond the retained output. An output cursor error carries its own recovery: pass the cursor from the latest result for this execution (on its first line, or next on its Page: line when verbose), or use from (write_stdin: omit cursor). Context has `lastCursor`, the newest output, for an execution this instance holds.",
   CURSOR_EXPIRED: "The cursor points at output or listing state that is no longer retained.",
   STDIN_UNAVAILABLE: "The execution was started without `stdin` or `terminal`.",
   STDIN_CLOSED: "Standard input was already closed.",
   TERMINAL_EOF_UNSUPPORTED: "`closeStdin` was used on a terminal execution. Nothing from that write was sent.",
-  CAPACITY_EXCEEDED: "The server is already running its maximum number of executions. Nothing was queued.",
+  CAPACITY_EXCEEDED:
+    "The server is already running its maximum number of executions. Nothing was queued. Context has `holders`, the executions holding slots and why.",
   RESOURCE_UNAVAILABLE:
     "Archil or the account cannot provide what was requested right now, including a transient provider fault reported while starting a command (such as an internal server error or an unreachable VM). Also returned by any tool when the server's background Archil checks failed in a way a retry may fix; the next call runs them again.",
   PROVIDER_REJECTED:
     "Archil refused the request, for example because of permissions, region, image or size. Only a known refusal is reported this way; an unrecognized provider error at start is treated as an unknown outcome instead. Also returned by every tool when the server's Archil checks found a rejected key, an unknown disk or denied object access; restart the server after fixing its configuration.",
   DELEGATION_CONFLICT:
-    "Another client holds an exclusive checkout or conflicting delegation over the path, so a file write or checkout could not proceed. A checkout may also have timed out waiting for the holder during `exec_command`; the command did not run.",
+    "Another client holds an exclusive checkout or conflicting delegation over the path, so a file write or checkout could not proceed. The message names the holders; context `detail` has the service's own text. A checkout may also have timed out waiting for the holder during `exec_command`; the command did not run.",
   FILE_OPERATION_TIMEOUT: "A file operation ran out of its 30-second budget before completing. Nothing was changed.",
   WRITE_NOT_APPLIED:
     "A file write failed, verification reads confirmed that it did not land, and it was not resent: the resend bound was reached or the wait would not fit the remaining budget. Context has `attempts`, `waitSeconds` and `sentMd5`; a retry after that wait is safe. If the retry, made with `expectedEtag`, is refused with `FILE_CHANGED` whose `contentMd5` equals that `sentMd5`, the earlier write landed late and must not be redone.",
   OUTCOME_UNKNOWN:
-    "A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back finds neither the sent content nor the content it replaced; context has `sentMd5`, `beforeMd5` when known, and `observedState` with what the read saw, to compare with `read_file`'s Content MD5.",
+    "A change was sent but its result could not be confirmed. It may or may not have happened. A file write reaches this only when reading the file back finds neither the sent content nor the content it replaced; context has `sentMd5`, `beforeMd5` when known, `preWriteEtag` when comparing it with `stat_file` can settle the outcome, and `observedState` with what the read saw, to compare with `read_file`'s Content MD5. An unknown `exec_command` outcome carries `operationIdSet`.",
 });

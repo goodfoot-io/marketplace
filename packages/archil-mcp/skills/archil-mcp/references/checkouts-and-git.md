@@ -16,16 +16,16 @@ Reads and writes outside the checked-out paths are unaffected, and a command wit
 - Check out the narrowest subtrees the command writes or reads heavily. For a test run in a worktree, that is the worktree, not the repository root or `/mnt/archil`.
 - Never check out a path you will change with `edit_file` or `write_file` while the command runs. Make those changes before the command, or inside it.
 - A read-only command needs no checkout. Add one only when it opens many files, and do not run two such commands on the same path at once: the second queues behind the first.
-- Each path must exist when the call starts. A missing path fails to start with `NOT_FOUND`. Create it (`mkdir -p`) in an earlier call.
+- Each path must exist when the call starts. A missing path fails to start with `NOT_FOUND` or `INVALID_ARGUMENT`, names the path and returns it as `startError.missingCheckoutPath`. Create it (`mkdir -p`, or `write_file` on a file inside it) in an earlier call, then start again.
 - The disk root itself, and one path nested under another in the same list, are refused with `INVALID_ARGUMENT`.
 
 ## When a checkout is refused
 
-`DELEGATION_CONFLICT` at start names the overlapping held paths when Archil lists them, and, when the holder is another execution of this server, its execution ID, `label` and running time. That is why `label` is worth setting.
+`DELEGATION_CONFLICT` at start names the overlapping held paths when Archil lists them, and who holds the checkout: an execution of this server by its execution ID, `label`, status and time in that status, marked `started through this server`, or `another client`. That is why `label` is worth setting. A refused `write_file` or `edit_file` names the holder the same way. The message offers `terminate_process` only for a running execution of this server; a holder that has ended or whose outcome is unknown frees the path by itself once its release is confirmed, so wait.
 
 - The holder is your own earlier command: wait for it, or stop it with `terminate_process`.
 - The holder is someone else: wait with a larger `checkoutWaitSeconds`, or work on another path. Do not remove their files.
-- `EROFS` inside a command means another execution holds a path you wrote to.
+- `EROFS` inside a command means another execution holds a path you wrote to. It is a checkout hold, not a read-only disk: wait for the holder or write elsewhere; remounting or changing permissions will not help.
 
 `checkoutWaitSeconds` counts against `timeoutSeconds`.
 

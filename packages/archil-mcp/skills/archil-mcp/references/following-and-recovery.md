@@ -141,7 +141,11 @@ A label or a unique ID suffix works wherever an execution ID does, except for ta
 → terminate_process {"executionId": "9a8b7c6d"}
 ```
 
-`EXECUTION_AMBIGUOUS` lists every execution the reference matched; read or stop the one you mean by its full ID. `EXECUTION_NOT_FOUND` means the record was discarded or the reference is wrong; its candidates are the executions whose ID or label is one or two characters off. `STALE_HANDLE` means a full ID from another server instance that neither this server nor the registry in its state directory knows. In all three cases use `list_processes` and check effects on disk; do not restart the command automatically.
+`EXECUTION_AMBIGUOUS` lists every execution the reference matched; read or stop the one you mean by its full ID. `EXECUTION_NOT_FOUND` means the record was discarded or the reference is wrong; its candidates are the executions whose ID or label is one or two characters off. When one is strictly nearest, the error asks `did you mean <id> ("<label>", <state>)?` and returns it as `suggestedExecutionId`: retry with it only if it is the execution you meant. On a tie it lists every near candidate and suggests none. A candidate marked as run by another server instance cannot be read or stopped from here. `STALE_HANDLE` means a full ID from another server instance that neither this server nor the registry in its state directory knows. In all three cases use `list_processes` and check effects on disk; do not restart the command automatically.
+
+`CURSOR_INVALID` from `read_process`, `write_stdin` or `terminate_process` carries `lastCursor`, the cursor at the execution's newest output. Reading from it skips anything you have not yet seen; to keep your place, use the cursor from the latest result instead. The two causes read differently: `was not issued for this execution by this server instance` (another execution's cursor, or one from an earlier server instance) and `is beyond the retained output`. A record from another instance gets no `lastCursor`.
+
+`CAPACITY_EXCEEDED` names the executions holding slots and why. An ended execution waiting for cleanup, and an unknown one, free their slot by themselves (an unknown serverless outcome 60 seconds after its deadline); reading a result frees nothing. Stop only a running execution of your own that you no longer need.
 
 ## After a restart or reconnect
 
@@ -169,7 +173,7 @@ A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to
   …
 ```
 
-The elapsed time stops at the last contact, and `last contact <t> ago` says how long ago that was. A lost serverless connection stops the command on Archil's side, so an unknown outcome usually means it was cut short. If the command did finish, it left its exit status on the disk, and the next `read_process` or `list_processes` before its deadline plus a minute turns the result into `Exited with code …` (durability still unverified). Otherwise the outcome stays unknown. A stop on it says `not delivered`: nothing is left to stop. Check its effects on disk before running it again.
+If you set the `operationId`, the line says to call `exec_command` with the same `operationId` and arguments to rejoin the run. If you did not, it says no `operationId` was set and a rerun starts a second command, so check its side effects first. The elapsed time stops at the last contact, and `last contact <t> ago` says how long ago that was. A lost serverless connection stops the command on Archil's side, so an unknown outcome usually means it was cut short. If the command did finish, it left its exit status on the disk, and the next `read_process` or `list_processes` before its deadline plus a minute turns the result into `Exited with code …` (durability still unverified). Otherwise the outcome stays unknown. A stop on it says `not delivered`: nothing is left to stop. Check its effects on disk before running it again.
 
 ## After an uncertain file write
 
@@ -189,6 +193,7 @@ If the file changed since, or no longer exists, the call is refused with `FILE_C
 → read_file {"path": "repo/src/app.ts"}
 ```
 
+- When the error carries `preWriteEtag`, call `stat_file` on the path first: the same ETag means the write did not land, a different one means it did. It is absent when that comparison could not settle it; then use the content MD5 below.
 - `Content MD5` equal to `sentMd5`: the write landed; you are done.
 - Equal to `beforeMd5`: it did not land. A guarded call can be retried with the same `expectedEtag`, which is refused if the first attempt landed after all.
 - Anything else: something else changed the file. Read it and redo your change against the new text.

@@ -442,7 +442,7 @@ const UNSHIPPED: ReadonlyArray<{ card: string; claim: RegExp }> = [];
 const NOT_TOOLS = ["node_modules"];
 
 /** camelCase names the manual may use that are not parameters, such as a config key; none today. */
-const NOT_PARAMETERS: readonly string[] = [];
+const NOT_PARAMETERS: readonly string[] = ["preWriteEtag", "lastCursor", "suggestedExecutionId", "missingCheckoutPath"];
 
 /** The schemas every example call is checked against, with the package's default sizes. */
 const SCHEMAS = buildInputSchemas({ vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 });
