@@ -7,6 +7,7 @@
 
 import type { Archil, Disk } from "disk";
 import { afterAll, beforeAll, describe, it } from "vitest";
+import { BOOTSTRAP_ENV_BYTES, BOOTSTRAP_ENV_NAME, buildBootstrap } from "../../src/runtime.js";
 import {
   archilClient,
   type Credentials,
@@ -382,6 +383,68 @@ describe.concurrent("shell behavior", () => {
     const { last, output } = await server.complete(await server.call("exec_command", { command }));
     expect(output).toBe("pkill=1\n");
     expect(last).toMatchObject({ status: "exited", exitCode: 1 });
+  });
+
+  it("survives pkill -f of its own working directory or the tools directory, which no argv names", async ({
+    expect,
+  }) => {
+    const directory = `pkill-cwd-${String(Date.now())}`;
+    await server.complete(await server.call("exec_command", { command: `mkdir -p ${directory}`, timeoutSeconds: 60 }));
+    const { last, output } = await server.complete(
+      await server.call("exec_command", {
+        command: `pkill -f "$PWD"; echo "cwd=$?"; pkill -f /mnt/archil/.tools; echo "tools=$?"`,
+        cwd: `/mnt/archil/${directory}`,
+        timeoutSeconds: 60,
+      }),
+    );
+    // Exit 1 from pkill means no process matched, so the command, its shells and the launcher all kept running.
+    expect(output).toBe("cwd=1\ntools=1\n");
+    expect(last).toMatchObject({ status: "exited", exitCode: 0 });
+  });
+
+  it("launches a bootstrap body near its limit beside a 63 KiB command and a 60 KiB env on the dedicated route", async ({
+    expect,
+  }) => {
+    // Sixteen checkout paths of about 3.9 KB each, the most a call may name, with the working directory as
+    // long as the first of them, make the largest body a call can produce: about 82 KB. Archil accepted it
+    // with the command and the env carried as separate launch-environment strings of 63 and 60 KiB.
+    const stamp = String(Date.now());
+    const segment = "s".repeat(240);
+    const checkoutPaths = Array.from(
+      { length: 16 },
+      (_, index) => `/mnt/archil/near-${stamp}-${String(index)}/${Array.from({ length: 16 }, () => segment).join("/")}`,
+    );
+    const made = await server.complete(
+      await server.call("exec_command", {
+        command: `mkdir -p ${checkoutPaths.map((path) => `'${path}'`).join(" ")} && echo made`,
+        timeoutSeconds: 120,
+      }),
+    );
+    expect(made.output).toBe("made\n");
+    const cwd = checkoutPaths[0] ?? "";
+    const marker = `amcp-near-limit-${stamp}`;
+    const command = [`# ${"y".repeat(63 * 1024)}`, `echo "${marker} ${String(checkoutPaths.length)} \${#BIG}"`].join(
+      "\n",
+    );
+    const env = { BIG: "z".repeat(60 * 1024) };
+    const body =
+      buildBootstrap({
+        executionId: "near-limit",
+        command,
+        cwd,
+        envOverrides: env,
+        stdinOpen: false,
+        terminal: false,
+        toolsDir: "/mnt/archil/.tools",
+        checkoutPaths,
+      }).env[BOOTSTRAP_ENV_NAME] ?? "";
+    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(0.75 * BOOTSTRAP_ENV_BYTES);
+    const { last, output } = await server.complete(
+      await server.call("exec_command", { command, cwd, env, checkoutPaths, timeoutSeconds: 2400 }),
+    );
+    expect(output).toBe(`${marker} 16 ${String(60 * 1024)}\n`);
+    // A confirmed cleanup is the dedicated route's: the sandbox that carried the launch was deleted.
+    expect(last).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "confirmed" } });
   });
 
   it("names a signal that ends the command and keeps the wrapper out of its stderr", async ({ expect }) => {
