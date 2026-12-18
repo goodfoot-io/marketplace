@@ -22,7 +22,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { DomainError, errorMessage, sanitize } from "./errors.js";
+import { DomainError, sanitize } from "./errors.js";
 import type { Logger } from "./logging.js";
 
 export interface ObjectClientOptions {
@@ -157,10 +157,27 @@ export class OperationBudget {
     return AbortSignal.timeout(Math.max(1, Math.min(ATTEMPT_MS, this.remainingMs())));
   }
 
+  /**
+   * The budget's length as an adjective, to three significant figures: `30-second`, `1.5-second`.
+   *
+   * @returns The total budget in seconds with a `-second` suffix
+   */
+  durationText(): string {
+    return `${Number((this.totalMs / 1000).toPrecision(3))}-second`;
+  }
+
+  /**
+   * The error for a read that ran out of this budget. Only reads use it: their
+   * failure changes nothing, which the message says.
+   *
+   * @param operation - S3 operation name
+   * @param subject - Path shown to the user
+   * @returns FILE_OPERATION_TIMEOUT
+   */
   timeout(operation: string, subject: string): DomainError {
     return new DomainError(
       "FILE_OPERATION_TIMEOUT",
-      `${operation} for ${subject} did not finish within the ${Math.round(this.totalMs / 1000)}-second file operation budget. Nothing was changed.`,
+      `${operation} for ${subject} did not finish within the ${this.durationText()} file operation budget. Nothing was changed.`,
     );
   }
 }
@@ -782,6 +799,7 @@ export class ObjectClient {
           attempts: attempt,
           waitMs: delay,
           guarded: options.guarded === true,
+          sentMd5: md5Hex(bytes),
         });
       };
       if (attempt >= maxAttempts)
@@ -871,10 +889,7 @@ export class ObjectClient {
     try {
       read = await this.getBounded(key, Math.max(sent.byteLength, prior?.byteLength ?? 0), budget);
     } catch (error) {
-      return {
-        kind: "unknown",
-        observation: { state: "unreadable", reason: `the verification read failed: ${errorMessage(error)}` },
-      };
+      return { kind: "unknown", observation: { state: "unreadable", reason: readBackFailure(error, budget) } };
     }
     if (read.kind === "notFound")
       return { kind: prior === undefined ? "notApplied" : "unknown", observation: { state: "absent" } };
@@ -1186,7 +1201,8 @@ export class ObjectClient {
       {
         recovery: unknownRecovery(sentMd5, beforeMd5, settled),
         context: {
-          ...mutationContext(info),
+          // A blind retry is safe only when the guard would refuse it after a landing, or it would change nothing.
+          ...mutationContext(info, settled.guarded === true || beforeMd5 === sentMd5),
           sentMd5,
           ...(beforeMd5 === undefined ? {} : { beforeMd5 }),
           ...observationContext(settled.observation),
@@ -1205,13 +1221,14 @@ export class ObjectClient {
    * @param retry.attempts - PUTs sent, the first included
    * @param retry.waitMs - Delay the service asked for, or the next backoff
    * @param retry.guarded - Whether the caller passed expectedEtag
-   * @returns WRITE_NOT_APPLIED with retryable context, `attempts` and `waitSeconds`
+   * @param retry.sentMd5 - MD5 of the bytes sent, so a later refusal can be recognised as this write landing late
+   * @returns WRITE_NOT_APPLIED with retryable context, `attempts`, `waitSeconds` and `sentMd5`
    */
   private notAppliedWriteError(
     key: string,
     info: MutationFailureInfo,
     detail: string,
-    retry: { attempts: number; waitMs: number; guarded: boolean },
+    retry: { attempts: number; waitMs: number; guarded: boolean; sentMd5: string },
   ): DomainError {
     const subject = displayKey(key);
     const base =
@@ -1224,7 +1241,7 @@ export class ObjectClient {
       recovery: retry.guarded
         ? `Nothing was written, so a retry is safe: ${wait}, then call again with the same expectedEtag.`
         : `Nothing was written, so a retry is safe: ${wait}, then call again.`,
-      context: { ...mutationContext(info), attempts: retry.attempts, waitSeconds },
+      context: { ...mutationContext(info), attempts: retry.attempts, waitSeconds, sentMd5: retry.sentMd5 },
     });
   }
 
@@ -1523,9 +1540,16 @@ function formatMutationFailure(info: MutationFailureInfo): string {
   return detail;
 }
 
-function mutationContext(info: MutationFailureInfo): Record<string, unknown> {
+/**
+ * Error context for a failed mutation: whether a retry is safe and the object service's details.
+ *
+ * @param info - Parsed failure details
+ * @param retryable - Whether sending the same call again is safe; omitted from the context when false
+ * @returns Context fields for the DomainError
+ */
+function mutationContext(info: MutationFailureInfo, retryable = true): Record<string, unknown> {
   return {
-    retryable: true,
+    ...(retryable ? { retryable: true } : {}),
     ...(info.status === null ? {} : { status: info.status }),
     ...(info.code === "" ? {} : { s3Code: info.code }),
     ...(info.message === "" ? {} : { s3Message: info.message }),
@@ -1544,6 +1568,22 @@ function formatStatuses(statuses: readonly (number | null)[]): string {
 }
 
 /**
+ * Why a verification read failed, worded without any claim about the write
+ * it was checking: a read error's own message can say "Nothing was changed",
+ * which is true of the read but not of the write before it.
+ *
+ * @param error - What the read threw
+ * @param budget - The operation budget the read ran under
+ * @returns A clause without a trailing period
+ */
+function readBackFailure(error: unknown, budget: OperationBudget): string {
+  if (budget.exhausted || (error instanceof DomainError && error.code === "FILE_OPERATION_TIMEOUT"))
+    return `the ${budget.durationText()} file operation budget ran out before the file could be read back`;
+  if (error instanceof DomainError) return `reading the file back failed with ${error.code}`;
+  return `reading the file back failed: ${transportReason(error)}`;
+}
+
+/**
  * Why a verification read could not settle a write.
  *
  * @param observation - What the read saw
@@ -1555,7 +1595,9 @@ function observationReason(observation: WriteObservation, hadPrior: boolean): st
     case "absent":
       return "the file was deleted while the write was being verified";
     case "tooLarge":
-      return "the file is larger than both the content sent and the content before the write";
+      return hadPrior
+        ? "the file is larger than both the content sent and the content before the write"
+        : "the file is larger than the content sent";
     case "unreadable":
       return observation.reason;
     case "content":

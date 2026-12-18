@@ -532,7 +532,7 @@ export class Grep {
       if (!run.matched && error.ranMs >= budget.totalMs / 2)
         throw new DomainError(
           "INVALID_PATTERN",
-          `The pattern did not finish on ${path} within the ${Math.round(budget.totalMs / 1000)}-second time budget.`,
+          `The pattern did not finish on ${path} within the ${budget.durationText()} time budget.`,
           { recovery: "Simplify the regular expression, narrow the search with include, or search literally." },
         );
       return null;

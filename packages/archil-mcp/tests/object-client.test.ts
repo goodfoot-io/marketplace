@@ -642,12 +642,9 @@ describe("verified write settlement", () => {
     expect(error.code).toBe("OUTCOME_UNKNOWN");
     expect(error.message).toContain("InternalError");
     expect(error.message).toContain("may or may not have been applied");
-    expect(error.context).toMatchObject({
-      retryable: true,
-      status: 503,
-      s3Code: "InternalError",
-      s3Message: "server error",
-    });
+    expect(error.context).toMatchObject({ status: 503, s3Code: "InternalError", s3Message: "server error" });
+    // Unguarded and over other content, a blind retry could undo another change, so it is not marked retryable.
+    expect(error.context).not.toHaveProperty("retryable");
     expect(s3.requestsFor("PUT")).toHaveLength(1);
   });
 
@@ -957,7 +954,9 @@ describe("proof-bounded write settlement", () => {
     const unreadable = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old") }));
     expect(unreadable.code).toBe("OUTCOME_UNKNOWN");
     expect(unreadable.context).toMatchObject({ observedState: "unreadable" });
-    expect(String(unreadable.context.observedReason)).toContain("verification read failed");
+    expect(String(unreadable.context.observedReason)).toContain(
+      "reading the file back failed with RESOURCE_UNAVAILABLE",
+    );
     expect(s3.requestsFor("PUT")).toHaveLength(1);
 
     s3.requests.length = 0;
@@ -971,6 +970,11 @@ describe("proof-bounded write settlement", () => {
     const spent = await failure(slow.put("a", bytes("new"), 0o644, slow.budget(), { prior: bytes("old") }));
     expect(spent.code).toBe("OUTCOME_UNKNOWN");
     expect(spent.context).toMatchObject({ observedState: "unreadable" });
+    expect(String(spent.context.observedReason)).toMatch(/budget/u);
+    for (const text of [spent.message, String(spent.context.observedReason)]) {
+      expect(text).not.toContain("Nothing was changed");
+      expect(text).not.toContain("..");
+    }
     expect(s3.requestsFor("PUT")).toHaveLength(1);
   });
 
@@ -1008,6 +1012,87 @@ describe("proof-bounded write settlement", () => {
     );
     expect(same.context).toMatchObject({ sentMd5: md5("qqq"), beforeMd5: md5("qqq") });
     expect(same.recovery).toContain("either way");
+  });
+
+  it("describes a read-back that ran out of budget without claiming an outcome", async () => {
+    s3.put("a", "old");
+    let puts = 0;
+    s3.intercept = (_request, response, recorded) => {
+      if (recorded.method === "PUT") {
+        puts++;
+        busy(response);
+        return true;
+      }
+      return recorded.method === "GET"; // the read-back hangs until its signal aborts it
+    };
+    const short = new ObjectClient({
+      baseUrl: s3.baseUrl,
+      diskId: s3.diskId,
+      apiKey: "key-test",
+      operationBudgetMs: 1500,
+    });
+    const error = await failure(
+      short.put("a", bytes("new"), 0o644, short.budget(), { prior: bytes("old"), tool: "edit_file", guarded: true }),
+    );
+    expect(error.code).toBe("OUTCOME_UNKNOWN");
+    expect(puts).toBe(1);
+    expect(error.context).toMatchObject({ observedState: "unreadable" });
+    const reason = String(error.context.observedReason);
+    for (const text of [error.message, reason]) {
+      expect(text, text).not.toContain("Nothing was changed");
+      expect(text, text).not.toContain("..");
+      expect(text, text).not.toContain("2-second");
+    }
+    expect(reason).toContain("budget");
+  });
+
+  it("names a reading of the time budget to the tenth of a second", () => {
+    expect(new OperationBudget(1500).timeout("GetObject", "x").message).toContain("1.5-second");
+    expect(new OperationBudget(30_000).timeout("GetObject", "x").message).toContain("30-second");
+  });
+
+  it("marks OUTCOME_UNKNOWN retryable only when a blind retry is safe, in step with its recovery", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "xyz") });
+    const blind = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { tool: "write_file" }));
+    expect(blind.context).toMatchObject({ observedState: "content", observedMd5: md5("xyz") });
+    expect(blind.context.retryable).not.toBe(true);
+    expect(blind.recovery).toContain("only if");
+    const unguardedEdit = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("abc"), tool: "edit_file" }),
+    );
+    expect(unguardedEdit.context.retryable).not.toBe(true);
+    const guarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), tool: "edit_file", guarded: true }),
+    );
+    expect(guarded.context.retryable).toBe(true);
+    expect(guarded.recovery).toContain("safe");
+    const same = await failure(
+      client.put("a", bytes("qqq"), 0o644, client.budget(), { prior: bytes("qqq"), tool: "write_file" }),
+    );
+    expect(same.context.retryable).toBe(true);
+  });
+
+  it("does not mention earlier content when the write read none", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY, { during: () => s3.put("a", "much longer") });
+    const blind = await failure(client.put("a", bytes("new"), 0o644, client.budget(), { tool: "write_file" }));
+    expect(blind.context).toMatchObject({ observedState: "tooLarge" });
+    expect(blind.message).not.toContain("before the write");
+    const guarded = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), guarded: true }),
+    );
+    expect(guarded.message).toContain("before the write");
+  });
+
+  it("carries sentMd5 on WRITE_NOT_APPLIED so a late landing can be recognised", async () => {
+    s3.put("a", "old");
+    failPuts(Number.POSITIVE_INFINITY);
+    const error = await failure(
+      client.put("a", bytes("new"), 0o644, client.budget(), { prior: bytes("old"), guarded: true }),
+    );
+    expect(error.code).toBe("WRITE_NOT_APPLIED");
+    expect(error.context).toMatchObject({ sentMd5: md5("new"), attempts: 2 });
   });
 
   it("logs one write.settled event per ambiguous write, without content, and none for a clean write", async () => {
