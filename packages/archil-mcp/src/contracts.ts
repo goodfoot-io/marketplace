@@ -43,7 +43,7 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
   terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",
   list_processes:
-    "List executions with status, exit code, output size and timing; includeServerInfo adds defaults, limits and the contract version.",
+    "List executions with status, exit code, output size, timing and checkout hold; includeServerInfo adds defaults, limits and the contract version; includeCheckouts adds every checkout hold on the disk and its holder.",
   read_file:
     'Read a UTF-8 text file a page of lines at a time (the result names the call that continues), from the start or, with from: "end", the end (a log tail that pages back), or binary as base64 chunks up to 1 MiB. Symlinks are not followed: a path through a symlinked directory fails with SYMLINK_NOT_FOLLOWED naming the link; use exec_command (readlink, or cat, which follows links).',
   write_file:
@@ -135,6 +135,28 @@ const raw = z
   .default(false)
   .describe("Return output exactly as received, including escapes and carriage-return redraws.");
 const verbose = z.boolean().default(false).describe("Return the full execution record.");
+/**
+ * The file-tool wait behind another client's checkout.
+ *
+ * @param tool - The write tool the description is for
+ * @returns The integer schema, 0 to {@link MAX_WAIT_SECONDS}, defaulting to 0
+ */
+const fileCheckoutWait = (tool: "write_file" | "edit_file") =>
+  z
+    .number()
+    .int()
+    .min(0)
+    .max(MAX_WAIT_SECONDS)
+    .default(0)
+    .describe(
+      `Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most ${MAX_WAIT_SECONDS}. Each retry reads the file again, so ${
+        tool === "write_file" ? "expectedEtag is" : "expectedEtag and the edits are"
+      } checked against the content the holder left. ${
+        tool === "write_file"
+          ? "Without expectedEtag a write that waits overwrites whatever the holder wrote; pass expectedEtag to keep it."
+          : "Pass expectedEtag to refuse if the holder changed the file."
+      }`,
+    );
 
 /**
  * Reject a read that names both a cursor and a `from` position.
@@ -397,6 +419,12 @@ export function buildInputSchemas(defaults: StartupDefaults) {
       .object({
         includeCompleted: z.boolean().default(false).describe("Include recently completed executions."),
         includeServerInfo: z.boolean().default(false).describe("Include server defaults, capabilities and limits."),
+        includeCheckouts: z
+          .boolean()
+          .default(false)
+          .describe(
+            "Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder, an execution of this server or another client. A failed listing is reported as unavailable, never as no holds.",
+          ),
         operationId: identity(
           "Retry ID to look up, including completed results; not found does not prove the command never ran.",
         ).optional(),
@@ -482,6 +510,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
         encoding: encoding("Content encoding."),
         mode: fileMode("existing permissions are not preserved."),
         expectedEtag: z.string().min(1).max(256).optional().describe(EXPECTED_ETAG),
+        checkoutWaitSeconds: fileCheckoutWait("write_file"),
       })
       .strict(),
     edit_file: z
@@ -514,6 +543,7 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .describe(
             "Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644.",
           ),
+        checkoutWaitSeconds: fileCheckoutWait("edit_file"),
       })
       .strict(),
     list_files: z
@@ -637,6 +667,52 @@ const outputLoss = z
   })
   .strict();
 const startError = z.object({ code: z.string(), message: z.string() }).strict();
+/**
+ * Whether Archil's listing has confirmed an execution's checkout released:
+ * `releasing` while the server checks (until `checkingUntil`), `released`
+ * once a listing taken after any revoke shows none of its entries, and
+ * `releaseUnconfirmed` when checking stopped without that.
+ */
+export const CHECKOUT_HOLD = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("held") }).strict(),
+  z.object({ state: z.literal("releasing"), checkingUntil: z.string() }).strict(),
+  z.object({ state: z.literal("released") }).strict(),
+  z.object({ state: z.literal("releaseUnconfirmed"), reason: z.string() }).strict(),
+]);
+export type CheckoutHold = z.output<typeof CHECKOUT_HOLD>;
+/** The checkout an execution requested; `hold` is absent while it is starting. */
+const checkoutState = z.object({ paths: z.array(z.string()), hold: CHECKOUT_HOLD.optional() }).strict();
+/** The most entries `list_processes includeCheckouts` returns; `more` counts the rest. */
+export const CHECKOUTS_SHOWN = 50;
+/**
+ * Every checkout hold Archil lists on the disk, as `list_processes
+ * includeCheckouts` reports it; `unavailable` when the listing failed, never
+ * an empty list.
+ */
+export const CHECKOUT_LISTING = z.discriminatedUnion("status", [
+  z
+    .object({
+      status: z.literal("listed"),
+      entries: z.array(
+        z
+          .object({
+            /** Canonical path, or `inode <n> (path unresolved)`. */
+            path: z.string(),
+            state: z.enum(["active", "pending", "orphaned"]),
+            holder: z.union([
+              z.object({ executionId: z.string(), label: z.string().optional() }).strict(),
+              z.literal("another client"),
+            ]),
+          })
+          .strict(),
+      ),
+      /** Entries left out by the cap or the result budget. */
+      more: count,
+    })
+    .strict(),
+  z.object({ status: z.literal("unavailable"), reason: z.string() }).strict(),
+]);
+export type CheckoutListing = z.output<typeof CHECKOUT_LISTING>;
 
 const startingForSeconds = z
   .number()
@@ -671,6 +747,7 @@ const compactState = {
   startingForSeconds,
   cleanup: cleanupState.optional(),
   durability: durabilityState.optional(),
+  checkout: checkoutState.optional(),
   outputLoss: outputLoss.optional(),
   totalOutputBytes: count,
   resting: z
@@ -777,6 +854,7 @@ const executionSummary = {
   invalidUtf8Observed: z.boolean(),
   cleanup: cleanupState,
   durability: durabilityState,
+  checkout: checkoutState.optional(),
   completionConfirmed: z.boolean(),
   retention: z.object({ targetSeconds: count, expiresAt: z.string().nullable(), expired: z.boolean() }).strict(),
 };
@@ -880,6 +958,7 @@ function listingOf<Entry extends z.ZodType>(entry: Entry) {
         .optional()
         .describe("Retained executions left out only because includeCompleted is false; present when above zero."),
       executions: z.array(entry),
+      checkouts: CHECKOUT_LISTING.optional(),
       operation: z
         .object({
           operationId: z.string(),

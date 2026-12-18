@@ -83,7 +83,14 @@ function write(executionId: string, overrides: Partial<WriteInput> = {}): WriteI
   };
 }
 function list(overrides: Partial<ListInput> = {}): ListInput {
-  return { includeCompleted: false, includeServerInfo: false, limit: 100, verbose: true, ...overrides };
+  return {
+    includeCompleted: false,
+    includeServerInfo: false,
+    includeCheckouts: false,
+    limit: 100,
+    verbose: true,
+    ...overrides,
+  };
 }
 async function rejection(promise: Promise<unknown>): Promise<DomainError> {
   try {

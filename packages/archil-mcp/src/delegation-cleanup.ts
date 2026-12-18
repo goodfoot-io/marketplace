@@ -38,11 +38,38 @@ export interface DelegationSelectionInput {
   baselineClientIds?: readonly string[];
   /** Treat active entries as other clients' (for a definitive failed start) instead of unresolved. */
   ignoreActive?: boolean;
+  /**
+   * Clients evidence ties to the execution: those of delegation IDs observed
+   * while it held its checkout, plus {@link requesterClientId}. Their orphaned
+   * entries are revoked; their active entries are held by the execution. With
+   * any known, an active entry of another client at a requested path is a
+   * later hold and does not block release.
+   */
+  ownedClientIds?: readonly string[];
+  /**
+   * The requester `ClientIdV1(…)` a definitive start failure named. Every
+   * entry of this client is revoked, whatever its state, since its start failed.
+   */
+  requesterClientId?: string;
+}
+
+/** A delegation's lifecycle stage as Archil's listing reports it. */
+export type DelegationState = "active" | "pending" | "orphaned";
+
+/** One listed entry that keeps an execution's checkout from being released. */
+export interface HeldDelegation {
+  /** Canonical workspace path, or `inode <n> (path unresolved)` when Archil resolved none. */
+  path: string;
+  state: DelegationState;
+  /** `execution` when evidence ties the entry's client to the execution; otherwise `unidentified`. */
+  holder: "execution" | "unidentified";
 }
 
 export interface DelegationSelection {
   targets: DelegationIdentifier[];
   unresolved: string[];
+  /** Entries still listed for the execution after the targets; empty means nothing blocks `released`. */
+  held: HeldDelegation[];
 }
 
 export type DelegationReleaseInput = Omit<DelegationSelectionInput, "delegations">;
@@ -81,7 +108,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
       }
       addTarget(entry);
     }
-    return { targets: [...targets.values()], unresolved: [...unresolved] };
+    return { targets: [...targets.values()], unresolved: [...unresolved], held: [] };
   }
 
   const baseline = new Set(input.baselineClientIds ?? []);
@@ -138,7 +165,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     }
   }
 
-  return { targets: [...targets.values()], unresolved: [...unresolved] };
+  return { targets: [...targets.values()], unresolved: [...unresolved], held: [] };
 }
 
 /**

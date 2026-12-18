@@ -218,6 +218,7 @@ describe("file tool defaults", () => {
     expect(schemas.edit_file.parse({ path: "a", edits: [{ oldText: "x", newText: "" }] })).toEqual({
       path: "a",
       edits: [{ oldText: "x", newText: "", replaceAll: false }],
+      checkoutWaitSeconds: 0,
     });
   });
 

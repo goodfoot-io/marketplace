@@ -32,6 +32,7 @@ import {
   type ServerlessBackend,
 } from "./adapters/types.js";
 import { CHECKOUT_QUEUE_MS, delegationWorkspacePath, normalizeCheckoutPaths } from "./checkout.js";
+import type { ReleaseTiming } from "./checkout-release.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
 import type { ExecInput, ListInput, ReadInput, SERVER_LIMIT_NAMES, TerminateInput, WriteInput } from "./contracts.js";
 import { type DelegationReleaseResult, releaseOrphanedDelegations } from "./delegation-cleanup.js";
@@ -47,7 +48,7 @@ import type {
   TranscriptPage,
   TranscriptSpool,
 } from "./output/transcript.js";
-import type { LedgerDelegation, LedgerIntentOptions } from "./ownership-store.js";
+import type { LedgerDelegation, LedgerEntry, LedgerIntentOptions, LedgerRelease } from "./ownership-store.js";
 import { renderListingEntry, renderListingHeader } from "./response-text.js";
 import { resultBytes as renderedBytes, textBytes } from "./result-budget.js";
 import {
@@ -444,6 +445,8 @@ export interface OwnershipLedger {
   recordIntent(executionId: string, deadlineAt: string, options?: LedgerIntentOptions): void;
   recordSandbox(executionId: string, sandboxId: string): void;
   recordDelegations?(executionId: string, delegations: readonly LedgerDelegation[]): void;
+  /** Persist release-monitor evidence and deadline; as `OwnershipStore.recordRelease` does. */
+  recordRelease?(executionId: string, release: LedgerRelease): void;
   recordRetiring(executionId: string): void;
   recordCleanupFailure(executionId: string, reason: string): void;
   remove(executionId: string): void;
@@ -492,6 +495,14 @@ export interface ManagerDependencies {
   taskPinWindowMs?: number;
   /** Most tasks outstanding (working or pinned) at once; a call beyond it answers inline. Defaults to 64. */
   taskLimit?: number;
+  /**
+   * Ledger entries left by earlier servers. Serverless entries whose
+   * `releaseCheckUntil` is still in the future are handed to the release
+   * monitor with reason `restart` instead of a single startup attempt.
+   */
+  inheritedReleases?: readonly LedgerEntry[];
+  /** Release monitor timing overrides, for tests; production uses the defaults in `checkout-release.ts`. */
+  releaseTiming?: Partial<ReleaseTiming>;
 }
 
 export const OWNER_LABEL = "goodfoot-archil-mcp-owner";

@@ -42,6 +42,18 @@ export interface LedgerIntentOptions {
   route?: "serverless" | "dedicated";
   /** Canonical workspace paths this execution checked out. */
   checkoutPaths?: readonly string[];
+  /** When release checking would stop if this server died mid-run: `deadlineAt + 60 s + 20 min`, ISO 8601. */
+  releaseCheckUntil?: string;
+}
+
+/** What the release monitor persists for one execution, so a later start keeps checking it. */
+export interface LedgerRelease {
+  /** Client IDs evidence ties to the execution: observed delegation clients and a failed start's requester. */
+  ownedClientIds: readonly string[];
+  /** The ending that enrolled the execution, such as `exit` or `start_failure`. */
+  releaseReason: string;
+  /** When release checking stops, ISO 8601. */
+  releaseCheckUntil: string;
 }
 
 export interface LedgerEntry {
@@ -57,6 +69,16 @@ export interface LedgerEntry {
   cleanupAttempts: number;
   lastCleanupError: string | null;
   updatedAt: string;
+  /** Client IDs evidence ties to the execution; absent means no evidence. */
+  ownedClientIds?: string[];
+  /** The ending that enrolled the execution for release checking; absent or null before one. */
+  releaseReason?: string | null;
+  /**
+   * When release checking stops, ISO 8601. Absent or null means no deadline: a
+   * later start makes a single cleanup attempt, as for a ledger written before
+   * release checking existed.
+   */
+  releaseCheckUntil?: string | null;
 }
 
 /** The control endpoint, region and disk whose sandboxes the ledger describes. */
@@ -183,6 +205,17 @@ export class OwnershipStore {
     this.update(executionId, {
       delegations: delegations.map((delegation) => ({ clientId: delegation.clientId, inodeId: delegation.inodeId })),
     });
+  }
+
+  /**
+   * Persist the release monitor's evidence and deadline for an execution.
+   *
+   * @param executionId - Execution whose entry is updated; an unknown ID is ignored
+   * @param release - Owned client IDs, the enrolling ending and the checking deadline
+   * @throws {Error} Always, until release persistence is implemented
+   */
+  recordRelease(executionId: string, release: LedgerRelease): void {
+    throw new Error(`Not implemented: recordRelease(${executionId}, ${release.releaseReason})`);
   }
 
   recordRetiring(executionId: string): void {

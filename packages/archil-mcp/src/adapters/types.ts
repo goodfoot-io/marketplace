@@ -133,13 +133,21 @@ export interface DedicatedBackend {
 /** A provider failure classified for the public error contract. */
 export class ProviderError extends Error {
   override readonly name = "ProviderError";
+  /**
+   * The decimal `ClientIdV1(…)` of the client whose checkout request a
+   * conflict error names, which `listDelegations()` reports as `clientId`;
+   * undefined when the message names none.
+   */
+  readonly requesterClientId: string | undefined;
 
   constructor(
     readonly kind: "rejected" | "unavailable" | "notFound" | "transport" | "conflict" | "invalid",
     message: string,
     readonly status: number | null = null,
+    options: { requesterClientId?: string } = {},
   ) {
     super(message);
+    this.requesterClientId = options.requesterClientId;
   }
 }
 

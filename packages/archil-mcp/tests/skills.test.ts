@@ -529,6 +529,7 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
   const list = (overrides: Partial<ListInput>): ListInput => ({
     includeCompleted: true,
     includeServerInfo: false,
+    includeCheckouts: false,
     limit: 100,
     verbose: false,
     ...overrides,
@@ -806,7 +807,7 @@ describe("the manual", () => {
   it("teaches the shipped write guard: the Content MD5 as expectedEtag on both write tools, kept on refusal", () => {
     const keys = (tool: ToolName) =>
       Object.keys((z.toJSONSchema(SCHEMAS[tool], { io: "input" }) as { properties?: object }).properties ?? {}).sort();
-    expect(keys("write_file")).toEqual(["content", "encoding", "expectedEtag", "mode", "path"]);
+    expect(keys("write_file")).toEqual(["checkoutWaitSeconds", "content", "encoding", "expectedEtag", "mode", "path"]);
     expect(keys("edit_file")).toContain("expectedEtag");
     expect(all).toMatch(/write_file \{[^}\n]*"expectedEtag"/u);
     expect(all).toMatch(/edit_file \{[^\n]*"expectedEtag"/u);

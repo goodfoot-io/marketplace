@@ -22,6 +22,7 @@ import { DomainError } from "./errors.js";
 import { compileGlob } from "./glob.js";
 import { Grep, type GrepState } from "./grep.js";
 import { type LinePage, LinePager } from "./line-pages.js";
+import type { Logger } from "./logging.js";
 import { md5Hex, type ObjectClient, type OperationBudget } from "./object-client.js";
 import { absoluteFromKey, isReserved, resolveWorkspacePath, type WorkspacePath } from "./paths.js";
 import {
@@ -110,6 +111,10 @@ const SCRIPT_MODE = 0o755;
 export interface FileToolOptions {
   continuation?: { maxTokens: number; maxBytes: number; idleMs: number };
   now?: () => number;
+  /** Receives `file.conflict_wait` when a write waited behind a checkout. */
+  logger?: Logger;
+  /** Sleep between conflict retries; defaults to a timer that the request's signal cancels. For tests. */
+  sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>;
 }
 
 export class FileTools {
@@ -221,16 +226,22 @@ export class FileTools {
    * @param input.encoding - How `content` is encoded
    * @param input.mode - Permission bits for the written file
    * @param input.expectedEtag - Content MD5 the file must still have; omitted writes unguarded
+   * @param input.checkoutWaitSeconds - How long to retry while a checkout holds the path; 0 or omitted fails at once
+   * @param _signal - The request's cancellation, which will stop a conflict wait; not used yet
    * @returns The written file's path, size, mode, ETag and content MD5
    * @throws {DomainError} FILE_CHANGED, FILE_TOO_LARGE, INVALID_ARGUMENT, INVALID_ENCODING, IS_DIRECTORY, or a write failure
    */
-  async writeFile(input: {
-    path: string;
-    content: string;
-    encoding: "utf8" | "base64";
-    mode: number;
-    expectedEtag?: string | undefined;
-  }): Promise<Record<string, unknown>> {
+  async writeFile(
+    input: {
+      path: string;
+      content: string;
+      encoding: "utf8" | "base64";
+      mode: number;
+      expectedEtag?: string | undefined;
+      checkoutWaitSeconds?: number | undefined;
+    },
+    _signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const bytes = decodeContent(input.content, input.encoding);
     if (bytes.byteLength > this.limits.fileBytes)
@@ -264,15 +275,21 @@ export class FileTools {
    * @param input.edits - Replacements applied in order, all or nothing
    * @param input.expectedEtag - Content MD5 the file must still have; omitted edits unguarded
    * @param input.mode - Permission bits for the rewritten file
+   * @param input.checkoutWaitSeconds - How long to retry while a checkout holds the path; 0 or omitted fails at once
+   * @param _signal - The request's cancellation, which will stop a conflict wait; not used yet
    * @returns The written file's path, size, mode, ETag and content MD5, the replacement count and the changed line ranges
    * @throws {DomainError} FILE_CHANGED, EDIT_NO_MATCH, EDIT_AMBIGUOUS, INVALID_ARGUMENT, INVALID_ENCODING, FILE_TOO_LARGE, NOT_FOUND, IS_DIRECTORY, or a write failure
    */
-  async editFile(input: {
-    path: string;
-    edits: readonly TextEdit[];
-    expectedEtag?: string | undefined;
-    mode?: number | undefined;
-  }): Promise<Record<string, unknown>> {
+  async editFile(
+    input: {
+      path: string;
+      edits: readonly TextEdit[];
+      expectedEtag?: string | undefined;
+      mode?: number | undefined;
+      checkoutWaitSeconds?: number | undefined;
+    },
+    _signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
     const path = writablePath(input.path);
     const expected = input.expectedEtag === undefined ? undefined : guardValue(input.expectedEtag);
     const budget = this.objects.budget();

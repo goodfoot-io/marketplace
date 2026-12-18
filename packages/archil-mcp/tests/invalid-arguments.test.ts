@@ -208,7 +208,9 @@ describe("argument guide", () => {
     const output = guide("edit_file", { path: "a", edits: [{ old_string: "a", new_string: "b" }] });
     expect(output.message).toContain('edits.0: unknown key "old_string" (did you mean "oldText"?)');
     expect(output.message).toContain('edits.0: unknown key "new_string" (did you mean "newText"?)');
-    expect(output.message).toContain("edit_file accepts: path (required), edits (required), expectedEtag, mode.");
+    expect(output.message).toContain(
+      "edit_file accepts: path (required), edits (required), expectedEtag, mode, checkoutWaitSeconds.",
+    );
     expect(output.message).toContain("Each edits item accepts: oldText (required), newText (required), replaceAll.");
     expectWhole("edit_file", output);
   });

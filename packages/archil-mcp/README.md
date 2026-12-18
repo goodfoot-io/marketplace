@@ -479,12 +479,13 @@ A page fits the result byte budget; when the result ends with `Continue with con
 
 **Description** sent to the model, with title "List executions" (read-only, non-destructive, idempotent):
 
-> List executions with status, exit code, output size and timing; includeServerInfo adds defaults, limits and the contract version.
+> List executions with status, exit code, output size, timing and checkout hold; includeServerInfo adds defaults, limits and the contract version; includeCheckouts adds every checkout hold on the disk and its holder.
 
 | Parameter | Type | Required / default | Description |
 |---|---|---|---|
 | `includeCompleted` | boolean | `false` | Include recently completed executions. |
 | `includeServerInfo` | boolean | `false` | Include server defaults, capabilities and limits. |
+| `includeCheckouts` | boolean | `false` | Include every checkout hold Archil lists on the disk: path, state (active, pending or orphaned) and holder, an execution of this server or another client. A failed listing is reported as unavailable, never as no holds. |
 | `operationId` | string, 1–128 chars | — | Retry ID to look up, including completed results; not found does not prove the command never ran. |
 | `limit` | integer, 1–100 | `100` | Maximum execution records to return. |
 | `continuationToken` | string, 1–4,096 chars | — | Previous page token; repeat all other arguments unchanged. |
@@ -537,6 +538,7 @@ The object API does not wait for commands that have the file open. A running com
 | `encoding` | `"utf8"` or `"base64"` | `"utf8"` | Content encoding. |
 | `mode` | integer, 0–511 | `420` | Unix permission bits in decimal (420 = 0644, 493 = 0755); existing permissions are not preserved. |
 | `expectedEtag` | string, 1–256 chars | — | The Content MD5 that read_file, write_file or edit_file last reported for this file, not its ETag, which can be stale. If the content changed since or the file is gone, the call fails with FILE_CHANGED and nothing is written: read it again and retry with the Content MD5 it reports. Retrying with the same value after WRITE_NOT_APPLIED or OUTCOME_UNKNOWN is safe. There is no conditional write, so another client's write landing just before this one, or after a resend whose first attempt lands late, is overwritten. |
+| `checkoutWaitSeconds` | integer, 0–50 | `0` | Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. Each retry reads the file again, so expectedEtag is checked against the content the holder left. Without expectedEtag a write that waits overwrites whatever the holder wrote; pass expectedEtag to keep it. |
 
 ### `edit_file`
 
@@ -556,6 +558,7 @@ A path that passes through a symbolic link in a parent directory is not followed
 | `edits` | array | **required** | Replacements applied in order; each matches the text left by the previous. |
 | `expectedEtag` | string, 1–256 chars | — | The Content MD5 that read_file, write_file or edit_file last reported for this file, not its ETag, which can be stale. If the content changed since or the file is gone, the call fails with FILE_CHANGED and nothing is written: read it again and retry with the Content MD5 it reports. Retrying with the same value after WRITE_NOT_APPLIED or OUTCOME_UNKNOWN is safe. There is no conditional write, so another client's write landing just before this one, or after a resend whose first attempt lands late, is overwritten. |
 | `mode` | integer, 0–511 | — | Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644. |
+| `checkoutWaitSeconds` | integer, 0–50 | `0` | Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. Each retry reads the file again, so expectedEtag and the edits are checked against the content the holder left. Pass expectedEtag to refuse if the holder changed the file. |
 
 ### `list_files`
 
