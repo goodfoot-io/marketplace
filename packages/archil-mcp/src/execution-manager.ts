@@ -248,6 +248,12 @@ export type StopReason = "user" | "timeout" | "shutdown" | "interrupted";
 type CleanupStatus = "notRequired" | "notRequested" | "inProgress" | "confirmed" | "unverified" | "failed";
 type DurabilityStatus = "pending" | "confirmed" | "notApplicable" | "unverified" | "failed";
 type DeliveryStatus = "queued" | "handedOff" | "failed" | "indeterminate";
+/**
+ * Whether a stop reached the command: `delivered` when the provider accepted
+ * the kill or the environment was retired, `failed` when sending it failed,
+ * `notDelivered` when there was no live connection to send it on.
+ */
+type StopDelivery = "delivered" | "notDelivered" | "failed";
 
 interface WriteRecord {
   writeId: string;
@@ -346,6 +352,8 @@ interface ExecutionRecord {
   process: RemoteProcess | null;
   sandbox: DedicatedSandbox | null;
   stopRequested: StopReason | null;
+  /** Whether the requested stop reached the command; null until it is sent, and for a finished execution. */
+  stopDelivery: StopDelivery | null;
   /**
    * The kill sent to a serverless process, once one has been sent: resolves
    * true when the provider accepted it, false when sending it failed.
@@ -991,6 +999,7 @@ export class ExecutionManager {
       process: null,
       sandbox: null,
       stopRequested: null,
+      stopDelivery: null,
       kill: null,
       retirement: null,
       processDone,
@@ -1596,6 +1605,8 @@ export class ExecutionManager {
           "The execution was stopped before its command started.",
         );
         record.stopReason = record.stopRequested;
+        // The stop reached the environment: its command never launches, and it is retired now.
+        record.stopDelivery = "delivered";
         record.durability = { status: "notApplicable", detail: "The command never ran." };
         await this.retire(record);
         return;
@@ -1661,6 +1672,7 @@ export class ExecutionManager {
     if (left <= 0 || record.stopRequested !== null) {
       this.failStart(record, unstartedCode(record.stopRequested ?? "timeout"), "The command was not started.");
       record.stopReason = record.stopRequested ?? "timeout";
+      if (record.stopRequested !== null) record.stopDelivery = "delivered";
       record.durability = { status: "notApplicable", detail: "The command never ran." };
       await this.retire(record);
       return;
@@ -2189,6 +2201,8 @@ export class ExecutionManager {
   }
 
   private markUnknown(record: ExecutionRecord, detail: string): void {
+    // A stop still waiting to be sent has no connection left to go out on.
+    if (record.stopRequested !== null) record.stopDelivery ??= "notDelivered";
     record.status = "unknown";
     record.exitReason = detail;
     record.stdinClosed = true;
@@ -2368,12 +2382,16 @@ export class ExecutionManager {
    */
   private async stopServerless(record: ExecutionRecord, reason: StopReason): Promise<void> {
     record.stopRequested ??= reason;
+    // No provider endpoint cancels a serverless exec, so without its stream the stop cannot reach it.
+    if (record.status === "unknown") record.stopDelivery ??= "notDelivered";
     this.touch(record);
     const process = record.process;
     if (process === null || record.status !== "running") return;
     record.kill ??= process.kill().then(
       () => {
         record.lastContactAt = Date.now();
+        record.stopDelivery = "delivered";
+        this.touch(record);
         return true;
       },
       (error: unknown) => {
@@ -2381,6 +2399,8 @@ export class ExecutionManager {
           executionId: record.executionId,
           reason: errorMessage(error),
         });
+        record.stopDelivery = "failed";
+        this.touch(record);
         return false;
       },
     );
@@ -2425,18 +2445,23 @@ export class ExecutionManager {
 
   private async stopDedicated(record: ExecutionRecord, reason: StopReason): Promise<void> {
     record.stopRequested ??= reason;
+    // The provisioning loop applies a stop made before launch; one made after a lost launch has nothing to reach.
+    if (record.process === null && record.status === "unknown") record.stopDelivery ??= "notDelivered";
     this.touch(record);
     const process = record.process;
     if (process !== null && (record.status === "running" || record.status === "unknown")) {
       try {
         await process.kill();
         record.lastContactAt = Date.now();
+        record.stopDelivery = "delivered";
       } catch (error) {
         this.deps.logger.event("execution.kill_failed", {
           executionId: record.executionId,
           reason: errorMessage(error),
         });
+        record.stopDelivery ??= "failed";
       }
+      this.touch(record);
       await Promise.race([record.processDone, sleep(this.killSettleMs)]);
       if (record.status === "running") {
         // No exit frame arrived; stopping the environment ends the command.
@@ -2447,6 +2472,11 @@ export class ExecutionManager {
           }),
         );
         await this.retire(record);
+        // A stopped environment ends its command, whatever became of the kill; retirement changed the status.
+        if ((record.status as ExecutionStatus) === "exited") {
+          record.stopDelivery = "delivered";
+          this.touch(record);
+        }
       }
     }
   }
@@ -3339,7 +3369,10 @@ export class ExecutionManager {
     return {
       status: record.status,
       exitCode: record.exitCode,
-      ...(record.stopRequested === null ? {} : { stopRequested: record.stopRequested }),
+      // A stop is shown only once it is known whether it reached the command.
+      ...(record.stopRequested === null || record.stopDelivery === null
+        ? {}
+        : { stopRequested: record.stopRequested, stopDelivery: record.stopDelivery }),
       ...(record.stopReason === null ? {} : { stopReason: record.stopReason }),
       ...(this.timeoutReached(record) ? { timeoutReached: true } : {}),
       ...(record.startError === null ? {} : { startError: { ...record.startError } }),
@@ -3440,6 +3473,7 @@ export class ExecutionManager {
       timeoutSeconds: record.timeoutSeconds,
       timeoutReached: this.timeoutReached(record),
       stopRequested: record.stopRequested,
+      stopDelivery: record.stopDelivery,
       stopReason: record.stopReason,
       exitCode: record.exitCode,
       signal: null,

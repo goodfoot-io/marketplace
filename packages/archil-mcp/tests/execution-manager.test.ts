@@ -1412,6 +1412,7 @@ describe("listing", () => {
         status: "exited",
         exitCode: null,
         stopRequested: "user",
+        stopDelivery: "delivered",
         stopReason: "user",
         stdinOpen: false,
         elapsedSeconds: expect.any(Number),
@@ -3437,5 +3438,122 @@ describe("contact time", () => {
     };
     const started = (await h.manager.execCommand(execInput())) as Execution;
     expect(started).toMatchObject({ status: "unknown", lastContactAt: started.createdAt, elapsedSeconds: 0 });
+  });
+});
+
+describe("stop delivery", () => {
+  const stop = (
+    executionId: string,
+    overrides: Partial<Parameters<Harness["manager"]["terminateProcess"]>[0]> = {},
+  ): Parameters<Harness["manager"]["terminateProcess"]>[0] => ({
+    executionId,
+    waitSeconds: 2,
+    maxOutputBytes: 1024,
+    raw: false,
+    verbose: true,
+    ...overrides,
+  });
+
+  it("reports a serverless stop the provider accepted as delivered, in both forms", async () => {
+    const h = harness();
+    h.serverless.onStart = () => new FakeProcess().killDisconnects();
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    const stopped = await h.manager.terminateProcess(stop(started.executionId));
+    expect(stopped).toMatchObject({ status: "exited", stopRequested: "user", stopDelivery: "delivered" });
+    expect(OUTPUT_SCHEMAS.terminate_process.safeParse(stopped).success).toBe(true);
+    const compact = await h.manager.readProcess(read(started.executionId, { verbose: false }));
+    expect(compact).toMatchObject({ stopRequested: "user", stopDelivery: "delivered" });
+    expect(OUTPUT_SCHEMAS.read_process.safeParse(compact).success).toBe(true);
+  });
+
+  it("reports a kill the provider refused as failed", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    process.onKill = () => {
+      process.breakStream("Process is disconnected");
+      throw new ProviderError("transport", "socket closed");
+    };
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    expect(await h.manager.terminateProcess(stop(started.executionId))).toMatchObject({
+      status: "unknown",
+      stopRequested: "user",
+      stopDelivery: "failed",
+    });
+  });
+
+  it("reports a stop on an execution whose connection is lost as not delivered, and changes nothing", async () => {
+    const h = harness();
+    const process = new FakeProcess();
+    h.serverless.onStart = () => process;
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 1);
+    process.breakStream();
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).status === "unknown");
+    const stopped = await h.manager.terminateProcess(stop(started.executionId, { verbose: false }));
+    expect(stopped).toMatchObject({
+      status: "unknown",
+      stopRequested: "user",
+      stopDelivery: "notDelivered",
+      stopReason: "interrupted",
+    });
+    expect(process.killed).toBe(0);
+    expect(OUTPUT_SCHEMAS.terminate_process.safeParse(stopped).success).toBe(true);
+  });
+
+  it("leaves a finished execution without a delivery, and shows a queued stop only once it is sent", async () => {
+    const h = harness();
+    const done = (await h.manager.execCommand(execInput())) as Execution;
+    const finished = await h.manager.terminateProcess(stop(done.executionId));
+    expect(finished).toMatchObject({ status: "exited", stopRequested: null, stopDelivery: null });
+
+    const process = new FakeProcess().killDisconnects();
+    let release: (process: FakeProcess) => void = () => undefined;
+    h.serverless.onStart = () =>
+      new Promise<FakeProcess>((resolve) => {
+        release = resolve;
+      });
+    const started = (await h.manager.execCommand(execInput({ command: "sleep 30", stdin: true }))) as Execution;
+    await until(() => h.serverless.starts.length === 2);
+    const queued = await h.manager.terminateProcess(stop(started.executionId, { waitSeconds: 0 }));
+    expect(queued).toMatchObject({ status: "starting", stopRequested: "user", stopDelivery: null });
+    const compact = await h.manager.readProcess(read(started.executionId, { verbose: false }));
+    // A stop not yet sent is not shown as a stop.
+    expect(compact).not.toHaveProperty("stopRequested");
+    expect(compact).not.toHaveProperty("stopDelivery");
+    release(process);
+    expect(await settledRead(h, started.executionId)).toMatchObject({
+      status: "exited",
+      stopRequested: "user",
+      stopDelivery: "delivered",
+    });
+  });
+
+  it("reports a dedicated stop as delivered once the kill is accepted or the environment is retired", async () => {
+    const h = dedicatedHarness({ killSettleMs: 50 });
+    const process = new FakeProcess();
+    process.onKill = () => undefined;
+    h.dedicated.onCreate = (created) => {
+      created.onRun = () => process;
+    };
+    const started = (await h.manager.execCommand(execInput())) as Execution;
+    await until(
+      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
+    );
+    await h.manager.terminateProcess(stop(started.executionId, { waitSeconds: 0 }));
+    await until(async () => (await h.manager.readProcess(read(started.executionId))).stopDelivery === "delivered");
+
+    const provisioning = dedicatedHarness();
+    provisioning.dedicated.onCreate = (created) => {
+      created.pendingRefreshes = -1;
+    };
+    const waiting = (await provisioning.manager.execCommand(execInput())) as Execution;
+    expect(await provisioning.manager.terminateProcess(stop(waiting.executionId))).toMatchObject({
+      status: "failedToStart",
+      stopRequested: "user",
+      stopDelivery: "delivered",
+    });
   });
 });

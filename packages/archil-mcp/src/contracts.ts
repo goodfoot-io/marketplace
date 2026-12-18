@@ -672,6 +672,11 @@ export const SERVER_LIMIT_NAMES = [
 ] as const;
 const executionStatus = z.enum(["starting", "running", "exited", "failedToStart", "unknown"]);
 const stopReason = z.enum(["user", "timeout", "shutdown", "interrupted"]);
+const stopDelivery = z
+  .enum(["delivered", "notDelivered", "failed"])
+  .describe(
+    "Whether the requested stop reached the command: delivered (the provider accepted the kill, or the environment was retired), failed (sending it failed), or notDelivered (no live connection was left to send it on).",
+  );
 const outputStream = z.enum(["stdout", "stderr", "terminal"]);
 const cleanupState = z
   .object({
@@ -776,6 +781,7 @@ const compactState = {
       "The command's exit status, or null while it runs and after a stop. -1 means a signal ended the command, such as Ctrl-C sent to a terminal; the provider does not say which signal.",
     ),
   stopRequested: stopReason.optional(),
+  stopDelivery: stopDelivery.optional(),
   stopReason: stopReason.optional(),
   timeoutReached: z.literal(true).optional(),
   startError: startError.optional(),
@@ -880,6 +886,7 @@ const executionSummary = {
   timeoutSeconds: z.number().int(),
   timeoutReached: z.boolean(),
   stopRequested: stopReason.nullable(),
+  stopDelivery: stopDelivery.nullable(),
   stopReason: stopReason.nullable(),
   exitCode: z
     .number()
