@@ -119,12 +119,13 @@ test('editing a file loaded through createRequire changes the test file key', {
     return JSON.parse(output.trim().split('\n').pop() ?? '[]') as string[];
   };
   const first = await run();
-  expect(first).toHaveLength(3);
+  // Without globalSetup, pre-setup is skipped: post-setup and post-run keys only.
+  expect(first).toHaveLength(2);
   const unchanged = await run();
-  // An unchanged run reuses the record: pre-setup and post-setup keys only.
-  expect(unchanged).toEqual([first[1], first[1]]);
+  // An unchanged run reuses the record: post-setup key only.
+  expect(unchanged).toEqual([first[0]]);
   writeFileSync(path.join(root, 'data.json'), '{"value":2}');
   const edited = await run();
-  expect(edited[0]).not.toBe(first[1]);
-  expect(edited).toHaveLength(3);
+  expect(edited[0]).not.toBe(first[0]);
+  expect(edited).toHaveLength(2);
 });

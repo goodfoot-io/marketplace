@@ -18,11 +18,18 @@ import { pendingTestFiles, publishPlan } from '../src/plan.ts';
  * @returns Minimal current project fields observed by the reporter.
  */
 function fakeProject(): TestProject {
-  return { name: 'fixture', config: { provide: { goodfootCacheInputs: { fallback: [] } } } } as unknown as TestProject;
+  return {
+    name: 'fixture',
+    config: { globalSetup: ['./setup.mjs'], provide: { goodfootCacheInputs: { fallback: [] } } }
+  } as unknown as TestProject;
 }
 
 function fakeVitest(root: string, config: string, onClose: (callback: () => Promise<void>) => void): Vitest {
-  return { config: { root, config, reporters: [], watch: false }, onClose } as unknown as Vitest;
+  return {
+    config: { root, config, reporters: [], watch: false },
+    getRootProject: () => ({ config: { globalSetup: [] } }),
+    onClose
+  } as unknown as Vitest;
 }
 
 function fakeSpecification(project: TestProject, moduleId: string): TestSpecification {

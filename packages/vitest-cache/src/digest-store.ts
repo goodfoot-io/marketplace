@@ -425,6 +425,7 @@ export class DigestStore {
   readonly pendingFiles = new Map<string, Promise<string>>();
   readonly pendingTrees = new Map<string, Promise<string>>();
   readonly treeSnapshots: Map<string, TreeSnapshot>;
+  readonly fileDigests: Map<string, DigestRecord>;
   readonly stats = { reused: 0, computed: 0, bytesRead: 0, filesStatted: 0, directoriesRead: 0 };
   /** Runtime-retained tree records and project packs; null keeps individual records only. */
   readonly index: TreeIndex | null;
@@ -440,20 +441,27 @@ export class DigestStore {
   /**
    * Create phase-scoped digest observations with optional persistent records.
    * @param folder - Persistent record folder, or null for memory-only records.
-   * @param root0 - Optional shared tree metadata snapshots requiring verification.
+   * @param root0 - Optional shared tree metadata snapshots and in-process file records requiring verification.
    * @param root0.treeSnapshots - Earlier phase snapshots, revalidated before reuse.
    * @param root0.index - Runtime-retained tree records and packs for this persistent folder.
+   * @param root0.fileDigests - Earlier phase file records, revalidated against fresh stat metadata before reuse.
    */
   constructor(
     folder: string | null,
     {
       treeSnapshots = new Map(),
-      index = null
-    }: { treeSnapshots?: Map<string, TreeSnapshot>; index?: TreeIndex | null } = {}
+      index = null,
+      fileDigests = new Map()
+    }: {
+      treeSnapshots?: Map<string, TreeSnapshot>;
+      index?: TreeIndex | null;
+      fileDigests?: Map<string, DigestRecord>;
+    } = {}
   ) {
     this.folder = folder ?? null;
     this.memory = this.folder === null ? new Map() : null;
     this.treeSnapshots = treeSnapshots;
+    this.fileDigests = fileDigests;
     this.index = this.folder === null ? null : index;
   }
 
@@ -565,9 +573,14 @@ export class DigestStore {
     if (!finalStat.isFile()) throw new Error(`unsupported digest input: ${key}`);
     const signature = digest(JSON.stringify(members));
     const id = recordId('file', key);
-    const record = await profileSpan('file.recordRead', () => this.readRecord(id), 'concurrent');
+    const known = this.fileDigests.get(key);
+    const record =
+      known && reusable(known, members, signature)
+        ? known
+        : await profileSpan('file.recordRead', () => this.readRecord(id), 'concurrent');
     if (reusable(record, members, signature)) {
       this.stats.reused++;
+      this.fileDigests.set(key, record);
       this.fileMemo.set(key, record.digest);
       return record.digest;
     }
@@ -577,13 +590,15 @@ export class DigestStore {
     await hashFileAsync(finalPath, finalStat, hash, this.stats);
     const value = hash.digest('hex');
     this.stats.computed++;
-    await this.writeRecord(id, {
+    const fresh: DigestRecord = {
       schema: schemaVersion,
       path: key,
       signature,
       digest: value,
       recordedAtNs: String(nowNs())
-    });
+    };
+    await this.writeRecord(id, fresh);
+    this.fileDigests.set(key, fresh);
     this.fileMemo.set(key, value);
     return value;
   }

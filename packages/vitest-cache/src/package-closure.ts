@@ -8,6 +8,7 @@ import type fs from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import path from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import type { ToolchainIdentity } from './contract.ts';
 import { type DigestStore, nowNs, racyWindowNs } from './digest-store.ts';
 import { errnoCode } from './errors.ts';
 import { batchedMap, lstatMetadata, physicalPath } from './filesystem-batch.ts';
@@ -92,6 +93,14 @@ function digest(value: string) {
 
 function canonicalLocator(locator: string) {
   return locator.replace(/@virtual:[^#]+#/, '@');
+}
+
+function isLockfileImmutable(underlying: string, lockSource: string) {
+  const protocolIndex = underlying.lastIndexOf('@');
+  if (protocolIndex === -1) return false;
+  const resolution = underlying.slice(protocolIndex + 1);
+  if (/^(?:workspace|portal|link|file|exec):/.test(resolution)) return false;
+  return /^\s+checksum:\s+\S+/m.test(lockSource);
 }
 
 function within(parent: string, child: string) {
@@ -361,8 +370,9 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
     return [...new Set(await batchedMap(resolvedPaths, resolvedRoot))].sort();
   }
 
-  async function node(directory: string): Promise<PackageNode> {
-    let record = nodes.get(directory);
+  async function node(directory: string, identityMode: ToolchainIdentity): Promise<PackageNode> {
+    const cacheKey = `${identityMode}\0${directory}`;
+    let record = nodes.get(cacheKey);
     if (record) return record;
     const { locations, entries } = await state();
     const locator = locations.get(directory);
@@ -373,13 +383,25 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
     const underlying = canonicalLocator(locator);
     const lock = entries.get(locator) ?? entries.get(underlying);
     if (!lock) throw new Error(`installed package missing exact Yarn lock entry: ${directory}`);
-    // The tree is verified first so its fresh `package.json` observation can authorize stored declarations.
-    const content = await profileSpan('closure.tree', () => store.treeDigest(directory), 'concurrent');
-    const declarations = await profileSpan(
-      'closure.manifest',
-      () => store.manifestDeclarations(directory, manifestDeclarations),
-      'concurrent'
-    );
+    lock.description ??= lockDigest(lock.source);
+    let content: string;
+    let declarations: Map<string, string>;
+    if (identityMode === 'lockfile' && isLockfileImmutable(underlying, lock.source)) {
+      content = `lockfile:${lock.description}`;
+      declarations = await profileSpan(
+        'closure.manifest',
+        () => manifestDeclarations(path.join(directory, 'package.json')),
+        'concurrent'
+      );
+    } else {
+      // The tree is verified first so its fresh `package.json` observation can authorize stored declarations.
+      content = await profileSpan('closure.tree', () => store.treeDigest(directory), 'concurrent');
+      declarations = await profileSpan(
+        'closure.manifest',
+        () => store.manifestDeclarations(directory, manifestDeclarations),
+        'concurrent'
+      );
+    }
     // Yarn packageExtensions and virtual peer contexts are represented in the
     // lock entry, even when the published manifest omits the added dependency.
     for (const dependency of lock.dependencies) {
@@ -400,7 +422,6 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       edges.push([name, kind, targetLocator === undefined ? null : canonicalLocator(targetLocator)]);
       if (target) dependsOn.push(target);
     }
-    lock.description ??= lockDigest(lock.source);
     record = {
       locator: underlying,
       lock: lock.description,
@@ -408,7 +429,7 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       edges,
       dependsOn
     };
-    nodes.set(directory, record);
+    nodes.set(cacheKey, record);
     profileCount('closure.packages');
     return record;
   }
@@ -419,10 +440,16 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
    * @param resolvedPaths - Resolved imported installed member paths.
    * @param toolchainSpecifiers - Additional installed runner/toolchain specifiers.
    * @param toolchainRoot - Consuming project's directory for Node package resolution.
+   * @param identityMode - Whether immutable registry packages are fingerprinted by full tree bytes (`'content'`) or lockfile checksum (`'lockfile'`).
    * @returns Canonical complete closure digest after bounded per-directory yields; completed results are phase-reused.
    * @throws For invalid toolchain input, missing required dependency or invalid installation/content evidence.
    */
-  async function closure(resolvedPaths: string[], toolchainSpecifiers: string[], toolchainRoot: string) {
+  async function closure(
+    resolvedPaths: string[],
+    toolchainSpecifiers: string[],
+    toolchainRoot: string,
+    identityMode: ToolchainIdentity = 'content'
+  ) {
     if (!Array.isArray(toolchainSpecifiers)) throw new Error('toolchainSpecifiers must be an array');
     const { locations } = await profileSpan('closure.state', () => state());
     const starts = new Set(await profileSpan('closure.packageRoots', () => packageRoots(resolvedPaths)));
@@ -431,7 +458,7 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       if (!directory) throw new Error(`missing test toolchain package: ${name}`);
       starts.add(directory);
     }
-    const key = `${[...starts].sort().join('\0')}\u0001${[...toolchainSpecifiers].sort().join('\0')}`;
+    const key = `${[...starts].sort().join('\0')}\u0001${[...toolchainSpecifiers].sort().join('\0')}\u0001${identityMode}`;
     let value = closures.get(key);
     profileCount('closure.calls');
     if (value) {
@@ -439,10 +466,9 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       return value;
     }
     profileCount('closure.logicalRoots', starts.size);
-    let expanded = new Set<string>();
+    const treeDigested = new Set<string>();
     const expanding = profileSpan('closure.expand', async () => {
       const visited = new Set<string>();
-      expanded = visited;
       const items: string[] = [];
       // Expand the dependency graph a frontier at a time: independent packages verify concurrently,
       // bounded by the shared filesystem limits, and the sorted item list keeps the digest order-free.
@@ -453,10 +479,12 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
         // Fresh installed-package hashes can delay Vitest's pool worker stop acknowledgements.
         // Let their IPC callbacks run between frontiers.
         await setImmediate();
-        const settled = await Promise.allSettled(fresh.map((directory) => node(directory)));
-        for (const result of settled) {
+        const settled = await Promise.allSettled(fresh.map((directory) => node(directory, identityMode)));
+        for (const [index, result] of settled.entries()) {
           if (result.status === 'rejected') throw result.reason;
           const record = result.value;
+          const directory = fresh[index];
+          if (directory !== undefined && !record.content.startsWith('lockfile:')) treeDigested.add(directory);
           items.push(
             JSON.stringify({ locator: record.locator, lock: record.lock, content: record.content, edges: record.edges })
           );
@@ -467,7 +495,7 @@ export function createPackagePhase(repositoryRoot: string, store: DigestStore) {
       return items;
     });
     const items = await expanding;
-    store.reachTrees(expanded);
+    store.reachTrees(treeDigested);
     value = profileSpanSync('closure.finalHash', () => {
       const hash = createHash('sha256');
       hash.update('vitest-installed-package-closure-v2\0');

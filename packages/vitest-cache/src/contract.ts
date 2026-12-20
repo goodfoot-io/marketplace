@@ -13,8 +13,12 @@ const KEYS = new Set([
   'dynamicImports',
   'sharedStateHygiene',
   'hostImportAliases',
+  'toolchainIdentity',
   ...SCOPED
 ]);
+
+/** How installed immutable registry packages in the dependency/toolchain closure are fingerprinted. */
+export type ToolchainIdentity = 'content' | 'lockfile';
 
 /** Additional declared inputs selected for all tests, an exact project or one repository-relative test file. */
 export type Scoped = { all?: string[]; projects?: Record<string, string[]>; files?: Record<string, string[]> };
@@ -34,6 +38,7 @@ export type CacheContract = {
   hostRoots?: Scoped;
   wrangler?: Scoped;
   toolchain?: Scoped;
+  toolchainIdentity?: ToolchainIdentity;
   executables?: Scoped;
 };
 /** Sole explicit nonempty reason preventing content-result reuse for live or measured suites. */
@@ -131,6 +136,11 @@ export function validateContract(contract: unknown): CacheContract | UncachedCon
   }
   if (fields.toolchain !== undefined)
     scoped(fields.toolchain, 'toolchain', (value, context) => strings(value, context));
+  if (fields.toolchainIdentity !== undefined) {
+    if (fields.toolchainIdentity !== 'content' && fields.toolchainIdentity !== 'lockfile') {
+      throw new Error('invalid test cache contract: toolchainIdentity must be "content" or "lockfile"');
+    }
+  }
   if (fields.executables !== undefined) {
     scoped(fields.executables, 'executables', (value, context) => strings(value, context, /^[a-zA-Z0-9._+-]+$/));
   }

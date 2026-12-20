@@ -7,7 +7,7 @@ import fs from 'node:fs';
 /** Maximum number of outstanding metadata operations in one batch. */
 export const filesystemBatchSize = 32;
 /** Maximum concurrent content descriptors; streamed hashes use at-most-1-MiB buffers. */
-export const filesystemStreamLimit = 4;
+export const filesystemStreamLimit = 16;
 
 /** A first-in, first-out counting limit for one kind of filesystem work. */
 class Limit {

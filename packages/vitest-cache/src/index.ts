@@ -711,7 +711,8 @@ async function keyFor(phase: Phase, specification: TestSpecification): Promise<K
           phase.fingerprint,
           [...externals, ...host.externalPaths, ...setup.externalPaths, ...test.externalPaths],
           [...toolchain].sort(),
-          project.config.root
+          project.config.root,
+          contract.toolchainIdentity ?? 'content'
         ),
       'concurrent'
     )
@@ -949,13 +950,20 @@ export class ContentCacheReporter implements Reporter {
     }
     sessions.set(ctx, session);
     // Decide which projects need global setup before Vitest runs it.
+    // When no global setup is configured on the root project or any selected project,
+    // nothing can run between pre-setup and post-setup, so skip the pre-setup pass entirely.
+    const rootHasGlobalSetup = (ctx.getRootProject().config.globalSetup ?? []).length > 0;
     const selected = await shardOf(ctx, [...specifications]);
+    const plannedSpecs = rootHasGlobalSetup
+      ? selected
+      : selected.filter((specification) => (specification.project.config.globalSetup ?? []).length > 0);
+    if (!plannedSpecs.length) return;
     session.selection = await selectionFor(session, selected);
     const plan: Plan = { all: [], projects: new Map() };
     const phase = new Phase(session, 'pre-setup');
     try {
       const keyed: { specification: TestSpecification; identity: string; entry: KeyEntry | null }[] = [];
-      for (const specification of selected) {
+      for (const specification of plannedSpecs) {
         const identity = identityOf(
           specification.project.name,
           await relativeInput(session.top, specification.moduleId)

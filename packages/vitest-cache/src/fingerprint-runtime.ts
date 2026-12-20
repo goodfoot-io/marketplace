@@ -11,7 +11,8 @@
 import { writeFile } from 'node:fs/promises';
 import inspector from 'node:inspector/promises';
 import path from 'node:path';
-import { DigestStore, type TreeSnapshot } from './digest-store.ts';
+import type { ToolchainIdentity } from './contract.ts';
+import { type DigestRecord, DigestStore, type TreeSnapshot } from './digest-store.ts';
 import { physicalPath } from './filesystem-batch.ts';
 import { canonicalDigest, FingerprintPhase, inputsDigest } from './fingerprint.ts';
 import { profileCount, profileSpan } from './profile.ts';
@@ -56,6 +57,7 @@ type Role = 'local' | 'closure';
 class RoleState {
   readonly phases = new Map<number, FingerprintPhase>();
   readonly snapshots = new Map<string, TreeSnapshot>();
+  readonly fileDigests = new Map<string, DigestRecord>();
   readonly indexes = new Map<string, TreeIndex>();
   tail: Promise<void> = Promise.resolve();
 
@@ -68,7 +70,7 @@ class RoleState {
         this.indexes.set(folder, index);
       }
       phase = new FingerprintPhase(await physicalPath(root), {
-        store: new DigestStore(folder, { treeSnapshots: this.snapshots, index })
+        store: new DigestStore(folder, { treeSnapshots: this.snapshots, index, fileDigests: this.fileDigests })
       });
       this.phases.set(serial, phase);
     }
@@ -215,10 +217,17 @@ export class FingerprintRuntime {
    * @param paths - Resolved external imported paths.
    * @param toolchain - Required installed package specifiers.
    * @param toolchainRoot - Project directory for package resolution.
+   * @param identityMode - Whether immutable registry packages are fingerprinted by full tree bytes (`'content'`) or lockfile checksum (`'lockfile'`).
    * @returns Canonical installed closure component.
    * @throws Invalid installations or filesystem guards.
    */
-  closure(phase: number, paths: string[], toolchain: string[], toolchainRoot: string): Promise<string> {
+  closure(
+    phase: number,
+    paths: string[],
+    toolchain: string[],
+    toolchainRoot: string,
+    identityMode: ToolchainIdentity = 'content'
+  ): Promise<string> {
     return this.admit('closure', phase, async (state) => {
       const observed = await state.phase(phase, this.root, this.folder);
       const index = observed.store.index;
@@ -227,7 +236,7 @@ export class FingerprintRuntime {
       const [pack] = await Promise.all([index ? index.usePack(toolchainRoot) : null, packages.prepare()]);
       observed.store.activePack = pack;
       try {
-        return await packages.closure(paths, toolchain, toolchainRoot);
+        return await packages.closure(paths, toolchain, toolchainRoot, identityMode);
       } finally {
         observed.store.activePack = null;
       }
