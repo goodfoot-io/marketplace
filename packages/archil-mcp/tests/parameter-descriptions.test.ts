@@ -11,7 +11,6 @@
 
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { MAX_TIMEOUT_SECONDS } from "../src/config-file.js";
 import {
   buildInputSchemas,
   MAX_WAIT_SECONDS,
@@ -61,7 +60,7 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   [
     "exec_command",
     "timeoutSeconds",
-    ["defaults to 300", `At most ${MAX_TIMEOUT_SECONDS}`, "split", "fsync", "output so far is kept"],
+    ["defaults to 300", "no maximum", "Archil's error", "fsync", "output so far is kept"],
   ],
   ["exec_command", "vcpuCount", ["defaults to 2", "independent", "memSizeMib"]],
   ["exec_command", "memSizeMib", ["defaults to 4096", "independent", "vcpuCount"]],

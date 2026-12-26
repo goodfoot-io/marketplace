@@ -1,8 +1,7 @@
-packages/archil-mcp/docs/results.md#L22-L39 rk64:feeb105ab0a45068
-packages/archil-mcp/docs/results.md#L39-L310 rk64:d479d64b0a89fc6b
+packages/archil-mcp/docs/results.md#L22-L310 rk64:5c6c53c6b0216332
 packages/archil-mcp/docs/results.md#L312-L531 rk64:214ee62743d00e38
 packages/archil-mcp/docs/results.md#L585-L634 rk64:766acfacbe9260f5
-packages/archil-mcp/scripts/docs/guide.ts rk64:5a7713aa6d828c65
+packages/archil-mcp/scripts/docs/guide.ts rk64:a2174aaf9969d4fe
 packages/archil-mcp/src/response-text.ts rk64:19f93059c42795d3
 packages/archil-mcp/src/tool-result.ts#L38-L75 rk64:47e18aa6dbce1f89
 packages/archil-mcp/tests/live/plain-text.ts rk64:c60c11de6ac63840

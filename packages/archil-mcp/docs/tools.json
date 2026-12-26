@@ -62,10 +62,10 @@
           },
           "timeoutSeconds": {
             "default": 120,
-            "description": "Time budget in seconds, including environment startup and checkout wait; defaults to 120. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. At most 1800: split longer work into commands that save their progress on the disk.",
+            "description": "Time budget in seconds, including environment startup and checkout wait; defaults to 120. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. This server sets no maximum: a budget Archil does not accept fails the start with Archil's error.",
             "type": "integer",
             "minimum": 1,
-            "maximum": 1800
+            "maximum": 9007199254740991
           },
           "checkoutPaths": {
             "description": "Paths under /mnt/archil (or relative to it) held exclusively while the command runs; each must already exist, so create it in an earlier call. A read-only command needs one only for speed. While held, other executions' writes beneath fail with EROFS (a hold, not a read-only disk), and your write_file and edit_file with DELEGATION_CONFLICT. A git write in a linked worktree also writes the main repository's .git/worktrees/<name>/. A command that ends on its own has its writes committed once its result is final, unless its durability says otherwise; a stopped one may lose unflushed writes.",

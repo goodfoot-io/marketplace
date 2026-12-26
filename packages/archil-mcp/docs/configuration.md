@@ -155,7 +155,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `commandUser` | string | `--command-user` | `ARCHIL_MCP_COMMAND_USER` | `root` | yes | Account commands run as: root, or file-owner to run them as fileUid:fileGid, so files they create get the same owner as the file tools. file-owner needs fileUid and fileGid, and an image that starts commands as root and provides setpriv. |
 | `vcpuCount` | integer (1–32) | `--vcpu-count` | `ARCHIL_MCP_VCPU_COUNT` | `2` | yes | Virtual CPUs per execution. |
 | `memSizeMib` | integer (256–65536) | `--mem-size-mib` | `ARCHIL_MCP_MEM_SIZE_MIB` | `4096` | yes | Memory per execution in MiB. |
-| `timeoutSeconds` | integer (1–1800) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
+| `timeoutSeconds` | integer (at least 1) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
 | `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
 | `maxWaitSeconds` | integer (0–50) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `50` | yes | Longest wait for an observation in seconds. |
 | `resultBytes` | integer (4096–16777216) | `--result-bytes` | `ARCHIL_MCP_RESULT_BYTES` | `40000` | yes | Largest plain-text tool result in bytes; large results are paged losslessly below this size. |
@@ -353,13 +353,13 @@ To use a different image, set exactly one selector:
 |---|---|---|---|---|
 | vCPUs per execution | `--vcpu-count=<n>` | `ARCHIL_MCP_VCPU_COUNT` | 2 | 1–32 |
 | Memory per execution (MiB) | `--mem-size-mib=<n>` | `ARCHIL_MCP_MEM_SIZE_MIB` | 4096 | 256–65536 |
-| Default time budget (s) | `--timeout-seconds=<n>` | `ARCHIL_MCP_TIMEOUT_SECONDS` | 120 | 1–1800 |
+| Default time budget (s) | `--timeout-seconds=<n>` | `ARCHIL_MCP_TIMEOUT_SECONDS` | 120 | at least 1 |
 
 These are the defaults for `exec_command`'s `vcpuCount`, `memSizeMib` and `timeoutSeconds`. A call can override each one within the same range. The published tool schema shows the server's defaults.
 
 Every command, including one that takes input or a terminal, runs as an Archil serverless execution at the requested size and usually starts within half a second. Archil retires the environment, so `cleanup.status` is `notRequired`. Archil enforces the time budget, and `terminate_process` stops the command by closing its connection, which stops the command and its environment at once.
 
-A time budget is at most 1800 seconds. A longer one is refused, both as a setting and in a call: split the work into several commands that save their progress on the disk.
+The server passes the time budget to Archil without a limit of its own. If Archil does not accept it, the command reports `Failed to start` with Archil's message; Archil currently refuses a budget over 86,400 seconds. A default set too high is not caught at startup, only when a command starts.
 
 If Archil rejects a size, image or quota, the execution reports `failedToStart` with `PROVIDER_REJECTED` or `RESOURCE_UNAVAILABLE`. The server never reduces the size or switches routes. The server does not look up plan entitlements, so a size your plan does not allow shows up as Archil's rejection.
 
@@ -653,7 +653,7 @@ Guest runtime
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
                                 Environment ARCHIL_MCP_MEM_SIZE_MIB.
   --timeout-seconds=<n>         Default execution deadline in seconds
-                                (default 120, 1–1800).
+                                (default 120). Archil sets the longest it accepts.
                                 Environment ARCHIL_MCP_TIMEOUT_SECONDS.
 
   Choose one image selector. A CLI selection replaces both environment image

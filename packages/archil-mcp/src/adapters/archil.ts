@@ -202,6 +202,7 @@ const REFUSAL_RUNTIME_CODES: ReadonlySet<string> = new Set([
   "access_denied",
   "unauthorized",
   "forbidden",
+  "bad_request",
   "invalid_request",
   "invalid_argument",
   "invalid_arguments",

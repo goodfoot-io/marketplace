@@ -257,8 +257,17 @@ describe("config file contents", () => {
       const config = parseConfig(["--disk-id=d"], env, project);
       const field = spec.key as "vcpuCount";
       expect(config[field]).toBe(spec.default);
-      expect(() => parseConfig(["--disk-id=d", `${spec.flag}=${(spec.maximum ?? 0) + 1}`], env, project)).toThrow(
-        `${spec.flag} must be an integer from ${spec.minimum} to ${spec.maximum}.`,
+      const { maximum } = spec;
+      if (maximum === undefined) {
+        const large = parseConfig(["--disk-id=d", `${spec.flag}=${Number.MAX_SAFE_INTEGER}`], env, project);
+        expect(large[field]).toBe(Number.MAX_SAFE_INTEGER);
+        expect(() => parseConfig(["--disk-id=d", `${spec.flag}=0`], env, project)).toThrow(
+          `${spec.flag} must be an integer of at least ${spec.minimum}.`,
+        );
+        continue;
+      }
+      expect(() => parseConfig(["--disk-id=d", `${spec.flag}=${maximum + 1}`], env, project)).toThrow(
+        `${spec.flag} must be an integer from ${spec.minimum} to ${maximum}.`,
       );
     }
   });

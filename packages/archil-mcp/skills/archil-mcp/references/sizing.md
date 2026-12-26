@@ -23,5 +23,5 @@ Run it again once with more `memSizeMib` before looking for other causes.
 ## Time
 
 - `timeoutSeconds` includes environment startup and checkout wait. At the deadline the command is stopped: output so far is kept, but writes not flushed with `fsync` may be lost. Split multi-step work across calls.
-- `timeoutSeconds` is at most 1800. Split longer work into several commands that each fit the limit and save their progress on the disk.
+- Archil decides the longest `timeoutSeconds`. A budget it does not accept shows `Failed to start` with its message, and the command did not run: use a budget within the range it names.
 - A full validation can take more than ten minutes even with warm caches. Set `timeoutSeconds` for the slowest expected run, not the typical one.

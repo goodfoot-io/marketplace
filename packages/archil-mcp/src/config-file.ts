@@ -24,8 +24,6 @@ import { ConfigError } from "./config-error.js";
 export const CONFIG_FILE_NAME = "archil-mcp.json";
 /** Environment variable naming an explicit config file. */
 export const CONFIG_ENV = "ARCHIL_MCP_CONFIG";
-/** Longest time budget of one command: the longest Archil runs a serverless execution. */
-export const MAX_TIMEOUT_SECONDS = 1800;
 const MAX_FILE_BYTES = 1024 * 1024;
 
 export interface ConfigKeySpec {
@@ -38,6 +36,7 @@ export interface ConfigKeySpec {
   type: "string" | "integer" | "string[]" | "string map";
   description: string;
   minimum?: number;
+  /** The largest value accepted; absent when this server sets no limit. */
   maximum?: number;
   /** The only values a string setting accepts, when it is a choice. */
   choices?: readonly string[];
@@ -196,7 +195,6 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     type: "integer",
     description: "Default execution deadline in seconds.",
     minimum: 1,
-    maximum: MAX_TIMEOUT_SECONDS,
     default: 120,
     projectFile: true,
   },
@@ -470,6 +468,18 @@ export function parseConfigFile(text: string, path: string, origin: ConfigOrigin
   return { path, origin, values };
 }
 
+/**
+ * The bounds of an integer setting, worded to follow "must be an integer".
+ *
+ * @param minimum - Smallest accepted value, if any
+ * @param maximum - Largest accepted value, if any
+ * @returns Text such as ` from 1 to 32` or ` of at least 1`, empty without a minimum
+ */
+export function integerRange(minimum: number | undefined, maximum: number | undefined): string {
+  if (minimum === undefined) return "";
+  return maximum === undefined ? ` of at least ${minimum}` : ` from ${minimum} to ${maximum}`;
+}
+
 function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
   const label = `${spec.key} (from ${path})`;
   switch (spec.type) {
@@ -480,9 +490,7 @@ function typed(spec: ConfigKeySpec, value: unknown, path: string): ConfigValue {
       return value;
     case "integer":
       if (typeof value !== "number" || !Number.isSafeInteger(value))
-        throw new ConfigError(
-          `${label} must be an integer${spec.minimum === undefined ? "" : ` from ${spec.minimum} to ${spec.maximum}`}.`,
-        );
+        throw new ConfigError(`${label} must be an integer${integerRange(spec.minimum, spec.maximum)}.`);
       return value;
     case "string[]": {
       if (!Array.isArray(value)) throw new ConfigError(`${label} must be an array of nonempty strings.`);

@@ -51,7 +51,6 @@ import {
   type ReleaseTiming,
 } from "./checkout-release.js";
 import { type ImageSelection, type Limits, WORKSPACE_ROOT } from "./config.js";
-import { MAX_TIMEOUT_SECONDS } from "./config-file.js";
 import type {
   CheckoutHold,
   CheckoutListing,
@@ -130,6 +129,10 @@ const MISSING_PATH_PROBE_MS = 3_000;
 /** What a caller whose checkout path is missing does next; only actions some tool performs. */
 const MISSING_CHECKOUT_RECOVERY =
   "Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.";
+/** Longest delay a Node.js timer keeps; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+/** Latest deadline a record holds: the last representable date, less a day for the grace periods added to it. */
+const MAX_DEADLINE_MS = 8.64e15 - 86_400_000;
 /** How long after its deadline a serverless execution with an unknown outcome keeps its slot. */
 const UNKNOWN_SLOT_GRACE_MS = 60_000;
 /** Most slot holders a capacity refusal names in its message, and lists in its context. */
@@ -903,13 +906,6 @@ export class ExecutionManager {
     if (envBytes > limits.envBytes)
       throw new DomainError("INVALID_ARGUMENT", `env exceeds ${limits.envBytes} UTF-8 bytes in total.`);
     const commandEnv = withConfiguredEnv(config.commandEnv, input.env, limits);
-    // Callers that skip the tool schema are held to the longest budget one serverless execution gets.
-    if (input.timeoutSeconds > MAX_TIMEOUT_SECONDS)
-      throw new DomainError(
-        "INVALID_ARGUMENT",
-        `timeoutSeconds (${input.timeoutSeconds}) exceeds the ${MAX_TIMEOUT_SECONDS}-second limit of one execution.`,
-        { recovery: "Split the work into several commands that each fit the limit and save progress on the disk." },
-      );
     const cwd = resolveCwd(input.cwd ?? config.workdir);
     const checkoutPaths = normalizeCheckoutPaths(input.checkoutPaths);
     const checkoutWaitSeconds = input.checkoutWaitSeconds ?? CHECKOUT_QUEUE_MS / 1000;
@@ -1010,7 +1006,7 @@ export class ExecutionManager {
       startedAt: null,
       exitedAt: null,
       completedAt: null,
-      deadlineAt: now + input.timeoutSeconds * 1000,
+      deadlineAt: Math.min(now + input.timeoutSeconds * 1000, MAX_DEADLINE_MS),
       status: "starting",
       stopReason: null,
       exitCode: null,
@@ -2056,8 +2052,13 @@ export class ExecutionManager {
    * @param record - Execution whose outcome is unknown; its slot is freed {@link UNKNOWN_SLOT_GRACE_MS} after its deadline
    */
   private releaseUnknownAtDeadline(record: ExecutionRecord): void {
+    const delayMs = Math.max(0, record.deadlineAt - Date.now()) + UNKNOWN_SLOT_GRACE_MS;
     const timer = setTimeout(
       () => {
+        if (delayMs > MAX_TIMER_MS) {
+          this.releaseUnknownAtDeadline(record);
+          return;
+        }
         // A record evidence has settled releases its slot through finalization, after its cleanup.
         if (record.slotHeld && record.status === "unknown") {
           record.slotHeld = false;
@@ -2065,7 +2066,7 @@ export class ExecutionManager {
           this.touch(record);
         }
       },
-      Math.max(0, record.deadlineAt - Date.now()) + UNKNOWN_SLOT_GRACE_MS,
+      Math.min(delayMs, MAX_TIMER_MS),
     );
     timer.unref();
     this.touch(record);
@@ -2223,7 +2224,8 @@ export class ExecutionManager {
   private armServerlessWatchdog(record: ExecutionRecord, delayMs: number): void {
     record.watchdog = setTimeout(
       () => void this.serverlessOverdue(record).catch((error: unknown) => this.driverFailed(record, error)),
-      delayMs,
+      // Fired early by a cut delay, the watchdog finds time left and arms itself again.
+      Math.min(delayMs, MAX_TIMER_MS),
     );
     record.watchdog.unref();
   }

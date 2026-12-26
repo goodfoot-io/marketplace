@@ -22,9 +22,9 @@ import {
   type ConfigOrigin,
   type ConsultedFile,
   configKey,
+  integerRange,
   type LoadedConfigFiles,
   loadConfigFiles,
-  MAX_TIMEOUT_SECONDS,
 } from "./config-file.js";
 import {
   API_KEY_ENV,
@@ -261,7 +261,7 @@ Guest runtime
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
                                 Environment ARCHIL_MCP_MEM_SIZE_MIB.
   --timeout-seconds=<n>         Default execution deadline in seconds
-                                (default 120, 1–${MAX_TIMEOUT_SECONDS}).
+                                (default 120). Archil sets the longest it accepts.
                                 Environment ARCHIL_MCP_TIMEOUT_SECONDS.
 
   Choose one image selector. A CLI selection replaces both environment image
@@ -789,13 +789,7 @@ class Settings {
     const spec = configKey(key);
     const setting = this.get(key);
     const fallback = typeof spec.default === "number" ? spec.default : 0;
-    return integer(
-      setting?.label ?? spec.flag ?? spec.key,
-      setting?.value,
-      fallback,
-      spec.minimum ?? 0,
-      spec.maximum ?? 0,
-    );
+    return integer(setting?.label ?? spec.flag ?? spec.key, setting?.value, fallback, spec.minimum ?? 0, spec.maximum);
   }
 
   private found(key: string, setting: Setting): Setting {
@@ -963,7 +957,7 @@ export function parseCopyConfig(argv: readonly string[], env: Environment, cwd: 
   const parallel =
     parallelRaw === undefined
       ? settings.integer("cp.parallel")
-      : integer("--parallel", parallelRaw, 0, parallelSpec.minimum ?? 1, parallelSpec.maximum ?? 1);
+      : integer("--parallel", parallelRaw, 0, parallelSpec.minimum ?? 1, parallelSpec.maximum);
   return {
     connection: resolveConnection(settings, false, envFiles.warnings),
     options: {
@@ -1499,7 +1493,7 @@ function resolveFileOwner(settings: Settings): FileOwner | undefined {
     );
   const id = (key: string, setting: Setting): number => {
     const spec = configKey(key);
-    return integer(setting.label, setting.value, 0, spec.minimum ?? 0, spec.maximum ?? 0);
+    return integer(setting.label, setting.value, 0, spec.minimum ?? 0, spec.maximum);
   };
   return { uid: id("fileUid", uid), gid: id("fileGid", gid) };
 }
@@ -1592,12 +1586,17 @@ export function isWithinWorkspace(path: string): boolean {
   return path === WORKSPACE_ROOT || path.startsWith(`${WORKSPACE_ROOT}/`);
 }
 
-function integer(name: string, raw: string | undefined, fallback: number, minimum: number, maximum: number): number {
+function integer(
+  name: string,
+  raw: string | undefined,
+  fallback: number,
+  minimum: number,
+  maximum: number | undefined,
+): number {
   if (raw === undefined) return fallback;
-  if (!/^\d+$/u.test(raw)) throw new ConfigError(`${name} must be an integer from ${minimum} to ${maximum}.`);
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed < minimum || parsed > maximum)
-    throw new ConfigError(`${name} must be an integer from ${minimum} to ${maximum}.`);
+  const parsed = /^\d+$/u.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(parsed) || parsed < minimum || (maximum !== undefined && parsed > maximum))
+    throw new ConfigError(`${name} must be an integer${integerRange(minimum, maximum)}.`);
   return parsed;
 }
 

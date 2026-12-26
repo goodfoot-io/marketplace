@@ -95,8 +95,10 @@ function describeType(property: JsonObject): string {
     const values = asObject(property.additionalProperties).type ?? "value";
     parts.push(`object of ${String(values)} values`);
   } else parts.push(String(property.type));
-  if (property.minimum !== undefined && property.maximum !== undefined)
-    parts.push(`${count(property.minimum)}–${count(property.maximum)}`);
+  // JSON Schema states an integer without a limit as the largest safe one.
+  if (property.minimum !== undefined && (property.maximum ?? Number.MAX_SAFE_INTEGER) === Number.MAX_SAFE_INTEGER)
+    parts.push(`at least ${count(property.minimum)}`);
+  else if (property.minimum !== undefined) parts.push(`${count(property.minimum)}–${count(property.maximum)}`);
   if (property.maxLength !== undefined)
     parts.push(
       property.minLength !== undefined && property.minLength !== 0
@@ -255,7 +257,11 @@ export function renderConfigKeys(): string {
     "|---|---|---|---|---|---|---|",
     ...CONFIG_FILE_KEYS.map((spec) => {
       const bounds =
-        spec.minimum !== undefined && spec.maximum !== undefined ? ` (${spec.minimum}–${spec.maximum})` : "";
+        spec.minimum === undefined
+          ? ""
+          : spec.maximum === undefined
+            ? ` (at least ${spec.minimum})`
+            : ` (${spec.minimum}–${spec.maximum})`;
       return `| \`${spec.key}\` | ${spec.type}${bounds} | ${spec.flag === undefined ? "—" : `\`${spec.flag}\``} | ${
         spec.env === undefined ? "—" : `\`${spec.env}\``
       } | ${spec.default === undefined ? "—" : `\`${spec.default}\``} | ${spec.projectFile ? "yes" : "no"} | ${cell(

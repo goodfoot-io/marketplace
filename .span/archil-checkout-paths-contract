@@ -1,11 +1,11 @@
 packages/archil-mcp/docs/results.md rk64:8b3a30723be2c598
-packages/archil-mcp/scripts/docs/guide.ts rk64:5a7713aa6d828c65
-packages/archil-mcp/src/adapters/archil.ts rk64:f724b51a33f60522
+packages/archil-mcp/scripts/docs/guide.ts rk64:a2174aaf9969d4fe
+packages/archil-mcp/src/adapters/archil.ts rk64:91443c209f82a7ec
 packages/archil-mcp/src/adapters/types.ts rk64:4c15b958684a3dbc
 packages/archil-mcp/src/checkout.ts rk64:67260ed1e067c4d8
-packages/archil-mcp/src/contracts.ts rk64:a793f53d2887dd49
+packages/archil-mcp/src/contracts.ts rk64:dc60dc5ca3f9612c
 packages/archil-mcp/src/delegation-cleanup.ts rk64:ad126c1e5a8ca6dc
-packages/archil-mcp/src/execution-manager.ts rk64:5692a9103f7365ab
+packages/archil-mcp/src/execution-manager.ts rk64:21773fdf33c8c580
 packages/archil-mcp/src/instructions.ts rk64:c49058220cbea45c
 packages/archil-mcp/src/ownership-store.ts rk64:639578922a78cccf
 packages/archil-mcp/tests/adapters-checkout.test.ts rk64:2f1ff398c893c7c7

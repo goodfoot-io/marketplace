@@ -3,10 +3,10 @@ packages/archil-mcp/docs/results.md#L85-L86 rk64:396b68795489345c
 packages/archil-mcp/docs/results.md#L94-L94 rk64:776b5d4381dc31f4
 packages/archil-mcp/scripts/docs/guide.ts#L18-L18 rk64:fd5c2d2b53ab48f2
 packages/archil-mcp/skills/archil-mcp/SKILL.md#L42-L48 rk64:a9411486600f22d0
-packages/archil-mcp/src/contracts.ts#L43-L43 rk64:6dc5ae51095f89d4
-packages/archil-mcp/src/contracts.ts#L249-L249 rk64:356ae6c05994bd68
-packages/archil-mcp/src/contracts.ts#L276-L276 rk64:ea7ade16d47e1f7a
-packages/archil-mcp/src/execution-manager.ts#L167-L254 rk64:3edf6a73b5a3dc48
+packages/archil-mcp/src/contracts.ts#L42-L42 rk64:6dc5ae51095f89d4
+packages/archil-mcp/src/contracts.ts#L248-L248 rk64:356ae6c05994bd68
+packages/archil-mcp/src/contracts.ts#L275-L275 rk64:ea7ade16d47e1f7a
+packages/archil-mcp/src/execution-manager.ts#L170-L257 rk64:3edf6a73b5a3dc48
 packages/archil-mcp/src/runtime.ts#L231-L328 rk64:df1efc461e44d422
 packages/archil-mcp/tests/runtime.test.ts#L387-L391 rk64:de639c9859a686bb
 

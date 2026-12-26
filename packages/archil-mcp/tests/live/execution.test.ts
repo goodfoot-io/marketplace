@@ -48,7 +48,8 @@ afterAll(async () => {
 describe.concurrent("gate 1: launches", () => {
   it.for<[string, Record<string, unknown>]>([
     ["default budget", {}],
-    ["1800-second budget", { timeoutSeconds: 1800 }],
+    ["1801-second budget", { timeoutSeconds: 1801 }],
+    ["day-long budget", { timeoutSeconds: 86_400 }],
   ])("%s runs serverless", async ([, extra], { expect }) => {
     const started = await server.call("exec_command", { command: "pwd; echo ok", ...extra });
     const { last, output } = await server.complete(started);
@@ -61,9 +62,13 @@ describe.concurrent("gate 1: launches", () => {
     expect(output).toBe("/mnt/archil\nok\n");
   });
 
-  it("refuses a budget over 1800 seconds", async ({ expect }) => {
-    const refused = await server.call("exec_command", { command: "echo ran > over-budget.txt", timeoutSeconds: 1801 });
-    expect(errorCode(refused)).toBe("INVALID_ARGUMENT");
+  it("reports Archil's refusal of a budget over its own limit", async ({ expect }) => {
+    const refused = await server.call("exec_command", {
+      command: "echo ran > over-budget.txt",
+      timeoutSeconds: 86_401,
+    });
+    expect(refused).toMatchObject({ status: "failedToStart", startError: { code: "PROVIDER_REJECTED" } });
+    expect(String((refused.startError as { message: string }).message)).toContain("timeout_seconds");
     expect(errorCode(await server.call("stat_file", { path: "over-budget.txt" }))).toBe("NOT_FOUND");
   });
 

@@ -101,7 +101,7 @@ async function settledRead(h: Harness, executionId: string): Promise<Record<stri
 
 describe("launch", () => {
   it.each([
-    ["a command with the longest budget", execInput({ timeoutSeconds: 1800 })],
+    ["a command with a day-long budget", execInput({ timeoutSeconds: 86_400 })],
     ["stdin", execInput({ stdin: true })],
     ["a terminal", execInput({ terminal: true })],
     ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 })],
@@ -112,14 +112,46 @@ describe("launch", () => {
     expect(result).not.toHaveProperty("canCancel");
   });
 
-  it("refuses a budget over 1800 seconds from a caller that skips the tool schema, before any start", async () => {
+  it.each([1801, 3_000_000, Number.MAX_SAFE_INTEGER])(
+    "passes a %d-second budget to Archil and keeps the command running",
+    async (timeoutSeconds) => {
+      const h = harness({ serverlessOverdueMs: 0 });
+      const process = new FakeProcess();
+      h.serverless.onStart = () => process;
+      const started = (await h.manager.execCommand(
+        execInput({ timeoutSeconds, checkoutPaths: ["project"] }),
+      )) as Execution;
+      // Far longer than an overflowing timer would take to declare the command overdue.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(h.serverless.starts[0]?.timeoutSeconds).toBeGreaterThan(Math.min(timeoutSeconds, 86_400) - 1);
+      expect(await h.manager.readProcess(read(started.executionId, { verbose: true }))).toMatchObject({
+        status: "running",
+      });
+      expect(process.killed).toBe(0);
+      process.finish({ status: "completed", exitCode: 0, reason: null });
+    },
+  );
+
+  it("holds the slot of an unknown outcome whose deadline is past the longest timer", async () => {
+    const h = harness({ config: { maxConcurrentExecutions: 1 } });
+    h.serverless.onStart = () => {
+      throw new ProviderError("transport", "connection reset");
+    };
+    await h.manager.execCommand(execInput({ timeoutSeconds: 3_000_000 }));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await rejection(h.manager.execCommand(execInput()))).code).toBe("CAPACITY_EXCEEDED");
+  });
+
+  it("reports Archil's own refusal of a budget", async () => {
     const h = harness();
-    const error = await rejection(h.manager.execCommand(execInput({ timeoutSeconds: 1801 })));
-    expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toBe("timeoutSeconds (1801) exceeds the 1800-second limit of one execution.");
-    expect(error.recovery).toContain("Split the work into several commands");
-    expect(h.serverless.starts).toHaveLength(0);
-    expect(h.ledger.entries.size).toBe(0);
+    const message = "bad_request: start.timeout_seconds must be between 1 and 86400";
+    h.serverless.onStart = () => {
+      throw classify(new Error(message));
+    };
+    expect(await h.manager.execCommand(execInput({ timeoutSeconds: 86_401 }))).toMatchObject({
+      status: "failedToStart",
+      startError: { code: "PROVIDER_REJECTED", message },
+    });
   });
 
   it("passes resources, image, environment and the remaining budget to serverless", async () => {
@@ -2401,6 +2433,7 @@ describe("provider error classification", () => {
     ["connection_closed: Process connection closed before ready", "transport"],
     ["invalid_image: unknown image", "rejected"],
     ["invalid_size: too large", "rejected"],
+    ["bad_request: start.timeout_seconds must be between 1 and 86400", "rejected"],
     ["quota_exceeded: quota reached", "rejected"],
     ["permission_denied: denied", "rejected"],
     ["session_rejected: the sandbox moved", "rejected"],

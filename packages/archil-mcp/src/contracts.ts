@@ -13,7 +13,6 @@
 import { z } from "zod";
 import { CHECKOUT_QUEUE_MS, MAX_CHECKOUT_WAIT_SECONDS } from "./checkout.js";
 import { DEFAULT_LIMITS } from "./config.js";
-import { MAX_TIMEOUT_SECONDS } from "./config-file.js";
 import { MIN_SUFFIX_LENGTH } from "./execution-handles.js";
 import { PATH_OVERRIDE_RECOVERY, PATH_REFUSAL_REASON } from "./runtime.js";
 
@@ -297,10 +296,9 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .number()
           .int()
           .min(1)
-          .max(MAX_TIMEOUT_SECONDS)
           .default(defaults.timeoutSeconds)
           .describe(
-            `Time budget in seconds, including environment startup and checkout wait; defaults to ${defaults.timeoutSeconds}. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. At most ${MAX_TIMEOUT_SECONDS}: split longer work into commands that save their progress on the disk.`,
+            `Time budget in seconds, including environment startup and checkout wait; defaults to ${defaults.timeoutSeconds}. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. This server sets no maximum: a budget Archil does not accept fails the start with Archil's error.`,
           ),
         checkoutPaths: z
           .array(z.string().min(1).max(4096))

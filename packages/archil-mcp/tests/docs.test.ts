@@ -115,7 +115,11 @@ describe("generated documentation", () => {
         : ["properties", spec.key];
       const expected =
         spec.type === "integer"
-          ? { type: "integer", minimum: spec.minimum, maximum: spec.maximum }
+          ? {
+              type: "integer",
+              minimum: spec.minimum,
+              ...(spec.maximum === undefined ? {} : { maximum: spec.maximum }),
+            }
           : spec.type === "string map"
             ? { type: "object", maxProperties: 128, additionalProperties: { type: "string" } }
             : { type: spec.type === "string[]" ? "array" : "string" };
