@@ -155,7 +155,7 @@ The project file is merged over the user file key by key, so the user file can h
 | `commandUser` | string | `--command-user` | `ARCHIL_MCP_COMMAND_USER` | `root` | yes | Account commands run as: root, or file-owner to run them as fileUid:fileGid, so files they create get the same owner as the file tools. file-owner needs fileUid and fileGid, and an image that starts commands as root and provides setpriv. |
 | `vcpuCount` | integer (1–32) | `--vcpu-count` | `ARCHIL_MCP_VCPU_COUNT` | `2` | yes | Virtual CPUs per execution. |
 | `memSizeMib` | integer (256–65536) | `--mem-size-mib` | `ARCHIL_MCP_MEM_SIZE_MIB` | `4096` | yes | Memory per execution in MiB. |
-| `timeoutSeconds` | integer (1–86400) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
+| `timeoutSeconds` | integer (1–1800) | `--timeout-seconds` | `ARCHIL_MCP_TIMEOUT_SECONDS` | `120` | yes | Default execution deadline in seconds. |
 | `maxConcurrentExecutions` | integer (1–256) | `--max-concurrent-executions` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | `16` | yes | Active executions at once. |
 | `maxWaitSeconds` | integer (0–50) | `--max-wait-seconds` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | `50` | yes | Longest wait for an observation in seconds. |
 | `resultBytes` | integer (4096–16777216) | `--result-bytes` | `ARCHIL_MCP_RESULT_BYTES` | `40000` | yes | Largest plain-text tool result in bytes; large results are paged losslessly below this size. |
@@ -312,7 +312,7 @@ project/
 
 The disk must already exist, be writable, and be in the selected region. The same disk serves the file tools and both kinds of execution.
 
-These regions offer both serverless execution and sandboxes, and are the ones the server accepts:
+These regions offer serverless execution, and are the ones the server accepts:
 
 | Region | Control endpoint |
 |---|---|
@@ -353,16 +353,13 @@ To use a different image, set exactly one selector:
 |---|---|---|---|---|
 | vCPUs per execution | `--vcpu-count=<n>` | `ARCHIL_MCP_VCPU_COUNT` | 2 | 1–32 |
 | Memory per execution (MiB) | `--mem-size-mib=<n>` | `ARCHIL_MCP_MEM_SIZE_MIB` | 4096 | 256–65536 |
-| Default time budget (s) | `--timeout-seconds=<n>` | `ARCHIL_MCP_TIMEOUT_SECONDS` | 120 | 1–86400 |
+| Default time budget (s) | `--timeout-seconds=<n>` | `ARCHIL_MCP_TIMEOUT_SECONDS` | 120 | 1–1800 |
 
 These are the defaults for `exec_command`'s `vcpuCount`, `memSizeMib` and `timeoutSeconds`. A call can override each one within the same range. The published tool schema shows the server's defaults.
 
-The server, not the caller, chooses where a command runs:
+Every command, including one that takes input or a terminal, runs as an Archil serverless execution at the requested size and usually starts within half a second. Archil retires the environment, so `cleanup.status` is `notRequired`. Archil enforces the time budget, and `terminate_process` stops the command by closing its connection, which stops the command and its environment at once.
 
-- **Serverless execution.** Used for a time budget of 1800 seconds or less, including commands that take input or a terminal. It runs at the requested size and usually starts within half a second. Archil retires the environment, so `cleanup.status` is `notRequired`. Archil enforces the time budget, and `terminate_process` stops the command by closing its connection, which stops the command and its environment at once.
-- **Dedicated sandbox.** Used for a budget over 1800 seconds. It takes a few seconds to create and remove. Each execution gets a fresh sandbox labelled with this server's ownership labels. When the command ends, the server stops and deletes the sandbox, and reports `cleanup.status: "confirmed"` only once it has seen the deletion. Before the command starts, the server checks that the sandbox has the requested size, the ownership labels, the right timeout behaviour and a single read-write mount of the configured disk at `/mnt/archil`. If any check fails, the command never runs.
-
-A dedicated sandbox's maximum lifetime is the remaining budget plus 120 seconds, at least 60 seconds and at most 86,400. At the deadline the server stops the command (`stopReason: "timeout"`) and deletes the sandbox. If the server is gone, Archil deletes the sandbox when that lifetime ends.
+A time budget is at most 1800 seconds. A longer one is refused, both as a setting and in a call: split the work into several commands that save their progress on the disk.
 
 If Archil rejects a size, image or quota, the execution reports `failedToStart` with `PROVIDER_REJECTED` or `RESOURCE_UNAVAILABLE`. The server never reduces the size or switches routes. The server does not look up plan entitlements, so a size your plan does not allow shows up as Archil's rejection.
 
@@ -377,7 +374,7 @@ Both must be absolute guest paths without `..`.
 
 **Working directory.** It must exist when a command starts; if it does not, the execution fails with `BOOTSTRAP_FAILED`. A call's own `cwd` replaces the default. An absolute `cwd` is used as given. A relative `cwd` resolves from `/mnt/archil`, not from `--workdir`.
 
-**Tools directory.** It must be inside `/mnt/archil`, and not in the reserved `/mnt/archil/.archil`. It lives on the shared disk, so tools installed by one command are available to every later command on either route. Before each command, the launcher creates these directories and exports:
+**Tools directory.** It must be inside `/mnt/archil`, and not in the reserved `/mnt/archil/.archil`. It lives on the shared disk, so tools installed by one command are available to every later command. Before each command, the launcher creates these directories and exports:
 
 | Variable | Path under the tools directory |
 |---|---|
@@ -406,7 +403,7 @@ Both must be absolute guest paths without `..`.
 
 `--path` may be repeated, one directory each. `ARCHIL_MCP_PATH` separates entries with `:`, so an entry cannot contain `:`. The highest level that sets `path` supplies the whole list; levels do not merge. The configured `PATH` reaches only the user's command: the launcher finds Bash and runs its own checks with the default `PATH`. It applies to `exec_command`, `archil-mcp shell` and `shell --command` alike.
 
-**Variables for every command.** The `env` key in `archil-mcp.json` sets environment variables for every command, from `exec_command`, `archil-mcp shell` and `shell --command` alike, on both routes:
+**Variables for every command.** The `env` key in `archil-mcp.json` sets environment variables for every command, from `exec_command`, `archil-mcp shell` and `shell --command` alike:
 
 ```json
 { "env": { "NODE_ENV": "test", "GIT_AUTHOR_NAME": "Build Bot" } }
@@ -469,7 +466,7 @@ When a client connects, the server's `initialize` response carries instructions:
 | Active executions | `--max-concurrent-executions=<n>` | `ARCHIL_MCP_MAX_CONCURRENT_EXECUTIONS` | 16 | 1–256 |
 | Longest observation wait (s) | `--max-wait-seconds=<n>` | `ARCHIL_MCP_MAX_WAIT_SECONDS` | 50 | 0–50 |
 
-**Active executions.** These count across both routes. An execution keeps its slot while it is starting or running, and also while its cleanup is unconfirmed. A start at the limit fails immediately with `CAPACITY_EXCEEDED`; nothing is queued. The message names up to three holders (fewer when their labels are long) and counts the rest; its `holders` context lists up to five. Each is given by ID, label, status, time in that status and why it still holds a slot. The message also says that an ended or unknown execution frees its slot by itself. Reading a result does not free one. A slot is released once the command has ended, its output is closed and its cleanup confirmed; for a serverless execution whose outcome is unknown, 60 seconds after its deadline; for a dedicated one, once its environment's deletion is confirmed. The recovery points to `list_processes` and offers `terminate_process` only for a running execution started through this server.
+**Active executions.** An execution keeps its slot while it is starting or running, and also while its cleanup is unconfirmed. A start at the limit fails immediately with `CAPACITY_EXCEEDED`; nothing is queued. The message names up to three holders (fewer when their labels are long) and counts the rest; its `holders` context lists up to five. Each is given by ID, label, status, time in that status and why it still holds a slot. The message also says that an ended or unknown execution frees its slot by itself. Reading a result does not free one. A slot is released once the command has ended, its output is closed and its cleanup confirmed; for an execution whose outcome is unknown, 60 seconds after its deadline. The recovery points to `list_processes` and offers `terminate_process` only for a running execution started through this server.
 
 **Observation waits.** `--max-wait-seconds` caps the `waitSeconds` that `read_process`, `write_stdin` and `terminate_process` accept, and the initial wait in `exec_command`. The default of 50 stays below the roughly 60 seconds after which MCP clients commonly cancel a request. With 0, every call returns a snapshot immediately.
 
@@ -498,10 +495,9 @@ The state directory is created with mode 0700 and holds:
 
 | File | Contents |
 |---|---|
-| `owner.json` | A stable owner ID (`own-…`), used as the value of the `goodfoot-archil-mcp-owner` sandbox label. |
 | `target.json` | The cleanup target (control endpoint, region and disk ID) the directory is bound to. |
-| `executions/<pid>-<instance>.json` | One execution registry per server, replaced atomically (mode 0600) when a record changes: each execution's ID, instance, label, `operationId`, route, status, exit code, stop reason, durability status and times, pruned by `retentionSeconds` and `completedRecords`. It never holds a command, working directory, environment value, input or output. It stays after shutdown (and is removed when empty), and the next server adopts the registries of exited servers, so it can list and read their executions; see [Lost connections and restarts](results.md#lost-connections-and-restarts). Registries of running servers are only read; a server adopts another's registry when it starts and whenever it reads them after that server has exited. Each file records its server's PID and, on Linux when `/proc` belongs to the server's own PID namespace, the process start time, so a reused PID is not mistaken for the server. A failed write is logged and never affects an execution. |
-| `ledgers/<pid>-<instance>.json` | One ledger per running server, named by its process ID and instance ID, with an entry for every dedicated sandbox that is being created, running or retiring and every execution whose `checkoutPaths` may still hold delegations (route, canonical paths and any provider delegation IDs). It is written atomically with mode 0600 and removed at shutdown when empty. |
+| `executions/<pid>-<instance>.json` | One execution registry per server, replaced atomically (mode 0600) when a record changes: each execution's ID, instance, label, `operationId`, status, exit code, stop reason, durability status and times, pruned by `retentionSeconds` and `completedRecords`. It never holds a command, working directory, environment value, input or output. It stays after shutdown (and is removed when empty), and the next server adopts the registries of exited servers, so it can list and read their executions; see [Lost connections and restarts](results.md#lost-connections-and-restarts). Registries of running servers are only read; a server adopts another's registry when it starts and whenever it reads them after that server has exited. Each file records its server's PID and, on Linux when `/proc` belongs to the server's own PID namespace, the process start time, so a reused PID is not mistaken for the server. A failed write is logged and never affects an execution. |
+| `ledgers/<pid>-<instance>.json` | One ledger per running server, named by its process ID and instance ID, with an entry for every execution whose `checkoutPaths` may still hold delegations (canonical paths and any provider delegation IDs). It is written atomically with mode 0600 and removed at shutdown when empty. |
 
 **Several servers per directory.** Any number of servers and shells can use one state directory at the same time, such as two Claude Code sessions in the same project. Each writes only its own ledger.
 
@@ -511,7 +507,7 @@ The state directory is created with mode 0700 and holds:
 archil-mcp: the requested disk differs from this state directory's cleanup target. Its ledgers were preserved. Use a separate --state-dir for this disk.
 ```
 
-**Leftover sandboxes and checkout delegations.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its ledger stays behind. The next server to start on the directory adopts every ledger whose process is no longer running, stops and deletes the dedicated sandboxes recorded there, and releases recorded checkout delegations whose client is gone. A ledger is adopted by one server only, and the ledgers of running servers are left alone. Sandbox deletion acts only on a sandbox that carries both labels, `goodfoot-archil-mcp-owner` with this directory's owner ID and `goodfoot-archil-mcp-execution` with the recorded execution ID; it never deletes by disk or name. Delegation cleanup uses only the disk API's `listDelegations` and `revokeDelegation`, after the sandbox is confirmed deleted: it revokes only entries marked `isOrphaned`, matches recorded canonical paths (leaving pathless entries unresolved rather than guessing), and never calls `revokeAllDelegations` or force-checkout. Revocation is a forced release and can lose unsent writes. If a recorded sandbox or delegation cannot be cleaned up, the server prints a notice, keeps the entry and starts anyway. A running server retries unresolved cleanup every 30 seconds.
+**Leftover checkout delegations.** If a server stops without cleaning up, for example after `SIGKILL` or a crash, its ledger stays behind. The next server to start on the directory adopts every ledger whose process is no longer running and releases recorded checkout delegations whose client is gone. A ledger is adopted by one server only, and the ledgers of running servers are left alone. Delegation cleanup uses only the disk API's `listDelegations` and `revokeDelegation`: it revokes only entries marked `isOrphaned`, matches recorded canonical paths (leaving pathless entries unresolved rather than guessing), and never calls `revokeAllDelegations` or force-checkout. Revocation is a forced release and can lose unsent writes. If a recorded delegation cannot be released, the server prints a notice, keeps the entry and starts anyway.
 
 **Output spool.** The spool holds each execution's output on the machine running the server: up to 256 MiB per execution and 2 GiB in total. It is removed at shutdown.
 
@@ -534,10 +530,10 @@ Each record has `time`, `event` and event-specific fields. Events include:
 - `execution.resolved_from_evidence`, with `source: "exitStatusFile"` and the exit code, when an unknown outcome is settled from its exit-status file; `execution.evidence_probe_failed`, `execution.exit_status_removed` (with `existed`, whether the disk showed the file just before the delete, which is sent either way; a file whose upload lands after the delete is left for the sweep), `execution.exit_status_remove_failed`, `execution.exit_status_swept` and `execution.exit_status_sweep_failed` around those files
 - `registry.loaded`, with the adopted files, the record count and the counts per instance; `registry.adopted`, with the files and records adopted from a server that exited after this one started; `registry.write_failed` and `registry.load_failed` when the execution registry cannot be written or an earlier one cannot be read (it is skipped, never blocking startup)
 - `tool.call`, which records the tool, outcome (`ok`, `error`, or `task` when `exec_command` returned an MCP task), error code and elapsed time. An `exec_command` whose start failed (`failedToStart`) is logged with outcome `error` and the start error's code; reading that failed execution later with `read_process` is a successful call and stays `ok`. For `exec_command`, `read_process`, `write_stdin` and `terminate_process` the record also carries the `executionId` and the `label` when known. The command text is never logged
-- `checkout.conflict`, when a checkout is refused, with the paths and, in `detail`, the raw text Archil or the guest returned; `file.holders_unavailable`, with the reason, when a refused `write_file` or `edit_file` could not look up who holds the checkout in time (the message then says `another client`)
+- `checkout.conflict`, when a checkout is refused, with the paths and, in `detail`, the raw text Archil returned; `file.holders_unavailable`, with the reason, when a refused `write_file` or `edit_file` could not look up who holds the checkout in time (the message then says `another client`)
 - `task.created` (with the counts of outstanding and pinned tasks), `task.declined` when the task limit makes a call answer inline, `task.cancel_requested` (with whether the verdict was still open), `task.completed` (with the final status and elapsed time, once per task) and `task.released` (delivered, or its retention window passed). Each carries the `executionId`, never the command or its output
-- `execution.checkin_failed` and `delegation.cleanup_failed` when guest check-in or host delegation cleanup fails, and `delegation.cleanup_succeeded` when the fallback revokes orphaned delegations
-- sandbox and reconcile failures
+- `delegation.cleanup_failed` when host delegation cleanup fails, and `delegation.cleanup_succeeded` when it confirms the checkout released
+- `reconcile.failed` when a checkout left by an earlier run could not be released, and `reconcile.delegations_released` when it was
 
 String values are redacted and truncated to 2,000 characters. Full commands, environment values and file contents are not logged.
 
@@ -559,7 +555,7 @@ As soon as stdio is connected, the server prepares Archil access in the backgrou
    - `the Archil control service rejected the API key in <region>. Check ARCHIL_API_KEY and the region.`
    - `disk <id> was not found in <region>. Check the disk ID and region.`
    - `the Archil object service denied access to <disk> in <region>. Check the disk ID, region and key permissions.`
-7. **Clean up leftover sandboxes and checkout delegations** recorded in the adopted ledgers.
+7. **Release leftover checkout delegations** recorded in the adopted ledgers.
 
 Every tool call waits for steps 5 and 6, which have usually finished by the time the first call arrives. No tool runs before both checks pass. `exec_command` also waits for step 7; the file tools do not.
 
@@ -569,10 +565,10 @@ Every tool call waits for steps 5 and 6, which have usually finished by the time
 
 **Shutdown.** Closing stdin, `SIGINT` or `SIGTERM` starts a shutdown:
 - The server stops accepting new executions.
-- It stops every running command with `stopReason: "shutdown"`, and deletes every dedicated sandbox it owns, waiting up to 30 seconds.
+- It stops every running command with `stopReason: "shutdown"` and confirms the release of their checkouts, waiting up to 30 seconds.
 - It removes its ledger if no entry is left. An entry whose cleanup could not be confirmed stays, and the next server to start retries it.
 
-A serverless command is stopped by closing its connection, which takes a few milliseconds. If the server is killed before it can do that, the command keeps running in Archil until it exits or reaches its time budget.
+A command is stopped by closing its connection, which takes a few milliseconds. If the server is killed before it can do that, the command keeps running in Archil until it exits or reaches its time budget.
 
 **Exit codes:**
 
@@ -657,7 +653,7 @@ Guest runtime
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
                                 Environment ARCHIL_MCP_MEM_SIZE_MIB.
   --timeout-seconds=<n>         Default execution deadline in seconds
-                                (default 120, 1–86400).
+                                (default 120, 1–1800).
                                 Environment ARCHIL_MCP_TIMEOUT_SECONDS.
 
   Choose one image selector. A CLI selection replaces both environment image
@@ -724,7 +720,7 @@ Examples
 
 ## Shell
 
-`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same checks, and retires anything it owns when it exits. The prompt appears as soon as the state directory is open; the Archil checks start in the background, and the first command that needs Archil waits for them. If they fail, that command prints the message and exits with status 1. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
+`archil-mcp shell` runs each command line as a serverless execution on the same disk, the way `exec_command` does. It accepts every option and environment variable above, runs the same checks, and stops anything it still runs when it exits. The prompt appears as soon as the state directory is open; the Archil checks start in the background, and the first command that needs Archil waits for them. If they fail, that command prints the message and exits with status 1. Its default state directory is `<state-base>/archil-mcp/<disk-id>-shell`. The [README](../README.md#interactive-shell) introduces it; the full `shell --help` text:
 
 <!-- BEGIN GENERATED: shell-help (yarn run docs) -->
 

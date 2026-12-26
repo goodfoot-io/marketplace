@@ -32,7 +32,6 @@ import {
   loadCredentials,
   MAIN,
   NEUTRAL_CWD,
-  ownerIdOf,
   serverEnv,
   sleep,
   teardown,
@@ -42,7 +41,6 @@ import {
 let credentials: Credentials;
 let archil: Archil;
 let disk: Disk;
-const owners: string[] = [];
 const stateDirs: string[] = [];
 
 beforeAll(async () => {
@@ -52,8 +50,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  for (const dir of stateDirs) if (existsSync(join(dir, "owner.json"))) owners.push(ownerIdOf(dir));
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 interface CopyRun {

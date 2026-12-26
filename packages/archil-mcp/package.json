@@ -34,7 +34,6 @@
     "test": "vitest run",
     "test:live": "vitest run --config vitest.live.config.ts",
     "smoke:pack": "tsx scripts/smoke-pack.ts",
-    "check:dedicated-deadline": "tsx scripts/check-dedicated-deadline.ts",
     "start": "node build/dist/src/main.js",
     "release": "bash ../../scripts/release-package.sh archil-mcp",
     "release:dry-run": "bash ../../scripts/release-package.sh archil-mcp --dry-run"

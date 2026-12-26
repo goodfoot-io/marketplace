@@ -439,8 +439,6 @@ export class Shell {
     const durability = record.durability as { status?: unknown; detail?: unknown } | undefined;
     if (!capture && (durability?.status === "unverified" || durability?.status === "failed"))
       this.warn(String(durability.detail));
-    if (!capture && cleanupUnconfirmed(record))
-      this.warn("the command's environment may still be running; the server keeps trying to remove it.");
     if (status === "failedToStart") {
       const startError = record.startError as { message?: unknown } | null | undefined;
       this.options.stderr.write(
@@ -504,24 +502,14 @@ function eventsOf(record: Record<string, unknown>): { stream: unknown; data: str
 }
 
 /**
- * Decide whether following a command can stop: output is fully read and the
- * outcome is settled, or the command has ended and its environment's cleanup
- * has stopped short of confirmation. In that last state a read returns at
- * once, because nothing changes until the server retries the cleanup, so
- * following on would only spin.
+ * Whether following a command can stop: its outcome is unknown, or it ended
+ * with its output read and its durability settled.
  *
  * @param record - Latest execution record returned by the manager
- * @returns True when the record is `unknown`, fully observed with durability no longer pending, or ended with its output read and its cleanup unconfirmed
+ * @returns True when the record is `unknown`, or fully observed with durability no longer pending
  */
 function isFinished(record: Record<string, unknown>): boolean {
   if (record.status === "unknown") return true;
   const durability = record.durability as { status?: unknown } | undefined;
-  if (record.observationComplete === true && durability?.status !== "pending") return true;
-  const ended = record.status === "exited" || record.status === "failedToStart";
-  return ended && record.hasMoreOutput === false && cleanupUnconfirmed(record);
-}
-
-function cleanupUnconfirmed(record: Record<string, unknown>): boolean {
-  const cleanup = record.cleanup as { status?: unknown } | undefined;
-  return cleanup?.status === "unverified" || cleanup?.status === "failed";
+  return record.observationComplete === true && durability?.status !== "pending";
 }

@@ -11,7 +11,7 @@
 
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { DEFAULT_LIMITS } from "../src/config.js";
+import { MAX_TIMEOUT_SECONDS } from "../src/config-file.js";
 import {
   buildInputSchemas,
   MAX_WAIT_SECONDS,
@@ -24,7 +24,6 @@ import { MIN_SUFFIX_LENGTH } from "../src/execution-handles.js";
 const DEFAULTS: StartupDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 300 };
 const CLI_DEFAULTS: StartupDefaults = { vcpuCount: 2, memSizeMib: 4096, timeoutSeconds: 120 };
 const CAP = String(MAX_WAIT_SECONDS);
-const DEDICATED = String(DEFAULT_LIMITS.serverlessMaxSeconds);
 const SUFFIX = `at least ${MIN_SUFFIX_LENGTH} characters`;
 
 interface JsonProperty {
@@ -59,7 +58,11 @@ const RULES: [tool: ToolName, parameter: string, tokens: string[]][] = [
   ["write_stdin", "waitSeconds", ["defaults to 1", CAP, "--max-wait-seconds", "does not extend"]],
   ["terminate_process", "waitSeconds", ["defaults to 10", CAP, "--max-wait-seconds"]],
   ["exec_command", "waitSeconds", ["defaults to 10", CAP, "--max-wait-seconds", "does not extend", "stdin"]],
-  ["exec_command", "timeoutSeconds", ["defaults to 300", "dedicated", DEDICATED, "fsync", "output so far is kept"]],
+  [
+    "exec_command",
+    "timeoutSeconds",
+    ["defaults to 300", `At most ${MAX_TIMEOUT_SECONDS}`, "split", "fsync", "output so far is kept"],
+  ],
   ["exec_command", "vcpuCount", ["defaults to 2", "independent", "memSizeMib"]],
   ["exec_command", "memSizeMib", ["defaults to 4096", "independent", "vcpuCount"]],
   [

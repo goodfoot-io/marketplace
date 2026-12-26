@@ -1,22 +1,21 @@
 /**
- * Private local state for orphan cleanup (docs/configuration.md).
+ * Private local state for checkout cleanup (docs/configuration.md).
  *
- * The state directory holds a stable owner ID, used to label every sandbox a
- * server using it creates, and one small ledger per running server of the
- * sandboxes it may still own. Any number of servers can share the directory:
- * each writes only its own ledger, named by its PID and instance ID, and a
- * starting server adopts the ledgers of servers that have exited, claiming
- * each with an atomic rename so only one server retries it. A ledger records
- * only identities, deadlines, lifecycle status and cleanup attempts — never
- * commands, environment values, input, output or credentials — and is replaced
- * atomically on every change.
+ * The state directory holds one small ledger per running server of the
+ * executions whose checkouts it may still have to release. Any number of
+ * servers can share the directory: each writes only its own ledger, named by
+ * its PID and instance ID, and a starting server adopts the ledgers of servers
+ * that have exited, claiming each with an atomic rename so only one server
+ * retries it. A ledger records only identities, deadlines and cleanup
+ * attempts — never commands, environment values, input, output or
+ * credentials — and is replaced atomically on every change.
  *
  * The directory is bound to one cleanup target: the canonical control
  * endpoint, region and disk ID. A server started against a different target
- * fails before anything in the directory changes, because a 404 from another
- * endpoint is not evidence that a recorded sandbox was deleted.
+ * fails before anything in the directory changes, because another disk's
+ * delegation listing is not evidence that a recorded checkout was released.
  *
- * @summary Shared state directory with owner ID, cleanup target and per-server atomic orphan-sandbox ledgers
+ * @summary Shared state directory with its cleanup target and per-server atomic checkout ledgers
  */
 
 import { randomBytes } from "node:crypto";
@@ -39,7 +38,6 @@ export interface LedgerDelegation {
 }
 
 export interface LedgerIntentOptions {
-  route?: "serverless" | "dedicated";
   /** Canonical workspace paths this execution checked out. */
   checkoutPaths?: readonly string[];
   /** When release checking would stop if this server died mid-run: `deadlineAt + 60 s + 20 min`, ISO 8601. */
@@ -58,13 +56,9 @@ export interface LedgerRelease {
 
 export interface LedgerEntry {
   executionId: string;
-  route: "serverless" | "dedicated";
-  /** Provider sandbox ID once creation was accepted. */
-  sandboxId: string | null;
   checkoutPaths: string[];
   /** Delegation identities recorded from the provider when available. */
   delegations: LedgerDelegation[];
-  status: "intent" | "created" | "retiring";
   deadlineAt: string;
   cleanupAttempts: number;
   lastCleanupError: string | null;
@@ -81,7 +75,7 @@ export interface LedgerEntry {
   releaseCheckUntil?: string | null;
 }
 
-/** The control endpoint, region and disk whose sandboxes the ledger describes. */
+/** The control endpoint, region and disk whose checkouts the ledger describes. */
 export interface CleanupTarget {
   controlBaseUrl: string;
   region: string;
@@ -99,7 +93,6 @@ export class LedgerTargetMismatchError extends Error {
   }
 }
 
-const OWNER_FILE = "owner.json";
 const TARGET_FILE = "target.json";
 const LEDGERS_DIRECTORY = "ledgers";
 /** A ledger file: `<pid>-<instanceId>.json`, or `<pid>-<instanceId>.from-….json` while it adopts another. */
@@ -117,7 +110,6 @@ export class OwnershipStore {
 
   private constructor(
     readonly directory: string,
-    readonly ownerId: string,
     readonly target: Readonly<CleanupTarget>,
     private readonly instanceId: string,
     private readonly file: string,
@@ -132,9 +124,9 @@ export class OwnershipStore {
    * @param directory - State directory, created with owner-only permissions when absent
    * @param instanceId - Identifier of this server, used with its PID to name its ledger
    * @param target - Control endpoint, region and disk the directory must be bound to
-   * @returns A store with the owner ID and any adopted ledger entries loaded
+   * @returns A store with any adopted ledger entries loaded
    * @throws {LedgerTargetMismatchError} When the directory is bound to a different cleanup target
-   * @throws {Error} When the path is not a directory, or owner, target or leftover ledger files are unreadable or invalid
+   * @throws {Error} When the path is not a directory, or target or leftover ledger files are unreadable or invalid
    */
   static open(directory: string, instanceId: string, target: CleanupTarget): OwnershipStore {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -143,7 +135,6 @@ export class OwnershipStore {
     const stored = loadTarget(directory) ?? bindTarget(directory, bound);
     const mismatch = targetMismatch(stored, bound);
     if (mismatch !== undefined) throw new LedgerTargetMismatchError(mismatch);
-    const ownerId = loadOwner(directory);
     const ledgers = join(directory, LEDGERS_DIRECTORY);
     mkdirSync(ledgers, { recursive: true, mode: 0o700 });
     // Every leftover is read and checked before anything is claimed, so an invalid one changes nothing.
@@ -158,7 +149,7 @@ export class OwnershipStore {
       }
     });
     const ownName = `${process.pid}-${instanceId}`;
-    const store = new OwnershipStore(directory, ownerId, bound, instanceId, join(ledgers, `${ownName}.json`));
+    const store = new OwnershipStore(directory, bound, instanceId, join(ledgers, `${ownName}.json`));
     store.persist();
     OPEN_IN_THIS_PROCESS.add(store.file);
     for (const name of leftovers) {
@@ -184,11 +175,8 @@ export class OwnershipStore {
   recordIntent(executionId: string, deadlineAt: string, options: LedgerIntentOptions = {}): void {
     this.ledger.set(executionId, {
       executionId,
-      route: options.route ?? "dedicated",
-      sandboxId: null,
       checkoutPaths: [...(options.checkoutPaths ?? [])],
       delegations: [],
-      status: "intent",
       deadlineAt,
       cleanupAttempts: 0,
       lastCleanupError: null,
@@ -196,10 +184,6 @@ export class OwnershipStore {
       ...(options.releaseCheckUntil === undefined ? {} : { releaseCheckUntil: options.releaseCheckUntil }),
     });
     this.persist();
-  }
-
-  recordSandbox(executionId: string, sandboxId: string): void {
-    this.update(executionId, { sandboxId, status: "created" });
   }
 
   recordDelegations(executionId: string, delegations: readonly LedgerDelegation[]): void {
@@ -220,10 +204,6 @@ export class OwnershipStore {
       releaseReason: release.releaseReason,
       releaseCheckUntil: release.releaseCheckUntil,
     });
-  }
-
-  recordRetiring(executionId: string): void {
-    this.update(executionId, { status: "retiring" });
   }
 
   recordCleanupFailure(executionId: string, reason: string): void {
@@ -327,29 +307,6 @@ function bindTarget(directory: string, target: CleanupTarget): CleanupTarget {
   return stored;
 }
 
-function loadOwner(directory: string): string {
-  const file = join(directory, OWNER_FILE);
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
-    if (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      "ownerId" in parsed &&
-      typeof parsed.ownerId === "string" &&
-      /^own-[0-9a-f]{24}$/u.test(parsed.ownerId)
-    )
-      return parsed.ownerId;
-    throw new Error(`${file} does not contain a valid owner ID.`);
-  } catch (error) {
-    if (!isCode(error, "ENOENT")) throw error;
-  }
-  const ownerId = `own-${randomBytes(12).toString("hex")}`;
-  // A server starting at the same moment may have created it first; then its ID is the directory's.
-  if (createExclusive(file, `${JSON.stringify({ ownerId, createdAt: new Date().toISOString() }, null, 2)}\n`))
-    return ownerId;
-  return loadOwner(directory);
-}
-
 /**
  * The entries of a ledger file.
  *
@@ -400,13 +357,10 @@ function isLedgerEntry(value: unknown): value is LedgerEntry {
   const entry = value as Record<string, unknown>;
   return (
     typeof entry.executionId === "string" &&
-    (entry.route === "serverless" || entry.route === "dedicated") &&
-    (entry.sandboxId === null || typeof entry.sandboxId === "string") &&
     Array.isArray(entry.checkoutPaths) &&
     entry.checkoutPaths.every((path) => typeof path === "string") &&
     Array.isArray(entry.delegations) &&
     entry.delegations.every(isLedgerDelegation) &&
-    (entry.status === "intent" || entry.status === "created" || entry.status === "retiring") &&
     typeof entry.deadlineAt === "string" &&
     typeof entry.cleanupAttempts === "number" &&
     (entry.lastCleanupError === null || typeof entry.lastCleanupError === "string") &&

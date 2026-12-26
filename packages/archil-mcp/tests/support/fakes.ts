@@ -10,9 +10,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type CreateSandboxSpec,
-  type DedicatedBackend,
-  type DedicatedSandbox,
   type Delegation,
   type DelegationBackend,
   type LaunchSpec,
@@ -20,9 +17,6 @@ import {
   type RemoteExit,
   type RemoteOutput,
   type RemoteProcess,
-  type SandboxSettings,
-  type SandboxSnapshot,
-  type SandboxStatus,
   type ServerlessBackend,
 } from "../../src/adapters/types.js";
 import type { ReleaseTiming } from "../../src/checkout-release.js";
@@ -39,8 +33,6 @@ import { BOOTSTRAP_ENV_NAME } from "../../src/runtime.js";
 import { TokenCodec } from "../../src/tokens.js";
 
 const encoder = new TextEncoder();
-
-export const FAKE_DISK_ID = "dsk-test";
 
 /** A remote process whose output, exit and input are scripted by the test. */
 export class FakeProcess implements RemoteProcess {
@@ -199,122 +191,6 @@ export class FakeServerless implements ServerlessBackend {
   }
 }
 
-export class FakeSandbox implements DedicatedSandbox {
-  status: SandboxStatus = "pending";
-  /** Refreshes while pending before the sandbox reports running; -1 stays pending. */
-  pendingRefreshes = 1;
-  runs: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">[] = [];
-  attaches: { processId: string; offset: number }[] = [];
-  stops = 0;
-  deletes = 0;
-  /** When true, the sandbox remains running after deletion. */
-  deleteIneffective = false;
-  stopFailure: ProviderError | null = null;
-  /** When set, every stop waits for it before the environment reports stopped. */
-  stopGate: Promise<void> | null = null;
-  onRun: () => FakeProcess = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
-  onAttach: (processId: string, offset: number) => FakeProcess = () => {
-    throw new ProviderError("transport", "attach unavailable");
-  };
-
-  /** What the provider reports; tests may alter it to simulate substitution. */
-  settings: SandboxSettings;
-  /** Polls that still report `deleting` after a delete request. */
-  deletingRefreshes = 0;
-
-  constructor(
-    readonly id: string,
-    public labels: Record<string, string>,
-    spec: { vcpuCount: number; memSizeMib: number } = { vcpuCount: 2, memSizeMib: 4096 },
-  ) {
-    this.settings = {
-      vcpuCount: spec.vcpuCount,
-      memSizeMib: spec.memSizeMib,
-      idleTtlSeconds: 0,
-      onTimeout: "delete",
-      mounts: [{ diskId: FAKE_DISK_ID, path: "/mnt/archil", conditional: true, readOnly: false }],
-    };
-  }
-
-  async refresh(): Promise<SandboxSnapshot> {
-    if (this.status === "deleting") {
-      if (this.deletingRefreshes > 0) this.deletingRefreshes--;
-      else this.status = "absent";
-    }
-    if (this.status === "pending" && this.pendingRefreshes >= 0) {
-      if (this.pendingRefreshes === 0) this.status = "running";
-      else this.pendingRefreshes--;
-    }
-    return this.snapshot();
-  }
-
-  async run(spec: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">): Promise<RemoteProcess> {
-    this.runs.push(spec);
-    return this.onRun();
-  }
-
-  async attach(processId: string, offset: number): Promise<RemoteProcess> {
-    this.attaches.push({ processId, offset });
-    return this.onAttach(processId, offset);
-  }
-
-  async stop(): Promise<SandboxSnapshot> {
-    this.stops++;
-    if (this.stopGate !== null) await this.stopGate;
-    if (this.stopFailure !== null) throw this.stopFailure;
-    if (this.status !== "absent") this.status = "stopped";
-    return this.snapshot();
-  }
-
-  async delete(): Promise<void> {
-    this.deletes++;
-    if (!this.deleteIneffective) this.status = this.deletingRefreshes > 0 ? "deleting" : "absent";
-  }
-
-  private snapshot(): SandboxSnapshot {
-    return {
-      status: this.status,
-      exitReason: null,
-      labels: this.status === "absent" ? {} : { ...this.labels },
-      settings: this.status === "absent" ? null : { ...this.settings, mounts: [...this.settings.mounts] },
-    };
-  }
-}
-
-export class FakeDedicated implements DedicatedBackend {
-  readonly creates: CreateSandboxSpec[] = [];
-  readonly sandboxes: FakeSandbox[] = [];
-  createFailure: ProviderError | null = null;
-  /**
-   * Configure each sandbox as it is created, before it is returned to the manager.
-   *
-   * @returns Nothing; the default leaves the sandbox untouched
-   */
-  onCreate: (sandbox: FakeSandbox) => void = () => undefined;
-  private counter = 0;
-
-  async create(spec: CreateSandboxSpec): Promise<DedicatedSandbox> {
-    this.creates.push(spec);
-    if (this.createFailure !== null) throw this.createFailure;
-    const sandbox = new FakeSandbox(`sbx-${++this.counter}`, { ...spec.labels }, spec);
-    this.onCreate(sandbox);
-    this.sandboxes.push(sandbox);
-    return sandbox;
-  }
-
-  async get(id: string): Promise<DedicatedSandbox | null> {
-    const sandbox = this.sandboxes.find((candidate) => candidate.id === id);
-    return sandbox === undefined || sandbox.status === "absent" ? null : sandbox;
-  }
-
-  async list(labels: Record<string, string>): Promise<DedicatedSandbox[]> {
-    return this.sandboxes.filter(
-      (sandbox) =>
-        sandbox.status !== "absent" && Object.entries(labels).every(([key, value]) => sandbox.labels[key] === value),
-    );
-  }
-}
-
 export class FakeDelegations implements DelegationBackend {
   delegations: Delegation[] = [];
   listCalls = 0;
@@ -341,16 +217,12 @@ export class FakeDelegations implements DelegationBackend {
 }
 
 export class MemoryLedger implements OwnershipLedger {
-  readonly ownerId = "own-0123456789abcdef01234567";
   readonly entries = new Map<
     string,
     {
-      route?: "serverless" | "dedicated";
-      sandboxId: string | null;
       checkoutPaths?: string[];
       delegations?: { clientId: string; inodeId: number }[];
       baselineClientIds?: string[];
-      status: string;
       failures: string[];
       release?: LedgerRelease;
     }
@@ -361,18 +233,14 @@ export class MemoryLedger implements OwnershipLedger {
     executionId: string,
     _deadlineAt?: string,
     options?: {
-      route?: "serverless" | "dedicated";
       checkoutPaths?: readonly string[];
       baselineClientIds?: readonly string[];
     },
   ): void {
     this.entries.set(executionId, {
-      route: options?.route ?? "dedicated",
-      sandboxId: null,
       checkoutPaths: [...(options?.checkoutPaths ?? [])],
       delegations: [],
       baselineClientIds: [...(options?.baselineClientIds ?? [])],
-      status: "intent",
       failures: [],
     });
     this.events.push(`intent:${executionId}`);
@@ -382,20 +250,10 @@ export class MemoryLedger implements OwnershipLedger {
     if (entry !== undefined) entry.delegations = delegations.map((delegation) => ({ ...delegation }));
     this.events.push(`delegations:${executionId}`);
   }
-  recordSandbox(executionId: string, sandboxId: string): void {
-    const entry = this.entries.get(executionId);
-    if (entry !== undefined) Object.assign(entry, { sandboxId, status: "created" });
-    this.events.push(`sandbox:${sandboxId}`);
-  }
   recordRelease(executionId: string, release: LedgerRelease): void {
     const entry = this.entries.get(executionId);
     if (entry !== undefined) entry.release = { ...release, ownedClientIds: [...release.ownedClientIds] };
     this.events.push(`release:${executionId}:${release.releaseReason}`);
-  }
-  recordRetiring(executionId: string): void {
-    const entry = this.entries.get(executionId);
-    if (entry !== undefined) entry.status = "retiring";
-    this.events.push(`retiring:${executionId}`);
   }
   recordCleanupFailure(executionId: string, reason: string): void {
     this.entries.get(executionId)?.failures.push(reason);
@@ -480,7 +338,6 @@ export class SilentLogger implements Logger {
 export interface Harness {
   manager: ExecutionManager;
   serverless: FakeServerless;
-  dedicated: FakeDedicated;
   delegations: FakeDelegations;
   ledger: MemoryLedger;
   exitStatus: MemoryExitStatusStore;
@@ -501,7 +358,6 @@ export interface Harness {
  * @param options.config - Partial manager configuration
  * @param options.limits - Partial limits, merged over the defaults
  * @param options.globalSpoolBytes - Spool byte budget shared by all executions
- * @param options.pollIntervalMs - Ceiling on sandbox poll waits (default 5)
  * @param options.serverlessOverdueMs - Silence allowed past a serverless execution's expected end (default 30 s)
  * @param options.killSettleMs - Time a killed command is given to report its end (default 5 s)
  * @param options.outputQuietMs - Quiet period that ends a read collecting output (default 50 ms, to keep tests fast)
@@ -521,7 +377,6 @@ export function createHarness(
     config?: Partial<ManagerConfig>;
     limits?: Partial<Limits>;
     globalSpoolBytes?: number;
-    pollIntervalMs?: number;
     serverlessOverdueMs?: number;
     killSettleMs?: number;
     outputQuietMs?: number;
@@ -540,7 +395,6 @@ export function createHarness(
   const limits: Limits = { ...DEFAULT_LIMITS, ...options.limits };
   const spool = new TranscriptSpool(join(directory, "spool"), options.globalSpoolBytes ?? limits.transcriptBytesGlobal);
   const serverless = new FakeServerless();
-  const dedicated = new FakeDedicated();
   const delegations = new FakeDelegations();
   const ledger = new MemoryLedger();
   const exitStatus = new MemoryExitStatusStore();
@@ -554,7 +408,6 @@ export function createHarness(
     logger,
   );
   const config: ManagerConfig = {
-    diskId: FAKE_DISK_ID,
     workdir: "/mnt/archil",
     toolsDir: "/mnt/archil/.tools",
     image: { kind: "baseImage", ref: "example:latest", source: "cli" },
@@ -569,7 +422,6 @@ export function createHarness(
   const manager = new ExecutionManager({
     config,
     serverless,
-    dedicated,
     delegations,
     ownership: ledger,
     exitStatus,
@@ -578,7 +430,6 @@ export function createHarness(
     codec: new TokenCodec(),
     logger: options.logger ?? logger,
     instanceId,
-    pollIntervalMs: options.pollIntervalMs ?? 5,
     ...(options.killSettleMs === undefined ? {} : { killSettleMs: options.killSettleMs }),
     outputQuietMs: options.outputQuietMs ?? 50,
     ...(options.serverlessOverdueMs === undefined ? {} : { serverlessOverdueMs: options.serverlessOverdueMs }),
@@ -593,7 +444,6 @@ export function createHarness(
   return {
     manager,
     serverless,
-    dedicated,
     delegations,
     ledger,
     exitStatus,

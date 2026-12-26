@@ -1,5 +1,5 @@
 /**
- * Live gates: shared mount and cross-route visibility (2), native file
+ * Live gates: shared mount and visibility between tools and commands (2), native file
  * behaviour (7), output pressure (8), file-tool pages, edits, exclusions and
  * consistency with running commands (9), and the configured file owner (10).
  *
@@ -25,19 +25,17 @@ let credentials: Credentials;
 let archil: Archil;
 let disk: Disk;
 let server: LiveServer;
-const owners: string[] = [];
 
 beforeAll(async () => {
   credentials = loadCredentials();
   archil = archilClient(credentials);
   disk = await createDisk(archil, "workspace");
   server = await LiveServer.start(credentials, disk.id);
-  owners.push(server.ownerId);
 });
 
 afterAll(async () => {
   await server?.close();
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 async function run(command: string, extra: Record<string, unknown> = {}): Promise<{ last: Result; output: string }> {
@@ -47,9 +45,6 @@ async function run(command: string, extra: Record<string, unknown> = {}): Promis
   return result;
 }
 
-const serverless = (command: string) => run(command);
-const dedicated = (command: string) => run(command, { timeoutSeconds: 2400 });
-
 async function names(path: string): Promise<string[]> {
   const listing = await server.call("list_files", { path });
   if (listing.isError) throw new Error(`list_files ${path}: ${JSON.stringify(listing.error)}`);
@@ -58,68 +53,42 @@ async function names(path: string): Promise<string[]> {
   );
 }
 
-describe.concurrent("gate 2: shared mount and cross-route visibility", () => {
-  it("both routes start in /mnt/archil on the configured disk", async ({ expect }) => {
-    const [short, long] = await Promise.all([
-      serverless("pwd; mount | grep -c ' /mnt/archil type fuse.archil'"),
-      dedicated("pwd; mount | grep -c ' /mnt/archil type fuse.archil'"),
-    ]);
-    expect(short.output).toBe("/mnt/archil\n1\n");
-    expect(long.output).toBe("/mnt/archil\n1\n");
+describe.concurrent("gate 2: shared mount and visibility", () => {
+  it("a command starts in /mnt/archil on the configured disk", async ({ expect }) => {
+    expect((await run("pwd; mount | grep -c ' /mnt/archil type fuse.archil'")).output).toBe("/mnt/archil\n1\n");
   });
 
-  it("serverless mutations are immediately visible to dedicated executions and native tools", async ({ expect }) => {
-    await serverless("mkdir -p xs && printf v1 > xs/f.txt");
+  it("a command's mutations are immediately visible to later commands and native tools", async ({ expect }) => {
+    await run("mkdir -p xs && printf v1 > xs/f.txt");
     expect((await server.call("read_file", { path: "xs/f.txt" })).content).toBe("v1");
-    expect((await dedicated("cat xs/f.txt")).output).toBe("v1");
+    expect((await run("cat xs/f.txt")).output).toBe("v1");
 
-    await serverless("printf v2 > xs/f.txt");
+    await run("printf v2 > xs/f.txt");
     expect((await server.call("read_file", { path: "xs/f.txt" })).content).toBe("v2");
-    expect((await dedicated("cat xs/f.txt")).output).toBe("v2");
+    expect((await run("cat xs/f.txt")).output).toBe("v2");
 
-    await serverless("mv xs/f.txt xs/g.txt");
+    await run("mv xs/f.txt xs/g.txt");
     expect(errorCode(await server.call("stat_file", { path: "xs/f.txt" }))).toBe("NOT_FOUND");
     expect((await server.call("read_file", { path: "xs/g.txt" })).content).toBe("v2");
     expect(await names("xs")).toEqual(["g.txt"]);
-    expect((await dedicated("ls -A xs")).output).toBe("g.txt\n");
+    expect((await run("ls -A xs")).output).toBe("g.txt\n");
 
-    await serverless("rm xs/g.txt");
+    await run("rm xs/g.txt");
     expect(await names("xs")).toEqual([]);
-    expect((await dedicated("ls -A xs | wc -l")).output.trim()).toBe("0");
+    expect((await run("ls -A xs | wc -l")).output.trim()).toBe("0");
   });
 
-  it("dedicated mutations are immediately visible to serverless executions and native tools", async ({ expect }) => {
-    await dedicated("mkdir -p xd && printf v1 > xd/f.txt");
-    expect((await server.call("read_file", { path: "xd/f.txt" })).content).toBe("v1");
-    expect((await serverless("cat xd/f.txt")).output).toBe("v1");
-
-    await dedicated("printf v2 > xd/f.txt");
-    expect((await server.call("read_file", { path: "xd/f.txt" })).content).toBe("v2");
-    expect((await serverless("cat xd/f.txt")).output).toBe("v2");
-
-    await dedicated("mv xd/f.txt xd/g.txt");
-    expect(errorCode(await server.call("read_file", { path: "xd/f.txt" }))).toBe("NOT_FOUND");
-    expect(await names("xd")).toEqual(["g.txt"]);
-    expect((await serverless("ls -A xd")).output).toBe("g.txt\n");
-
-    await dedicated("rm xd/g.txt");
-    expect(await names("xd")).toEqual([]);
-    expect((await serverless("ls -A xd | wc -l")).output.trim()).toBe("0");
-  });
-
-  it("native writes are immediately visible to both routes", async ({ expect }) => {
+  it("native writes are immediately visible to commands", async ({ expect }) => {
     await server.call("write_file", { path: "xn/f.txt", content: "v1" });
-    expect((await serverless("cat xn/f.txt")).output).toBe("v1");
-    expect((await dedicated("cat xn/f.txt")).output).toBe("v1");
+    expect((await run("cat xn/f.txt")).output).toBe("v1");
     await server.call("write_file", { path: "xn/f.txt", content: "v2" });
-    expect((await serverless("cat xn/f.txt")).output).toBe("v2");
-    expect((await dedicated("cat xn/f.txt")).output).toBe("v2");
+    expect((await run("cat xn/f.txt")).output).toBe("v2");
   });
 
   it("a fresh execution lists directories correctly after native tools touch them (earlier stale-listing anomaly)", async ({
     expect,
   }) => {
-    await serverless(
+    await run(
       "mkdir -p anom/emptydir anom/sub/inner && printf hi > anom/sub/a.txt && printf bin > anom/sub/inner/b.bin && " +
         "ln -s sub/a.txt anom/link && ln -s /etc/passwd anom/abslink && mkfifo anom/fifo && touch anom/.hidden",
     );
@@ -145,8 +114,7 @@ describe.concurrent("gate 2: shared mount and cross-route visibility", () => {
     const listing =
       "ls -A anom/sub; echo --; ls -A anom/sub/inner; echo --; ls -A anom/newdir/deep; echo --; ls -A 'anom/with space'; echo --; stat -c %a anom/newdir/deep/file.txt; cat anom/sub/c.txt";
     const expected = "a.txt\nc.txt\ninner\n--\nb.bin\n--\nfile.txt\n--\né.txt\n--\n755\nnew";
-    expect((await serverless(listing)).output).toBe(expected);
-    expect((await dedicated(listing)).output).toBe(expected);
+    expect((await run(listing)).output).toBe(expected);
   });
 });
 
@@ -158,7 +126,7 @@ function regionHost(region: string): string {
 
 describe.concurrent("gate 7: native file behaviour", () => {
   beforeAll(async () => {
-    await serverless(
+    await run(
       "mkdir -p nf/empty nf/page && ln -s ../x nf/link && mkfifo nf/fifo && " +
         "for i in 1 2 3 4 5; do echo $i > nf/page/f$i; done && " +
         "head -c 1048576 /dev/urandom > nf/exact.bin && head -c 1048577 /dev/zero > nf/over.bin",
@@ -208,7 +176,7 @@ describe.concurrent("gate 7: native file behaviour", () => {
     expect(bytes.length).toBe(1_048_576);
     expect(bytes.toString("base64")).toBe(encoded);
     const local = createHash("sha256").update(bytes).digest("hex");
-    const guest = (await serverless("sha256sum nf/exact.bin | cut -d' ' -f1")).output.trim();
+    const guest = (await run("sha256sum nf/exact.bin | cut -d' ' -f1")).output.trim();
     expect(local).toBe(guest);
     const over = await server.call("read_file", { path: "nf/over.bin", encoding: "base64" });
     expect(errorCode(over)).toBe("FILE_TOO_LARGE");
@@ -223,7 +191,7 @@ describe.concurrent("gate 7: native file behaviour", () => {
       encoding: "base64",
     });
     expect(written).toMatchObject({ isError: false, sizeBytes: 1_048_576 });
-    const guest = (await serverless("sha256sum nf/written.bin | cut -d' ' -f1")).output.trim();
+    const guest = (await run("sha256sum nf/written.bin | cut -d' ' -f1")).output.trim();
     expect(guest).toBe(createHash("sha256").update(bytes).digest("hex"));
     const over = await server.call("write_file", { path: "nf/over-write.txt", content: "a".repeat(1_048_577) });
     expect(errorCode(over)).toBe("FILE_TOO_LARGE");
@@ -240,7 +208,7 @@ describe.concurrent("gate 7: native file behaviour", () => {
     );
     await server.call("write_file", { path: "nf/run.sh", content: "#!/bin/sh\necho ran\n", mode: 493 });
     await server.call("write_file", { path: "nf/plain.txt", content: "plain" });
-    expect((await serverless("stat -c %a nf/run.sh nf/plain.txt; ./nf/run.sh")).output).toBe("755\n644\nran\n");
+    expect((await run("stat -c %a nf/run.sh nf/plain.txt; ./nf/run.sh")).output).toBe("755\n644\nran\n");
   });
 
   it("paginates a listing without losing or repeating entries", async ({ expect }) => {
@@ -332,7 +300,7 @@ describe("gate 8: output pressure", () => {
     expect(pages).toBeGreaterThanOrEqual(Math.ceil(expectedBytes / 65_536));
     expect(Buffer.byteLength(collected, "utf8")).toBe(expectedBytes);
     expect(collected === expected).toBe(true);
-    const guest = (await serverless(`(${generator}) | sha256sum | cut -d' ' -f1`)).output.trim();
+    const guest = (await run(`(${generator}) | sha256sum | cut -d' ' -f1`)).output.trim();
     expect(createHash("sha256").update(collected, "utf8").digest("hex")).toBe(guest);
   });
 });
@@ -427,8 +395,7 @@ describe.concurrent("gate 9: file tool pages, edits, exclusions and consistency"
     await server.call("write_file", { path: "ed/tool.txt", content: "p\n", mode: 493 });
     await server.call("edit_file", { path: "ed/tool.txt", edits: [{ oldText: "p", newText: "q" }] });
     expect(
-      (await serverless("./ed/run.sh; stat -c %a ed/run.sh ed/plain.sh ed/tool.txt; od -c ed/crlf.txt | head -1"))
-        .output,
+      (await run("./ed/run.sh; stat -c %a ed/run.sh ed/plain.sh ed/tool.txt; od -c ed/crlf.txt | head -1")).output,
     ).toBe("two\n755\n755\n644\n0000000   a  \\r  \\n   c  \\r  \\n\n");
   });
 
@@ -484,7 +451,6 @@ describe.concurrent("gate 9: file tool pages, edits, exclusions and consistency"
 describe("gate 10: file owner", () => {
   it("gives files written with --file-uid and --file-gid that owner, seen from a command", async ({ expect }) => {
     const owned = await LiveServer.start(credentials, disk.id, ["--file-uid=1000", "--file-gid=1001"]);
-    owners.push(owned.ownerId);
     try {
       const written = await owned.call("write_file", { path: "owner/new/a.txt", content: "one\n" });
       expect(written.isError).toBe(false);
@@ -496,7 +462,7 @@ describe("gate 10: file owner", () => {
       const plain = await server.call("write_file", { path: "owner/plain.txt", content: "x\n" });
       expect(plain.isError).toBe(false);
       // The parent directories the first write created take its owner; a server without the setting writes as root.
-      const { output } = await serverless("stat -c '%u:%g %a %n' owner/new owner/new/a.txt owner/plain.txt");
+      const { output } = await run("stat -c '%u:%g %a %n' owner/new owner/new/a.txt owner/plain.txt");
       expect(output).toBe("1000:1001 755 owner/new\n1000:1001 644 owner/new/a.txt\n0:0 644 owner/plain.txt\n");
     } finally {
       await owned.close();

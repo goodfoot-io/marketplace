@@ -32,19 +32,17 @@ let credentials: Credentials;
 let archil: Archil;
 let disk: Disk;
 let server: LiveServer;
-const owners: string[] = [];
 
 beforeAll(async () => {
   credentials = loadCredentials();
   archil = archilClient(credentials);
   disk = await createDisk(archil, "files");
   server = await LiveServer.start(credentials, disk.id);
-  owners.push(server.ownerId);
 });
 
 afterAll(async () => {
   await server?.close();
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 /**

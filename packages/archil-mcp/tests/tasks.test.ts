@@ -22,7 +22,7 @@ import { SkillsClient } from "@modelcontextprotocol/client/ext/skills";
 import type { CreateTaskResult, DetailedTask, TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import type { TaskStore } from "@modelcontextprotocol/server/ext/tasks";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProviderError } from "../src/adapters/types.js";
+import { type Delegation, ProviderError } from "../src/adapters/types.js";
 import { DEFAULT_LIMITS } from "../src/config.js";
 import { buildInputSchemas, type ToolName } from "../src/contracts.js";
 import { DomainError } from "../src/errors.js";
@@ -46,6 +46,9 @@ interface ToolResult {
   content: { type: string; text: string }[];
   isError?: boolean;
 }
+
+/** An active hold on the path the checkout tests request, which keeps the release unconfirmed while Archil lists it. */
+const HELD: Delegation = { clientId: "c1", inodeId: 1, path: "project", isPending: false, isOrphaned: false };
 
 describe("capabilities", () => {
   it("include tools, resources and the Skills extension, but not Tasks, for a 2025-era client", async () => {
@@ -367,12 +370,12 @@ describe("rule 4: when exec_command returns a task", () => {
   });
 
   // Cleanup "failed" is never set by the manager today; "unverified" takes the same resting-but-not-settled path.
-  it("answers inline when the command exited but its dedicated cleanup is unverified at the end of the wait", async () => {
-    const { tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
-    harness.dedicated.onCreate = (sandbox) => {
-      sandbox.deleteIneffective = true;
-    };
-    const result = await startInline(tasks, { command: "true", waitSeconds: 2 });
+  it("answers inline when the command ended but its checkout cleanup is unverified at the end of the wait", async () => {
+    const { tasks, harness } = await declared();
+    harness.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "cancelled", exitCode: null, reason: "preempted" });
+    harness.delegations.delegations = [HELD];
+    const result = await startInline(tasks, { command: "true", waitSeconds: 2, checkoutPaths: ["project"] });
     expect(textOf(result)).toContain("Cleanup unverified: ");
     expect(events(harness, "task.created")).toEqual([]);
   });
@@ -569,13 +572,12 @@ describe("the manager's task decision", () => {
   });
 
   it("keeps a completed verdict when the cancelled stop's cleanup is confirmed after it", async () => {
-    const harness = make({ limits: { serverlessMaxSeconds: 0 } });
-    const process = new FakeProcess();
-    harness.dedicated.onCreate = (sandbox) => {
-      sandbox.deleteIneffective = true;
-      sandbox.onRun = () => process;
-    };
-    const outcome = await harness.manager.execCommandOrTask(execInput({ command: "sleep 30", waitSeconds: 0 }));
+    const harness = make({ releaseTiming: { tickMs: 20 } });
+    harness.serverless.onStart = () => new FakeProcess();
+    harness.delegations.delegations = [HELD];
+    const outcome = await harness.manager.execCommandOrTask(
+      execInput({ command: "sleep 30", waitSeconds: 0, checkoutPaths: ["project"] }),
+    );
     if (outcome.kind !== "task") throw new Error("expected a task");
     const { executionId } = outcome;
     await until(async () => (await record(harness, executionId)).status === "running");
@@ -583,9 +585,7 @@ describe("the manager's task decision", () => {
     // Stopped on request but with cleanup unverified, the record rests without completion confirmed: completed.
     await until(() => harness.manager.taskView(executionId)?.status === "completed");
     expect(await record(harness, executionId)).toMatchObject({ stopReason: "user", cleanup: { status: "unverified" } });
-    const sandbox = harness.dedicated.sandboxes[0];
-    if (sandbox === undefined) throw new Error("no sandbox");
-    sandbox.deleteIneffective = false;
+    harness.delegations.delegations = [];
     expect(harness.manager.cancelTask(executionId)).toBe(true);
     await until(async () => (await record(harness, executionId)).completionConfirmed === true);
     expect(harness.manager.taskView(executionId)?.status).toBe("completed");
@@ -692,13 +692,14 @@ describe("rule 5: task status follows the record", () => {
   });
 
   it("completes with the read_process result when the command failed to start", async () => {
-    const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
-    harness.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = -1;
-    };
-    const task = await startTask(tasks, { timeoutSeconds: 1 });
+    const { client, tasks, harness } = await declared();
+    harness.serverless.onStart = () =>
+      new Promise((_resolve, reject) => {
+        setTimeout(() => reject(new ProviderError("rejected", "image not found", 400)), 100);
+      });
+    const task = await startTask(tasks);
     const done = { result: await completedResult(tasks, task.taskId) };
-    expect(textOf(done.result)).toContain("Failed to start: DEADLINE_EXCEEDED");
+    expect(textOf(done.result)).toContain("Failed to start: PROVIDER_REJECTED");
     const read = (await client.callTool({
       name: "read_process",
       arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
@@ -723,30 +724,6 @@ describe("rule 5: task status follows the record", () => {
       arguments: { executionId: task.taskId, until: "exit", waitSeconds: 0 },
     })) as ToolResult;
     expect(withoutRunLine(textOf(done.result))).toBe(textOf(read));
-  });
-
-  it("delivers a completed task at once while a cleanup retry is in progress, with the page as it stands", async () => {
-    const { client, tasks, harness } = await declared({ harnessOptions: { limits: { serverlessMaxSeconds: 0 } } });
-    harness.dedicated.onCreate = (sandbox) => {
-      sandbox.deleteIneffective = true;
-    };
-    const task = await startTask(tasks, { command: "true" });
-    // The command exits 0 and deletion fails: the record rests with cleanup unverified and the verdict freezes.
-    await until(() => events(harness, "task.completed").length === 1);
-    expect(events(harness, "task.completed")[0]?.fields).toMatchObject({ status: "completed" });
-    const sandbox = harness.dedicated.sandboxes[0];
-    if (sandbox === undefined) throw new Error("no sandbox");
-    sandbox.deleteIneffective = false;
-    sandbox.deletingRefreshes = 1e6;
-    // The retry stops resting: cleanup is in progress until a deletion that never confirms in this test.
-    await client.callTool({ name: "terminate_process", arguments: { executionId: task.taskId, waitSeconds: 0 } });
-    expect((await record(harness, task.taskId)).cleanup).toMatchObject({ status: "inProgress" });
-    const started = Date.now();
-    const delivered = await tasks.get(task.taskId);
-    expect(Date.now() - started).toBeLessThan(500);
-    expect(delivered.status).toBe("completed");
-    if (delivered.status !== "completed") return;
-    expect(textOf(delivered.result as unknown as ToolResult)).toContain("Cleanup in progress");
   });
 
   it("completes with RESOURCE_UNAVAILABLE and isError when the result exceeds resultBytes", async () => {
@@ -931,78 +908,37 @@ describe("rule 6: cancelling a task stops its command", () => {
   });
 
   /**
-   * Bring a task into a scenario, stop it through `terminate_process` or
-   * `tasks/cancel`, and report what the providers saw.
+   * Lose a task's connection, stop it through `terminate_process` or
+   * `tasks/cancel`, and report what the provider saw.
    *
    * @param via - How the stop is requested
-   * @param scenario - The resting-but-unsettled state the task is in when the stop arrives
-   * @returns Provider call counts, the recorded stop request and the task status afterwards
+   * @returns The provider's kill count, the recorded stop request and the task status afterwards
    */
-  async function twin(
-    via: "terminate" | "cancel",
-    scenario: "serverless unknown" | "dedicated unknown" | "cleanup unverified",
-  ): Promise<{ kills: number; stops: number; deletes: number; stopRequested: unknown; status: string }> {
-    const dedicated = scenario !== "serverless unknown";
-    const { client, tasks, harness } = await declared(
-      dedicated ? { harnessOptions: { limits: { serverlessMaxSeconds: 0 } } } : {},
-    );
+  async function twin(via: "terminate" | "cancel"): Promise<{ kills: number; stopRequested: unknown; status: string }> {
+    const { client, tasks, harness } = await declared();
     const process = new FakeProcess();
-    if (dedicated)
-      harness.dedicated.onCreate = (sandbox) => {
-        sandbox.onRun = () => process;
-        if (scenario === "cleanup unverified") sandbox.deleteIneffective = true;
-        else sandbox.stopFailure = new ProviderError("transport", "stop refused");
-      };
-    else harness.serverless.onStart = () => process;
+    harness.serverless.onStart = () => process;
     const task = await startTask(tasks);
     await until(async () => (await record(harness, task.taskId)).status === "running");
-    if (scenario === "cleanup unverified") process.finish({ status: "completed", exitCode: 0, reason: null });
-    else {
-      // The dedicated environment fails with the stream, so no reattach is tried; its stop is then refused.
-      const sandbox = harness.dedicated.sandboxes[0];
-      if (dedicated && sandbox !== undefined) sandbox.status = "failed";
-      process.breakStream("Process connection closed before exit");
-    }
-    await until(async () => {
-      const state = await record(harness, task.taskId);
-      return scenario === "cleanup unverified"
-        ? (state.cleanup as { status: string }).status === "unverified"
-        : state.status === "unknown" && (!dedicated || (state.cleanup as { status: string }).status === "unverified");
-    }, 20_000);
+    process.breakStream("Process connection closed before exit");
+    await until(async () => (await record(harness, task.taskId)).status === "unknown");
     if (via === "terminate")
       await client.callTool({ name: "terminate_process", arguments: { executionId: task.taskId, waitSeconds: 0 } });
     else await tasks.cancel(task.taskId);
-    const sandbox = harness.dedicated.sandboxes[0];
-    if (scenario === "cleanup unverified") await until(() => sandbox?.deletes === 2);
-    else if (dedicated) await until(() => process.killed === 1);
-    else await until(async () => (await record(harness, task.taskId)).stopRequested === "user");
-    const snapshot = await tasks.get(task.taskId);
+    await until(async () => (await record(harness, task.taskId)).stopRequested === "user");
     return {
       kills: process.killed,
-      stops: sandbox?.stops ?? 0,
-      deletes: sandbox?.deletes ?? 0,
       stopRequested: (await record(harness, task.taskId)).stopRequested,
-      status: snapshot.status,
+      status: (await tasks.get(task.taskId)).status,
     };
   }
 
-  // A dedicated cleanup that "failed" is never produced by the manager today; requestStop treats it as "unverified".
-  // Retrying an unverified cleanup records no stop request, through either path.
-  it.each<[string, "serverless unknown" | "dedicated unknown" | "cleanup unverified", string | null]>([
-    ["serverless unknown", "serverless unknown", "user"],
-    ["dedicated unknown with a live process", "dedicated unknown", "user"],
-    ["dedicated cleanup unverified", "cleanup unverified", null],
-  ])(
-    "stops a task in the %s state exactly as terminate_process does, and keeps it completed",
-    async (_name, scenario, stopRequested) => {
-      const terminated = await twin("terminate", scenario);
-      const cancelled = await twin("cancel", scenario);
-      expect(cancelled).toEqual(terminated);
-      expect(cancelled.status).toBe("completed");
-      expect(cancelled.stopRequested).toBe(stopRequested);
-    },
-    40_000,
-  );
+  it("stops a task whose outcome is unknown exactly as terminate_process does, and keeps it completed", async () => {
+    const terminated = await twin("terminate");
+    const cancelled = await twin("cancel");
+    expect(cancelled).toEqual(terminated);
+    expect(cancelled).toMatchObject({ status: "completed", stopRequested: "user" });
+  });
 });
 
 describe("rule 7: unknown tasks fail closed", () => {

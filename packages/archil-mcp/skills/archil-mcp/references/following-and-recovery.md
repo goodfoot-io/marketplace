@@ -118,18 +118,17 @@ Or stream it to both: `yarn test 2>&1 | tee /mnt/archil/logs/test.log`. Commands
 
 The server keeps operations in memory, so what the lookup says depends on what it still holds:
 
-- `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs. That includes a record that shows `Failed to start`, even `Failed to start: OUTCOME_UNKNOWN`: sending it again returns the same failure. Check its effects on disk, then retry with a new `operationId`.
+- `found`: follow it with `read_process` using the execution ID shown. Copy the ID exactly. Calling `exec_command` again with the same `operationId` and the same arguments also returns it, marked `(replayed)`, and nothing new runs. That includes a record that shows `Failed to start`: sending it again returns the same failure. Its command did not run, so retry with a new `operationId`.
 - `expired on this server instance (its record was discarded; this does not prove the command never ran)`: the command ran long enough ago that its record is gone. Check its effects on disk (the files it writes, `git log`, its log under `/mnt/archil`) before running it again.
 - `not found on this server instance (a missing record does not prove the command never ran)`: the server never saw it, has restarted since, or discarded the record so long ago that it no longer remembers the ID (it remembers the last 1,024 discarded operations). Running it again, even with the same `operationId`, starts a new execution, so check its effects first.
 
-A replayed failed start looks like this; `the command did not run` is why a new `operationId` is safe once its effects are checked:
+A replayed failed start looks like this; `the command did not run` is why a new `operationId` is safe:
 
 ```text
-→ exec_command {"command": "./deploy.sh", "operationId": "deploy-3", "timeoutSeconds": 3600}
+→ exec_command {"command": "./deploy.sh", "operationId": "deploy-3"}
 ← Execution exe-… (replayed) is the handle for this run; final result; nothing after this page
-  Failed to start: OUTCOME_UNKNOWN — Sandbox creation had an unknown outcome: socket closed; the command did not run
+  Failed to start: RESOURCE_UNAVAILABLE — no capacity for this request; the command did not run
   Run: 2 vCPU, 4096 MiB; operationId deploy-3
-  Cleanup unverified: a sandbox may have been created; ownership reconciliation continues.
 ```
 
 The same `operationId` with different arguments fails with `OPERATION_CONFLICT` and starts nothing. Use a new `operationId` for a different command. Without an `operationId`, call `list_processes {"includeCompleted": true}` and match it by its `label` and the command's first line. Without `includeCompleted`, the listing leaves out finished runs and says how many, as in `Executions on this server instance (srv-…): <n> listed; <n> completed hidden (includeCompleted: true)`.
@@ -145,7 +144,7 @@ A label or a unique ID suffix works wherever an execution ID does, except for ta
 
 `CURSOR_INVALID` from `read_process`, `write_stdin` or `terminate_process` carries `lastCursor`, the cursor at the execution's newest output. Reading from it skips anything you have not yet seen; to keep your place, use the cursor from the latest result instead. The two causes read differently: `was not issued for this execution by this server instance` (another execution's cursor, or one from an earlier server instance) and `is beyond the retained output`. A record from another instance gets no `lastCursor`.
 
-`CAPACITY_EXCEEDED` names the executions holding slots and why. An ended execution waiting for cleanup, and an unknown one, free their slot by themselves (an unknown serverless outcome 60 seconds after its deadline); reading a result frees nothing. Stop only a running execution of your own that you no longer need.
+`CAPACITY_EXCEEDED` names the executions holding slots and why. An ended execution waiting for cleanup, and an unknown one, free their slot by themselves (an unknown outcome 60 seconds after its deadline); reading a result frees nothing. Stop only a running execution of your own that you no longer need.
 
 ## After a restart or reconnect
 
@@ -173,7 +172,7 @@ A state line `Outcome unknown after <t>: <reason>`, such as a lost connection to
   …
 ```
 
-If you set the `operationId`, the line says to call `exec_command` with the same `operationId` and arguments to rejoin the run. If you did not, it says no `operationId` was set and a rerun starts a second command, so check its side effects first. The elapsed time stops at the last contact, and `last contact <t> ago` says how long ago that was. A lost serverless connection stops the command on Archil's side, so an unknown outcome usually means it was cut short. If the command did finish, it left its exit status on the disk, and the next `read_process` or `list_processes` before its deadline plus a minute turns the result into `Exited with code …` (durability still unverified). Otherwise the outcome stays unknown. A stop on it says `not delivered`: nothing is left to stop. Check its effects on disk before running it again.
+If you set the `operationId`, the line says to call `exec_command` with the same `operationId` and arguments to rejoin the run. If you did not, it says no `operationId` was set and a rerun starts a second command, so check its side effects first. The elapsed time stops at the last contact, and `last contact <t> ago` says how long ago that was. A lost connection stops the command on Archil's side, so an unknown outcome usually means it was cut short. If the command did finish, it left its exit status on the disk, and the next `read_process` or `list_processes` before its deadline plus a minute turns the result into `Exited with code …` (durability still unverified). Otherwise the outcome stays unknown. A stop on it says `not delivered`: nothing is left to stop. Check its effects on disk before running it again.
 
 ## After an uncertain file write
 

@@ -1,6 +1,6 @@
 packages/archil-mcp/README.md#L24-L32 rk64:cff2df74b4166c76
 packages/archil-mcp/docs/configuration.md#L28-L42 rk64:9b585dc306febb8e
-packages/archil-mcp/src/config.ts#L524-L560 rk64:a63f4a2c5d53d646
+packages/archil-mcp/src/config.ts#L521-L557 rk64:a63f4a2c5d53d646
 packages/archil-mcp/src/init.ts rk64:0ca274510d385271
 
 INIT_USAGE, the README Quick setup section and the Setup wizard prose in docs/configuration.md restate init.ts by hand: the question order, the key prompt where Enter uses the ARCHIL_API_KEY from the environment or else keeps the key stored in .env.archil, the disk prompt where blank means create after a confirmed name defaulting to archil-mcp-<directory> unless archil-mcp.json already names a disk, in which case Enter keeps that disk and typing "new" creates one, the optional-settings step that defaults to no and sets the uid:gid file owner ("root" clears it), commandUser file-owner only when an owner is set, and env variables as trimmed NAME=value lines or -NAME removals checked by the config-file parser, the two files written only in the working directory with .env.archil holding only the key at mode 600, in-place updates confirmed before writing, the .gitignore offer, the post-write startup check with its override warnings, and exit statuses 0, 1, 2 and 130. The code is authoritative; the generated init-help block is checked by the docs freshness test.

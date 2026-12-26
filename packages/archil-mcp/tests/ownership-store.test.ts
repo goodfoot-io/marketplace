@@ -48,14 +48,11 @@ function ledgerOf(pid: number, instanceId: string): string {
   return join(state, "ledgers", `${pid}-${instanceId}.json`);
 }
 
-function entry(executionId: string, sandboxId: string | null = null): Record<string, unknown> {
+function entry(executionId: string): Record<string, unknown> {
   return {
     executionId,
-    route: "dedicated",
-    sandboxId,
     checkoutPaths: [],
     delegations: [],
-    status: sandboxId === null ? "intent" : "created",
     deadlineAt: "2026-12-09T00:00:00.000Z",
     cleanupAttempts: 0,
     lastCleanupError: null,
@@ -79,23 +76,17 @@ function leaveLedger(pid: number, instanceId: string, entries: Record<string, un
 }
 
 describe("OwnershipStore", () => {
-  it("creates a private directory with a stable owner ID", () => {
+  it("creates a private directory bound to its cleanup target", () => {
     const first = OwnershipStore.open(state, "srv-1", TARGET);
-    expect(first.ownerId).toMatch(/^own-[0-9a-f]{24}$/u);
     expect(statSync(state).mode & 0o777).toBe(0o700);
-    expect(statSync(join(state, "owner.json")).mode & 0o777).toBe(0o600);
     expect(statSync(join(state, "target.json")).mode & 0o777).toBe(0o600);
     expect(statSync(ledgerOf(process.pid, "srv-1")).mode & 0o777).toBe(0o600);
     first.release();
-    const second = OwnershipStore.open(state, "srv-2", TARGET);
-    expect(second.ownerId).toBe(first.ownerId);
-    second.release();
   });
 
   it("lets several live servers share the directory, each with its own ledger", () => {
     const first = OwnershipStore.open(state, "srv-1", TARGET);
     const second = OwnershipStore.open(state, "srv-2", TARGET);
-    expect(second.ownerId).toBe(first.ownerId);
     first.recordIntent("exe-1", "2026-12-09T00:00:00.000Z");
     second.recordIntent("exe-2", "2026-12-09T00:00:00.000Z");
     expect(ledgers()).toEqual([`${process.pid}-srv-1.json`, `${process.pid}-srv-2.json`]);
@@ -115,7 +106,7 @@ describe("OwnershipStore", () => {
 
   it("adopts the ledger of a server that exited, once", () => {
     const dead = deadPid();
-    leaveLedger(dead, "srv-dead", [entry("exe-a", "sbx-a"), entry("exe-b")]);
+    leaveLedger(dead, "srv-dead", [entry("exe-a"), entry("exe-b")]);
     const store = OwnershipStore.open(state, "srv-2", TARGET);
     expect(store.entries().map((adopted) => adopted.executionId)).toEqual(["exe-a", "exe-b"]);
     // The adopted entries now live in this server's ledger; the dead one's file is gone.
@@ -129,7 +120,7 @@ describe("OwnershipStore", () => {
 
   it("adopts a ledger left by an earlier process that had the same PID", () => {
     // A restarted container often gives its server the same PID as before.
-    leaveLedger(process.pid, "srv-before-restart", [entry("exe-a", "sbx-a")]);
+    leaveLedger(process.pid, "srv-before-restart", [entry("exe-a")]);
     const store = OwnershipStore.open(state, "srv-after-restart", TARGET);
     expect(store.entries().map((adopted) => adopted.executionId)).toEqual(["exe-a"]);
     expect(ledgers()).toEqual([`${process.pid}-srv-after-restart.json`]);
@@ -149,30 +140,24 @@ describe("OwnershipStore", () => {
   it("persists ledger transitions atomically and without payloads", () => {
     const store = OwnershipStore.open(state, "srv-1", TARGET);
     store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z", {
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/src"],
     });
     store.recordDelegations("exe-1", [{ clientId: "client-1", inodeId: 42 }]);
     store.recordIntent("exe-2", "2026-12-09T00:00:00.000Z");
-    store.recordSandbox("exe-1", "sbx-1");
-    store.recordRetiring("exe-1");
-    store.recordCleanupFailure("exe-1", "stop failed");
-    store.recordCleanupFailure("exe-1", "delete failed");
-    store.recordSandbox("exe-unknown", "sbx-x");
+    store.recordCleanupFailure("exe-1", "listing failed");
+    store.recordCleanupFailure("exe-1", "revoke failed");
+    store.recordCleanupFailure("exe-unknown", "ignored");
     store.remove("exe-2");
     store.release();
     const saved = JSON.parse(readFileSync(ledgerOf(process.pid, "srv-1"), "utf8")) as { entries: unknown[] };
     expect(saved.entries).toEqual([
       expect.objectContaining({
         executionId: "exe-1",
-        route: "serverless",
-        sandboxId: "sbx-1",
         checkoutPaths: ["/mnt/archil/src"],
         delegations: [{ clientId: "client-1", inodeId: 42 }],
-        status: "retiring",
         deadlineAt: "2026-12-09T00:00:00.000Z",
         cleanupAttempts: 2,
-        lastCleanupError: "delete failed",
+        lastCleanupError: "revoke failed",
       }),
     ]);
     expect(Object.keys((saved.entries[0] ?? {}) as object).sort()).toEqual(
@@ -183,9 +168,6 @@ describe("OwnershipStore", () => {
         "delegations",
         "executionId",
         "lastCleanupError",
-        "route",
-        "sandboxId",
-        "status",
         "updatedAt",
       ].sort(),
     );
@@ -195,7 +177,6 @@ describe("OwnershipStore", () => {
   it("round-trips release evidence and deadline through an adopted ledger", () => {
     const store = OwnershipStore.open(state, "srv-1", TARGET);
     store.recordIntent("exe-1", "2026-12-09T00:00:00.000Z", {
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/src"],
       releaseCheckUntil: "2026-12-09T00:21:00.000Z",
     });
@@ -240,7 +221,7 @@ describe("OwnershipStore", () => {
     store.release();
   });
 
-  it("rejects a corrupt leftover ledger or owner file and changes nothing", () => {
+  it("rejects a corrupt leftover ledger and changes nothing", () => {
     OwnershipStore.open(state, "srv-1", TARGET).release();
     const dead = deadPid();
     const file = leaveLedger(dead, "srv-dead", [{ executionId: 1 }]);
@@ -251,10 +232,6 @@ describe("OwnershipStore", () => {
     expect(() => OwnershipStore.open(state, "srv-2", TARGET)).toThrow("not a valid cleanup ledger");
     // The leftover is kept for inspection and no ledger was opened for the refused server.
     expect(ledgers()).toEqual([`${dead}-srv-dead.json`]);
-    rmSync(file);
-    writeFileSync(join(state, "owner.json"), JSON.stringify({ ownerId: "nope" }));
-    expect(() => OwnershipStore.open(state, "srv-2", TARGET)).toThrow("valid owner ID");
-    expect(ledgers()).toEqual([]);
   });
 
   it("binds a fresh directory to its cleanup target", () => {
@@ -272,7 +249,6 @@ describe("OwnershipStore", () => {
     store.release();
     const before = ledgers();
     const ledger = readFileSync(ledgerOf(process.pid, "srv-1"), "utf8");
-    const owner = readFileSync(join(state, "owner.json"), "utf8");
     let thrown: unknown;
     try {
       OwnershipStore.open(state, "srv-2", other);
@@ -286,7 +262,6 @@ describe("OwnershipStore", () => {
     );
     expect(ledgers()).toEqual(before);
     expect(readFileSync(ledgerOf(process.pid, "srv-1"), "utf8")).toBe(ledger);
-    expect(readFileSync(join(state, "owner.json"), "utf8")).toBe(owner);
     expect(OwnershipStore.open(join(root, "fresh"), "srv-3", other).target).toEqual(other);
   });
 

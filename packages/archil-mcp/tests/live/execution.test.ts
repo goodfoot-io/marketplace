@@ -1,8 +1,8 @@
 /**
- * Live gates: route matrix (1), durability (3), fresh execution (4),
+ * Live gates: launches (1), durability (3), fresh execution (4),
  * manager portability with the default image (5), stdin and terminal (9).
  *
- * @summary Live gates for routing, durability, fresh execution, portability and stdin against real sandboxes
+ * @summary Live gates for launches, durability, fresh execution, portability and stdin against real executions
  */
 
 import { readFileSync } from "node:fs";
@@ -13,17 +13,14 @@ import { ArchilServerless } from "../../src/adapters/archil.js";
 import { DEFAULT_BASE_IMAGE, REGION_CONTROL_URLS } from "../../src/config.js";
 import { exitStatusPath, ObjectExitStatusStore } from "../../src/exit-status.js";
 import { ObjectClient } from "../../src/object-client.js";
-import { BOOTSTRAP_ENV_BYTES, BOOTSTRAP_ENV_NAME, buildBootstrap } from "../../src/runtime.js";
+import { buildBootstrap } from "../../src/runtime.js";
 import {
   archilClient,
   type Credentials,
   createDisk,
-  EXECUTION_LABEL,
   errorCode,
   LiveServer,
-  liveSandboxes,
   loadCredentials,
-  OWNER_LABEL,
   type Result,
   sleep,
   teardown,
@@ -35,46 +32,20 @@ let credentials: Credentials;
 let archil: Archil;
 let disk: Disk;
 let server: LiveServer;
-const owners: string[] = [];
 
 beforeAll(async () => {
   credentials = loadCredentials();
   archil = archilClient(credentials);
   disk = await createDisk(archil, "exec");
   server = await LiveServer.start(credentials, disk.id);
-  owners.push(server.ownerId);
 });
 
 afterAll(async () => {
   await server?.close();
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
-/**
- * Wait until the provider lists the sandbox labelled for `executionId`, and
- * return its id. Commands probed this way outlast the 10-second initial
- * observation, so their sandbox is still running when exec_command returns.
- *
- * @param executionId - Execution whose labelled sandbox to wait for
- * @returns Provider id of the first sandbox carrying the execution label
- * @throws {Error} When no matching sandbox appears within 60 seconds
- */
-async function sandboxIdFor(executionId: string): Promise<string> {
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    const found = await liveSandboxes(archil, { [OWNER_LABEL]: server.ownerId, [EXECUTION_LABEL]: executionId });
-    if (found[0] !== undefined) return found[0].id;
-    await sleep(500);
-  }
-  throw new Error(`no sandbox appeared for ${executionId}`);
-}
-
-async function noSandboxFor(executionId: string): Promise<boolean> {
-  const found = await liveSandboxes(archil, { [OWNER_LABEL]: server.ownerId, [EXECUTION_LABEL]: executionId });
-  return found.length === 0;
-}
-
-describe.concurrent("gate 1: route matrix", () => {
+describe.concurrent("gate 1: launches", () => {
   it.for<[string, Record<string, unknown>]>([
     ["default budget", {}],
     ["1800-second budget", { timeoutSeconds: 1800 }],
@@ -90,22 +61,10 @@ describe.concurrent("gate 1: route matrix", () => {
     expect(output).toBe("/mnt/archil\nok\n");
   });
 
-  it.for<[string, Record<string, unknown>]>([
-    ["1801-second budget", { timeoutSeconds: 1801 }],
-    ["2400-second budget", { timeoutSeconds: 2400 }],
-  ])("%s runs on a dedicated sandbox", async ([, extra], { expect }) => {
-    const started = await server.call("exec_command", { command: "sleep 15; pwd; echo ok", ...extra });
-    const sandboxId = await sandboxIdFor(String(started.executionId));
-    expect(sandboxId).toMatch(/\S+/u);
-    const { last, output } = await server.complete(started);
-    expect(last).toMatchObject({
-      status: "exited",
-      exitCode: 0,
-      cleanup: { status: "confirmed" },
-      completionConfirmed: true,
-    });
-    expect(output).toBe("/mnt/archil\nok\n");
-    expect(await noSandboxFor(String(started.executionId))).toBe(true);
+  it("refuses a budget over 1800 seconds", async ({ expect }) => {
+    const refused = await server.call("exec_command", { command: "echo ran > over-budget.txt", timeoutSeconds: 1801 });
+    expect(errorCode(refused)).toBe("INVALID_ARGUMENT");
+    expect(errorCode(await server.call("stat_file", { path: "over-budget.txt" }))).toBe("NOT_FOUND");
   });
 
   it("stdin runs serverless and ends at EOF", async ({ expect }) => {
@@ -124,24 +83,6 @@ describe.concurrent("gate 1: route matrix", () => {
       cleanup: { status: "notRequired" },
       durability: { status: "confirmed" },
     });
-    expect(await noSandboxFor(String(started.executionId))).toBe(true);
-  });
-
-  it("stdin with a budget over 1800 seconds runs on a dedicated sandbox", async ({ expect }) => {
-    const started = await server.call("exec_command", { command: "cat", stdin: true, timeoutSeconds: 2400 });
-    expect(started).toMatchObject({ stdinOpen: true });
-    // A fast sandbox start can already be running within the call's short first-output wait.
-    expect(["starting", "running"]).toContain(started.status);
-    await sandboxIdFor(String(started.executionId));
-    const write = await server.call("write_stdin", {
-      executionId: started.executionId,
-      data: "piped\n",
-      closeStdin: true,
-    });
-    expect(write.deliveryStatus).toBe("handedOff");
-    const { last, output } = await server.complete(started);
-    expect(output).toBe("piped\n");
-    expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "confirmed" } });
   });
 
   it("terminal runs serverless", async ({ expect }) => {
@@ -155,7 +96,6 @@ describe.concurrent("gate 1: route matrix", () => {
     expect(output).toContain("/dev/pts/");
     expect(output).toContain("24 80");
     expect(last).toMatchObject({ exitCode: 0, cleanup: { status: "notRequired" } });
-    expect(await noSandboxFor(String(started.executionId))).toBe(true);
     expect((last.output as { stream: string }[]).every((event) => event.stream === "terminal")).toBe(true);
   });
 });
@@ -182,66 +122,26 @@ describe.concurrent("gate 3: durability", () => {
     const read = await server.call("read_file", { path: "durable-serverless.txt" });
     expect(read.content).toBe("durable");
   });
-
-  it("confirms dedicated durability through a clean stop alone", async ({ expect }) => {
-    const started = await server.call("exec_command", {
-      command: "printf durable > durable-dedicated.txt",
-      timeoutSeconds: 2400,
-    });
-    const { last } = await server.complete(started);
-    expect(last.durability).toMatchObject({ status: "confirmed" });
-    expect(String((last.durability as { detail: string }).detail)).toMatch(/clean stop/u);
-    // The guest writes nothing after the command; the clean stop is the only evidence.
-    expect(await nothingWrittenAfter(String(started.executionId))).toBe(true);
-    const read = await server.call("read_file", { path: "durable-dedicated.txt" });
-    expect(read.content).toBe("durable");
-  });
 });
 
 describe.concurrent("gate 4: fresh execution", () => {
   const plant =
-    "echo private > /tmp/fresh-marker; nohup sleep 300 >/dev/null 2>&1 & echo shared > fresh-shared-$ROUTE; echo planted";
+    "echo private > /tmp/fresh-marker; nohup sleep 300 >/dev/null 2>&1 & echo shared > fresh-shared; echo planted";
   const probe =
     "if [ -e /tmp/fresh-marker ]; then echo tmp:present; else echo tmp:absent; fi; " +
     "n=0; for p in /proc/[0-9]*; do c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null); case \"$c\" in 'sleep 300 ') n=$((n+1));; esac; done; echo sleepers:$n; " +
-    "cat fresh-shared-$ROUTE";
+    "cat fresh-shared";
 
   it("serverless executions share only the workspace", async ({ expect }) => {
-    const first = await server.complete(
-      await server.call("exec_command", { command: plant, env: { ROUTE: "serverless" }, timeoutSeconds: 60 }),
-    );
+    const first = await server.complete(await server.call("exec_command", { command: plant, timeoutSeconds: 60 }));
     expect(first.output).toBe("planted\n");
-    const second = await server.complete(
-      await server.call("exec_command", { command: probe, env: { ROUTE: "serverless" }, timeoutSeconds: 60 }),
-    );
+    const second = await server.complete(await server.call("exec_command", { command: probe, timeoutSeconds: 60 }));
     expect(second.output).toBe("tmp:absent\nsleepers:0\nshared\n");
-  });
-
-  it("consecutive dedicated executions get distinct sandboxes and leave none behind", async ({ expect }) => {
-    const firstStart = await server.call("exec_command", {
-      command: `${plant}; sleep 15`,
-      env: { ROUTE: "dedicated" },
-      timeoutSeconds: 2400,
-    });
-    const firstSandbox = await sandboxIdFor(String(firstStart.executionId));
-    const first = await server.complete(firstStart);
-    expect(first.output).toBe("planted\n");
-    const secondStart = await server.call("exec_command", {
-      command: `${probe}; sleep 15`,
-      env: { ROUTE: "dedicated" },
-      timeoutSeconds: 2400,
-    });
-    const secondSandbox = await sandboxIdFor(String(secondStart.executionId));
-    const second = await server.complete(secondStart);
-    expect(second.output).toBe("tmp:absent\nsleepers:0\nshared\n");
-    expect(secondSandbox).not.toBe(firstSandbox);
-    expect(await noSandboxFor(String(firstStart.executionId))).toBe(true);
-    expect(await noSandboxFor(String(secondStart.executionId))).toBe(true);
   });
 });
 
 describe("gate 5: shared npm tools with the default image", () => {
-  it("installs a global npm command once and runs it from both routes", async ({ expect }) => {
+  it("installs a global npm command once and runs it from a later command", async ({ expect }) => {
     const install = await server.complete(
       await server.call("exec_command", {
         command: "npm install --global json@11.0.0 2>&1 | tail -3; command -v json",
@@ -250,12 +150,8 @@ describe("gate 5: shared npm tools with the default image", () => {
     expect(install.last.exitCode).toBe(0);
     expect(install.output).toContain("/mnt/archil/.tools/npm/bin/json");
 
-    const fromServerless = await server.complete(await server.call("exec_command", { command: "json --version" }));
-    expect(fromServerless.output).toContain("json 11.0.0");
-    const fromDedicated = await server.complete(
-      await server.call("exec_command", { command: "json --version", timeoutSeconds: 2400 }),
-    );
-    expect(fromDedicated.output).toContain("json 11.0.0");
+    const later = await server.complete(await server.call("exec_command", { command: "json --version" }));
+    expect(later.output).toContain("json 11.0.0");
 
     const listing = await server.call("list_processes", { includeServerInfo: true });
     expect(listing.capabilities).toEqual({ stdin: true, terminal: { supported: true, cols: 80, rows: 24 } });
@@ -407,51 +303,6 @@ describe.concurrent("shell behavior", () => {
     // Exit 1 from pkill means no process matched, so the command, its shells and the launcher all kept running.
     expect(output).toBe("cwd=1\ntools=1\n");
     expect(last).toMatchObject({ status: "exited", exitCode: 0 });
-  });
-
-  it("launches a bootstrap body near its limit beside a 63 KiB command and a 60 KiB env on the dedicated route", async ({
-    expect,
-  }) => {
-    // Sixteen checkout paths of about 3.9 KB each, the most a call may name, with the working directory as
-    // long as the first of them, make the largest body a call can produce: about 82 KB. Archil accepted it
-    // with the command and the env carried as separate launch-environment strings of 63 and 60 KiB.
-    const stamp = String(Date.now());
-    const segment = "s".repeat(240);
-    const checkoutPaths = Array.from(
-      { length: 16 },
-      (_, index) => `/mnt/archil/near-${stamp}-${String(index)}/${Array.from({ length: 16 }, () => segment).join("/")}`,
-    );
-    const made = await server.complete(
-      await server.call("exec_command", {
-        command: `mkdir -p ${checkoutPaths.map((path) => `'${path}'`).join(" ")} && echo made`,
-        timeoutSeconds: 120,
-      }),
-    );
-    expect(made.output).toBe("made\n");
-    const cwd = checkoutPaths[0] ?? "";
-    const marker = `amcp-near-limit-${stamp}`;
-    const command = [`# ${"y".repeat(63 * 1024)}`, `echo "${marker} ${String(checkoutPaths.length)} \${#BIG}"`].join(
-      "\n",
-    );
-    const env = { BIG: "z".repeat(60 * 1024) };
-    const body =
-      buildBootstrap({
-        executionId: "near-limit",
-        command,
-        cwd,
-        envOverrides: env,
-        stdinOpen: false,
-        terminal: false,
-        toolsDir: "/mnt/archil/.tools",
-        checkoutPaths,
-      }).env[BOOTSTRAP_ENV_NAME] ?? "";
-    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(0.75 * BOOTSTRAP_ENV_BYTES);
-    const { last, output } = await server.complete(
-      await server.call("exec_command", { command, cwd, env, checkoutPaths, timeoutSeconds: 2400 }),
-    );
-    expect(output).toBe(`${marker} 16 ${String(60 * 1024)}\n`);
-    // A confirmed cleanup is the dedicated route's: the sandbox that carried the launch was deleted.
-    expect(last).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "confirmed" } });
   });
 
   it("names a signal that ends the command and keeps the wrapper out of its stderr", async ({ expect }) => {
@@ -630,7 +481,6 @@ describe("exit-status files and earlier instances", () => {
   }) => {
     const stateDir = tempDir("restart");
     const earlier = await LiveServer.start(credentials, disk.id, [], stateDir);
-    owners.push(earlier.ownerId);
     let executionId = "";
     try {
       const started = await earlier.call("exec_command", {

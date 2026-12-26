@@ -14,7 +14,7 @@ import { WORKSPACE_ROOT } from "./config.js";
 import { DomainError } from "./errors.js";
 import type { ExecutionStatus } from "./execution-manager.js";
 
-/** Default time serverless and dedicated checkout acquisition waits for a delegation. */
+/** Default time checkout acquisition waits for a delegation. */
 export const CHECKOUT_QUEUE_MS = 5000;
 /** Longest checkout wait a caller may request with `checkoutWaitSeconds`. */
 export const MAX_CHECKOUT_WAIT_SECONDS = 600;

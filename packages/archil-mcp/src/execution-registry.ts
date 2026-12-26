@@ -47,7 +47,6 @@ export interface PersistedExecution {
   serverInstanceId: string;
   label: string | null;
   operationId: string;
-  route: "serverless" | "dedicated";
   status: ExecutionStatus;
   exitCode: number | null;
   /** Only the fixed adoption text is ever persisted; live exit reasons may hold provider text. */
@@ -574,7 +573,6 @@ function allowListed(record: PersistedExecution): PersistedExecution {
     serverInstanceId: record.serverInstanceId,
     label: record.label,
     operationId: record.operationId,
-    route: record.route,
     status: record.status,
     exitCode: record.exitCode,
     exitReason: record.exitReason === EARLIER_INSTANCE_EXIT_REASON ? EARLIER_INSTANCE_EXIT_REASON : null,
@@ -622,7 +620,6 @@ function isPersistedExecution(value: unknown): value is PersistedExecution {
     typeof record.serverInstanceId === "string" &&
     (record.label === null || typeof record.label === "string") &&
     typeof record.operationId === "string" &&
-    (record.route === "serverless" || record.route === "dedicated") &&
     STATUSES.has(record.status) &&
     nullableNumber(record.exitCode) &&
     (record.exitReason === null || record.exitReason === EARLIER_INSTANCE_EXIT_REASON) &&

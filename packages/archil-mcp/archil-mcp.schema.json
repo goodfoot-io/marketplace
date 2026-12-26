@@ -121,7 +121,7 @@
       "description": "Default execution deadline in seconds. Same as --timeout-seconds or ARCHIL_MCP_TIMEOUT_SECONDS.",
       "type": "integer",
       "minimum": 1,
-      "maximum": 86400,
+      "maximum": 1800,
       "default": 120
     },
     "maxConcurrentExecutions": {

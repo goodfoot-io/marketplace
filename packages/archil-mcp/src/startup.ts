@@ -74,8 +74,8 @@ export interface Runtime {
    */
   backend(): Promise<Backend>;
   /**
-   * Stop admitting work, retire owned environments within `graceMs`, dispose
-   * the spool and release this server's ledger. Returns the number of environments
+   * Stop admitting work, stop running commands within `graceMs`, dispose
+   * the spool and release this server's ledger. Returns the number of executions
    * whose cleanup could not be confirmed; the ledger keeps them for next start.
    */
   close(graceMs: number): Promise<number>;
@@ -177,23 +177,21 @@ export async function openRuntime(
     await verifyAccess(client, objects, config, adapters.classify);
     logger.event(`${role}.verified`, { elapsedMs: Date.now() - verifying, sinceStartMs: Date.now() - startedAt });
 
-    const dedicated = new adapters.ArchilDedicated(client, config.diskId);
     const delegationBackend = new adapters.ArchilDelegations(client, config.diskId);
-    // New work waits for this; file tools do not, since they never touch sandboxes.
+    // New work waits for this; file tools do not, since they take no checkouts.
     const reconciled = executions
-      .reconcileLedger(inherited, ownership, dedicated, logger, delegationBackend)
+      .reconcileLedger(inherited, ownership, logger, delegationBackend)
       .then((outcome) => {
-        logger.event(`${role}.reconciled`, { retired: outcome.retired, unresolved: outcome.unresolved });
+        logger.event(`${role}.reconciled`, { released: outcome.released, unresolved: outcome.unresolved });
         if (outcome.unresolved > 0)
           logger.notice(
-            `archil-mcp: ${outcome.unresolved} previously owned execution environment(s) could not be retired yet; their records are kept and retried on the next start.`,
+            `archil-mcp: ${outcome.unresolved} checkout(s) left by an earlier run could not be released yet; their records are kept and retried on the next start.`,
           );
       })
       .catch((error: unknown) => logger.event(`${role}.reconcile_failed`, { reason: errorMessage(error) }));
     const manager = new executions.ExecutionManager({
       config,
       serverless: new adapters.ArchilServerless(client, config.diskId),
-      dedicated,
       delegations: delegationBackend,
       ownership,
       exitStatus: new ObjectExitStatusStore(objects, config.toolsDir),
@@ -203,7 +201,7 @@ export async function openRuntime(
       logger,
       instanceId,
       ready: reconciled,
-      // Serverless checkouts whose release checking had not ended are monitored again, not tried once.
+      // Checkouts whose release checking had not ended are monitored again, not tried once.
       inheritedReleases: inherited,
       ...(tuning.taskPinWindowMs === undefined ? {} : { taskPinWindowMs: tuning.taskPinWindowMs }),
       // Called only after a failed start, by which time the file tools below exist.

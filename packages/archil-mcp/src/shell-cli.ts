@@ -1,7 +1,7 @@
 /**
  * Process wiring for `archil-mcp shell`: option parsing, the shared startup
  * prerequisites, the interactive, script and `--command` modes, and an orderly
- * close that retires anything the shell started.
+ * close that stops anything the shell started.
  *
  * @summary Process wiring for the `archil-mcp shell` command: modes, prompt, interrupts and orderly close
  */

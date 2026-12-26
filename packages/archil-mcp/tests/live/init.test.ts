@@ -35,7 +35,7 @@ beforeAll(() => {
 
 afterAll(async () => {
   for (const output of outputs) expect(output).not.toContain(credentials.apiKey);
-  await teardown(archil, [], created);
+  await teardown(created);
 });
 
 /**

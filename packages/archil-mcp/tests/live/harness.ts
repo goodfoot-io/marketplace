@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { Archil, type Disk, type Sandbox } from "disk";
+import { Archil, type Disk } from "disk";
 import { parseToolResponse, type Result } from "./plain-text.js";
 
 export type { Result } from "./plain-text.js";
@@ -24,8 +24,6 @@ export { parseToolResponse } from "./plain-text.js";
 export const PACKAGE_ROOT = new URL("../../", import.meta.url).pathname;
 export const MAIN = join(PACKAGE_ROOT, "build/dist/src/main.js");
 export const PREFIX = "amcp-live";
-export const OWNER_LABEL = "goodfoot-archil-mcp-owner";
-export const EXECUTION_LABEL = "goodfoot-archil-mcp-execution";
 
 export interface Credentials {
   apiKey: string;
@@ -116,20 +114,6 @@ export function serverEnv(credentials: Credentials): Record<string, string> {
   };
 }
 
-/**
- * Reads the owner ID a server recorded in its state directory.
- *
- * @param stateDir - State directory containing `owner.json`
- * @returns The owner ID used to label sandboxes created by that server
- * @throws {Error} When `owner.json` lacks a string `ownerId`
- */
-export function ownerIdOf(stateDir: string): string {
-  const parsed: unknown = JSON.parse(readFileSync(join(stateDir, "owner.json"), "utf8"));
-  if (typeof parsed !== "object" || parsed === null || !("ownerId" in parsed) || typeof parsed.ownerId !== "string")
-    throw new Error("owner.json has no ownerId");
-  return parsed.ownerId;
-}
-
 /** Tools whose results the live gates read in their verbose form by default. */
 const VERBOSE_BY_DEFAULT = new Set(["exec_command", "read_process", "write_stdin", "terminate_process"]);
 
@@ -178,10 +162,6 @@ export class LiveServer {
     const pid = this.transport.pid;
     if (pid === null) throw new Error("the server process is not running");
     return pid;
-  }
-
-  get ownerId(): string {
-    return ownerIdOf(this.stateDir);
   }
 
   /**
@@ -341,32 +321,12 @@ export class RawServer {
 }
 
 /**
- * Sandboxes still alive (not deleted) with the given labels.
+ * Delete a suite's disk, retrying while Archil still has it in use.
  *
- * @param archil - SDK client for the live account
- * @param labels - Label key/values a sandbox must carry to be listed
- * @returns Matching sandboxes whose status is neither `deleted` nor `deleting`
- */
-export async function liveSandboxes(archil: Archil, labels: Record<string, string>): Promise<Sandbox[]> {
-  const sandboxes = await archil.sandboxes.list({ labels });
-  return sandboxes.filter((sandbox) => sandbox.status !== "deleted" && sandbox.status !== "deleting");
-}
-
-/**
- * Best-effort teardown: retire every sandbox labelled with any of the owners, then delete the disk.
- *
- * @param archil - SDK client for the live account
- * @param owners - Owner IDs whose labelled sandboxes are stopped and deleted
- * @param disk - Disk to delete after retries, or undefined when none was created
+ * @param disk - Disk to delete, or undefined when none was created
  * @throws {Error} When the disk still cannot be deleted after five attempts
  */
-export async function teardown(archil: Archil, owners: readonly string[], disk: Disk | undefined): Promise<void> {
-  for (const owner of owners) {
-    for (const sandbox of await liveSandboxes(archil, { [OWNER_LABEL]: owner }).catch(() => [])) {
-      await sandbox.stop().catch(() => undefined);
-      await sandbox.delete().catch(() => undefined);
-    }
-  }
+export async function teardown(disk: Disk | undefined): Promise<void> {
   if (disk !== undefined) {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {

@@ -10,8 +10,6 @@ import { DomainError, ERROR_DETAIL_BYTES } from "../src/errors.js";
 import {
   COMMIT_FAILURE_NOTICE,
   collapseRedraws,
-  EXECUTION_LABEL,
-  OWNER_LABEL,
   reconcileLedger,
   signalExitReason,
   signalledExitReason,
@@ -27,7 +25,6 @@ import {
   createHarness,
   execInput,
   FakeProcess,
-  type FakeSandbox,
   type Harness,
   launchText,
   outputText,
@@ -37,8 +34,7 @@ import {
 } from "./support/fakes.js";
 
 /**
- * Drives `ExecutionManager` against the in-process provider fakes: routing between serverless and dedicated
- * compute, admission limits, input, output cursors, observation, listing, shutdown and orphan-ledger
+ * Drives `ExecutionManager` against the in-process provider fakes: launches, admission limits, input, output cursors, observation, listing, shutdown and orphan-ledger
  * reconciliation.
  *
  * @summary Behavioural tests of the execution manager using scripted provider fakes
@@ -49,16 +45,6 @@ function harness(options?: Parameters<typeof createHarness>[0]): Harness {
   const created = createHarness(options);
   harnesses.push(created);
   return created;
-}
-/**
- * A harness whose every execution takes the dedicated route, whatever its
- * budget, so sandbox behaviour can be tested with short commands.
- *
- * @param options - Harness overrides; the serverless ceiling is forced to zero
- * @returns The harness, registered for disposal
- */
-function dedicatedHarness(options: Parameters<typeof createHarness>[0] = {}): Harness {
-  return harness({ ...options, limits: { ...options.limits, serverlessMaxSeconds: 0 } });
 }
 afterEach(async () => {
   for (const created of harnesses.splice(0)) {
@@ -113,19 +99,27 @@ async function settledRead(h: Harness, executionId: string): Promise<Record<stri
   return result;
 }
 
-describe("routing", () => {
+describe("launch", () => {
   it.each([
-    ["a plain command within 1800 seconds", execInput({ timeoutSeconds: 1800 }), "serverless"],
-    ["a 1801-second budget", execInput({ timeoutSeconds: 1801 }), "dedicated"],
-    ["stdin", execInput({ stdin: true }), "serverless"],
-    ["a terminal", execInput({ terminal: true }), "serverless"],
-    ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 }), "serverless"],
-  ])("routes %s to %s execution", async (_name, input, route) => {
+    ["a command with the longest budget", execInput({ timeoutSeconds: 1800 })],
+    ["stdin", execInput({ stdin: true })],
+    ["a terminal", execInput({ terminal: true })],
+    ["a nondefault size", execInput({ vcpuCount: 4, memSizeMib: 8192 })],
+  ])("runs %s as one serverless execution", async (_name, input) => {
     const h = harness();
     const result = (await h.manager.execCommand(input)) as Execution;
-    await until(() => h.serverless.starts.length + h.dedicated.creates.length > 0);
-    expect(h.serverless.starts.length > 0 ? "serverless" : "dedicated").toBe(route);
+    await until(() => h.serverless.starts.length === 1);
     expect(result).not.toHaveProperty("canCancel");
+  });
+
+  it("refuses a budget over 1800 seconds from a caller that skips the tool schema, before any start", async () => {
+    const h = harness();
+    const error = await rejection(h.manager.execCommand(execInput({ timeoutSeconds: 1801 })));
+    expect(error.code).toBe("INVALID_ARGUMENT");
+    expect(error.message).toBe("timeoutSeconds (1801) exceeds the 1800-second limit of one execution.");
+    expect(error.recovery).toContain("Split the work into several commands");
+    expect(h.serverless.starts).toHaveLength(0);
+    expect(h.ledger.entries.size).toBe(0);
   });
 
   it("passes resources, image, environment and the remaining budget to serverless", async () => {
@@ -146,7 +140,7 @@ describe("routing", () => {
     expect(launchText(spec)).not.toContain("echo hi");
   });
 
-  it("runs commands as the configured account on both routes and reports it", async () => {
+  it("runs commands as the configured account and reports it", async () => {
     const commandUser = { uid: 1000, gid: 1001 };
     const h = harness({ config: { commandUser } });
     await h.manager.execCommand(execInput());
@@ -154,10 +148,6 @@ describe("routing", () => {
     expect(await h.manager.listProcesses(list({ includeServerInfo: true }))).toMatchObject({
       defaults: { user: "1000:1001" },
     });
-    const d = dedicatedHarness({ config: { commandUser } });
-    await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
-    await until(() => (d.dedicated.sandboxes[0]?.runs.length ?? 0) === 1);
-    expect(launchText(d.dedicated.sandboxes[0]?.runs[0])).toContain('"$__amcp_setpriv" --reuid=1000 --regid=1001');
   });
 
   it("runs commands as root without a configured account", async () => {
@@ -169,7 +159,7 @@ describe("routing", () => {
     });
   });
 
-  it("sends the configured env beneath the call's own env on both routes", async () => {
+  it("sends the configured env beneath the call's own env", async () => {
     const commandEnv = { SHARED: "configured", ONLY_CONFIGURED: "c" };
     const h = harness({ config: { commandEnv } });
     await h.manager.execCommand(execInput({ env: { SHARED: "caller" } }));
@@ -178,13 +168,6 @@ describe("routing", () => {
       ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
       ARCHIL_MCP_INTERNAL_SOURCE: "echo hi",
       ARCHIL_MCP_INTERNAL_BOOTSTRAP: expect.any(String),
-    });
-    const d = dedicatedHarness({ config: { commandEnv } });
-    await d.manager.execCommand(execInput({ timeoutSeconds: 600 }));
-    await until(() => (d.dedicated.sandboxes[0]?.runs.length ?? 0) === 1);
-    expect(d.dedicated.sandboxes[0]?.runs[0]?.env).toMatchObject({
-      ARCHIL_MCP_INTERNAL_ENV_SHARED: "configured",
-      ARCHIL_MCP_INTERNAL_ENV_ONLY_CONFIGURED: "c",
     });
   });
 
@@ -211,17 +194,6 @@ describe("routing", () => {
       expect(h.serverless.starts).toHaveLength(0);
     },
   );
-
-  it("creates a labelled sandbox with a TTL covering the budget plus cleanup", async () => {
-    const h = dedicatedHarness();
-    const result = (await h.manager.execCommand(execInput({ timeoutSeconds: 600, vcpuCount: 3 }))) as Execution;
-    await until(() => h.dedicated.creates.length === 1);
-    const create = h.dedicated.creates[0];
-    expect(create).toMatchObject({ vcpuCount: 3, memSizeMib: 4096 });
-    expect(create?.labels).toEqual({ [OWNER_LABEL]: h.ledger.ownerId, [EXECUTION_LABEL]: result.executionId });
-    expect(create?.maxTtlSeconds).toBeGreaterThan(600);
-    expect(create?.maxTtlSeconds).toBeLessThanOrEqual(86_400);
-  });
 });
 
 describe("admission", () => {
@@ -234,17 +206,16 @@ describe("admission", () => {
     const result = (await h.manager.execCommand(execInput(shape))) as Execution;
     await until(() => h.serverless.starts.length === 1);
     expect(h.serverless.starts[0]).toMatchObject(shape);
-    expect(h.dedicated.creates).toHaveLength(0);
     expect(result.resources).toEqual(shape);
   });
 
   it("rejects a launch bootstrap above its environment-string limit before provisioning", async () => {
-    const h = dedicatedHarness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
+    const h = harness({ config: { toolsDir: `/mnt/archil/${"t".repeat(2000)}` } });
     const error = await rejection(h.manager.execCommand(execInput()));
     expect(error.code).toBe("INVALID_ARGUMENT");
     expect(error.message).toContain("102400-byte limit");
     expect(error.recovery).toContain("the command's own text is not part of the bootstrap");
-    expect(h.dedicated.creates).toHaveLength(0);
+    expect(h.serverless.starts).toHaveLength(0);
   });
 
   it("refuses PATH in env from a caller that skips the tool schema, before any start", async () => {
@@ -351,11 +322,12 @@ describe("admission", () => {
   });
 
   it("names an ended execution whose cleanup is unconfirmed as holding its slot", async () => {
-    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
-    h.dedicated.onCreate = (created) => {
-      created.deleteIneffective = true;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
+    const h = harness({ config: { maxConcurrentExecutions: 1 } });
+    h.serverless.onStart = () =>
+      new FakeProcess().finishLater({ status: "cancelled", exitCode: null, reason: "preempted" });
+    // Archil still lists the ended execution's checkout as held, so its release stays unconfirmed.
+    h.delegations.delegations = [{ clientId: "c1", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Execution;
     await until(async () => {
       const result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
       return (result.cleanup as { status: string }).status === "unverified";
@@ -381,7 +353,7 @@ describe("admission", () => {
     expect(Buffer.byteLength(error.message, "utf8")).toBeLessThanOrEqual(ERROR_DETAIL_BYTES);
     expect(error.message).not.toContain("(truncated)");
     expect(error.message).toMatch(/ and \d more\. An execution holds its slot/u);
-    expect(error.message).toContain("until its environment is deleted (dedicated).");
+    expect(error.message).toContain("holds it until 60 s after its deadline.");
     expect(error.context.holders).toHaveLength(5);
     for (const process of processes) process.finish({ status: "completed", exitCode: 0, reason: null });
   });
@@ -647,7 +619,6 @@ describe("serverless execution", () => {
     const started = (await h.manager.execCommand(execInput({ command: "cat", stdin: true }))) as Execution;
     expect(started).toMatchObject({ stdinOpen: true, effectiveWaitSeconds: 1 });
     await until(() => h.serverless.starts.length === 1);
-    expect(h.dedicated.creates).toHaveLength(0);
     const queued = h.manager.writeStdin(write(started.executionId, { data: "early\n" }));
     release(process);
     expect(await queued).toMatchObject({ deliveryStatus: "handedOff" });
@@ -698,330 +669,28 @@ describe("serverless execution", () => {
   });
 });
 
-describe("dedicated execution", () => {
-  it("runs the full owned lifecycle and confirms cleanup and durability", async () => {
-    const h = dedicatedHarness();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      sandbox = created;
-      created.onRun = () =>
-        new FakeProcess().emit("stdout", "built\n").finishLater({ status: "completed", exitCode: 0, reason: null });
-    };
-    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result).toMatchObject({
-      status: "exited",
-      exitCode: 0,
-      stopReason: null,
-      cleanup: { status: "confirmed" },
-      durability: { status: "confirmed" },
-      completionConfirmed: true,
-    });
-    expect(outputText(result)).toBe("built\n");
-    expect(sandbox?.runs).toHaveLength(1);
-    expect(sandbox?.stops).toBe(1);
-    expect(sandbox?.deletes).toBe(1);
-    expect(h.ledger.events).toEqual([
-      `intent:${started.executionId}`,
-      "sandbox:sbx-1",
-      `retiring:${started.executionId}`,
-      `remove:${started.executionId}`,
-    ]);
-    expect(h.ledger.entries.size).toBe(0);
-    // Durability rests on the clean stop alone: the guest never flushes, and after the command it writes
-    // only this execution's exit-status file, which the clean stop flushes like any other write.
-    expect(result.durability).toEqual({
-      status: "confirmed",
-      detail: "A clean stop flushed the shared workspace before deletion.",
-    });
-    const launch = launchText(sandbox?.runs[0]);
-    expect(launch).not.toContain("sync");
-    // The writer walks down from the tools directory by name and writes only the file and its temporary.
-    expect(launch).toContain(h.instanceId);
-    expect(launch).toContain(`.${started.executionId}.tmp`);
-    expect(launch).not.toContain(".archil-mcp/");
-  });
-
-  it("leaves durability unverified when the environment ends without a clean stop", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => {
-        // The sandbox is already gone when the server asks it to stop, so no clean stop is observed.
-        created.status = "absent";
-        return new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
-      };
-    };
-    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
-    expect(result.durability).toEqual({
-      status: "unverified",
-      detail: "The environment ended without an observed clean stop.",
-    });
-  });
-
-  it("settles a pending durability when an internal failure interrupts retirement", async () => {
-    const h = dedicatedHarness();
-    const process = new FakeProcess().emit("stdout", "done\n");
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
-    h.ledger.recordRetiring = () => {
+describe("internal failures", () => {
+  it("reports an unknown outcome and unverified cleanup, and starts nothing, when the ledger cannot be written", async () => {
+    const h = harness();
+    h.ledger.recordIntent = () => {
       throw new Error("ledger unavailable");
     };
-    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 600 }))) as Execution;
-    await until(
-      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
-    );
-    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 100);
-    const expected = {
-      status: "exited",
+    const started = (await h.manager.execCommand(execInput({ checkoutPaths: ["project"] }))) as Execution;
+    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
+      status: "unknown",
       cleanup: { status: "unverified" },
       durability: { status: "unverified" },
-    };
-    const final = await h.manager.readProcess(read(started.executionId, { until: "exit", waitSeconds: 5 }));
-    expect(final).toMatchObject(expected);
-    const again = await h.manager.readProcess(read(started.executionId, { until: "exit", waitSeconds: 5 }));
-    expect(again).toMatchObject(expected);
-  });
-
-  it("terminates a running command, reporting no invented exit code", async () => {
-    const h = dedicatedHarness();
-    const process = new FakeProcess();
-    process.onKill = () => undefined; // no exit frame ever arrives
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
-    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 900 }))) as Execution;
-    await until(
-      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
-    );
-    const result = await h.manager.terminateProcess({
-      executionId: started.executionId,
-      waitSeconds: 2,
-      maxOutputBytes: 32_768,
-      raw: false,
-      verbose: true,
     });
-    let final = result;
-    await until(async () => {
-      final = await h.manager.readProcess(read(started.executionId, { from: "start" }));
-      return final.completionConfirmed === true;
-    }, 15_000);
-    expect(process.killed).toBe(1);
-    expect(final).toMatchObject({
-      status: "exited",
-      exitCode: null,
-      stopReason: "user",
-      cleanup: { status: "confirmed" },
-      durability: { status: "unverified" },
-    });
-  });
-
-  it("reports a cancelled exit frame with the requesting stop reason", async () => {
-    const h = dedicatedHarness();
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(
-      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
-    );
-    const result = await h.manager.terminateProcess({
-      executionId: started.executionId,
-      waitSeconds: 2,
-      maxOutputBytes: 32_768,
-      raw: false,
-      verbose: true,
-    });
-    expect(result).toMatchObject({
-      status: "exited",
-      stopReason: "user",
-      cleanup: { status: "confirmed" },
-      output: [],
-    });
-  });
-
-  it("never launches a command whose stop was requested while provisioning", async () => {
-    const h = dedicatedHarness();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      created.pendingRefreshes = -1;
-      sandbox = created;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(() => sandbox !== undefined);
-    const result = await h.manager.terminateProcess({
-      executionId: started.executionId,
-      waitSeconds: 2,
-      maxOutputBytes: 32_768,
-      raw: false,
-      verbose: true,
-    });
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "CANCELLED" },
-      stopReason: "user",
-      cleanup: { status: "confirmed" },
-    });
-    expect(sandbox?.runs).toHaveLength(0);
-    expect(sandbox?.deletes).toBe(1);
-  });
-
-  it("does not launch after the budget expires while provisioning", async () => {
-    const h = dedicatedHarness();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      created.pendingRefreshes = -1;
-      sandbox = created;
-    };
-    const started = (await h.manager.execCommand(execInput({ stdin: true, timeoutSeconds: 1 }))) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "DEADLINE_EXCEEDED" },
-      timeoutReached: true,
-      cleanup: { status: "confirmed" },
-    });
-    expect(sandbox?.runs).toHaveLength(0);
-  });
-
-  it("launches a one-second budget and stops it at the deadline", async () => {
-    const h = dedicatedHarness();
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.pendingRefreshes = 0;
-      created.onRun = () => process;
-    };
-    const started = (await h.manager.execCommand(execInput({ timeoutSeconds: 1 }))) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(process.killed).toBe(1);
-    expect(result).toMatchObject({
-      status: "exited",
-      stopReason: "timeout",
-      timeoutReached: true,
-      cleanup: { status: "confirmed" },
-    });
-    expect(h.dedicated.sandboxes[0]?.runs[0]?.timeoutSeconds).toBe(1);
-  });
-
-  it("keeps the slot when deletion cannot be confirmed", async () => {
-    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
-    h.dedicated.onCreate = (created) => {
-      created.deleteIneffective = true;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    let result: Record<string, unknown> = {};
-    await until(async () => {
-      result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
-      return (result.cleanup as { status: string }).status === "unverified";
-    });
-    expect(result.completionConfirmed).toBe(false);
-    expect(h.ledger.entries.get(started.executionId)?.failures).toHaveLength(1);
-    const error = await rejection(h.manager.execCommand(execInput({ command: "echo next" })));
-    expect(error.code).toBe("CAPACITY_EXCEEDED");
-  });
-
-  it.each<[string, (sandbox: FakeSandbox) => void, string]>([
-    ["shape", (sandbox) => Object.assign(sandbox.settings, { vcpuCount: 1 }), "it has 1 vCPUs instead of 2"],
-    [
-      "timeout action",
-      (sandbox) => Object.assign(sandbox.settings, { onTimeout: "pause" }),
-      "its timeout action is pause",
-    ],
-    ["idle TTL", (sandbox) => Object.assign(sandbox.settings, { idleTtlSeconds: 600 }), "its idle TTL is 600 seconds"],
-    [
-      "mount",
-      (sandbox) =>
-        Object.assign(sandbox.settings, {
-          mounts: [{ diskId: "dsk-other", path: "/mnt/archil", conditional: true, readOnly: false }],
-        }),
-      "it mounts dsk-other",
-    ],
-    [
-      "mount mode",
-      (sandbox) =>
-        Object.assign(sandbox.settings, {
-          mounts: [{ diskId: "dsk-test", path: "/mnt/archil", conditional: false, readOnly: false }],
-        }),
-      "not a conditional read-write mount",
-    ],
-  ])("never launches into a sandbox whose %s differs, and retires it", async (_name, alter, detail) => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = alter;
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "PROVIDER_REJECTED" },
-      cleanup: { status: "confirmed" },
-    });
-    expect((result.startError as { message: string }).message).toContain(detail);
-    expect(h.dedicated.sandboxes[0]?.runs).toHaveLength(0);
-    expect(h.dedicated.sandboxes[0]?.deletes).toBe(1);
-  });
-
-  it("leaves a sandbox without its ownership labels alone and keeps the slot", async () => {
-    const h = dedicatedHarness({ config: { maxConcurrentExecutions: 1 } });
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.labels = {};
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    let result: Record<string, unknown> = {};
-    await until(async () => {
-      result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
-      return result.status === "failedToStart";
-    });
-    expect(result).toMatchObject({ cleanup: { status: "unverified" }, completionConfirmed: false });
-    expect(h.dedicated.sandboxes[0]?.runs).toHaveLength(0);
-    expect(h.dedicated.sandboxes[0]?.stops).toBe(0);
-    expect(h.dedicated.sandboxes[0]?.deletes).toBe(0);
-    expect(h.ledger.entries.get(started.executionId)?.failures).toHaveLength(1);
-    expect((await rejection(h.manager.execCommand(execInput({ command: "next" })))).code).toBe("CAPACITY_EXCEEDED");
-  });
-
-  it("confirms cleanup only after a deleting sandbox disappears", async () => {
-    const h = dedicatedHarness();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      created.deletingRefreshes = 3;
-      sandbox = created;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result.cleanup).toEqual({
-      status: "confirmed",
-      detail: "The execution environment is stopped and deleted.",
-    });
-    expect(sandbox?.status).toBe("absent");
-  });
-
-  it("maps a rejected creation to failedToStart without cleanup", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.createFailure = new ProviderError("rejected", "invalid image", 400);
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "PROVIDER_REJECTED" },
-      cleanup: { status: "notRequired" },
-    });
-    expect(h.ledger.entries.size).toBe(0);
+    expect(h.serverless.starts).toHaveLength(0);
   });
 });
 
 describe("input", () => {
   it("queues input before start, then hands it off in order", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      created.pendingRefreshes = 20;
-      created.onRun = () => process;
-      sandbox = created;
-    };
-    // An aborted request skips the brief wait for first output, so the input is sent while the sandbox is pending.
+    h.serverless.onStart = () => new Promise((resolve) => setTimeout(() => resolve(process), 100));
+    // An aborted request skips the brief wait for first output, so the input is sent while the start is pending.
     const started = (await h.manager.execCommand(execInput({ stdin: true }), AbortSignal.abort())) as Execution;
     expect(started).toMatchObject({ status: "starting", stdinOpen: true });
     const ack = await h.manager.writeStdin(write(started.executionId, { data: "one\n", writeId: "w1" }));
@@ -1029,7 +698,7 @@ describe("input", () => {
     await h.manager.writeStdin(write(started.executionId, { data: "two\n", closeStdin: true, writeId: "w2" }));
     expect(process.inputs).toEqual(["one\n", "two\n"]);
     expect(process.stdinClosed).toBe(true);
-    expect(sandbox?.runs).toHaveLength(1);
+    expect(h.serverless.starts).toHaveLength(1);
 
     const replay = await h.manager.writeStdin(write(started.executionId, { data: "one\n", writeId: "w1" }));
     expect(replay).toMatchObject({ replayed: true, deliveryStatus: "handedOff" });
@@ -1051,11 +720,9 @@ describe("input", () => {
   });
 
   it("rejects pipe EOF on a terminal before sending any bytes and labels terminal output", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process.emit("stdout", "prompt> ");
-    };
+    h.serverless.onStart = () => process.emit("stdout", "prompt> ");
     const started = (await h.manager.execCommand(execInput({ terminal: true }))) as Execution;
     expect(started.stdinOpen).toBe(true);
     const error = await rejection(h.manager.writeStdin(write(started.executionId, { data: "x", closeStdin: true })));
@@ -1066,16 +733,14 @@ describe("input", () => {
     expect(process.inputs).toEqual([]);
     const result = await h.manager.readProcess(read(started.executionId, { from: "start" }));
     expect((result.output as { stream: string }[])[0]?.stream).toBe("terminal");
-    expect(h.dedicated.sandboxes[0]?.runs[0]?.terminal).toBe(true);
+    expect(h.serverless.starts[0]?.terminal).toBe(true);
   });
 
   it("reports an unconfirmed delivery as indeterminate and does not resend it", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
     process.inputFailure = new ProviderError("transport", "socket closed");
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
+    h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
     await until(
       async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
@@ -1090,25 +755,15 @@ describe("input", () => {
 });
 
 describe("output", () => {
-  it("reattaches from the last contiguous provider offset and skips duplicate bytes", async () => {
-    const h = dedicatedHarness();
-    const first = new FakeProcess("process_same");
-    const second = new FakeProcess("process_same");
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => {
-        first.emit("stdout", "abc");
-        setTimeout(() => first.breakStream(), 20);
-        return first;
-      };
-      created.onAttach = () =>
-        second
-          .emit("stdout", "abc", 0)
-          .emit("stdout", "def", 3)
-          .finishLater({ status: "completed", exitCode: 0, reason: null });
-    };
-    const started = (await h.manager.execCommand(execInput({ stdin: true }))) as Execution;
-    const result = await settledRead(h, started.executionId);
-    expect(h.dedicated.sandboxes[0]?.attaches).toEqual([{ processId: "process_same", offset: 3 }]);
+  it("skips bytes the provider sends again at an offset already received", async () => {
+    const h = harness();
+    h.serverless.onStart = () =>
+      new FakeProcess()
+        .emit("stdout", "abc")
+        .emit("stdout", "abcd", 0)
+        .emit("stdout", "ef", 4)
+        .finishLater({ status: "completed", exitCode: 0, reason: null });
+    const result = await h.manager.execCommand(execInput());
     expect(outputText(result)).toBe("abcdef");
     expect(result).toMatchObject({ status: "exited", exitCode: 0 });
   });
@@ -1675,95 +1330,44 @@ describe("checkout hold and holders in listings", () => {
 });
 
 describe("shutdown", () => {
-  it("stops admission, retires dedicated work and reports unresolved cleanup", async () => {
-    const h = dedicatedHarness();
+  it("stops admission and running work", async () => {
+    const h = harness();
     const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
-    await h.manager.execCommand(execInput());
-    await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
-    const result = await h.manager.shutdown(5000);
-    expect(result).toEqual({ unresolved: 0 });
+    h.serverless.onStart = () => process;
+    await h.manager.execCommand(execInput({ stdin: true }));
+    expect(await h.manager.shutdown(5000)).toEqual({ unresolved: 0 });
     expect(process.killed).toBe(1);
-    expect(h.dedicated.sandboxes[0]?.status).toBe("absent");
     const refused = await rejection(h.manager.execCommand(execInput()));
     expect(refused.code).toBe("RESOURCE_UNAVAILABLE");
+    expect(h.serverless.starts).toHaveLength(1);
   });
 
-  it("counts environments whose deletion could not be confirmed", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (created) => {
-      created.deleteIneffective = true;
-      created.onRun = () => new FakeProcess();
-    };
-    await h.manager.execCommand(execInput());
-    await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
+  it("counts executions whose checkout release could not be confirmed", async () => {
+    const h = harness();
+    h.serverless.onStart = () => new FakeProcess();
+    h.delegations.delegations = [{ clientId: "c1", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
+    await h.manager.execCommand(execInput({ stdin: true, checkoutPaths: ["project"] }));
     expect(await h.manager.shutdown(5000)).toEqual({ unresolved: 1 });
   });
 });
 
 describe("reconcileLedger", () => {
-  it("retires owned sandboxes, skips absent ones and refuses a label mismatch", async () => {
+  it("drops an entry that recorded no checkout without listing delegations", async () => {
     const h = harness();
-    const owned = await h.dedicated.create({
-      labels: { [OWNER_LABEL]: h.ledger.ownerId, [EXECUTION_LABEL]: "exe-a" },
-      vcpuCount: 1,
-      memSizeMib: 256,
-      image: { kind: "baseImage", ref: "x", source: "cli" },
-      maxTtlSeconds: 60,
-    });
-    const ambiguous = await h.dedicated.create({
-      labels: { [OWNER_LABEL]: h.ledger.ownerId, [EXECUTION_LABEL]: "exe-b" },
-      vcpuCount: 1,
-      memSizeMib: 256,
-      image: { kind: "baseImage", ref: "x", source: "cli" },
-      maxTtlSeconds: 60,
-    });
-    const foreign = await h.dedicated.create({
-      labels: { [OWNER_LABEL]: "own-someone-else", [EXECUTION_LABEL]: "exe-c" },
-      vcpuCount: 1,
-      memSizeMib: 256,
-      image: { kind: "baseImage", ref: "x", source: "cli" },
-      maxTtlSeconds: 60,
-    });
-    for (const id of ["exe-a", "exe-b", "exe-c", "exe-gone"]) h.ledger.recordIntent(id);
+    h.ledger.recordIntent("exe-a");
     const result = await reconcileLedger(
-      [
-        { executionId: "exe-a", sandboxId: owned.id },
-        { executionId: "exe-b", sandboxId: null },
-        { executionId: "exe-c", sandboxId: foreign.id },
-        { executionId: "exe-gone", sandboxId: "sbx-missing" },
-      ],
+      [{ executionId: "exe-a", checkoutPaths: [], delegations: [] }],
       h.ledger,
-      h.dedicated,
       new SilentLogger(),
+      h.delegations,
     );
-    expect(result).toEqual({ retired: 2, unresolved: 1 });
-    expect((owned as FakeSandbox).status).toBe("absent");
-    expect((ambiguous as FakeSandbox).status).toBe("absent");
-    expect((foreign as FakeSandbox).status).toBe("pending");
-    expect((foreign as FakeSandbox).deletes).toBe(0);
-    expect([...h.ledger.entries.keys()]).toEqual(["exe-c"]);
+    expect(result).toEqual({ released: 1, unresolved: 0 });
+    expect(h.delegations.listCalls).toBe(0);
+    expect(h.ledger.entries.size).toBe(0);
   });
 });
 
 describe("startup latency", () => {
-  it("polls a provisioning sandbox quickly at first, then backs off to the interval", async () => {
-    const h = dedicatedHarness({ pollIntervalMs: 1000 });
-    h.dedicated.onCreate = (created) => {
-      // Three pending refreshes: the early waits stay at 100 ms each, not 1 s.
-      created.pendingRefreshes = 3;
-      created.onRun = () => new FakeProcess().finishLater({ status: "completed", exitCode: 0, reason: null });
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    await settledRead(h, started.executionId);
-    const running = h.logger.events.find((event) => event.name === "execution.running");
-    expect(running?.fields.route).toBe("dedicated");
-    expect(running?.fields.elapsedMs).toBeGreaterThanOrEqual(250);
-    expect(running?.fields.elapsedMs).toBeLessThan(900);
-  });
-
   it("logs each serverless phase with the time since acceptance", async () => {
     const h = harness();
     h.serverless.onStart = () =>
@@ -1812,11 +1416,9 @@ describe("observation and reporting", () => {
   });
 
   it("answers one read after the command ends with the final cleanup state", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
+    h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput())) as Execution;
     await until(
       async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
@@ -1837,7 +1439,7 @@ describe("observation and reporting", () => {
       status: "exited",
       completionConfirmed: true,
       observationComplete: true,
-      cleanup: { status: "confirmed" },
+      cleanup: { status: "notRequired" },
       durability: { status: "confirmed" },
     });
   });
@@ -1876,11 +1478,9 @@ describe("observation and reporting", () => {
   });
 
   it("returns output from terminate_process with a cursor that continues after it", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess().emit("stdout", "starting\n");
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
+    h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput())) as Execution;
     await until(
       async () =>
@@ -1967,11 +1567,9 @@ describe("observation and reporting", () => {
   });
 
   it("sends base64 input as raw bytes, so control characters reach a terminal", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
+    h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput({ terminal: true }))) as Execution;
     const sent = await h.manager.writeStdin(write(started.executionId, { data: "AwQ=", encoding: "base64" }));
     expect(sent).toMatchObject({ bytesAccepted: 2, deliveryStatus: "handedOff" });
@@ -1989,12 +1587,10 @@ describe("observation and reporting", () => {
   });
 
   it("shows a recorded stop request before the stop is confirmed", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
     const process = new FakeProcess();
     process.onKill = () => undefined;
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
+    h.serverless.onStart = () => process;
     const started = (await h.manager.execCommand(execInput())) as Execution;
     await until(
       async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
@@ -3690,32 +3286,6 @@ describe("stop delivery", () => {
       stopDelivery: "delivered",
     });
   });
-
-  it("reports a dedicated stop as delivered once the kill is accepted or the environment is retired", async () => {
-    const h = dedicatedHarness({ killSettleMs: 50 });
-    const process = new FakeProcess();
-    process.onKill = () => undefined;
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => process;
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    await until(
-      async () => (await h.manager.readProcess(read(started.executionId, { from: "start" }))).status === "running",
-    );
-    await h.manager.terminateProcess(stop(started.executionId, { waitSeconds: 0 }));
-    await until(async () => (await h.manager.readProcess(read(started.executionId))).stopDelivery === "delivered");
-
-    const provisioning = dedicatedHarness();
-    provisioning.dedicated.onCreate = (created) => {
-      created.pendingRefreshes = -1;
-    };
-    const waiting = (await provisioning.manager.execCommand(execInput())) as Execution;
-    expect(await provisioning.manager.terminateProcess(stop(waiting.executionId))).toMatchObject({
-      status: "failedToStart",
-      stopRequested: "user",
-      stopDelivery: "delivered",
-    });
-  });
 });
 
 describe("exit-status evidence", () => {
@@ -3744,159 +3314,32 @@ describe("exit-status evidence", () => {
     ((await h.manager.listProcesses(list({ includeServerInfo: true }))).limits as { activeExecutions: number })
       .activeExecutions;
 
-  it("settles a dedicated execution whose connection was lost from its exit-status file, and otherwise keeps it unknown", async () => {
-    for (const left of [{ exitCode: 3, exitedAt: Date.now() }, null]) {
-      const h = dedicatedHarness();
-      const process = new FakeProcess();
-      h.dedicated.onCreate = (created) => {
-        created.onRun = () => {
-          setTimeout(() => {
-            // The command ends (leaving its file, or not), then the stream drops with the environment stopped.
-            const executionId = String(created.labels[EXECUTION_LABEL]);
-            if (left !== null) h.exitStatus.write(h.instanceId, executionId, left);
-            created.status = "stopped";
-            process.breakStream();
-          }, 20);
-          return process;
-        };
-      };
-      const started = (await h.manager.execCommand(execInput())) as Execution;
-      await until(async () => (await active(h)) === 0);
-      const final = await h.manager.readProcess(read(started.executionId));
-      expect(final).toMatchObject(
-        left === null
-          ? { status: "unknown", exitCode: null, cleanup: { status: "confirmed" } }
-          : { status: "exited", exitCode: 3, stopReason: null, cleanup: { status: "confirmed" } },
-      );
-      expect(h.dedicated.sandboxes[0]?.deletes).toBe(1);
-    }
-  });
-
-  it("shares one read and one removal between a lost dedicated execution's retirement and a concurrent probe", async () => {
-    const h = dedicatedHarness();
+  it("shares one read and one removal between concurrent probes", async () => {
+    const h = harness();
+    const started = await lost(h);
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 4, exitedAt: Date.now() });
     let releaseReads: () => void = () => undefined;
     h.exitStatus.readGate = new Promise<void>((resolve) => {
       releaseReads = resolve;
     });
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => {
-        setTimeout(() => {
-          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
-            exitCode: 4,
-            exitedAt: Date.now(),
-          });
-          created.status = "stopped";
-          process.breakStream();
-        }, 20);
-        return process;
-      };
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    // The retirement's read is waiting on the disk when a read of the execution probes for the same file.
+    const probes = [h.manager.readProcess(read(started.executionId)), h.manager.readProcess(read(started.executionId))];
     await until(() => h.exitStatus.reads.length === 1);
-    const probed = h.manager.readProcess(read(started.executionId));
     releaseReads();
-    await probed;
-    await until(async () => (await active(h)) === 0);
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "exited", exitCode: 4 });
+    for (const result of await Promise.all(probes)) expect(result).toMatchObject({ status: "exited", exitCode: 4 });
     await until(() => !h.exitStatus.files.has(key(h, started.executionId)));
     expect(h.exitStatus.reads).toEqual([key(h, started.executionId)]);
     expect(h.exitStatus.removals).toEqual([key(h, started.executionId)]);
   });
 
-  it("reads again after the stop when a probe began before it, so a file the command left is found", async () => {
-    const h = dedicatedHarness();
-    let releaseReads: () => void = () => undefined;
-    let releaseStop: () => void = () => undefined;
-    h.exitStatus.readGate = new Promise<void>((resolve) => {
-      releaseReads = resolve;
-    });
-    const process = new FakeProcess();
-    let sandbox: FakeSandbox | undefined;
-    h.dedicated.onCreate = (created) => {
-      sandbox = created;
-      created.stopGate = new Promise<void>((resolve) => {
-        releaseStop = resolve;
-      });
-      created.onRun = () => {
-        setTimeout(() => {
-          created.status = "stopped";
-          process.breakStream();
-        }, 20);
-        return process;
-      };
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    // The outcome is unknown and the stop is under way: a read of the execution probes before the file is final.
-    await until(() => sandbox?.stops === 1);
-    const probed = h.manager.readProcess(read(started.executionId));
-    await until(() => h.exitStatus.reads.length === 1);
-    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 6, exitedAt: Date.now() });
-    releaseStop();
-    releaseReads();
-    await probed;
-    await until(async () => (await active(h)) === 0);
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "exited", exitCode: 6 });
-    expect(h.exitStatus.reads.slice(0, 2)).toEqual([key(h, started.executionId), key(h, started.executionId)]);
-  });
-
-  it("gives a file read too late for the retirement the durability a timely read would have", async () => {
-    const h = dedicatedHarness();
-    let releaseReads: () => void = () => undefined;
-    h.exitStatus.readGate = new Promise<void>((resolve) => {
-      releaseReads = resolve;
-    });
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => {
-        setTimeout(() => {
-          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
-            exitCode: 0,
-            exitedAt: Date.now(),
-          });
-          created.status = "stopped";
-          process.breakStream();
-        }, 20);
-        return process;
-      };
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
-    // The read outlasts the retirement's budget, so the retirement finishes with the outcome unknown.
-    await until(async () => (await active(h)) === 0, 5000);
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({ status: "unknown" });
-    releaseReads();
-    await until(() => h.logger.events.some((event) => event.name === "execution.resolved_from_evidence"));
-    expect(await h.manager.readProcess(read(started.executionId))).toMatchObject({
-      status: "exited",
-      exitCode: 0,
-      stopReason: null,
-      durability: { status: "confirmed" },
-      cleanup: { status: "confirmed" },
-    });
-  }, 15_000);
-
   it("waits at shutdown for the removal of a file evidence settled", async () => {
-    const h = dedicatedHarness();
+    const h = harness();
+    const started = await lost(h);
     let releaseRemovals: () => void = () => undefined;
     h.exitStatus.removeGate = new Promise<void>((resolve) => {
       releaseRemovals = resolve;
     });
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (created) => {
-      created.onRun = () => {
-        setTimeout(() => {
-          h.exitStatus.write(h.instanceId, String(created.labels[EXECUTION_LABEL]), {
-            exitCode: 0,
-            exitedAt: Date.now(),
-          });
-          created.status = "stopped";
-          process.breakStream();
-        }, 20);
-        return process;
-      };
-    };
-    const started = (await h.manager.execCommand(execInput())) as Execution;
+    h.exitStatus.write(h.instanceId, started.executionId, { exitCode: 0, exitedAt: Date.now() });
+    await h.manager.readProcess(read(started.executionId));
     await until(() => h.exitStatus.removals.includes(key(h, started.executionId)));
     let shutDown = false;
     const shutdown = h.manager.shutdown(5000).then(() => {

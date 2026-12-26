@@ -1,8 +1,8 @@
 /**
  * Host-side delegation cleanup fallback.
  *
- * The guest check-in and the provider's serverless teardown are the normal
- * release paths. This module is used only when those cannot run: it lists the
+ * The provider's serverless teardown is the normal release path. This module
+ * is used only when that did not release a checkout: it lists the
  * disk's delegations, selects the entries that belong to the execution and
  * are orphaned, revokes exactly those `(clientId, inodeId)` pairs, then lists
  * again to confirm they are gone. It never calls `revokeAllDelegations` and
@@ -27,7 +27,6 @@ export interface DelegationIdentifier {
 }
 
 export interface DelegationSelectionInput {
-  route: "serverless" | "dedicated";
   /** Canonical workspace paths requested by the execution. */
   checkoutPaths: readonly string[];
   /** Current provider delegation list. */
@@ -129,7 +128,7 @@ export function delegationDisplayPath(delegation: Delegation): string {
  * execution of this server are skipped. Every reason in `unresolved` has an
  * entry in `held`, so an empty `held` means nothing blocks release.
  *
- * @param input - Route, checked-out paths, provider delegations and ownership evidence
+ * @param input - Checked-out paths, provider delegations and ownership evidence
  * @returns Exact `(clientId, inodeId)` targets that are safe to revoke, reasons cleanup cannot be confirmed, and the entries that block release
  */
 export function selectOrphanedDelegations(input: DelegationSelectionInput): DelegationSelection {
@@ -213,8 +212,8 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     matchedClients.add(entry.clientId);
   }
 
-  if (input.route === "serverless" && !matchedPathEntry) {
-    // A serverless checkout mount also delegates the disk root. If mount setup
+  if (!matchedPathEntry) {
+    // A checkout mount also delegates the disk root. If mount setup
     // failed before the requested path was delegated, the orphaned root entry
     // is the only delegation left by that client.
     for (const entry of candidates) {
@@ -226,7 +225,7 @@ export function selectOrphanedDelegations(input: DelegationSelectionInput): Dele
     }
   }
 
-  // Sibling entries held by a matched client (such as the serverless root or a
+  // Sibling entries held by a matched client (such as the disk root or a
   // pathless inode) belong to the same client and are handled together.
   for (const entry of candidates) {
     if (!matchedClients.has(entry.clientId)) continue;

@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { CHECKOUT_QUEUE_MS, MAX_CHECKOUT_WAIT_SECONDS } from "./checkout.js";
 import { DEFAULT_LIMITS } from "./config.js";
+import { MAX_TIMEOUT_SECONDS } from "./config-file.js";
 import { MIN_SUFFIX_LENGTH } from "./execution-handles.js";
 import { PATH_OVERRIDE_RECOVERY, PATH_REFUSAL_REASON } from "./runtime.js";
 
@@ -39,7 +40,7 @@ const EXPECTED_ETAG =
 
 export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.freeze({
   exec_command:
-    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&. At most maxConcurrentExecutions (list_processes includeServerInfo) hold a slot at once; a slot frees once the command has ended, its output is closed and its cleanup confirmed, or 60 s after the deadline of a serverless execution whose outcome is unknown. Reading the result does not matter. CAPACITY_EXCEEDED names the holders.',
+    'Run a Bash command in a fresh sandbox; only /mnt/archil persists. Returns output, or an execution ID while it runs (a client with MCP tasks gets a task). Continue a partial page with read_process and its cursor; from: "end" usually holds failures and summaries. Durability unverified means its writes may not have landed: check the files before relying on them. Runs in non-login Bash with pipefail on (set +o pipefail to turn it off); chain dependent steps with &&. At most maxConcurrentExecutions (list_processes includeServerInfo) hold a slot at once; a slot frees once the command has ended, its output is closed and its cleanup confirmed, or 60 s after the deadline of an execution whose outcome is unknown. Reading the result does not matter. CAPACITY_EXCEEDED names the holders.',
   read_process: "Wait for output or a state change from an execution and return a page; reading consumes nothing.",
   write_stdin: "Send input to an execution started with stdin or terminal and return the output that follows.",
   terminate_process: "Stop an execution immediately with no signal it can handle and return a page of its output.",
@@ -296,10 +297,10 @@ export function buildInputSchemas(defaults: StartupDefaults) {
           .number()
           .int()
           .min(1)
-          .max(86_400)
+          .max(MAX_TIMEOUT_SECONDS)
           .default(defaults.timeoutSeconds)
           .describe(
-            `Time budget in seconds, including environment startup and checkout wait; defaults to ${defaults.timeoutSeconds}. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. Over ${DEFAULT_LIMITS.serverlessMaxSeconds} the command runs in its own dedicated sandbox, which takes a few seconds longer to start and is deleted when the command ends.`,
+            `Time budget in seconds, including environment startup and checkout wait; defaults to ${defaults.timeoutSeconds}. At the deadline the command is stopped: its output so far is kept, but writes it had not flushed with fsync may be lost, so split multi-step work across calls. At most ${MAX_TIMEOUT_SECONDS}: split longer work into commands that save their progress on the disk.`,
           ),
         checkoutPaths: z
           .array(z.string().min(1).max(4096))
@@ -675,12 +676,12 @@ const stopReason = z.enum(["user", "timeout", "shutdown", "interrupted"]);
 const stopDelivery = z
   .enum(["delivered", "notDelivered", "failed"])
   .describe(
-    "Whether the requested stop reached the command: delivered (the provider accepted the kill, or the environment was retired), failed (sending it failed), or notDelivered (no live connection was left to send it on).",
+    "Whether the requested stop reached the command: delivered (the provider accepted the kill), failed (sending it failed), or notDelivered (no live connection was left to send it on).",
   );
 const outputStream = z.enum(["stdout", "stderr", "terminal"]);
 const cleanupState = z
   .object({
-    status: z.enum(["notRequired", "notRequested", "inProgress", "confirmed", "unverified", "failed"]),
+    status: z.enum(["notRequired", "inProgress", "confirmed", "unverified"]),
     detail: z.string(),
   })
   .strict();

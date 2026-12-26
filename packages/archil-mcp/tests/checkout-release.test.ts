@@ -70,7 +70,6 @@ function descriptor(overrides: Partial<ReleaseDescriptor> = {}): ReleaseDescript
   return {
     executionId: "exe-1",
     label: null,
-    route: "serverless",
     checkoutPaths: ["/mnt/archil/project"],
     recordedIds: [{ clientId: "mine", inodeId: 1 }],
     ownedClientIds: ["mine"],
@@ -275,11 +274,8 @@ describe("deadlines and inherited entries", () => {
   function entry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
     return {
       executionId: "exe-old",
-      route: "serverless",
-      sandboxId: null,
       checkoutPaths: ["/mnt/archil/project"],
       delegations: [{ clientId: "mine", inodeId: 1 }],
-      status: "intent",
       deadlineAt: new Date(START).toISOString(),
       cleanupAttempts: 0,
       lastCleanupError: null,
@@ -295,7 +291,7 @@ describe("deadlines and inherited entries", () => {
     expect(intentReleaseCheckUntil(START)).toBe(START + 60_000 + WINDOW_MS);
   });
 
-  it("monitors a serverless entry with a future deadline, from the retry time when it was left mid-run", () => {
+  it("monitors an entry with a future deadline, from the retry time when it was left mid-run", () => {
     expect(inheritedDescriptor(entry(), START)).toMatchObject({
       executionId: "exe-old",
       reason: "restart",
@@ -312,7 +308,6 @@ describe("deadlines and inherited entries", () => {
     expect(inheritedDescriptor(entry({ releaseCheckUntil: null }), START)).toBeNull();
     expect(inheritedDescriptor(entry({ releaseCheckUntil: undefined }), START)).toBeNull();
     expect(inheritedDescriptor(entry({ releaseCheckUntil: new Date(START).toISOString() }), START)).toBeNull();
-    expect(inheritedDescriptor(entry({ route: "dedicated" }), START)).toBeNull();
     expect(inheritedDescriptor(entry({ checkoutPaths: [] }), START)).toBeNull();
   });
 

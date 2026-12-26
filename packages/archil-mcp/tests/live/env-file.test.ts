@@ -14,7 +14,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -26,7 +26,6 @@ import {
   createDisk,
   loadCredentials,
   MAIN,
-  ownerIdOf,
   parseToolResponse,
   sleep,
   teardown,
@@ -49,13 +48,7 @@ beforeAll(async () => {
 afterAll(async () => {
   // No output any child produced may contain the key.
   for (const output of outputs) expect(output).not.toContain(credentials.apiKey);
-  const owners: string[] = [];
-  for (const home of homes)
-    for (const suffix of ["", "-shell"]) {
-      const dir = join(home, ".local", "state", "archil-mcp", `${disk.id}${suffix}`);
-      if (existsSync(join(dir, "owner.json"))) owners.push(ownerIdOf(dir));
-    }
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 function workspace(label: string): { home: string; project: string } {

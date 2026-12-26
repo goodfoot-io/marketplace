@@ -447,7 +447,6 @@ describe("tools/call", () => {
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("Error INVALID_ARGUMENT: ");
     expect(harness.serverless.starts).toHaveLength(0);
-    expect(harness.dedicated.creates).toHaveLength(0);
     expect(requests).toHaveLength(0);
   });
 
@@ -462,7 +461,6 @@ describe("tools/call", () => {
     expect(text).toMatch(/exec_command accepts: command \(required\),[^.]*\bcheckoutPaths\b[^.]*\bwaitSeconds\b/u);
     expect(text).toContain('exec_command {"command":"ls"}');
     expect(harness.serverless.starts).toHaveLength(0);
-    expect(harness.dedicated.creates).toHaveLength(0);
     expect(requests).toHaveLength(0);
   });
 
@@ -480,7 +478,6 @@ describe("tools/call", () => {
       '\nRecovery: Extend PATH inside the command (export PATH=/dir:$PATH), or ask the operator to add directories with the path setting. Correct the arguments, for example: exec_command {"command":"ls"}',
     );
     expect(harness.serverless.starts).toHaveLength(0);
-    expect(harness.dedicated.creates).toHaveLength(0);
     expect(requests).toHaveLength(0);
   });
 

@@ -11,7 +11,7 @@
  * @summary Per-execution output transcript spooled to disk with byte-exact loss accounting
  */
 
-import { closeSync, ftruncateSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { cleanTerminalText, MAX_HELD_BACK } from "./terminal.js";
 
@@ -103,8 +103,6 @@ export class Transcript {
   private stored = 0;
   private earliestPosition = 0;
   private lossRecord: OutputLoss | null = null;
-  /** Byte ranges taken out of the middle or end of the output, in the order they were removed. */
-  private readonly removals: { position: number; length: number }[] = [];
   private invalidUtf8 = false;
   private closedFlag = false;
   private disposed = false;
@@ -156,127 +154,6 @@ export class Transcript {
     this.stored += data.byteLength;
   }
 
-  /**
-   * Remove `bytes` from the end of the transcript when they are its exact
-   * suffix. Used to take the bootstrap's internal check-in failure marker out
-   * of the command's visible output.
-   *
-   * @param bytes - Exact trailing bytes to remove
-   * @returns True when the transcript ended with `bytes` and they were removed
-   */
-  stripTrailingBytes(bytes: Uint8Array): boolean {
-    if (bytes.byteLength === 0 || this.disposed || bytes.byteLength > this.stored) return false;
-    const start = this.stored - bytes.byteLength;
-    const actual = this.readBytes(start, bytes.byteLength);
-    if (actual.byteLength !== bytes.byteLength || !Buffer.from(actual).equals(Buffer.from(bytes))) return false;
-    if (this.fd === undefined) return false;
-    try {
-      ftruncateSync(this.fd, start);
-    } catch (error) {
-      this.spool.reportError(error);
-      return false;
-    }
-    this.spool.release(bytes.byteLength);
-    this.removals.push({ position: start, length: bytes.byteLength });
-    this.stored = start;
-    while (this.events.length > 0) {
-      const last = this.events.at(-1);
-      if (last === undefined) break;
-      if (last.offset >= start) {
-        this.events.pop();
-        continue;
-      }
-      if (last.offset + last.length > start) last.length = start - last.offset;
-      break;
-    }
-    if (this.earliestPosition > this.stored) this.earliestPosition = this.stored;
-    return true;
-  }
-
-  /**
-   * Remove the last occurrence of `bytes` anywhere in the retained transcript,
-   * even when another stream's output arrived after it. Used to take an
-   * internal marker out of visible output whose streams were buffered.
-   *
-   * @param bytes - Exact bytes to remove
-   * @returns True when an occurrence was found and removed
-   */
-  removeLastOccurrence(bytes: Uint8Array): boolean {
-    if (bytes.byteLength === 0 || this.disposed || this.fd === undefined || this.stored < bytes.byteLength)
-      return false;
-    const searchFloor = this.earliestPosition;
-    const overlap = Math.max(0, bytes.byteLength - 1);
-    let windowEnd = this.stored;
-    while (windowEnd > searchFloor) {
-      const windowStart = Math.max(searchFloor, windowEnd - 32 * 1024);
-      const readEnd = Math.min(this.stored, windowEnd + overlap);
-      const chunk = this.readBytes(windowStart, readEnd - windowStart);
-      const index = lastIndexOfBytes(chunk, bytes);
-      if (index !== -1) return this.removeRange(windowStart + index, bytes.byteLength);
-      if (windowStart === searchFloor) break;
-      windowEnd = windowStart;
-    }
-    return false;
-  }
-
-  private removeRange(position: number, length: number): boolean {
-    if (this.fd === undefined) return false;
-    const removeEnd = position + length;
-    if (removeEnd > this.stored) return false;
-    const tailLength = this.stored - removeEnd;
-    try {
-      if (tailLength > 0) {
-        const buffer = Buffer.alloc(Math.min(tailLength, 64 * 1024));
-        let moved = 0;
-        while (moved < tailLength) {
-          const count = Math.min(buffer.length, tailLength - moved);
-          let read = 0;
-          while (read < count) {
-            const got = readSync(this.fd, buffer, read, count - read, removeEnd + moved + read);
-            if (got === 0) throw new Error("unexpected end of transcript spool");
-            read += got;
-          }
-          let written = 0;
-          while (written < read) {
-            written += writeSync(this.fd, buffer, written, read - written, position + moved + written);
-          }
-          moved += read;
-        }
-      }
-      ftruncateSync(this.fd, this.stored - length);
-    } catch (error) {
-      this.spool.reportError(error);
-      return false;
-    }
-    this.spool.release(length);
-    this.removals.push({ position, length });
-    this.stored -= length;
-    const adjusted: StoredEvent[] = [];
-    for (const event of this.events) {
-      const oldStart = event.offset;
-      const oldEnd = oldStart + event.length;
-      let next: StoredEvent | null = null;
-      if (oldEnd <= position) next = { ...event };
-      else if (oldStart >= removeEnd) next = { ...event, offset: oldStart - length };
-      else if (oldStart >= position && oldEnd <= removeEnd) next = null;
-      else if (oldStart >= position) next = { ...event, offset: position, length: oldEnd - removeEnd };
-      else next = { ...event, length: event.length - (Math.min(oldEnd, removeEnd) - position) };
-      if (next === null || next.length <= 0) continue;
-      const previous = adjusted.at(-1);
-      if (
-        previous !== undefined &&
-        previous.stream === next.stream &&
-        previous.offset + previous.length === next.offset
-      )
-        previous.length += next.length;
-      else adjusted.push(next);
-    }
-    this.events.length = 0;
-    this.events.push(...adjusted);
-    if (this.earliestPosition > this.stored) this.earliestPosition = this.stored;
-    return true;
-  }
-
   /** No more output can arrive. */
   close(): void {
     this.closedFlag = true;
@@ -314,33 +191,6 @@ export class Transcript {
       if (held > 0) end -= Buffer.byteLength(text.slice(text.length - held), "utf8");
     }
     return from + end;
-  }
-
-  /**
-   * How many byte ranges have been removed so far.
-   *
-   * @returns The count to pass to {@link rebase} later
-   */
-  get removalCount(): number {
-    return this.removals.length;
-  }
-
-  /**
-   * Translate a position taken when {@link removalCount} was `since` into the
-   * same place in the output after any later removals, so bytes that moved
-   * down are neither skipped nor shown twice.
-   *
-   * @param position - Transcript position recorded earlier
-   * @param since - The removal count when `position` was recorded
-   * @returns The position after the removals made since then
-   */
-  rebase(position: number, since: number): number {
-    let moved = position;
-    for (const removal of this.removals.slice(since)) {
-      if (moved >= removal.position + removal.length) moved -= removal.length;
-      else if (moved > removal.position) moved = removal.position;
-    }
-    return moved;
   }
 
   get loss(): OutputLoss | null {
@@ -498,21 +348,4 @@ export function safeUtf8End(bytes: Uint8Array, end: number): number {
   const lead = bytes[index] ?? 0;
   const needed = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
   return needed > 1 && index + needed > end ? index : end;
-}
-
-/**
- * Find the last occurrence of `needle` in `haystack`.
- *
- * @param haystack - Bytes to search
- * @param needle - Nonempty bytes to find
- * @returns Index of the last exact match, or -1 when absent
- */
-function lastIndexOfBytes(haystack: Uint8Array, needle: Uint8Array): number {
-  outer: for (let index = haystack.byteLength - needle.byteLength; index >= 0; index--) {
-    for (let offset = 0; offset < needle.byteLength; offset++) {
-      if (haystack[index + offset] !== needle[offset]) continue outer;
-    }
-    return index;
-  }
-  return -1;
 }

@@ -760,7 +760,7 @@ describe("verbose results", () => {
       totalOutputBytes: 4,
       outputLoss: null,
       invalidUtf8Observed: false,
-      cleanup: { status: "notRequested", detail: "The execution environment is active." },
+      cleanup: { status: "notRequired", detail: "Serverless execution environments are retired by the provider." },
       durability: { status: "pending", detail: "Shared-disk finalization is not yet observed." },
       completionConfirmed: false,
       retention: { targetSeconds: 3600, expiresAt: null, expired: false },
@@ -783,7 +783,7 @@ describe("verbose results", () => {
       "Times: accepted 2026-12-15T00:00:00.000Z; started not yet; exited not yet; deadline 2026-12-15T00:05:00.000Z",
     );
     expect(text).toContain("Status: Running for 1s; stdin open");
-    expect(text).toContain("Cleanup not requested: the execution environment is active.");
+    expect(text).toContain("Cleanup not required: Serverless execution environments are retired by the provider.");
     expect(text).toContain(
       "Durability pending: Shared-disk finalization is not yet observed — read again with the next cursor on the latest Page: line",
     );

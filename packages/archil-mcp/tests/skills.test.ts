@@ -621,18 +621,18 @@ async function renderedResults(): Promise<{ kind: string; text: string }[]> {
     small.dispose();
   }
 
-  // A dedicated start whose sandbox creation had no clear answer: a failed start, replayed by its operationId.
-  const dedicated = createHarness({ limits: { initialObservationSeconds: 0, serverlessMaxSeconds: 0 } });
+  // A start Archil had no capacity for: a failed start, replayed by its operationId.
+  const refused = createHarness();
   try {
-    dedicated.dedicated.createFailure = new ProviderError("transport", "socket closed");
-    const failed = String(
-      (await dedicated.manager.execCommand(execInput({ ...compact, operationId: "deploy-3" }))).executionId,
-    );
-    await until(async () => (await dedicated.manager.readProcess(read(failed, {}))).status === "failedToStart");
-    add("exec_command", {}, await dedicated.manager.execCommand(execInput({ ...compact, operationId: "deploy-3" })));
+    refused.serverless.onStart = () => {
+      throw new ProviderError("unavailable", "no capacity for this request", 503);
+    };
+    const deploy = execInput({ ...compact, operationId: "deploy-3" });
+    await refused.manager.execCommand(deploy);
+    add("exec_command", {}, await refused.manager.execCommand(deploy));
   } finally {
-    await dedicated.manager.shutdown(2000);
-    dedicated.dispose();
+    await refused.manager.shutdown(2000);
+    refused.dispose();
   }
 
   // A restart over one state directory: an instance that closed in order (one run finished, one stopped

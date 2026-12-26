@@ -16,5 +16,5 @@ export default withTestOutput(
       fileParallelism: false,
     },
   }),
-  { uncached: 'Creates and deletes live Archil disks, serverless executions and sandboxes.' },
+  { uncached: 'Creates and deletes live Archil disks and serverless executions.' },
 );

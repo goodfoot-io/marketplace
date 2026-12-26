@@ -102,7 +102,7 @@ describe("parseConfig", () => {
     [[], env, "specify an existing disk with --disk-id, ARCHIL_DISK_ID or diskId in an archil-mcp.json file."],
     [["--disk-id=d", "--max-wait-seconds=51"], env, "--max-wait-seconds must be an integer from 0 to 50."],
     [["--disk-id=d", "--vcpu-count=0"], env, "--vcpu-count must be an integer from 1 to 32."],
-    [["--disk-id=d", "--timeout-seconds=1.5"], env, "--timeout-seconds must be an integer from 1 to 86400."],
+    [["--disk-id=d", "--timeout-seconds=1.5"], env, "--timeout-seconds must be an integer from 1 to 1800."],
     [["--disk-id=d", "--disk-id=e"], env, "--disk-id was given more than once."],
     [["--disk-id=d", "--unknown=1"], env, "unknown option --unknown."],
     [["--disk-id=d", "extra"], env, 'unexpected argument "extra".'],

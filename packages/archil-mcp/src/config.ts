@@ -24,6 +24,7 @@ import {
   configKey,
   type LoadedConfigFiles,
   loadConfigFiles,
+  MAX_TIMEOUT_SECONDS,
 } from "./config-file.js";
 import {
   API_KEY_ENV,
@@ -34,8 +35,7 @@ import {
 } from "./env-file.js";
 
 /**
- * Archil's public regions with both serverless execution and persistent
- * sandboxes, and their control endpoints as pinned by `disk@1.21.0`.
+ * Archil's public regions with serverless execution, and their control endpoints as pinned by `disk@1.21.0`.
  */
 export const REGION_CONTROL_URLS: Readonly<Record<string, string>> = Object.freeze({
   "aws-us-east-1": "https://control.green.us-east-1.aws.prod.archil.com",
@@ -45,7 +45,7 @@ export const REGION_CONTROL_URLS: Readonly<Record<string, string>> = Object.free
 
 /**
  * Known public regions that offer disk storage but no compute. The server
- * needs both execution paths, so these are rejected unless custom endpoints
+ * needs serverless execution, so these are rejected unless custom endpoints
  * select a BYOC deployment, whose compute capability is its own.
  */
 export const STORAGE_ONLY_REGIONS: ReadonlySet<string> = new Set(["gcp-us-central1"]);
@@ -88,8 +88,6 @@ export interface Limits {
   globPatternBytes: number;
   globAlternatives: number;
   initialObservationSeconds: number;
-  /** Longest budget run as a serverless execution; a longer budget gets a dedicated sandbox. */
-  serverlessMaxSeconds: number;
   shutdownGraceSeconds: number;
   incomingMessageBytes: number;
   outgoingMessageBytes: number;
@@ -122,7 +120,6 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   globPatternBytes: 4096,
   globAlternatives: 256,
   initialObservationSeconds: 10,
-  serverlessMaxSeconds: 1800,
   shutdownGraceSeconds: 30,
   incomingMessageBytes: 8 * 1024 * 1024,
   outgoingMessageBytes: 16 * 1024 * 1024,
@@ -264,7 +261,7 @@ Guest runtime
   --mem-size-mib=<n>            Memory in MiB (default 4096, 256–65536).
                                 Environment ARCHIL_MCP_MEM_SIZE_MIB.
   --timeout-seconds=<n>         Default execution deadline in seconds
-                                (default 120, 1–86400).
+                                (default 120, 1–${MAX_TIMEOUT_SECONDS}).
                                 Environment ARCHIL_MCP_TIMEOUT_SECONDS.
 
   Choose one image selector. A CLI selection replaces both environment image

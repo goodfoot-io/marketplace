@@ -24,6 +24,8 @@ import { ConfigError } from "./config-error.js";
 export const CONFIG_FILE_NAME = "archil-mcp.json";
 /** Environment variable naming an explicit config file. */
 export const CONFIG_ENV = "ARCHIL_MCP_CONFIG";
+/** Longest time budget of one command: the longest Archil runs a serverless execution. */
+export const MAX_TIMEOUT_SECONDS = 1800;
 const MAX_FILE_BYTES = 1024 * 1024;
 
 export interface ConfigKeySpec {
@@ -194,7 +196,7 @@ export const CONFIG_FILE_KEYS: readonly ConfigKeySpec[] = Object.freeze([
     type: "integer",
     description: "Default execution deadline in seconds.",
     minimum: 1,
-    maximum: 86_400,
+    maximum: MAX_TIMEOUT_SECONDS,
     default: 120,
     projectFile: true,
   },

@@ -72,7 +72,6 @@ export type ReleaseReason = (typeof RELEASE_REASONS)[number];
 export interface ReleaseDescriptor {
   executionId: string;
   label: string | null;
-  route: "serverless" | "dedicated";
   /** Canonical workspace paths the execution checked out. */
   checkoutPaths: readonly string[];
   /** Delegation IDs observed while the execution held its checkout. */
@@ -349,7 +348,6 @@ export class CheckoutReleaseMonitor {
         .filter(([, executionId]) => executionId !== descriptor.executionId)
         .map(([clientId]) => clientId);
       const selection = selectOrphanedDelegations({
-        route: descriptor.route,
         checkoutPaths: descriptor.checkoutPaths,
         delegations: listing.delegations,
         recordedIds: descriptor.recordedIds,
@@ -515,7 +513,7 @@ export function intentReleaseCheckUntil(deadlineAt: number): number {
 
 /**
  * The descriptor a restarted server monitors for an inherited ledger entry:
- * a serverless entry whose `releaseCheckUntil` is still in the future, checked
+ * one whose `releaseCheckUntil` is still in the future, checked
  * with reason `restart`. An entry the earlier server had already enrolled is
  * checked at once; one it left mid-run is checked from `deadlineAt + 60 s`,
  * like an unknown outcome, because the command may still be running. Any
@@ -534,7 +532,6 @@ export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDes
   return {
     executionId: entry.executionId,
     label: null,
-    route: "serverless",
     checkoutPaths: [...entry.checkoutPaths],
     recordedIds: entry.delegations.map((delegation) => ({
       clientId: delegation.clientId,
@@ -551,11 +548,10 @@ export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDes
 
 /**
  * Whether a restarted server's release monitor, rather than the single
- * startup attempt, handles an inherited ledger entry: a serverless checkout
+ * startup attempt, handles an inherited ledger entry: a checkout
  * whose `releaseCheckUntil` is still in the future.
  *
- * @param entry - The inherited entry's route, paths and checking deadline
- * @param entry.route - Route the entry recorded; absent means dedicated
+ * @param entry - The inherited entry's paths and checking deadline
  * @param entry.checkoutPaths - Paths it checked out
  * @param entry.releaseCheckUntil - When checking stops, ISO 8601, when recorded
  * @param now - Current time, in epoch milliseconds
@@ -563,13 +559,12 @@ export function inheritedDescriptor(entry: LedgerEntry, now: number): ReleaseDes
  */
 export function monitoredAfterRestart(
   entry: {
-    route?: "serverless" | "dedicated";
     checkoutPaths?: readonly string[];
     releaseCheckUntil?: string | null;
   },
   now: number,
 ): boolean {
-  if (entry.route !== "serverless" || (entry.checkoutPaths ?? []).length === 0) return false;
+  if ((entry.checkoutPaths ?? []).length === 0) return false;
   if (typeof entry.releaseCheckUntil !== "string") return false;
   const checkUntil = Date.parse(entry.releaseCheckUntil);
   return Number.isFinite(checkUntil) && checkUntil > now;

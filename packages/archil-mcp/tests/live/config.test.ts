@@ -4,9 +4,8 @@
  * region and machine size beneath the project file; an explicit --config
  * file replaces discovery; a file's cp section applies its excludes; a
  * file's path setting puts a disk directory on PATH; the env setting,
- * merged across the user and project files, reaches commands on both routes
- * beneath a call's own env; and commandUser file-owner runs commands on both
- * routes as the file owner, so the files they create get that owner.
+ * merged across the user and project files, reaches commands beneath
+ * a call's own env; and commandUser file-owner runs commands as the file owner, so the files they create get that owner.
  *
  * Every child gets a throwaway HOME and working directory, no ARCHIL_DISK_ID
  * and (where a file supplies it) no ARCHIL_REGION, so only the files under
@@ -16,7 +15,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
@@ -28,7 +27,6 @@ import {
   createDisk,
   loadCredentials,
   MAIN,
-  ownerIdOf,
   parseToolResponse,
   type Result,
   sleep,
@@ -49,14 +47,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  // Default state directories live under each throwaway HOME.
-  const owners: string[] = [];
-  for (const home of homes)
-    for (const suffix of ["", "-shell"]) {
-      const dir = join(home, ".local", "state", "archil-mcp", `${disk.id}${suffix}`);
-      if (existsSync(join(dir, "owner.json"))) owners.push(ownerIdOf(dir));
-    }
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 /**
@@ -285,7 +276,7 @@ describe("archil-mcp.json drives real runs", () => {
     const shell = await run(["shell", "--command=ls cfg/tree"], project, env);
     expect(shell.stdout).toBe("keep.txt\n");
   });
-  it("the env setting reaches serverless and dedicated commands beneath a call's own env", async () => {
+  it("the env setting reaches commands beneath a call's own env", async () => {
     const { home, project } = workspace("env");
     writeJson(join(home, ".config", "archil-mcp.json"), { env: { GREETING: "user", ONLY_USER: "u $HOME" } });
     writeJson(join(project, "archil-mcp.json"), { diskId: disk.id, env: { GREETING: "project" } });
@@ -295,14 +286,13 @@ describe("archil-mcp.json drives real runs", () => {
     try {
       // The project's GREETING replaces the user file's; the user file's other variable stays, unexpanded.
       expect(await exec({})).toBe("project|u $HOME\n");
-      expect(await exec({ timeoutSeconds: 2400 })).toBe("project|u $HOME\n");
       expect(await exec({ env: { GREETING: "call" } })).toBe("call|u $HOME\n");
     } finally {
       await server.close();
     }
   });
 
-  it("commandUser file-owner runs commands on both routes as the file owner", async () => {
+  it("commandUser file-owner runs commands as the file owner", async () => {
     const { home, project } = workspace("command-user");
     writeJson(join(project, "archil-mcp.json"), {
       diskId: disk.id,
@@ -312,21 +302,19 @@ describe("archil-mcp.json drives real runs", () => {
     });
     const server = await connect(project, childEnv(home, true));
     // uid 1000 is the image's node account, so HOME and USER come from its passwd entry.
-    const probe = (name: string): string =>
-      [
-        `printf '%s:%s %s %s\\n' "$(id -u)" "$(id -g)" "$HOME" "$USER"`,
-        `: > /mnt/archil/owned/${name} && stat -c '%u:%g' /mnt/archil/owned/${name}`,
-        `stat -c '%u:%g' /mnt/archil/.tools/npm /mnt/archil/.tools/cache/npm`,
-        `if ( : > /mnt/archil/${name}-at-root ) 2>/dev/null; then echo root-dir-writable; else echo root-dir-denied; fi`,
-      ].join("; ");
+    const probe = [
+      `printf '%s:%s %s %s\\n' "$(id -u)" "$(id -g)" "$HOME" "$USER"`,
+      ": > /mnt/archil/owned/made && stat -c '%u:%g' /mnt/archil/owned/made",
+      `stat -c '%u:%g' /mnt/archil/.tools/npm /mnt/archil/.tools/cache/npm`,
+      `if ( : > /mnt/archil/made-at-root ) 2>/dev/null; then echo root-dir-writable; else echo root-dir-denied; fi`,
+    ].join("; ");
     try {
       // The file tools create owned/ with the same owner, so the account can write there.
       expect(await server.call("write_file", { path: "owned/seed.txt", content: "seed\n" })).toMatchObject({
         isError: false,
       });
       const expected = "1000:1001 /home/node node\n1000:1001\n1000:1001\n1000:1001\nroot-dir-denied\n";
-      expect(await server.exec(probe("serverless"), {})).toBe(expected);
-      expect(await server.exec(probe("dedicated"), { timeoutSeconds: 2400 })).toBe(expected);
+      expect(await server.exec(probe, {})).toBe(expected);
       expect(await server.call("list_processes", { includeServerInfo: true })).toMatchObject({
         defaults: { user: "1000:1001" },
       });

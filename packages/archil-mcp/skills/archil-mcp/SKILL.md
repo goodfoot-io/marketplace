@@ -64,7 +64,7 @@ Git worktrees, logs and holders: [references/checkouts-and-git.md](references/ch
 - Set `operationId` and `label` on every command that changes state or runs long.
 - After `Connection closed`, a timeout in the client, `OUTCOME_UNKNOWN` or `STALE_HANDLE`, look the command up with `list_processes`, its `operationId` and `includeCompleted` set, before running it again:
   `list_processes {"operationId": "build-42", "includeCompleted": true}`.
-  - `found`: follow it with `read_process`. If it shows `Failed to start`, sending it again with the same `operationId` returns the same failure: check its effects, then retry with a new `operationId`.
+  - `found`: follow it with `read_process`. If it shows `Failed to start`, sending it again with the same `operationId` returns the same failure: the command did not run, so retry with a new `operationId`.
   - `expired`: its record is gone. Check its effects on disk (files, `git log`, its log under `/mnt/archil`) before running it again.
   - `not found`: the server never saw it, has restarted since, or discarded it so long ago that it no longer remembers the ID. Running it again starts a new execution, so check its effects first.
 - Calling `exec_command` again with the same `operationId` and arguments returns the original execution only while `list_processes` still finds it.

@@ -286,25 +286,6 @@ describe("remote lines", () => {
     expect(h.shell.status).toBe(0);
   });
 
-  it("stops following a finished command whose environment cleanup is unconfirmed", async () => {
-    // The manager answers such a record at once on every read, so following on would never return.
-    const h = harness(() => ({
-      pages: [[{ stream: "stdout", data: "done\n" }]],
-      final: {
-        observationComplete: false,
-        hasMoreOutput: false,
-        cleanup: { status: "unverified", detail: "The sandbox could not be confirmed deleted." },
-      },
-    }));
-    await h.shell.runLine("ls");
-    expect(h.executor.reads).toHaveLength(1);
-    expect(h.stdout()).toBe("done\n");
-    expect(h.stderr()).toBe(
-      "archil-mcp: warning: the command's environment may still be running; the server keeps trying to remove it.\n",
-    );
-    expect(h.shell.status).toBe(0);
-  });
-
   it("prints a refused start and continues with status 1", async () => {
     const h = harness(() => ({
       throws: new DomainError("CAPACITY_EXCEEDED", "The server already runs 16 executions."),

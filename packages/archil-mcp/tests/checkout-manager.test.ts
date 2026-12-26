@@ -16,7 +16,6 @@ import {
   FakeProcess,
   type Harness,
   launchText,
-  outputText,
   SilentLogger,
   until,
 } from "./support/fakes.js";
@@ -27,9 +26,6 @@ function harness(options: Parameters<typeof createHarness>[0] = {}): Harness {
   harnesses.push(created);
   return created;
 }
-function dedicatedHarness(options: Parameters<typeof createHarness>[0] = {}): Harness {
-  return harness({ ...options, limits: { ...options.limits, serverlessMaxSeconds: 0 } });
-}
 afterEach(async () => {
   for (const created of harnesses.splice(0)) {
     await created.manager.shutdown(2000);
@@ -39,13 +35,6 @@ afterEach(async () => {
 
 function read(executionId: string, overrides: Partial<ReadInput> = {}): ReadInput {
   return { executionId, waitSeconds: 2, maxOutputBytes: 32_768, raw: false, verbose: true, ...overrides };
-}
-
-function sentinels(script: string): { sentinel: string; cleanupSentinel: string } {
-  const sentinel = /__ARCHIL_MCP_BOOTSTRAP_[0-9a-f]+__/u.exec(script)?.[0];
-  const cleanupSentinel = /__ARCHIL_MCP_CLEANUP_[0-9a-f]+__/u.exec(script)?.[0];
-  if (sentinel === undefined || cleanupSentinel === undefined) throw new Error("bootstrap sentinels missing");
-  return { sentinel, cleanupSentinel };
 }
 
 async function rejection(promise: Promise<unknown>): Promise<DomainError> {
@@ -71,7 +60,6 @@ describe("checkoutPaths validation and identity", () => {
     const error = await rejection(h.manager.execCommand(execInput({ checkoutPaths })));
     expect(error.code).toBe("INVALID_ARGUMENT");
     expect(h.serverless.starts).toHaveLength(0);
-    expect(h.dedicated.creates).toHaveLength(0);
   });
 
   it("compares canonical checkoutPaths under operationId and treats [] as omitted", async () => {
@@ -95,16 +83,6 @@ describe("checkoutPaths validation and identity", () => {
 
     const empty = await harness().manager.execCommand(execInput({ operationId: "op-empty", checkoutPaths: [] }));
     expect(empty.status).toBe("exited");
-  });
-
-  it("accounts for checkout bootstrap bytes against the provider command limit", async () => {
-    const h = dedicatedHarness();
-    // Each quote quadruples when the path is shell-quoted into the launch script.
-    const checkoutPaths = Array.from({ length: 16 }, (_, index) => `${String(index)}${"'".repeat(4094)}`);
-    const error = await rejection(h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths })));
-    expect(error.code).toBe("INVALID_ARGUMENT");
-    expect(error.message).toContain("102400-byte limit");
-    expect(h.dedicated.creates).toHaveLength(0);
   });
 });
 
@@ -458,299 +436,28 @@ describe("checkout waiting and conflicts", () => {
   });
 });
 
-describe("dedicated checkout ownership", () => {
-  it("embeds canonical paths in the root bootstrap and uses no host delegation API on a clean run", async () => {
-    const h = dedicatedHarness({ config: { commandUser: { uid: 1000, gid: 1001 } } });
-    let script = "";
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        script = launchText(sandbox.runs[0]);
-        const process = new FakeProcess();
-        process.finish({ status: "completed", exitCode: 7, reason: null });
-        return process;
-      };
-    };
-    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["src/app", "docs"] }));
-    expect(result).toMatchObject({ status: "exited", exitCode: 7 });
-    expect(script).toContain("__amcp_checkout_paths=('/mnt/archil/docs' '/mnt/archil/src/app')");
-    expect(script.indexOf("__amcp_checkout_paths")).toBeLessThan(script.indexOf('"$__amcp_setpriv" --reuid'));
-    expect(h.dedicated.sandboxes[0]?.runs[0]?.checkoutPaths).toBeUndefined();
-    // One listing confirms the release; nothing is revoked.
-    expect(h.delegations.listCalls).toBe(1);
-    expect(h.delegations.revokes).toEqual([]);
-    expect(result.checkout).toMatchObject({ hold: { state: "released" } });
-    expect(h.ledger.entries.size).toBe(0);
-    expect(result.cleanup).toMatchObject({ status: "confirmed" });
-  });
-
-  it("keeps the command result, strips the marker and releases orphaned delegations after check-in failure", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const process = new FakeProcess();
-        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
-        process
-          .emit("stdout", "command out\n")
-          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`)
-          .finish({ status: "completed", exitCode: 3, reason: null });
-        return process;
-      };
-    };
-    h.delegations.delegations = [
-      { clientId: "c-ded", inodeId: 5, path: "/mnt/archil/project", isPending: false, isOrphaned: true },
-    ];
-    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }));
-    expect(result).toMatchObject({ status: "exited", exitCode: 3 });
-    const output = (result.output as { data: string }[]).map((event) => event.data).join("");
-    expect(output).toBe("command out\n");
-    expect(output).not.toContain("__ARCHIL_MCP_CLEANUP");
-    expect(result.cleanup).toMatchObject({ status: "confirmed" });
-    expect(h.delegations.revokes).toEqual([{ clientId: "c-ded", inodeId: 5 }]);
-    expect(h.ledger.entries.size).toBe(0);
-    expect(h.logger.events.some((event) => event.name === "execution.checkin_failed")).toBe(true);
-    expect(h.logger.events.some((event) => event.name === "delegation.cleanup_succeeded")).toBe(true);
-  });
-
-  it("keeps a plain read's start within the output when the check-in marker is stripped from its end", async () => {
-    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
-        return process
-          .emit("stdout", "command out\n")
-          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
-      };
-    };
-    const started = (await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
-    )) as Record<string, unknown>;
-    const executionId = started.executionId as string;
-    await until(async () => {
-      const page = await h.manager.readProcess(read(executionId, { from: "start", waitSeconds: 0 }));
-      return (page.totalOutputBytes as number) > 12;
-    });
-    setTimeout(() => process.finish({ status: "completed", exitCode: 0, reason: null }), 200);
-    const page = await h.manager.readProcess(read(executionId, { waitSeconds: 5, verbose: false }));
-    expect(page).toMatchObject({ status: "exited", skippedBytes: 12, output: [] });
-    const next = await h.manager.readProcess(
-      read(executionId, { cursor: page.nextCursor as string, waitSeconds: 0, verbose: false }),
-    );
-    expect(next).toMatchObject({ status: "exited", output: [] });
-  });
-
-  it("does not count output after the call as skipped when the check-in marker is removed before it", async () => {
-    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
-    const process = new FakeProcess();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
-        return process
-          .emit("stdout", "command out\n")
-          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`);
-      };
-    };
-    const started = (await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
-    )) as Record<string, unknown>;
-    const executionId = started.executionId as string;
-    await until(async () => {
-      const page = await h.manager.readProcess(read(executionId, { from: "start", waitSeconds: 0 }));
-      return (page.totalOutputBytes as number) > 12;
-    });
-    // Buffered stdout arrives after the marker, so the marker is then removed from the middle of the output.
-    setTimeout(() => process.emit("stdout", "late\n").finish({ status: "completed", exitCode: 0, reason: null }), 100);
-    const page = await h.manager.readProcess(read(executionId, { waitSeconds: 5, verbose: false }));
-    expect(page).toMatchObject({ status: "exited", skippedBytes: 12 });
-    expect(outputText(page)).toBe("late\n");
-  });
-
-  it("exposes cleanup as unverified when guest check-in and host fallback both fail", async () => {
-    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const process = new FakeProcess();
-        const { cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
-        process
-          .emit("stdout", "out\n")
-          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/project failed: checkin exploded\n`)
-          .finish({ status: "completed", exitCode: 0, reason: null });
-        return process;
-      };
-    };
-    h.delegations.delegations = [
-      { clientId: "c-ded", inodeId: 5, path: "/mnt/archil/project", isPending: false, isOrphaned: true },
-    ];
-    h.delegations.revokeFailure = new Error("revoke denied");
-    const started = (await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
-    )) as Record<string, unknown>;
-    const page = await h.manager.readProcess(read(started.executionId as string, { from: "start" }));
-    expect(page.status).toBe("exited");
-    expect(page.exitCode).toBe(0);
-    expect(page.cleanup).toMatchObject({ status: "unverified" });
-    const detail = (page.cleanup as { detail: string }).detail;
-    expect(detail).toContain("guest check-in failed");
-    expect(detail).toContain("revoke denied");
-    expect(h.ledger.entries.size).toBe(1);
-    expect(h.ledger.events.some((event) => event.startsWith("failure:"))).toBe(true);
-    expect(h.logger.events.some((event) => event.name === "delegation.cleanup_failed")).toBe(true);
-  });
-
-  it("parses a bootstrap start failure code and fallback-revokes after a failed check-in", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const process = new FakeProcess();
-        const { sentinel, cleanupSentinel } = sentinels(launchText(sandbox.runs[0]));
-        process
-          .emit("stderr", `${sentinel} [NOT_FOUND] checkout /mnt/archil/missing failed: does not exist\n`)
-          .emit("stderr", `${cleanupSentinel} checkin /mnt/archil/first failed: checkin exploded\n`)
-          .finish({ status: "completed", exitCode: 125, reason: null });
-        return process;
-      };
-    };
-    h.delegations.delegations = [
-      { clientId: "c-fail", inodeId: 9, path: "/mnt/archil/first", isPending: false, isOrphaned: true },
-    ];
-    const result = await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["first", "/mnt/archil/./missing"] }),
-    );
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: {
-        code: "NOT_FOUND",
-        message:
-          "checkout /mnt/archil/missing failed: does not exist. Create it in an earlier call (for example write_file on a file inside it, or a command without that checkout), then start again.",
-        missingCheckoutPath: "/mnt/archil/./missing",
-      },
-    });
-    expect(h.delegations.revokes).toEqual([{ clientId: "c-fail", inodeId: 9 }]);
-    expect((result.cleanup as { status: string }).status).toBe("confirmed");
-    expect(h.ledger.entries.size).toBe(0);
-  });
-
-  it("does not call host fallback on a clean bootstrap failure without a check-in failure", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        const process = new FakeProcess();
-        const { sentinel } = sentinels(launchText(sandbox.runs[0]));
-        process
-          .emit("stderr", `${sentinel} [DELEGATION_CONFLICT] checkout /mnt/archil/project timed out\n`)
-          .finish({ status: "completed", exitCode: 125, reason: null });
-        return process;
-      };
-    };
-    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }));
-    expect(result).toMatchObject({
-      status: "failedToStart",
-      startError: {
-        code: "DELEGATION_CONFLICT",
-        message:
-          'Checkout path "project" overlaps a checkout held by another client. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it.',
-      },
-    });
-    // The holder description and the release confirmation list; host fallback revokes nothing.
-    expect(h.delegations.listCalls).toBe(2);
-    expect(h.delegations.revokes).toEqual([]);
-    expect(h.ledger.entries.size).toBe(0);
-  });
-
-  it("runs the host fallback after an abnormal dedicated termination", async () => {
-    const h = dedicatedHarness({ limits: { initialObservationSeconds: 0 } });
-    const process = new FakeProcess();
-    process.onKill = () => process.finish({ status: "cancelled", exitCode: null, reason: "killed" });
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => process;
-    };
-    const started = (await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }),
-    )) as Record<string, unknown>;
-    await until(() => h.dedicated.sandboxes[0]?.runs.length === 1);
-    await until(async () => {
-      const page = await h.manager.readProcess(read(started.executionId as string, { from: "start", waitSeconds: 0 }));
-      return page.status === "running";
-    });
-    h.delegations.delegations = [
-      { clientId: "c-kill", inodeId: 3, path: "/mnt/archil/project", isPending: false, isOrphaned: true },
-    ];
-    const stopped = await h.manager.terminateProcess({
-      executionId: started.executionId as string,
-      waitSeconds: 2,
-      maxOutputBytes: 32_768,
-      raw: false,
-      verbose: true,
-    });
-    expect(stopped).toMatchObject({ status: "exited" });
-    expect(stopped.cleanup).toMatchObject({ status: "confirmed" });
-    expect(h.delegations.revokes).toEqual([{ clientId: "c-kill", inodeId: 3 }]);
-    expect(h.ledger.entries.size).toBe(0);
-  });
-});
-
 describe("reconcileLedger checkout cleanup", () => {
-  it("releases inherited serverless delegations and only removes the entry after confirmation", async () => {
+  it("releases inherited delegations and only removes the entry after confirmation", async () => {
     const h = harness();
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
     const failed = await reconcileLedger(
-      [{ executionId: "exe-s", sandboxId: null, route: "serverless", checkoutPaths: ["/mnt/archil/project"] }],
+      [{ executionId: "exe-s", checkoutPaths: ["/mnt/archil/project"], delegations: [] }],
       h.ledger,
-      h.dedicated,
       new SilentLogger(),
       h.delegations,
     );
-    expect(failed).toEqual({ retired: 0, unresolved: 0 });
+    expect(failed).toEqual({ released: 1, unresolved: 0 });
     expect(h.delegations.revokes).toEqual([{ clientId: "old", inodeId: 1 }]);
 
     h.delegations.delegations = [{ clientId: "old", inodeId: 2, path: "project", isPending: false, isOrphaned: true }];
     h.delegations.revokeFailure = new Error("cannot revoke");
     const unresolved = await reconcileLedger(
-      [{ executionId: "exe-s2", sandboxId: null, route: "serverless", checkoutPaths: ["/mnt/archil/project"] }],
+      [{ executionId: "exe-s2", checkoutPaths: ["/mnt/archil/project"], delegations: [] }],
       h.ledger,
-      h.dedicated,
       new SilentLogger(),
       h.delegations,
     );
-    expect(unresolved).toEqual({ retired: 0, unresolved: 1 });
-  });
-
-  it("releases orphaned dedicated delegations after retiring the sandbox", async () => {
-    const h = harness();
-    const sandbox = await h.dedicated.create({
-      labels: { "goodfoot-archil-mcp-owner": h.ledger.ownerId, "goodfoot-archil-mcp-execution": "exe-d" },
-      vcpuCount: 1,
-      memSizeMib: 256,
-      image: { kind: "baseImage", ref: "x", source: "cli" },
-      maxTtlSeconds: 60,
-    });
-    h.delegations.delegations = [
-      { clientId: "c-d", inodeId: 4, path: "/mnt/archil/project", isPending: false, isOrphaned: true },
-    ];
-    const result = await reconcileLedger(
-      [
-        {
-          executionId: "exe-d",
-          sandboxId: sandbox.id,
-          route: "dedicated",
-          checkoutPaths: ["/mnt/archil/project"],
-        },
-      ],
-      h.ledger,
-      h.dedicated,
-      new SilentLogger(),
-      h.delegations,
-    );
-    expect(result).toEqual({ retired: 1, unresolved: 0 });
-    expect(h.delegations.revokes).toEqual([{ clientId: "c-d", inodeId: 4 }]);
+    expect(unresolved).toEqual({ released: 0, unresolved: 1 });
   });
 });
 
@@ -770,11 +477,8 @@ function checkoutOf(result: Record<string, unknown>): { paths: string[]; hold?: 
 function inherited(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
   return {
     executionId: "exe-old",
-    route: "serverless",
-    sandboxId: null,
     checkoutPaths: ["/mnt/archil/project"],
     delegations: [],
-    status: "intent",
     deadlineAt: new Date(Date.now() - 120_000).toISOString(),
     cleanupAttempts: 0,
     lastCleanupError: null,
@@ -1021,8 +725,8 @@ describe("restart handoff", () => {
     const entry = inherited();
     const h = harness({ releaseTiming: FAST_RELEASE, inheritedReleases: [entry] });
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
-    const outcome = await reconcileLedger([entry], h.ledger, h.dedicated, new SilentLogger(), h.delegations);
-    expect(outcome).toEqual({ retired: 0, unresolved: 0 });
+    const outcome = await reconcileLedger([entry], h.ledger, new SilentLogger(), h.delegations);
+    expect(outcome).toEqual({ released: 0, unresolved: 0 });
     expect(h.ledger.events).not.toContain("failure:exe-old");
     await until(() => h.delegations.revokes.length === 1 && h.delegations.delegations.length === 0, 5000);
     await until(() => h.ledger.events.includes("remove:exe-old"), 5000);
@@ -1055,8 +759,8 @@ describe("restart handoff", () => {
     const h = harness();
     const entry = inherited({ releaseCheckUntil: null });
     h.delegations.delegations = [{ clientId: "old", inodeId: 1, path: "project", isPending: false, isOrphaned: true }];
-    const outcome = await reconcileLedger([entry], h.ledger, h.dedicated, new SilentLogger(), h.delegations);
-    expect(outcome).toEqual({ retired: 0, unresolved: 0 });
+    const outcome = await reconcileLedger([entry], h.ledger, new SilentLogger(), h.delegations);
+    expect(outcome).toEqual({ released: 1, unresolved: 0 });
     expect(h.delegations.revokes).toEqual([{ clientId: "old", inodeId: 1 }]);
   });
 });
@@ -1216,56 +920,6 @@ describe("holds of this server's other executions", () => {
 describe("path attribution needs a granted checkout at the exact path", () => {
   const listAll = { includeServerInfo: false, limit: 100, verbose: false, includeCompleted: true } as const;
 
-  it("never credits a hold to a dedicated execution still queued for it, so a no-evidence release stays unconfirmed", async () => {
-    // Up to 120 s runs serverless; B's 600 s runs on a dedicated sandbox.
-    const h = harness({
-      releaseTiming: { ...FAST_RELEASE, windowMs: 400 },
-      limits: { initialObservationSeconds: 0, serverlessMaxSeconds: 120 },
-    });
-    const first = new FakeProcess();
-    h.serverless.onStart = () => {
-      h.delegations.listFailure = new Error("listing down at start");
-      return first;
-    };
-    const a = (await h.manager.execCommand(execInput({ timeoutSeconds: 60, checkoutPaths: ["project"] }))) as Record<
-      string,
-      unknown
-    >;
-    const aId = a.executionId as string;
-    await until(() => h.logger.events.some((event) => event.name === "checkout.observe_failed"));
-    h.delegations.listFailure = null;
-    h.delegations.delegations = [{ clientId: "a", inodeId: 1, path: "project", isPending: false, isOrphaned: false }];
-    const queued = new FakeProcess();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => queued;
-    };
-    const b = (await h.manager.execCommand(
-      execInput({ timeoutSeconds: 600, checkoutPaths: ["project"], label: "queued" }),
-    )) as Record<string, unknown>;
-    const bId = b.executionId as string;
-    await until(async () => (await h.manager.readProcess(read(bId, { waitSeconds: 0 }))).status === "running");
-    first.finish({ status: "completed", exitCode: 0, reason: null });
-    let page: Record<string, unknown> = {};
-    await until(async () => {
-      page = await h.manager.readProcess(read(aId, { waitSeconds: 0 }));
-      return page.status === "exited" && checkoutOf(page).hold?.state === "releasing";
-    });
-    const listing = await h.manager.listProcesses({ ...listAll, includeCheckouts: true });
-    expect(listing.checkouts).toEqual({
-      status: "listed",
-      entries: [{ path: "/mnt/archil/project", state: "active", holder: "another client" }],
-      more: 0,
-    });
-    await until(async () => {
-      page = await h.manager.readProcess(read(aId, { waitSeconds: 0 }));
-      return checkoutOf(page).hold?.state !== "releasing";
-    }, 5000);
-    expect(checkoutOf(page).hold).toMatchObject({ state: "releaseUnconfirmed" });
-    expect(h.delegations.revokes).toEqual([]);
-    queued.finish({ status: "completed", exitCode: 0, reason: null });
-  });
-
   it("does not credit an entry beneath a granted serverless checkout's path to it", async () => {
     const h = harness({ releaseTiming: FAST_RELEASE, limits: { initialObservationSeconds: 0 } });
     const holder = new FakeProcess();
@@ -1397,31 +1051,5 @@ describe("holder naming boundaries", () => {
     expect(message).toMatch(
       /held by another client\. Retry after the holder finishes, pass a longer checkoutWaitSeconds to queue behind it, or check out paths that avoid it\.$/u,
     );
-  });
-
-  it("does not count a dedicated requester's own queued request as another client", async () => {
-    const h = dedicatedHarness();
-    h.dedicated.onCreate = (sandbox) => {
-      sandbox.pendingRefreshes = 0;
-      sandbox.onRun = () => {
-        h.delegations.delegations = [
-          { clientId: "holder", inodeId: 7, path: "project", isPending: false, isOrphaned: false },
-          { clientId: "4242", inodeId: 7, path: "project", isPending: true, isOrphaned: false },
-        ];
-        const process = new FakeProcess();
-        const { sentinel } = sentinels(launchText(sandbox.runs[0]));
-        process
-          .emit(
-            "stderr",
-            `${sentinel} [DELEGATION_CONFLICT] checkout /mnt/archil/project timed out waiting for the current holder: Delegation checkout timed out. Server details: checkout of inode InodeId(0x7) by client ClientIdV1(4242) timed out after 5000 ms in the delegation queue; last observed blocker: target inode InodeId(0x7) is delegated to client ClientIdV1(99)\n`,
-          )
-          .finish({ status: "completed", exitCode: 125, reason: null });
-        return process;
-      };
-    };
-    const result = await h.manager.execCommand(execInput({ timeoutSeconds: 600, checkoutPaths: ["project"] }));
-    const message = (result.startError as { message: string }).message;
-    expect(message).toMatch(/^Checkout path "project" overlaps a checkout held by another client\. /u);
-    expect(message).not.toContain("other clients");
   });
 });

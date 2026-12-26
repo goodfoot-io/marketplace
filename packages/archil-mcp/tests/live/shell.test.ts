@@ -16,12 +16,9 @@ import {
   type Credentials,
   createDisk,
   LiveServer,
-  liveSandboxes,
   loadCredentials,
   MAIN,
   NEUTRAL_CWD,
-  OWNER_LABEL,
-  ownerIdOf,
   serverEnv,
   teardown,
   tempDir,
@@ -30,7 +27,6 @@ import {
 let credentials: Credentials;
 let archil: Archil;
 let disk: Disk;
-const owners: string[] = [];
 const stateDirs: string[] = [];
 
 beforeAll(async () => {
@@ -40,8 +36,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  for (const dir of stateDirs) if (existsSync(join(dir, "owner.json"))) owners.push(ownerIdOf(dir));
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 interface ShellRun {
@@ -98,13 +93,11 @@ async function runShell(
 }
 
 /**
- * Gate 9: nothing owned by this shell is left behind.
+ * Gate 9: the shell leaves no cleanup work behind.
  *
- * @param stateDir - State directory whose owner ID and ledgers are inspected; no live sandbox may carry that owner label and no ledger may remain
+ * @param stateDir - State directory whose ledgers are inspected; none may remain
  */
 async function expectClean(stateDir: string): Promise<void> {
-  const owner = ownerIdOf(stateDir);
-  expect(await liveSandboxes(archil, { [OWNER_LABEL]: owner })).toEqual([]);
   // Each server removes its ledger at shutdown once nothing is left in it.
   expect(readdirSync(join(stateDir, "ledgers"))).toEqual([]);
 }
@@ -186,7 +179,6 @@ describe("archil-mcp shell", () => {
 
   it("shares files with the MCP server's file tools in both directions (case 4)", async () => {
     const server = await LiveServer.start(credentials, disk.id);
-    owners.push(server.ownerId);
     try {
       const written = await server.call("write_file", { path: "share/from-server.txt", content: "from server\n" });
       expect(written.isError).toBe(false);
@@ -231,14 +223,13 @@ describe("archil-mcp shell", () => {
     const serverExit = new Promise<number | null>((resolve) => server.once("exit", (code) => resolve(code)));
     try {
       await initialized;
-      const serverState = join(xdg, "archil-mcp", disk.id);
-      owners.push(ownerIdOf(serverState));
+      const _serverState = join(xdg, "archil-mcp", disk.id);
       const alongside = await runShell(["--command=pwd"], "", { stateDir: null, env });
       expect(alongside.stderr).toBe("");
       expect(alongside.stdout).toBe("/mnt/archil\n");
       expect(alongside.code).toBe(0);
       const shellState = join(xdg, "archil-mcp", `${disk.id}-shell`);
-      expect(existsSync(join(shellState, "owner.json"))).toBe(true);
+      expect(existsSync(join(shellState, "target.json"))).toBe(true);
       stateDirs.push(shellState);
       await expectClean(shellState);
     } finally {
@@ -249,7 +240,7 @@ describe("archil-mcp shell", () => {
     const holder = spawnShell([]);
     try {
       const deadline = Date.now() + 60_000;
-      while (!existsSync(join(holder.stateDir, "owner.json")) && Date.now() < deadline)
+      while (!existsSync(join(holder.stateDir, "target.json")) && Date.now() < deadline)
         await new Promise((resolve) => setTimeout(resolve, 250));
       // Give the holder time to finish starting, so both run against the directory at once.
       await new Promise((resolve) => setTimeout(resolve, 5000));

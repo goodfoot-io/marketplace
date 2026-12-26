@@ -2,7 +2,7 @@
  * The narrow provider surface the execution manager drives. The Archil
  * implementations live in `archil.ts`; tests substitute in-process fakes.
  *
- * @summary Provider-neutral serverless and dedicated-sandbox interfaces with classified errors
+ * @summary Provider-neutral serverless execution and delegation interfaces with classified errors
  */
 
 import type { ImageSelection } from "../config.js";
@@ -42,12 +42,9 @@ export interface LaunchSpec {
   timeoutSeconds: number;
   terminal: boolean;
   image: ImageSelection;
-  /**
-   * Disk-root-relative checkout paths for the serverless workspace mount.
-   * Dedicated launches acquire their checkouts through the guest bootstrap.
-   */
+  /** Disk-root-relative checkout paths for the workspace mount. */
   checkoutPaths?: readonly string[];
-  /** Milliseconds serverless checkout acquisition may queue; defaults to 5000 (`CHECKOUT_QUEUE_MS`). */
+  /** Milliseconds checkout acquisition may queue; defaults to 5000 (`CHECKOUT_QUEUE_MS`). */
   checkoutQueueMs?: number;
 }
 
@@ -71,63 +68,6 @@ export interface Delegation {
 export interface DelegationBackend {
   list(): Promise<Delegation[]>;
   revoke(delegation: { clientId: string; inodeId: number }): Promise<void>;
-}
-
-export type SandboxStatus =
-  | "pending"
-  | "running"
-  | "pausing"
-  | "paused"
-  | "stopping"
-  | "stopped"
-  | "exited"
-  | "failed"
-  | "deleting"
-  | "deleted"
-  | "absent";
-
-/** The provider-reported configuration of a sandbox, checked before launch. */
-export interface SandboxSettings {
-  vcpuCount: number;
-  memSizeMib: number;
-  idleTtlSeconds: number;
-  onTimeout: string;
-  mounts: readonly { diskId: string; path: string; conditional: boolean; readOnly: boolean }[];
-}
-
-export interface SandboxSnapshot {
-  status: SandboxStatus;
-  exitReason: string | null;
-  labels: Readonly<Record<string, string>>;
-  /** Null once the sandbox is absent. */
-  settings: SandboxSettings | null;
-}
-
-export interface DedicatedSandbox {
-  readonly id: string;
-  /** Fresh provider state; `absent` once the sandbox no longer exists. */
-  refresh(): Promise<SandboxSnapshot>;
-  run(spec: Omit<LaunchSpec, "image" | "vcpuCount" | "memSizeMib">): Promise<RemoteProcess>;
-  attach(processId: string, offset: number): Promise<RemoteProcess>;
-  /** Request a clean stop and wait while it is stopping. */
-  stop(): Promise<SandboxSnapshot>;
-  delete(): Promise<void>;
-}
-
-export interface CreateSandboxSpec {
-  labels: Record<string, string>;
-  vcpuCount: number;
-  memSizeMib: number;
-  image: ImageSelection;
-  maxTtlSeconds: number;
-}
-
-export interface DedicatedBackend {
-  /** Returns as soon as creation is accepted, before the sandbox is running. */
-  create(spec: CreateSandboxSpec): Promise<DedicatedSandbox>;
-  get(id: string): Promise<DedicatedSandbox | null>;
-  /** Sandboxes carrying every given label. */
-  list(labels: Record<string, string>): Promise<DedicatedSandbox[]>;
 }
 
 /** A provider failure classified for the public error contract. */
@@ -160,8 +100,7 @@ const CONFLICT_REQUESTER = /\bby client ClientIdV1\((\d+)\) timed out\b/u;
 
 /**
  * The client whose checkout request a conflict text says timed out in the
- * delegation queue, wherever the text came from: the serverless start error,
- * or the Archil CLI output a dedicated guest's bootstrap passes on.
+ * delegation queue.
  *
  * @param message - Archil's conflict text
  * @returns The requester's decimal client ID, or undefined when the text names none

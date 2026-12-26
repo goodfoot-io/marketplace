@@ -1,8 +1,8 @@
 /**
  * Live gates for `exec_command` checkoutPaths: serverless mount acquisition,
  * contention, missing-path cleanup, exclusive lock behavior across executions
- * and file tools, dedicated guest CLI checkout and check-in, and the root
- * bootstrap under commandUser file-owner. Also release confirmation after a
+ * and file tools, the guest CLI on the managed mount, and checkouts under
+ * commandUser file-owner. Also release confirmation after a
  * stop, the disk-wide holder listing, and write_file waiting out a holder.
  *
  * @summary Live verification of checkout acquisition, locking and cleanup
@@ -19,7 +19,6 @@ import {
   loadCredentials,
   sleep,
   teardown,
-  textOf,
 } from "./harness.js";
 import { responseText, type ToolResponse } from "./plain-text.js";
 
@@ -28,7 +27,6 @@ let archil: Archil;
 let disk: Disk;
 let server: LiveServer;
 let ownerServer: LiveServer;
-const owners: string[] = [];
 
 beforeAll(async () => {
   credentials = loadCredentials();
@@ -40,13 +38,12 @@ beforeAll(async () => {
     "--file-gid=1001",
     "--command-user=file-owner",
   ]);
-  owners.push(server.ownerId, ownerServer.ownerId);
 });
 
 afterAll(async () => {
   await ownerServer?.close();
   await server?.close();
-  await teardown(archil, owners, disk);
+  await teardown(disk);
 });
 
 async function waitForDelegations(
@@ -289,130 +286,7 @@ describe("release confirmation and holders", () => {
   });
 });
 
-describe("dedicated checkout gates", () => {
-  it("checks out and checks in a path through the guest CLI and reports the working CLI", async ({ expect }) => {
-    await createDirectory("dedicated-lock");
-    const started = await server.call("exec_command", {
-      command: [
-        "printf 'uid:%s\\n' \"$(id -u)\"",
-        "command -v archil || echo archil-missing",
-        "archil --version 2>&1 | head -1 || true",
-        "printf ok > /mnt/archil/dedicated-lock/out.txt",
-        "echo dedicated-ok",
-      ].join("; "),
-      timeoutSeconds: 1801,
-      checkoutPaths: ["dedicated-lock"],
-    });
-    const { last, output } = await server.complete(started);
-    expect(last).toMatchObject({
-      status: "exited",
-      exitCode: 0,
-      cleanup: { status: "confirmed" },
-      durability: { status: "confirmed" },
-      completionConfirmed: true,
-    });
-    expect(output).toContain("uid:0\n");
-    expect(output).toContain("dedicated-ok");
-    expect(output).not.toContain("archil-missing");
-    const read = await server.call("read_file", { path: "dedicated-lock/out.txt" });
-    expect(read.content).toBe("ok");
-    await waitNoDelegations();
-  });
-
-  it("checks in after a non-zero exit and preserves the exit status", async ({ expect }) => {
-    await createDirectory("dedicated-nonzero");
-    const started = await server.call("exec_command", {
-      command: "echo before-exit; exit 5",
-      timeoutSeconds: 1801,
-      checkoutPaths: ["dedicated-nonzero"],
-    });
-    const { last, output } = await server.complete(started);
-    expect(last).toMatchObject({
-      status: "exited",
-      exitCode: 5,
-      cleanup: { status: "confirmed" },
-      completionConfirmed: true,
-    });
-    expect(output).toBe("before-exit\n");
-    expect(textOf(last)).not.toContain("__ARCHIL_MCP_CLEANUP");
-    await waitNoDelegations();
-  });
-
-  it("fails closed with NOT_FOUND for a missing dedicated checkout path", async ({ expect }) => {
-    const missing = `dedicated-missing-${Date.now()}`;
-    const started = await server.call("exec_command", {
-      command: "touch /mnt/archil/dedicated-missing-ran",
-      timeoutSeconds: 1801,
-      checkoutPaths: [missing],
-    });
-    const { last } = await server.complete(started);
-    expect(last).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "NOT_FOUND" },
-    });
-    const marker = await server.call("stat_file", { path: "dedicated-missing-ran" });
-    expect(errorCode(marker)).toBe("NOT_FOUND");
-    await waitNoDelegations();
-  });
-
-  it("fails closed with DELEGATION_CONFLICT when the guest checkout contends with another client", async ({
-    expect,
-  }) => {
-    await createDirectory("dedicated-contention");
-    const holder = await server.call("exec_command", {
-      command: "echo ready; sleep 20",
-      stdin: true,
-      timeoutSeconds: 40,
-      checkoutPaths: ["dedicated-contention"],
-    });
-    await waitForDelegations(
-      (delegations) => delegations.some((entry) => entry.path?.includes("dedicated-contention")),
-      "the serverless holder delegation",
-    );
-    const blocked = await server.call("exec_command", {
-      command: "touch /mnt/archil/dedicated-contention-ran",
-      timeoutSeconds: 1801,
-      checkoutPaths: ["dedicated-contention"],
-    });
-    const { last } = await server.complete(blocked);
-    expect(last).toMatchObject({
-      status: "failedToStart",
-      startError: { code: "DELEGATION_CONFLICT" },
-    });
-    expect(String((last.startError as { message?: string }).message)).toMatch(
-      /^Checkout path "dedicated-contention" overlaps a checkout held by /u,
-    );
-    const marker = await server.call("stat_file", { path: "dedicated-contention-ran" });
-    expect(errorCode(marker)).toBe("NOT_FOUND");
-    await server.call("terminate_process", { executionId: holder.executionId, waitSeconds: 20 });
-    await waitNoDelegations();
-  });
-
-  it("terminates a running dedicated checkout and leaves no delegation behind", async ({ expect }) => {
-    await createDirectory("dedicated-terminate");
-    const started = await server.call("exec_command", {
-      command: "echo ready; sleep 60",
-      stdin: true,
-      timeoutSeconds: 1801,
-      checkoutPaths: ["dedicated-terminate"],
-    });
-    await waitForDelegations(
-      (delegations) => delegations.some((entry) => entry.path?.includes("dedicated-terminate")),
-      "the dedicated checkout delegation",
-    );
-    const stopped = await server.call("terminate_process", {
-      executionId: started.executionId,
-      waitSeconds: 30,
-    });
-    expect(stopped).toMatchObject({
-      status: "exited",
-      cleanup: { status: "confirmed" },
-      durability: { status: "unverified" },
-      completionConfirmed: true,
-    });
-    await waitNoDelegations();
-  });
-
+describe("checkouts and the guest account", () => {
   it("installs the official CLI in the default image and operates it on the managed mount", async ({ expect }) => {
     await createDirectory("installer-serverless-probe");
     const started = await server.call("exec_command", {
@@ -422,10 +296,9 @@ describe("dedicated checkout gates", () => {
         "printf ok > /mnt/archil/installer-serverless-probe/out.txt",
         "archil --quiet checkin /mnt/archil/installer-serverless-probe; echo checkin:$?",
       ].join("; "),
-      timeoutSeconds: 1801,
     });
     const { last, output } = await server.complete(started);
-    expect(last).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "confirmed" } });
+    expect(last).toMatchObject({ status: "exited", exitCode: 0, cleanup: { status: "notRequired" } });
     expect(output).toContain("install:0");
     expect(output).toContain("checkout:0");
     expect(output).toContain("checkin:0");
@@ -434,19 +307,18 @@ describe("dedicated checkout gates", () => {
     await waitNoDelegations();
   });
 
-  it("acquires checkout paths as root before dropping to commandUser file-owner", async ({ expect }) => {
+  it("holds checkout paths for a command that runs as commandUser file-owner", async ({ expect }) => {
     const seed = await ownerServer.call("write_file", { path: "owned-checkout/seed.txt", content: "owned\n" });
     expect(seed.isError).toBe(false);
     const started = await ownerServer.call("exec_command", {
       command: 'printf \'%s:%s %s\\n\' "$(id -u)" "$(id -g)" "$(cat /mnt/archil/owned-checkout/seed.txt)"',
-      timeoutSeconds: 1801,
       checkoutPaths: ["owned-checkout"],
     });
     const { last, output } = await ownerServer.complete(started);
     expect(last).toMatchObject({
       status: "exited",
       exitCode: 0,
-      cleanup: { status: "confirmed" },
+      cleanup: { status: "notRequired" },
       completionConfirmed: true,
     });
     expect(output).toBe("1000:1001 owned\n");

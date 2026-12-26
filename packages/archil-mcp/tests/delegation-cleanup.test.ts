@@ -15,7 +15,6 @@ function delegation(overrides: Partial<Delegation> & { clientId: string; inodeId
 describe("selectOrphanedDelegations", () => {
   it("targets exact recorded IDs and never revokes a non-orphaned entry", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [
         { clientId: "c1", inodeId: 1 },
@@ -35,7 +34,6 @@ describe("selectOrphanedDelegations", () => {
 
   it("matches recorded canonical paths, excludes baseline clients and includes matched client siblings", () => {
     const selection = selectOrphanedDelegations({
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/src/app"],
       recordedIds: [],
       baselineClientIds: ["old-client"],
@@ -55,7 +53,6 @@ describe("selectOrphanedDelegations", () => {
 
   it("leaves cleanup unconfirmed for an active matching entry and never guesses at a pathless orphan", () => {
     const active = selectOrphanedDelegations({
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
@@ -65,7 +62,6 @@ describe("selectOrphanedDelegations", () => {
     expect(active.unresolved.join(" ")).toContain("not orphaned");
 
     const pathless = selectOrphanedDelegations({
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
@@ -75,9 +71,8 @@ describe("selectOrphanedDelegations", () => {
     expect(pathless.unresolved.join(" ")).toContain("no resolved path");
   });
 
-  it("matches a new orphaned serverless root entry but not a dedicated or baseline root", () => {
-    const serverless = selectOrphanedDelegations({
-      route: "serverless",
+  it("matches a new orphaned root entry but not a baseline root", () => {
+    const selection = selectOrphanedDelegations({
       checkoutPaths: ["/mnt/archil/missing"],
       recordedIds: [],
       baselineClientIds: ["old"],
@@ -86,23 +81,13 @@ describe("selectOrphanedDelegations", () => {
         delegation({ clientId: "c1", inodeId: 2, path: "/" }),
       ],
     });
-    expect(serverless.targets).toEqual([{ clientId: "c1", inodeId: 2 }]);
-
-    const dedicated = selectOrphanedDelegations({
-      route: "dedicated",
-      checkoutPaths: ["/mnt/archil/project"],
-      recordedIds: [],
-      baselineClientIds: [],
-      delegations: [delegation({ clientId: "c1", inodeId: 2, path: "/" })],
-    });
-    expect(dedicated.targets).toEqual([]);
+    expect(selection.targets).toEqual([{ clientId: "c1", inodeId: 2 }]);
   });
 });
 
 describe("selection with owned clients", () => {
   it("revokes an orphaned entry of an owned client wherever it is", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       ownedClientIds: ["mine"],
@@ -121,7 +106,6 @@ describe("selection with owned clients", () => {
 
   it("revokes every entry of a definitive start failure's requester, active or pending", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       ownedClientIds: ["requester"],
@@ -142,7 +126,6 @@ describe("selection with owned clients", () => {
 
   it("treats an owned client's active entry as held by the execution and never revokes it", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [{ clientId: "mine", inodeId: 1 }],
       ownedClientIds: ["mine"],
@@ -155,7 +138,6 @@ describe("selection with owned clients", () => {
   it("lets an unknown client's active entry block release only when no owned client is known", () => {
     const later = delegation({ clientId: "later", inodeId: 9, isOrphaned: false });
     const known = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       ownedClientIds: ["mine"],
@@ -165,7 +147,6 @@ describe("selection with owned clients", () => {
     expect(known.held).toEqual([]);
 
     const unknown = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       ownedClientIds: [],
@@ -179,7 +160,6 @@ describe("selection with owned clients", () => {
 describe("selection blocks released for every reason it cannot confirm", () => {
   it("holds an unmatched pathless orphan as unidentified when no owned client is known", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       delegations: [{ clientId: "c9", inodeId: 77, isPending: false, isOrphaned: true }],
@@ -191,7 +171,6 @@ describe("selection blocks released for every reason it cannot confirm", () => {
 
   it("leaves another client's pathless orphan alone once an owned client is known", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       ownedClientIds: ["mine"],
@@ -211,7 +190,6 @@ describe("selection blocks released for every reason it cannot confirm", () => {
     ];
     for (const delegations of cases) {
       const selection = selectOrphanedDelegations({
-        route: "serverless",
         checkoutPaths: ["/mnt/archil/project"],
         recordedIds: [],
         delegations,
@@ -223,7 +201,6 @@ describe("selection blocks released for every reason it cannot confirm", () => {
 
   it("skips the entries of clients another execution of this server holds", () => {
     const selection = selectOrphanedDelegations({
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       otherExecutionClientIds: ["theirs"],
@@ -244,7 +221,6 @@ describe("releaseOrphanedDelegations", () => {
       delegation({ clientId: "other", inodeId: 2, path: "other-project", isOrphaned: false }),
     ];
     const result = await releaseOrphanedDelegations(backend, {
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
@@ -260,7 +236,6 @@ describe("releaseOrphanedDelegations", () => {
     failing.delegations = [delegation({ clientId: "c1", inodeId: 1 })];
     failing.revokeFailure = new Error("revoke denied");
     const failed = await releaseOrphanedDelegations(failing, {
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [{ clientId: "c1", inodeId: 1 }],
       baselineClientIds: [],
@@ -272,7 +247,6 @@ describe("releaseOrphanedDelegations", () => {
     ineffective.delegations = [delegation({ clientId: "c1", inodeId: 1 })];
     ineffective.removeOnRevoke = false;
     const remained = await releaseOrphanedDelegations(ineffective, {
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
@@ -290,7 +264,6 @@ describe("releaseOrphanedDelegations", () => {
       async revoke() {},
     };
     const verifyFailed = await releaseOrphanedDelegations(unlisting, {
-      route: "dedicated",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
@@ -301,7 +274,6 @@ describe("releaseOrphanedDelegations", () => {
     const offline = new FakeDelegations();
     offline.listFailure = new Error("disk API down");
     const listFailed = await releaseOrphanedDelegations(offline, {
-      route: "serverless",
       checkoutPaths: ["/mnt/archil/project"],
       recordedIds: [],
       baselineClientIds: [],
