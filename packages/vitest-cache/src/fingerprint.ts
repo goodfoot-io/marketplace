@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { exclusionTest, parseDeclaration } from './declarations.ts';
 import { DigestStore } from './digest-store.ts';
 import { errnoCode } from './errors.ts';
 import {
@@ -35,17 +36,21 @@ function digest(value: string) {
  * @param prefix - Logical repository-relative leaf prefix.
  * @param results - Mutable leaf set.
  * @param ancestorsReal - Ancestor realpaths used to reject recursive directory symlinks.
+ * @param excluded - Exclusion test for logical paths; directories end with a slash.
  * @throws For cycles, unsupported member types or filesystem errors.
  */
 async function expandPhysicalDirectory(
   physicalDirectory: string,
   prefix: string,
   results: Set<string>,
-  ancestorsReal: Set<string>
+  ancestorsReal: Set<string>,
+  excluded: (relative: string) => boolean
 ) {
-  // Installed residue is not an input, so a folder holding only node_modules
-  // is recorded as empty.
-  const entries = (await readDirectoryMetadata(physicalDirectory)).filter((entry) => entry.name !== 'node_modules');
+  // Installed residue and excluded members are not inputs, so a folder holding
+  // only those is recorded as empty.
+  const entries = (await readDirectoryMetadata(physicalDirectory)).filter(
+    (entry) => entry.name !== 'node_modules' && !excluded(`${prefix}/${entry.name}${entry.isDirectory() ? '/' : ''}`)
+  );
   if (entries.length === 0) {
     results.add(`${prefix}/`);
     return;
@@ -54,7 +59,7 @@ async function expandPhysicalDirectory(
     const childPrefix = `${prefix}/${entry.name}`;
     const childPhysical = path.join(physicalDirectory, entry.name);
     if (entry.isDirectory()) {
-      await expandPhysicalDirectory(childPhysical, childPrefix, results, ancestorsReal);
+      await expandPhysicalDirectory(childPhysical, childPrefix, results, ancestorsReal, excluded);
     } else if (entry.isSymbolicLink()) {
       results.add(childPrefix);
       let real: string;
@@ -73,9 +78,9 @@ async function expandPhysicalDirectory(
         if (code === 'ENOENT' || code === 'ENOTDIR') continue;
         throw error;
       }
-      if (stat.isDirectory()) {
+      if (stat.isDirectory() && !excluded(`${childPrefix}/`)) {
         if (ancestorsReal.has(real)) throw new Error(`declared test input symlink cycle: ${childPrefix}`);
-        await expandPhysicalDirectory(real, childPrefix, results, new Set([...ancestorsReal, real]));
+        await expandPhysicalDirectory(real, childPrefix, results, new Set([...ancestorsReal, real]), excluded);
       }
     } else if (entry.isFile()) {
       results.add(childPrefix);
@@ -86,11 +91,15 @@ async function expandPhysicalDirectory(
 }
 
 async function expandGlob(root: string, declaration: string) {
-  const matches = fs.promises.glob(declaration, { cwd: root, withFileTypes: false });
+  const { glob, exclusions } = parseDeclaration(declaration);
+  const excluded = exclusionTest(exclusions);
+  const matches = fs.promises.glob(glob, { cwd: root, withFileTypes: false });
   const results = new Set<string>();
   for await (const match of matches) {
     const relative = match.split(path.sep).join('/');
     if (relative.split('/').includes('node_modules')) continue;
+    const segments = relative.split('/');
+    if (segments.some((_, index) => index > 0 && excluded(`${segments.slice(0, index).join('/')}/`))) continue;
     const absolute = path.join(root, match);
     let lstat: fs.BigIntStats;
     try {
@@ -99,8 +108,9 @@ async function expandGlob(root: string, declaration: string) {
       if (errnoCode(error) === 'ENOENT' || errnoCode(error) === 'ENOTDIR') continue;
       throw error;
     }
+    if (excluded(lstat.isDirectory() ? `${relative}/` : relative)) continue;
     if (lstat.isDirectory()) {
-      await expandPhysicalDirectory(absolute, relative, results, new Set([await physicalPath(absolute)]));
+      await expandPhysicalDirectory(absolute, relative, results, new Set([await physicalPath(absolute)]), excluded);
     } else if (lstat.isSymbolicLink()) {
       results.add(relative);
       let real: string;
@@ -119,7 +129,8 @@ async function expandGlob(root: string, declaration: string) {
         if (code === 'ENOENT' || code === 'ENOTDIR') continue;
         throw error;
       }
-      if (stat.isDirectory()) await expandPhysicalDirectory(real, relative, results, new Set([real]));
+      if (stat.isDirectory() && !excluded(`${relative}/`))
+        await expandPhysicalDirectory(real, relative, results, new Set([real]), excluded);
     } else if (lstat.isFile()) {
       results.add(relative);
     } else {
@@ -213,16 +224,13 @@ export class FingerprintPhase {
   /**
    * Expand safe declared globs into sorted unique logical leaves, memoized per phase.
    *
-   * @param declarations - Repository-relative input globs.
+   * @param declarations - Repository-relative input globs, each carrying its list's exclusions (`scopeDeclarations`).
    * @returns Sorted unique effective leaves including empty directory/link markers.
-   * @throws For absolute/parent traversal declarations, cycles, unsupported members or unexpected filesystem failures.
+   * @throws For absolute/parent traversal declarations, unattached exclusions, cycles, unsupported members or unexpected filesystem failures.
    */
   async expand(declarations: string[]) {
     const results = new Set<string>();
     for (const declaration of declarations) {
-      if (path.isAbsolute(declaration) || declaration.split(/[\\/]/).includes('..')) {
-        throw new Error(`unsafe declared test input: ${declaration}`);
-      }
       for (const leaf of await this.leaves(declaration)) results.add(leaf);
     }
     return [...results].sort();

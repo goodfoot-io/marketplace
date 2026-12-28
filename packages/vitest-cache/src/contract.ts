@@ -3,6 +3,8 @@
  * time. See the package README for field meanings.
  * @summary Validate explicit cache input declarations before configuration executes.
  */
+import { isExclusion } from './declarations.ts';
+
 const SCOPED = ['roots', 'hostRoots', 'wrangler', 'toolchain', 'executables'];
 const KEYS = new Set([
   'all',
@@ -63,7 +65,35 @@ function paths(value: unknown, context: string): asserts value is string[] {
   for (const item of value) {
     if (item.startsWith('/') || item.split(/[\\/]/).includes('..'))
       throw new Error(`invalid test cache contract: ${context} has a non-repository path ${item}`);
+    if (isExclusion(item))
+      throw new Error(`invalid test cache contract: ${context} names exact paths and cannot exclude ${item}`);
   }
+}
+
+/**
+ * Validate one list of input globs, in which `!<glob>` entries exclude inputs the list's other globs select.
+ *
+ * @param value - Candidate glob list.
+ * @param context - Diagnostic path identifying the declaration.
+ * @throws For a malformed entry, a non-repository path, or exclusions in a list that selects nothing.
+ */
+function globs(value: unknown, context: string): asserts value is string[] {
+  strings(value, context);
+  const exclusions = value.filter(isExclusion);
+  for (const exclusion of exclusions) {
+    if (exclusion === '!' || isExclusion(exclusion.slice(1)))
+      throw new Error(`invalid test cache contract: ${context} has an invalid exclusion ${exclusion}`);
+  }
+  if (value.some((item) => item.includes('\0')))
+    throw new Error(`invalid test cache contract: ${context} has an invalid entry`);
+  paths(
+    value.map((item) => (isExclusion(item) ? item.slice(1) : item)),
+    context
+  );
+  if (exclusions.length && exclusions.length === value.length)
+    throw new Error(
+      `invalid test cache contract: ${context} only excludes inputs; an exclusion applies to the globs of its own list`
+    );
 }
 
 /**
@@ -121,12 +151,12 @@ export function validateContract(contract: unknown): CacheContract | UncachedCon
   for (const name of Object.keys(fields)) {
     if (!KEYS.has(name)) throw new Error(`invalid test cache contract: unknown field ${name}`);
   }
-  if (fields.all !== undefined) paths(fields.all, 'all');
-  if (fields.fallback !== undefined) paths(fields.fallback, 'fallback');
+  if (fields.all !== undefined) globs(fields.all, 'all');
+  if (fields.fallback !== undefined) globs(fields.fallback, 'fallback');
   if (fields.opaqueImports !== undefined) paths(fields.opaqueImports, 'opaqueImports');
-  if (fields.projects !== undefined) record(fields.projects, 'projects', paths);
-  if (fields.files !== undefined) record(fields.files, 'files', paths);
-  if (fields.dynamicImports !== undefined) record(fields.dynamicImports, 'dynamicImports', paths);
+  if (fields.projects !== undefined) record(fields.projects, 'projects', globs);
+  if (fields.files !== undefined) record(fields.files, 'files', globs);
+  if (fields.dynamicImports !== undefined) record(fields.dynamicImports, 'dynamicImports', globs);
   if (fields.hostImportAliases !== undefined) hostImportAliases(fields.hostImportAliases, 'hostImportAliases');
   if (fields.sharedStateHygiene !== undefined) {
     record(fields.sharedStateHygiene, 'sharedStateHygiene', (value, context) => paths([value], context));

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import ts from '@typescript/typescript6';
 import type { CacheContract, UncachedContract } from '../src/contract.ts';
+import { isExclusion } from '../src/declarations.ts';
 
 /** The parts of a Vitest configuration the inventory reads. */
 type InventoryConfig = {
@@ -100,7 +101,10 @@ export async function inventory(configPath: string) {
     ...new Set([...(inputs.all ?? []), ...(inputs.fallback ?? []), ...Object.values(listed).flat()])
   ];
   const unmatchedInputs = declarations
-    .filter((declaration) => fs.globSync(declaration, { cwd: root }).length === 0)
+    .filter(
+      (declaration) =>
+        fs.globSync(isExclusion(declaration) ? declaration.slice(1) : declaration, { cwd: root }).length === 0
+    )
     .sort();
   const tests = [...selected].sort();
   const unlisted = tests.filter((file) => !Object.hasOwn(listed, file));

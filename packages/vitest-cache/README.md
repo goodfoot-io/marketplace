@@ -336,6 +336,31 @@ The second argument of `withTestOutput` is required.
 | `hostImportAliases` | `{ importer, from, to }` entries redirecting one host graph import edge, mirroring a host-side Vite plugin's own `resolveId` redirect (absolute or repository-relative `importer`/`to`; `from` is the literal specifier being replaced) |
 | `sharedStateHygiene` | non-isolated project → the setup file that resets or rejects shared state per file |
 
+In `all`, `projects`, `files`, `fallback` and `dynamicImports`, an entry that
+starts with `!` excludes inputs that the other globs in the same list select:
+
+```json
+{
+  "files": {
+    "packages/app/test/docs.test.ts": ["packages/app/docs/**", "!packages/app/docs/generated/**", "!**/*.log"]
+  }
+}
+```
+
+- An exclusion applies only to its own list, wherever it appears in that list. It
+  does not remove inputs declared by another list or files found through imports.
+  A list with only exclusions is rejected.
+- `!dir`, `!dir/` and `!dir/**` each exclude a directory and everything in it.
+- As in other globs, wildcards do not match names that start with a dot. A
+  directory selected by a glob still includes its dotfiles, so exclude them by
+  name, for example `!**/.cache`.
+- `!(a|b)` at the start of an entry is an extended glob, not an exclusion. Write
+  `./!name` for a path whose name starts with `!`.
+- Changing an excluded file does not change result keys. Exclude only files the
+  test does not read: a change to one that it does read is not detected.
+
+The other path fields name exact files and reject exclusions.
+
 Large per-file tables live in a JSON file loaded with `loadCacheContract`, so
 editing one file's declaration does not change the runner configuration's
 digest for every other file.

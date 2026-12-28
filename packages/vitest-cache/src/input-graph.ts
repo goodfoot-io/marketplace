@@ -8,6 +8,7 @@ import { createRequire, isBuiltin } from 'node:module';
 import path from 'node:path';
 import { parseAst } from 'vite';
 import type { TestProject } from 'vitest/node';
+import { scopeDeclarations } from './declarations.ts';
 import { errorMessage } from './errors.ts';
 import { filesystemMetadata, physicalPath } from './filesystem-batch.ts';
 import { moduleEdges, sourceEdges } from './host-graph.ts';
@@ -431,7 +432,7 @@ export async function collectInputGraph(
               `unresolved dynamic import in ${relative}; declare its dependency domain in dynamicImports`
             );
           }
-          declaredGlobs.push(...globs);
+          declaredGlobs.push(...scopeDeclarations(globs));
         }
         return { dependencies, declaredGlobs };
       })();

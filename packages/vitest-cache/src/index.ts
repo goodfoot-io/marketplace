@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import type { Reporter, TestModule, TestProject, TestRunEndReason, TestSpecification, Vitest } from 'vitest/node';
 import { BaseSequencer, parseCLI, version as vitestVersion } from 'vitest/node';
 import type { CacheContract, HostImportAlias, Scoped } from './contract.ts';
+import { scopeDeclarations } from './declarations.ts';
 import { keyedEnvironment, nodeLoaderPolicy } from './environment.ts';
 import { errnoCode, errorMessage } from './errors.ts';
 import { lstatMetadata, physicalPath } from './filesystem-batch.ts';
@@ -608,7 +609,8 @@ async function keyFor(phase: Phase, specification: TestSpecification): Promise<K
     throw new Error(`${relative} is not in the cache contract and the suite declares no fallback`);
   const source = await physicalPath(SOURCE_DIRECTORY);
   const externals: string[] = [];
-  const declared = [...(contract.all ?? []), ...(contract.projects?.[project.name] ?? []), ...fileInputs];
+  // Exclusions apply within their own list, before the lists are merged.
+  const declared = [contract.all ?? [], contract.projects?.[project.name] ?? [], fileInputs].flatMap(scopeDeclarations);
   if (source.split(path.sep).includes('node_modules')) {
     // Installed provider bytes, including the native addon and install inputs,
     // belong to the package closure even when shared outside this worktree.

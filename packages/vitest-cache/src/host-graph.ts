@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import type { Node } from 'estree';
 import { parseAst, transformWithOxc } from 'vite';
 import type { HostImportAlias } from './contract.ts';
+import { scopeDeclarations } from './declarations.ts';
 import { errnoCode, errorMessage } from './errors.ts';
 import { filesystemMetadata, physicalPath } from './filesystem-batch.ts';
 import { readText } from './filesystem-content.ts';
@@ -604,7 +605,7 @@ export async function collectHostGraph(
           `unresolved dynamic import in ${classified.relative}; declare its dependency domain in dynamicImports`
         );
       }
-      for (const glob of globs) declared.add(glob);
+      for (const glob of scopeDeclarations(globs)) declared.add(glob);
     }
     for (const specifier of imports) {
       const aliased = aliases.get(classified.real)?.get(specifier);
