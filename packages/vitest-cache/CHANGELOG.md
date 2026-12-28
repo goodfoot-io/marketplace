@@ -1,5 +1,8 @@
 # @goodfoot/vitest-cache npm package changelog
 
+## 1.4.0
+- Added support for `!` exclusion patterns in declared input globs, so you can omit matching files from the inputs that determine cache validity
+
 ## 1.2.1
 - Fixed input tracking for projects built with Rolldown: the oxc runtime helpers that Rolldown embeds are now treated as toolchain inputs, not as project source files, so cache keys stay accurate
 
