@@ -7,7 +7,8 @@
  * 501 for `If-Match` on PUT), the same size-derived ETag from PUT, GET and HEAD,
  * open-ended, suffix (`bytes=-N`) and bounded (`bytes=a-b`) ranged reads,
  * optionally the live service's 200-with-whole-body answer to a range that
- * starts past the end, multipart uploads, and ListObjectsV2 with prefix, delimiter,
+ * starts past the end, multipart uploads, DeleteObjects with its habit of
+ * answering success for keys it leaves alone, and ListObjectsV2 with prefix, delimiter,
  * max-keys and continuation tokens.
  *
  * @summary In-process fake of Archil's S3-compatible object API for tests
@@ -36,6 +37,10 @@ export type Intercept = (request: IncomingMessage, response: ServerResponse, rec
 export class FakeS3 {
   readonly objects = new Map<string, StoredObject>();
   readonly special = new Set<string>();
+  /** Files no listing shows, such as ones whose name is not UTF-8; they keep their directory from being deleted. */
+  readonly hidden = new Set<string>();
+  /** Key prefixes another client holds a checkout over; DeleteObjects refuses keys beneath them. */
+  readonly held = new Set<string>();
   readonly requests: RecordedRequest[] = [];
   /** Unfinished multipart uploads by upload ID. */
   readonly uploads = new Map<string, { key: string; mode: string | null; parts: Map<number, Buffer> }>();
@@ -139,6 +144,8 @@ export class FakeS3 {
       .join("/");
     const method = request.method ?? "GET";
     if (key === "" && method === "GET") return this.list(url.searchParams, response);
+    if (key === "" && method === "POST" && url.searchParams.has("delete"))
+      return this.deleteMany(body.toString("utf8"), response);
     if (this.special.has(key))
       return error(
         response,
@@ -301,6 +308,43 @@ export class FakeS3 {
       return;
     }
     error(response, 405, "MethodNotAllowed", "Method not allowed");
+  }
+
+  /**
+   * DeleteObjects as the live service answers it: per-key errors only for
+   * reserved and held keys. A missing key, a directory that still has
+   * contents and a path through a link are accepted and left alone.
+   *
+   * @param xml - Request body
+   * @param response - Response to answer on
+   */
+  private deleteMany(xml: string, response: ServerResponse): void {
+    const keys = [...xml.matchAll(/<Key>([\s\S]*?)<\/Key>/gu)].map((match) =>
+      (match[1] ?? "").replace(/&#(\d+);/gu, (_whole, code: string) => String.fromCodePoint(Number(code))),
+    );
+    if (keys.length === 0 || keys.length > 1000) {
+      error(response, 400, "MalformedXML", "DeleteObjects supports at most 1000 objects per request.");
+      return;
+    }
+    const errors: string[] = [];
+    for (const key of keys) {
+      const refuse = (code: string, message: string): number =>
+        errors.push(`<Error><Key>${escapeXml(key)}</Key><Code>${code}</Code><Message>${message}</Message></Error>`);
+      if (key.split("/")[0] === ".archil") refuse("InvalidRequest", "The path component is reserved.");
+      else if ([...this.held].some((prefix) => key.startsWith(prefix)))
+        refuse("OperationAborted", "The path cannot be deleted because another client holds a write delegation.");
+      else if (!key.endsWith("/")) {
+        this.objects.delete(key);
+        this.special.delete(key);
+      } else if (
+        ![...this.objects.keys(), ...this.special, ...this.hidden].some(
+          (existing) => existing !== key && existing.startsWith(key),
+        )
+      )
+        this.objects.delete(key);
+    }
+    response.writeHead(200, { "content-type": "application/xml" });
+    response.end(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult>${errors.join("")}</DeleteResult>`);
   }
 
   private list(query: URLSearchParams, response: ServerResponse): void {

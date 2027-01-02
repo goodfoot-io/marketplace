@@ -25,6 +25,7 @@ export const TOOL_NAMES = [
   "read_file",
   "write_file",
   "edit_file",
+  "delete_files",
   "list_files",
   "stat_file",
   "glob",
@@ -51,6 +52,8 @@ export const TOOL_DESCRIPTIONS: Readonly<Record<ToolName, string>> = Object.free
     "Create or replace a file up to 1 MiB, creating parent directories; a symlink is replaced, not followed. A running command that has the file open keeps writing to the old file. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Use edit_file for partial changes.",
   edit_file:
     "Replace exact text in a UTF-8 file up to 1 MiB; all edits apply or none. expectedEtag (the Content MD5 from read_file or a write result) refuses with FILE_CHANGED if the content changed since. Symlinks are not followed: use exec_command.",
+  delete_files:
+    "Delete files and, with recursive, whole directories without starting compute; prefer it to rm -rf. Permanent: dryRun counts first. Every path is checked before anything is deleted, and the result is confirmed by listing. Symlinks are deleted, never followed. A call that runs out of time reports Incomplete: make the same call again to continue. For trees of over about 50,000 files, run rm -rf in exec_command with checkoutPaths on the directory.",
   list_files:
     "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).",
   stat_file:
@@ -72,6 +75,7 @@ export const TOOL_EXAMPLES: Readonly<Record<ToolName, Readonly<Record<string, un
   read_file: { path: "notes.txt" },
   write_file: { path: "notes.txt", content: "text" },
   edit_file: { path: "notes.txt", edits: [{ oldText: "old", newText: "new" }] },
+  delete_files: { paths: ["build"], recursive: true },
   list_files: { path: "." },
   stat_file: { path: "notes.txt" },
   glob: { pattern: "**/*.ts" },
@@ -566,6 +570,22 @@ export function buildInputSchemas(defaults: StartupDefaults) {
             "Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644.",
           ),
         checkoutWaitSeconds: fileCheckoutWait("edit_file"),
+      })
+      .strict(),
+    delete_files: z
+      .object({
+        paths: z
+          .array(workspacePath("File or directory path"))
+          .min(1)
+          .max(100)
+          .describe(
+            "Paths to delete, relative to /mnt/archil or absolute within it; no wildcards. One that does not exist is reported, not an error.",
+          ),
+        recursive: z
+          .boolean()
+          .default(false)
+          .describe("Delete directories with everything in them; without it, a directory refuses the whole call."),
+        dryRun: z.boolean().default(false).describe("Count what would be deleted and delete nothing."),
       })
       .strict(),
     list_files: z
@@ -1204,6 +1224,32 @@ const globMatches = z
   })
   .strict();
 
+const deletionResult = z
+  .object({
+    resultKind: z.literal("deletion"),
+    dryRun: z.boolean(),
+    /** Every path is confirmed gone or was never there; for a dry run, everything was counted. */
+    complete: z.boolean(),
+    stoppedBy: z.enum(["budget", "cancelled", "error"]).nullable(),
+    stopError: z.string().optional(),
+    /** Files, symbolic links and special files. */
+    files: count,
+    directories: count,
+    targetCount: z.number().int().min(1),
+    targets: z.array(
+      z
+        .object({
+          path: z.string(),
+          kind: z.enum(["directory", "file", "special"]).nullable(),
+          state: z.enum(["deleted", "absent", "remaining", "unverified", "found"]),
+        })
+        .strict(),
+    ),
+    failures: z.array(z.object({ code: z.string(), message: z.string(), count, paths: z.array(z.string()) }).strict()),
+    remaining: z.object({ count, paths: z.array(z.string()), unexplained: z.boolean() }).strict(),
+  })
+  .strict();
+
 /** What ended a grep page early; null when the search is complete. */
 export const GREP_STOPS = ["matchLimit", "resultBytes", "budget", "bytesLimit"] as const;
 const grepMatches = z
@@ -1286,6 +1332,7 @@ export const OUTPUT_SCHEMAS: Readonly<Record<ToolName, z.ZodType>> = Object.free
       .strict(),
     errorResult,
   ]),
+  delete_files: z.union([deletionResult, errorResult]),
   stat_file: z.union([statResult, errorResult]),
   list_files: z.union([fileListing, errorResult]),
   glob: z.union([globMatches, errorResult]),

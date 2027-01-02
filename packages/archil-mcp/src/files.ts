@@ -1,8 +1,8 @@
 /**
- * The seven native file tools: read_file, write_file, edit_file, list_files,
- * stat_file, glob and grep. None of them launches compute; every request
+ * The eight native file tools: read_file, write_file, edit_file, delete_files,
+ * list_files, stat_file, glob and grep. None of them launches compute; every request
  * addresses the configured disk's object API through one path policy. The
- * grep search loop lives in `grep.ts`, which this class lends its root check,
+ * delete loop lives in `delete.ts` and the grep search loop in `grep.ts`, which this class lends its root check,
  * exclusion matching and result fit.
  *
  * Each call runs inside one operation budget shared by all of its native
@@ -12,12 +12,13 @@
  * continuation state. Recursive listings and globs leave excluded directory
  * subtrees out without reading them (see `tree-scan.ts`).
  *
- * @summary The seven native file tools over the disk's object API with budgeted, paged results
+ * @summary The eight native file tools over the disk's object API with budgeted, paged results
  */
 
 import { createHash } from "node:crypto";
 import { type HolderReport, renderHolders } from "./checkout.js";
 import type { Limits } from "./config.js";
+import { Deletion, type DeletionOutcome, type DeletionTarget } from "./delete.js";
 import { applyEdits, type TextEdit } from "./edit.js";
 import { DomainError, ERROR_DETAIL_BYTES, errorMessage } from "./errors.js";
 import { compileGlob } from "./glob.js";
@@ -192,6 +193,11 @@ export const HOLDER_LOOKUP_MS = 3000;
 const CONFLICT_HOLDERS_SHOWN = 5;
 /** Characters of the caller's path a conflict message repeats before abbreviating it. */
 const CONFLICT_PATH_CHARS = 200;
+
+/** Paths `delete_files` checks at once before it deletes anything. */
+const DELETE_CHECKS = 16;
+/** Most paths each list of a `delete_files` result names. */
+const DELETE_PATHS_SHOWN = 20;
 
 export class FileTools {
   /** One store for both tools, so they share the token, byte and idle bounds. */
@@ -580,12 +586,12 @@ export class FileTools {
   /**
    * Ask who holds a checkout over `path`, within {@link HOLDER_LOOKUP_MS}.
    *
-   * @param tool - The tool writing, for the diagnostic event
-   * @param path - File being written
+   * @param tool - The tool that met the checkout, for the diagnostic event
+   * @param path - Path it was refused
    * @returns The report, or undefined when there is no lookup, it failed or it was too slow
    */
   private async lookUpHolders(
-    tool: "write_file" | "edit_file",
+    tool: "write_file" | "edit_file" | "delete_files",
     path: WorkspacePath,
   ): Promise<HolderReport | undefined> {
     const describe = this.describeHolders;
@@ -661,10 +667,137 @@ export class FileTools {
     );
   }
 
-  async statFile(input: { path: string }): Promise<Record<string, unknown>> {
+  /**
+   * Delete files, links and, with `recursive`, whole directories. Every path
+   * is checked before anything is deleted, so a refused path leaves all of
+   * them in place. A path that does not exist is reported, not refused, so a
+   * stopped call can be repeated unchanged.
+   *
+   * @param input - Validated arguments
+   * @param input.paths - Paths to delete; one inside another listed path is covered by it
+   * @param input.recursive - Whether directories may be deleted
+   * @param input.dryRun - Count what would go, and delete nothing
+   * @param signal - The request's cancellation, which stops further batches
+   * @returns What is gone and what is left, confirmed by listing
+   * @throws {DomainError} INVALID_ARGUMENT for the disk root, RESERVED_PATH, IS_DIRECTORY without `recursive`, SYMLINK_NOT_FOLLOWED or NOT_DIRECTORY for a path through a link or file; DELEGATION_CONFLICT or another refusal when nothing at all was deleted
+   */
+  async deleteFiles(
+    input: { paths: readonly string[]; recursive: boolean; dryRun: boolean },
+    signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    const budget = this.objects.budget();
+    const requested = new Map(input.paths.map((raw) => [deletablePath(raw).absolute, raw]));
+    const roots = [...requested].filter(
+      ([absolute]) => ![...requested.keys()].some((other) => absolute.startsWith(`${other}/`)),
+    );
+    const targets: DeletionTarget[] = [];
+    for (let start = 0; start < roots.length; start += DELETE_CHECKS)
+      targets.push(
+        ...(await Promise.all(
+          roots.slice(start, start + DELETE_CHECKS).map(([, raw]) => this.deletionTarget(raw, budget)),
+        )),
+      );
+    const directory = input.recursive ? undefined : targets.find((target) => target.kind === "directory");
+    if (directory !== undefined)
+      throw new DomainError("IS_DIRECTORY", `${directory.path.absolute} is a directory. Nothing was deleted.`, {
+        recovery: "Pass recursive: true to delete directories with everything in them; dryRun: true counts it first.",
+      });
+    const deletion = new Deletion(this.objects, budget, signal);
+    const outcome = await (input.dryRun ? deletion.preview(targets) : deletion.run(targets));
+    return this.deletionResult(outcome, input.dryRun);
+  }
+
+  /**
+   * What is at a path to delete.
+   *
+   * @param raw - Path as the caller wrote it
+   * @param budget - Operation budget for the checks
+   * @returns The path and its kind, null when nothing is there
+   * @throws {DomainError} When the path leads through a link or a file, or a check fails
+   */
+  private async deletionTarget(raw: string, budget: OperationBudget): Promise<DeletionTarget> {
+    const path = resolveWorkspacePath(raw);
+    try {
+      const { kind } = await this.statFile({ path: raw }, budget);
+      return { path, kind: kind === "directory" || kind === "special" ? kind : "file" };
+    } catch (error) {
+      if (error instanceof DomainError && error.code === "NOT_FOUND") return { path, kind: null };
+      throw error;
+    }
+  }
+
+  /**
+   * The result of a deletion, with sample lists cut to fit the result limit:
+   * a result too large to send would hide that files were deleted.
+   *
+   * @param outcome - What the deletion did
+   * @param dryRun - Whether it only counted
+   * @returns The structured result
+   * @throws {DomainError} The common failure when every delete was refused and nothing is gone
+   */
+  private async deletionResult(outcome: DeletionOutcome, dryRun: boolean): Promise<Record<string, unknown>> {
+    const groups = new Map<string, { error: DomainError; keys: string[] }>();
+    for (const [key, error] of outcome.failures) {
+      const group = groups.get(error.code);
+      if (group === undefined) groups.set(error.code, { error, keys: [key] });
+      else group.keys.push(key);
+    }
+    const failures: { code: string; message: string; count: number; keys: string[] }[] = [];
+    for (const [code, { error, keys }] of groups) {
+      let message = error.message;
+      let terminate = "";
+      if (code === "DELEGATION_CONFLICT") {
+        const report = await this.lookUpHolders("delete_files", resolveWorkspacePath(keys[0] ?? ""));
+        const rendered = renderHolders(report ?? { holders: [], otherClients: 0 }, CONFLICT_HOLDERS_SHOWN);
+        message = `checked out by ${rendered.text}.`;
+        terminate = rendered.terminate;
+      }
+      if (groups.size === 1 && outcome.files + outcome.directories === 0 && outcome.stoppedBy === null) {
+        if (code !== "DELEGATION_CONFLICT") throw error;
+        throw new DomainError(
+          "DELEGATION_CONFLICT",
+          `${shortPath(absoluteFromKey(keys[0] ?? ""))} is ${message} Nothing was deleted.`,
+          {
+            recovery: `Wait for the holder to finish, then make the same call again.${terminate}`,
+            context: error.context,
+          },
+        );
+      }
+      failures.push({ code, message: `${message}${terminate}`, count: keys.length, keys });
+    }
+    const complete = outcome.targets.every(({ state }) => ["deleted", "absent", "found"].includes(state));
+    const build = (shown: number): Record<string, unknown> => ({
+      resultKind: "deletion",
+      dryRun,
+      complete: complete && outcome.stoppedBy === null,
+      stoppedBy: outcome.stoppedBy,
+      ...(outcome.stopError === null ? {} : { stopError: outcome.stopError.message }),
+      files: outcome.files,
+      directories: outcome.directories,
+      targetCount: outcome.targets.length,
+      // Unfinished paths first, so a cut list keeps them.
+      targets: [...outcome.targets]
+        .sort((a, b) => Number(a.state === "deleted") - Number(b.state === "deleted"))
+        .slice(0, shown)
+        .map((target) => ({ ...target, path: shortPath(target.path) })),
+      failures: failures.map(({ keys, ...failure }) => ({ ...failure, paths: samplePaths(keys, shown) })),
+      remaining: {
+        count: outcome.remaining.length,
+        paths: samplePaths(outcome.remaining, shown),
+        /** Accepted by Archil yet still listed: something the object API cannot see, or a command still writing. */
+        unexplained: outcome.stoppedBy === null && outcome.remaining.some((key) => !outcome.failures.has(key)),
+      },
+    });
+    for (let shown = DELETE_PATHS_SHOWN; shown > 0; shown = Math.floor(shown / 2)) {
+      const result = build(shown);
+      if (renderedBytes(result) <= this.limits.resultBytes) return result;
+    }
+    return build(0);
+  }
+
+  async statFile(input: { path: string }, budget = this.objects.budget()): Promise<Record<string, unknown>> {
     const path = resolveWorkspacePath(input.path);
     if (path.key === "") return directoryStat(path.absolute, null);
-    const budget = this.objects.budget();
     const [head, listing] = await Promise.allSettled([
       this.objects.head(path.key, budget),
       this.directoryListing(path, budget),
@@ -1740,6 +1873,32 @@ function writablePath(raw: string): WorkspacePath {
   if (isReserved(path))
     throw new DomainError("RESERVED_PATH", `${path.absolute} is in the provider's reserved .archil namespace.`);
   return path;
+}
+
+/**
+ * Validate a path that `delete_files` may target.
+ *
+ * @param raw - Path as the caller wrote it
+ * @returns The resolved path
+ * @throws {DomainError} INVALID_ARGUMENT for the disk root, RESERVED_PATH for the `.archil` namespace, or a path-policy error
+ */
+function deletablePath(raw: string): WorkspacePath {
+  const path = resolveWorkspacePath(raw);
+  if (path.key === "")
+    throw new DomainError("INVALID_ARGUMENT", "The disk root cannot be deleted. Nothing was deleted.", {
+      recovery: "Name the files and directories to delete.",
+    });
+  if (isReserved(path))
+    throw new DomainError("RESERVED_PATH", `${path.absolute} is in the provider's reserved .archil namespace.`);
+  return path;
+}
+
+function shortPath(path: string): string {
+  return path.length > CONFLICT_PATH_CHARS ? `${path.slice(0, CONFLICT_PATH_CHARS)}…` : path;
+}
+
+function samplePaths(keys: readonly string[], shown: number): string[] {
+  return keys.slice(0, shown).map((key) => shortPath(absoluteFromKey(key)));
 }
 
 function fileEntry(object: Pick<ScanEntry, "key" | "sizeBytes" | "lastModified">): FileEntry {

@@ -1,5 +1,5 @@
 /**
- * Exercises the seven native file tools against an in-memory fake S3 object API,
+ * Exercises the native file tools other than delete_files (delete.test.ts) against an in-memory fake S3 object API,
  * covering path policy, line pages, edits, exclusions, paging budgets, conflicts and encoding.
  *
  * @summary Unit tests for the native file tools

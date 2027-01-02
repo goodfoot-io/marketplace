@@ -81,6 +81,15 @@ export const TOOL_EXPLANATIONS: Readonly<Record<ToolName, string>> = Object.free
     "",
     "A recursive listing leaves out `.git` and `node_modules` directories at any depth unless `exclude` names other directories, or is empty to include everything. Excluded directories are skipped without being read, and the result prints an `Excluded …` line counting and naming the ones it met, so their files are not mistaken for missing.",
   ].join("\n"),
+  delete_files: [
+    "Deletes files, symbolic links and, with `recursive: true`, whole directories through the object API, without starting compute. Deletion is permanent. `dryRun: true` counts what would go and deletes nothing.",
+    "",
+    "Every path is checked first, and one refused path leaves all of them in place: the disk root, the `.archil` namespace, a directory without `recursive`, and a path that leads through a symbolic link. A link named as a path, or found inside a directory, is deleted itself; what it points to is not touched. A path that does not exist is reported as `Did not exist`.",
+    "",
+    "Archil can accept a delete and still leave the path in place, so the server lists the paths again afterwards and reports `Deleted …; confirmed by listing` only when nothing is left. Otherwise the result starts with `Incomplete` and says what failed, what is still there and what to do next. Files inside another execution's checkout are refused one by one, and the rest are deleted; when nothing could be deleted for that reason, the call fails with `DELEGATION_CONFLICT`. The deletion is not atomic, and there is no undo.",
+    "",
+    "One call works within the 30-second file operation budget. If that runs out, making the same call again continues with what is left. For very large trees, `rm -rf` in `exec_command` with `checkoutPaths` on the directory is faster, because the sandbox then deletes without a round trip per file.",
+  ].join("\n"),
   stat_file: [
     "Reports whether a path is a file or a directory as one plain-text summary line, with its size and content type for a file, and its ETag and modification time on following lines when available, without starting any compute.",
     "",

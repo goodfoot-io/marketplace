@@ -78,6 +78,7 @@ export function renderResult(result: Result): string {
   if (kind === "files") return Array.isArray(result.entries) ? renderFileListing(result) : renderGlob(result);
   if (kind === "file") return renderFile(result);
   if (kind === "matches") return renderMatches(result);
+  if (kind === "deletion") return renderDeletion(result);
   return renderUnknown(result);
 }
 
@@ -1217,6 +1218,80 @@ function renderStatFile(result: Result): string {
   const modified = str(result, "lastModified");
   if (modified !== null && modified !== undefined) lines.push(`Modified: ${modified}`);
   return lines.join("\n");
+}
+
+/** How a deletion result labels paths in each state; deleted ones are listed only beside others. */
+const DELETION_STATES: readonly (readonly [state: string, label: string])[] = [
+  ["remaining", "Not fully deleted"],
+  ["unverified", "Could not be checked"],
+  ["absent", "Did not exist"],
+  ["found", "Would delete"],
+  ["deleted", "Gone"],
+];
+
+/**
+ * Render a delete_files result: what is gone, then whatever is left, why, and the next call.
+ *
+ * @param result - Structured deletion result
+ * @returns Plain text whose first word says whether the deletion is complete
+ */
+function renderDeletion(result: Result): string {
+  const files = num(result, "files") ?? 0;
+  const directories = num(result, "directories") ?? 0;
+  const counts = `${files} ${plural(files, "file or link", "files and links")} and ${directories} ${plural(directories, "directory", "directories")}`;
+  const complete = result.complete === true;
+  const dryRun = result.dryRun === true;
+  const stoppedBy = str(result, "stoppedBy");
+  const lines: string[] = [];
+  if (dryRun) lines.push(`Dry run, nothing deleted: ${complete ? "" : "at least "}${counts} would be deleted`);
+  else if (complete) lines.push(`Deleted ${counts}; confirmed by listing`);
+  else lines.push(`Incomplete: deleted ${counts}, but not everything`);
+  if (stoppedBy === "budget") lines.push("Stopped: the time for one call ran out");
+  else if (stoppedBy === "cancelled") lines.push("Stopped: the call was cancelled");
+  else if (stoppedBy === "error") lines.push(`Stopped: ${str(result, "stopError") ?? "a request failed"}`);
+  const targets = Array.isArray(result.targets) ? result.targets.filter(isObj) : [];
+  for (const [state, label] of DELETION_STATES) {
+    const paths = targets.filter((target) => target.state === state).map((target) => str(target, "path") ?? "");
+    if (paths.length > 0) lines.push(`${label}: ${paths.join(", ")}`);
+  }
+  const unlisted = (num(result, "targetCount") ?? targets.length) - targets.length;
+  if (unlisted > 0) lines.push(`${unlisted} more ${plural(unlisted, "path", "paths")} not shown`);
+  const failures = Array.isArray(result.failures) ? result.failures.filter(isObj) : [];
+  for (const failure of failures)
+    lines.push(
+      `Failed ${str(failure, "code") ?? ""} on ${sampled(num(failure, "count") ?? 0, failure.paths)} — ${str(failure, "message") ?? ""}`,
+    );
+  const remaining = isObj(result.remaining) ? result.remaining : {};
+  const left = num(remaining, "count") ?? 0;
+  if (left > 0)
+    lines.push(`Still there: ${stoppedBy === undefined ? "" : "at least "}${sampled(left, remaining.paths)}`);
+  if (remaining.unexplained === true)
+    lines.push(
+      "Archil accepted some of these deletes, yet the paths remain: a command is still writing there, or a directory holds a file the object API cannot show, such as one whose name is not UTF-8. Look with ls -lab in exec_command, and use rm there.",
+    );
+  if (!complete) {
+    if (dryRun) lines.push("Next: count smaller directories, or delete without dryRun");
+    else if (stoppedBy !== undefined)
+      lines.push(
+        "Next: make the same call again to continue, or for a very large tree run rm -rf in exec_command with checkoutPaths on the directory",
+      );
+    else if (failures.length > 0) lines.push("Next: clear the cause above, then make the same call again");
+  }
+  return lines.join("\n");
+}
+
+/**
+ * A count of paths with the first few named.
+ *
+ * @param count - How many there are
+ * @param paths - The ones to name
+ * @returns `3 paths: a, b, c`, marking a shortened list with `first N`
+ */
+function sampled(count: number, paths: unknown): string {
+  const shown = Array.isArray(paths) ? paths.filter((path): path is string => typeof path === "string") : [];
+  const total = `${count} ${plural(count, "path", "paths")}`;
+  if (shown.length === 0) return total;
+  return `${total}${shown.length < count ? ` (first ${shown.length})` : ""}: ${shown.join(", ")}`;
 }
 
 function renderFileListing(result: Result): string {

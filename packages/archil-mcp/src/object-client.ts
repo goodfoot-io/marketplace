@@ -213,6 +213,12 @@ export type BoundedRead =
   | { kind: "tooLarge"; sizeBytes: number | null }
   | { kind: "notFound" };
 
+/** One key a DeleteObjects request did not delete. */
+export interface KeyFailure {
+  key: string;
+  error: DomainError;
+}
+
 /** Bytes of one ranged read: a suffix (`readTail`) or a bounded slice (`readSlice`). */
 export type RangeRead =
   | {
@@ -266,6 +272,8 @@ export type OpenRead =
   | { kind: "changed" };
 
 const READ_ATTEMPTS = 3;
+/** Per-key DeleteObjects error codes that describe a temporary condition. */
+const RETRYABLE_KEY_CODES: ReadonlySet<string> = new Set(["InternalError", "ServiceUnavailable", "SlowDown"]);
 const DEFAULT_BUDGET_MS = 30_000;
 
 export class ObjectClient {
@@ -1269,6 +1277,76 @@ export class ObjectClient {
   }
 
   /**
+   * Send one DeleteObjects request, resending keys whose failure looks
+   * temporary. A resend is safe: a key that is already gone counts as deleted.
+   *
+   * No reported failure does not prove a key is gone: Archil also accepts, and
+   * ignores, a directory that still has contents and a path through a symbolic
+   * link. List afterwards to find out.
+   *
+   * @param keys - 1 to 1,000 keys; a directory's ends in a slash
+   * @param budget - Shared deadline covering every attempt and backoff
+   * @returns The keys that failed; RESOURCE_UNAVAILABLE ones may or may not have been deleted
+   * @throws {DomainError} When the service refuses the request as a whole
+   */
+  async deleteObjects(keys: readonly string[], budget: OperationBudget): Promise<KeyFailure[]> {
+    const failed: KeyFailure[] = [];
+    let pending = keys;
+    for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
+      if (attempt > 0) {
+        const backoff = 250 * 2 ** (attempt - 1);
+        if (budget.remainingMs() <= backoff) break;
+        await sleep(backoff);
+      }
+      let status: number;
+      let text: string;
+      try {
+        const response = await this.request("POST", "", budget.attemptSignal(), {
+          query: "delete",
+          headers: { "content-type": "application/xml" },
+          body: Buffer.from(deleteRequestXml(pending), "utf8"),
+        });
+        if (!response.ok) {
+          const failure = await this.failure("DeleteObjects", "", response);
+          if (failure.context.retryable === true) continue;
+          throw failure;
+        }
+        status = response.status;
+        text = await response.text();
+      } catch (error) {
+        if (error instanceof DomainError) throw error;
+        continue;
+      }
+      if (!/<DeleteResult[\s/>]/u.test(text))
+        throw new DomainError(
+          "PROVIDER_REJECTED",
+          `The object service answered DeleteObjects with something other than a delete result (HTTP ${status}).`,
+          { recovery: "Check the configured object endpoint (--s3-base-url), and list the paths to see what is left." },
+        );
+      const retry: string[] = [];
+      for (const match of text.matchAll(/<Error>([\s\S]*?)<\/Error>/gu)) {
+        const entry = match[1] ?? "";
+        const key = xmlValue(entry, "Key") ?? "";
+        const code = xmlValue(entry, "Code") ?? "";
+        if (RETRYABLE_KEY_CODES.has(code)) retry.push(key);
+        else failed.push({ key, error: keyFailure(key, code, sanitize(xmlValue(entry, "Message") ?? "")) });
+      }
+      pending = retry;
+      if (pending.length === 0) return failed;
+    }
+    return [
+      ...failed,
+      ...pending.map((key) => ({
+        key,
+        error: new DomainError(
+          "RESOURCE_UNAVAILABLE",
+          "The object service did not answer the delete, so it may or may not have happened.",
+        ),
+      })),
+    ];
+  }
+
+  /**
    * Fetch one ListObjectsV2 page, retrying transient failures within the budget.
    *
    * @param options - Listing request
@@ -1404,6 +1482,39 @@ export class ObjectClient {
       `The object service rejected ${operation} for ${subject} (HTTP ${response.status}${code ? ` ${code}` : ""}): ${message}`,
     );
   }
+}
+
+/**
+ * The body of a DeleteObjects request. Control characters are written as
+ * character references: an XML parser would otherwise turn a carriage return
+ * in a file name into a newline and name another file.
+ *
+ * @param keys - Keys to delete
+ * @returns The XML document, asking for failures only
+ */
+function deleteRequestXml(keys: readonly string[]): string {
+  const objects = keys.map((key) => {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: file names may hold them, and they must be escaped
+    const escaped = key.replace(/[&<>\u0000-\u001f\u007f-\u009f]/gu, (char) => `&#${char.charCodeAt(0)};`);
+    return `<Object><Key>${escaped}</Key></Object>`;
+  });
+  return `<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>true</Quiet>${objects.join("")}</Delete>`;
+}
+
+/**
+ * The error for one key a DeleteObjects response refused.
+ *
+ * @param key - The refused key
+ * @param code - Its S3 error code
+ * @param message - Its S3 error message, sanitized
+ * @returns DELEGATION_CONFLICT under another client's checkout, RESERVED_PATH for `.archil`, otherwise PROVIDER_REJECTED
+ */
+function keyFailure(key: string, code: string, message: string): DomainError {
+  const subject = displayKey(key);
+  if (code === "OperationAborted" && /delegation/iu.test(message)) return delegationConflict(subject, code, message);
+  if (/reserved/iu.test(message))
+    return new DomainError("RESERVED_PATH", `${subject} is in the reserved .archil namespace.`);
+  return new DomainError("PROVIDER_REJECTED", `The object service refused to delete ${subject} (${code}): ${message}`);
 }
 
 function metadataFrom(headers: Headers, sizeBytes: number): ObjectMetadata {

@@ -50,4 +50,4 @@ Keep one writer per worktree, and commit on the main checkout from one execution
 
 Outside a checkout, each file open asks the Archil server (about a millisecond), and directory reads and `stat` calls are network round trips too. Walking large trees (`du`, `find`, `cp -a` of `node_modules`, scans of ignored build output) and `rm -rf` of large trees can take many minutes and print nothing meanwhile.
 
-Workaround: use `checkoutPaths` on the subtree for file-heavy commands, exclude build output from searches, avoid copying dependency trees, and give large removals their own call and a generous `timeoutSeconds`. Slow is not hung: check `list_processes` before assuming a lock.
+Workaround: use `checkoutPaths` on the subtree for file-heavy commands, exclude build output from searches, and avoid copying dependency trees. Remove trees with `delete_files`; for very large ones (over about 50,000 files) run `rm -rf` with `checkoutPaths` on the directory, which was about 25 times faster than without in a test of 5,000 files. Slow is not hung: check `list_processes` before assuming a lock.

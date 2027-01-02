@@ -224,7 +224,7 @@ describe("tools/list", () => {
     expect(published.stat_file).toBeUndefined();
   });
 
-  it("lists the twelve tools with documented descriptions, annotations and startup defaults", async () => {
+  it("lists the thirteen tools with documented descriptions, annotations and startup defaults", async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     expect(tools.map((tool) => tool.name)).toEqual([...TOOL_NAMES]);
@@ -248,6 +248,7 @@ describe("tools/list", () => {
       read_file: [true, false, true],
       write_file: [false, true, true],
       edit_file: [false, true, false],
+      delete_files: [false, true, true],
       list_files: [true, false, true],
       stat_file: [true, false, true],
       glob: [true, false, true],
@@ -263,6 +264,7 @@ describe("tools/list", () => {
       read_file: "Read file",
       write_file: "Write file",
       edit_file: "Edit file",
+      delete_files: "Delete files",
       list_files: "List files",
       stat_file: "Inspect file",
       glob: "Find files",

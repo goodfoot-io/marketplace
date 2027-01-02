@@ -727,6 +727,49 @@
       }
     },
     {
+      "name": "delete_files",
+      "title": "Delete files",
+      "description": "Delete files and, with recursive, whole directories without starting compute; prefer it to rm -rf. Permanent: dryRun counts first. Every path is checked before anything is deleted, and the result is confirmed by listing. Symlinks are deleted, never followed. A call that runs out of time reports Incomplete: make the same call again to continue. For trees of over about 50,000 files, run rm -rf in exec_command with checkoutPaths on the directory.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "paths": {
+            "minItems": 1,
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "description": "File or directory path relative to /mnt/archil, or absolute within it."
+            },
+            "description": "Paths to delete, relative to /mnt/archil or absolute within it; no wildcards. One that does not exist is reported, not an error."
+          },
+          "recursive": {
+            "default": false,
+            "description": "Delete directories with everything in them; without it, a directory refuses the whole call.",
+            "type": "boolean"
+          },
+          "dryRun": {
+            "default": false,
+            "description": "Count what would be deleted and delete nothing.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "list_files",
       "title": "List files",
       "description": "List a directory's entries; recursive lists only files and skips .git and node_modules unless exclude says otherwise. Use it instead of ls or find. Symlinks and special files are marked as such and not followed; a symlinked directory as path fails with SYMLINK_NOT_FOLLOWED: inspect links with exec_command (readlink).",

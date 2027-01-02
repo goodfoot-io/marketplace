@@ -27,6 +27,7 @@ Every tool returns one plain-text block in MCP `content[0].text`. Results do not
 - `write_stdin` starts with the same handle line and an `Input <writeId> …` line, followed by the same state and output lines.
 - `list_processes` prints `Executions on this server instance (<srv>): …`, or `Operation <id>: …` for a lookup, after optional `Workspace root:`, `Contract:`, `Defaults:`, `Capabilities:` and `Limits:` lines.
 - `read_file`, `write_file`, `edit_file` and `stat_file` print a line describing the file, followed by metadata lines and, for reads, `Content:` and the raw file content.
+- `delete_files` starts with `Deleted …; confirmed by listing`, `Incomplete: …` or `Dry run, nothing deleted: …`, followed by the paths and what is left.
 - `list_files` and `glob` print a heading, one item per line, any `Excluded …` notice, and continuation information.
 - Errors print `Error CODE: message`, then `Recovery: …` and any context lines.
 
@@ -522,6 +523,26 @@ Multiple replacements use `replacements`; changed line ranges are listed as `cha
 - `checkoutWaitSeconds` waits out a checkout as for `write_file`. Each retry reads the file again, so the edits and `expectedEtag` are checked against what the holder left: removed text returns `EDIT_NO_MATCH`, and a changed file returns `FILE_CHANGED` when guarded.
 - The object API reports neither a file's permissions nor its owner, and a PUT resets both. The edited file is owned by root, or by the configured file owner, and gets `mode`. Without `mode`, a file whose edited text begins with `#!` is written as 493 (octal 0755) and any other as 420 (octal 0644); pass `mode: 493` to keep an executable that is not a script executable.
 - A path that passes through a symbolic link in a parent directory is not followed: the edit returns `SYMLINK_NOT_FOLLOWED` naming the link. Edit the path the link points to, or use a shell command.
+
+### `delete_files`
+
+The first line says whether the deletion is finished:
+
+```text
+Deleted 5000 files and links and 51 directories; confirmed by listing
+Did not exist: /mnt/archil/app/old
+Gone: /mnt/archil/app/build
+```
+
+`Incomplete: deleted …, but not everything` means some of it is left. The lines after it appear when they apply:
+
+- `Stopped: …` says the call ran out of time, was cancelled or lost the object service.
+- `Not fully deleted: …`, `Could not be checked: …`, `Did not exist: …` and `Gone: …` sort the requested paths. At most 20 are named; the rest are counted.
+- `Failed <CODE> on <n> paths: … — <reason>` groups refused paths by error code. `DELEGATION_CONFLICT` names who holds the checkout.
+- `Still there: <n> paths: …` names what the listing still shows.
+- `Next: …` gives the next call. Repeating the same call is always safe; it deletes what is left.
+
+A dry run starts with `Dry run, nothing deleted: <counts> would be deleted`, with `at least` before the counts when time ran out. When every path was refused for the same reason and nothing was deleted, the call fails with that error instead.
 
 ### `stat_file`
 

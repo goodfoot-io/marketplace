@@ -2,10 +2,10 @@
 
 `@goodfoot/archil-mcp` is an MCP server that gives an AI assistant a shell and a file system on one of your [Archil](https://docs.archil.com/) disks. The assistant runs commands in Archil's cloud compute with the disk mounted at `/mnt/archil`, and reads and writes files on the same disk directly. Nothing runs on your own machine except this small server, which your MCP client starts for you.
 
-It provides twelve tools:
+It provides thirteen tools:
 
 - **Shell:** `exec_command`, `read_process`, `write_stdin`, `terminate_process`, `list_processes`
-- **Files:** `read_file`, `write_file`, `edit_file`, `list_files`, `stat_file`, `glob`, `grep`
+- **Files:** `read_file`, `write_file`, `edit_file`, `delete_files`, `list_files`, `stat_file`, `glob`, `grep`
 
 Every command starts in a fresh environment, so only what is written to the disk carries over between commands. Tools installed with `npm install --global` land on the disk and stay available to later commands.
 
@@ -566,6 +566,26 @@ A path that passes through a symbolic link in a parent directory is not followed
 | `mode` | integer, 0–511 | — | Unix permission bits in decimal (420 = 0644, 493 = 0755); defaults to 0755 for #! files, else 0644. |
 | `checkoutWaitSeconds` | integer, 0–50 | `0` | Seconds to keep retrying while a checkout holds the path (DELEGATION_CONFLICT); defaults to 0, which fails at once, at most 50. The first retry comes 1 s after the conflict and pauses then double up to 4 s, so 1 never retries; retrying stops with 10 s of the 50 s total left, so values above 40 wait no longer than 40. Each retry reads the file again, so expectedEtag and the edits are checked against the content the holder left. Pass expectedEtag to refuse if the holder changed the file. |
 
+### `delete_files`
+
+Deletes files, symbolic links and, with `recursive: true`, whole directories through the object API, without starting compute. Deletion is permanent. `dryRun: true` counts what would go and deletes nothing.
+
+Every path is checked first, and one refused path leaves all of them in place: the disk root, the `.archil` namespace, a directory without `recursive`, and a path that leads through a symbolic link. A link named as a path, or found inside a directory, is deleted itself; what it points to is not touched. A path that does not exist is reported as `Did not exist`.
+
+Archil can accept a delete and still leave the path in place, so the server lists the paths again afterwards and reports `Deleted …; confirmed by listing` only when nothing is left. Otherwise the result starts with `Incomplete` and says what failed, what is still there and what to do next. Files inside another execution's checkout are refused one by one, and the rest are deleted; when nothing could be deleted for that reason, the call fails with `DELEGATION_CONFLICT`. The deletion is not atomic, and there is no undo.
+
+One call works within the 30-second file operation budget. If that runs out, making the same call again continues with what is left. For very large trees, `rm -rf` in `exec_command` with `checkoutPaths` on the directory is faster, because the sandbox then deletes without a round trip per file.
+
+**Description** sent to the model, with title "Delete files" (changes state, destructive, idempotent):
+
+> Delete files and, with recursive, whole directories without starting compute; prefer it to rm -rf. Permanent: dryRun counts first. Every path is checked before anything is deleted, and the result is confirmed by listing. Symlinks are deleted, never followed. A call that runs out of time reports Incomplete: make the same call again to continue. For trees of over about 50,000 files, run rm -rf in exec_command with checkoutPaths on the directory.
+
+| Parameter | Type | Required / default | Description |
+|---|---|---|---|
+| `paths` | array | **required** | Paths to delete, relative to /mnt/archil or absolute within it; no wildcards. One that does not exist is reported, not an error. |
+| `recursive` | boolean | `false` | Delete directories with everything in them; without it, a directory refuses the whole call. |
+| `dryRun` | boolean | `false` | Count what would be deleted and delete nothing. |
+
 ### `list_files`
 
 Lists a directory on the shared disk without starting any compute. An immediate listing includes subdirectories; a recursive listing returns files only. The object API lists a symbolic link or special file (a FIFO or socket) as an empty file, so the listing checks each 0-byte entry with one HEAD request and prints the ones the object API refuses to read as `symlink or special file`; a page checks at most 64 such entries and ends with a continuation token before the first one it has not checked. A directory that is a symbolic link, or that lies beneath one, returns `SYMLINK_NOT_FOLLOWED` naming the link. Results are plain text and paged to fit the result byte budget: when the result ends with `Continue with continuationToken …`, pass that token with otherwise identical arguments to continue until every entry is returned.
@@ -655,6 +675,7 @@ The server serves one skill, `skill://archil-mcp/SKILL.md`, through the MCP Skil
 - **File writes do not wait for open files.** `write_file` and `edit_file` replace a file even while a running command has it open for writing; that command's later writes through its open file are lost or fail with an I/O error. Stop the command first, or let it write the file itself.
 - **`edit_file` cannot keep permissions.** Archil's object API reports neither a file's mode nor its owner, so an edited file gets the configured owner (root unless `--file-uid` and `--file-gid` are set; see [file owner](docs/configuration.md#file-owner)) and the `mode` you pass. Without one, a file that begins with `#!` is written as 0755 and any other as 0644.
 - **The write guard is not atomic.** The object API cannot make a write conditional, so `expectedEtag` on `write_file` and `edit_file` is checked by reading the file just before the write. A write by another client landing in that moment is overwritten, and so can be one landing after a resend whose first attempt the service applies late. The guard compares the content's MD5 (the `Content MD5` that `read_file` reports), not the ETag, which Archil leaves stale after an in-place write through the mount and does not make an MD5 for a file created there.
+- **`delete_files` is neither atomic nor reversible.** It works for up to 30 seconds per call and reports `Incomplete` with what is left when it stops early; the same call continues. A file whose name is not valid UTF-8 is invisible to Archil's object API, so the result reports its directory as still there; delete it with `rm` in `exec_command`. A running command may still see deleted files for a short time through its own cache.
 - **The file tools do not follow symbolic links.** Archil's object API cannot read a link, tell it from a FIFO or socket, or say where it points. `stat_file`, `list_files` and `glob` show such an entry as a `symlink or special file`, and a path through a link returns `SYMLINK_NOT_FOLLOWED` naming it; `grep` counts it as skipped. Use the path the link points to, or a shell command (`readlink`, `cat`) in `exec_command`.
 - **Symlinks on the disk can report the wrong size.** In commands after the one that created it, `lstat` on the mounted disk can return 4096 as a symbolic link's size instead of the length of its target. Git compares that size with the one in its index, so `git status` can list an unchanged symlink, for example one in a freshly cloned repository, as modified (` M`) while `git diff` is empty, and `git update-index --refresh` cannot clear it. `readlink` and following the link are unaffected. This comes from Archil's filesystem, not from this server, and no Git setting avoids it; `git add <link>` records the size the disk now reports, which stays clean until the link is recreated.
 - **Not yet verified live:** the ChatGPT tunnel route.

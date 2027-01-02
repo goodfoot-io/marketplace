@@ -98,6 +98,6 @@ Table by workload: [references/sizing.md](references/sizing.md).
 - The first read after a write moves the file's mtime.
 - SQLite, LMDB and other mmap or lock-based stores break when two executions open them.
 - Git lock files and a shared `.git` have no protection across executions.
-- Metadata-heavy work and `rm -rf` of large trees are slow.
+- Metadata-heavy work is slow, and so is `rm -rf` outside a checkout: delete with `delete_files`, which starts no compute. `Incomplete` means some is left: make the same call again, or do what its lines say.
 
 Workarounds: [references/disk-behaviour.md](references/disk-behaviour.md). Do not report these as new issues.

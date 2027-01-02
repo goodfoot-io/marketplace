@@ -103,6 +103,7 @@ const CALLS: readonly (readonly [ToolName, (executionId: string) => Record<strin
   ["read_file", () => ({ path: "notes.txt" })],
   ["write_file", () => ({ path: "notes.txt", content: "x" })],
   ["edit_file", () => ({ path: "notes.txt", edits: [{ oldText: "a", newText: "b" }] })],
+  ["delete_files", () => ({ paths: ["notes.txt"] })],
   ["list_files", () => ({ path: "/mnt/archil" })],
   ["stat_file", () => ({ path: "/mnt/archil" })],
   ["glob", () => ({ pattern: "**/*.ts" })],

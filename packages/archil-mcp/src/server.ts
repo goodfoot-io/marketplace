@@ -1,10 +1,10 @@
 /**
- * Registers the twelve tools on an MCP server with their annotations and
+ * Registers the thirteen tools on an MCP server with their annotations and
  * progress notifications. Each result is rendered to bounded plain text by
  * tool-result.ts. Domain failures are returned as error results rather than
  * thrown to the protocol layer.
  *
- * @summary MCP registration for the twelve-tool Archil surface
+ * @summary MCP registration for the thirteen-tool Archil surface
  */
 
 import {
@@ -50,6 +50,7 @@ export const ANNOTATIONS: Readonly<Record<ToolName, Annotation>> = Object.freeze
   read_file: { title: "Read file", readOnly: true, destructive: false, idempotent: true },
   write_file: { title: "Write file", readOnly: false, destructive: true, idempotent: true },
   edit_file: { title: "Edit file", readOnly: false, destructive: true, idempotent: false },
+  delete_files: { title: "Delete files", readOnly: false, destructive: true, idempotent: true },
   list_files: { title: "List files", readOnly: true, destructive: false, idempotent: true },
   stat_file: { title: "Inspect file", readOnly: true, destructive: false, idempotent: true },
   glob: { title: "Find files", readOnly: true, destructive: false, idempotent: true },
@@ -202,6 +203,10 @@ export function createServer(deps: ServerDependencies, era: ServerEra): McpServe
     edit_file: async (input, ctx) => {
       const parsed = schemas.edit_file.parse(input);
       return (await files()).editFile(parsed, ctx.mcpReq.signal);
+    },
+    delete_files: async (input, ctx) => {
+      const parsed = schemas.delete_files.parse(input);
+      return (await files()).deleteFiles(parsed, ctx.mcpReq.signal);
     },
     list_files: async (input) => {
       const parsed = schemas.list_files.parse(input);
@@ -384,8 +389,8 @@ function labelOf(input: unknown): unknown {
 
 /**
  * Per-tool fields a `tool.call` log record adds for a successful result:
- * what a grep page scanned and why it stopped, and the byte range a tail
- * read returned. Every field is already in the result the caller sees.
+ * what a grep page scanned and why it stopped, what a deletion removed, and
+ * the byte range a tail read returned. Every field is already in the result the caller sees.
  *
  * @param name - Tool that was called
  * @param answer - The structured result the call produced
@@ -397,6 +402,14 @@ export function callMetrics(name: ToolName, answer: Record<string, unknown>): Re
       filesScanned: answer.filesScanned,
       bytesRead: answer.bytesRead,
       matches: Array.isArray(answer.matches) ? answer.matches.length : 0,
+      stoppedBy: answer.stoppedBy,
+    };
+  if (name === "delete_files")
+    return {
+      files: answer.files,
+      directories: answer.directories,
+      complete: answer.complete,
+      dryRun: answer.dryRun,
       stoppedBy: answer.stoppedBy,
     };
   if (name === "read_file" && answer.from === "end")
@@ -497,6 +510,10 @@ export function progressMessage(name: ToolName, input: unknown): string {
       return `Writing ${text("path") ?? "a file"}`;
     case "edit_file":
       return `Editing ${text("path") ?? "a file"}`;
+    case "delete_files": {
+      const first = Array.isArray(args.paths) ? (args.paths as unknown[])[0] : undefined;
+      return `${args.dryRun === true ? "Counting" : "Deleting"} ${typeof first === "string" && first.length > 0 ? shorten(first) : "files"}`;
+    }
     case "list_files":
       return `Listing ${text("path") ?? "files"}`;
     case "stat_file":

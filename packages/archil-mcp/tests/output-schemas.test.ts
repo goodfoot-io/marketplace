@@ -108,6 +108,12 @@ const CASES: Readonly<Record<ToolName, readonly Case[]>> = {
       expect: "error:FILE_CHANGED",
     },
   ],
+  delete_files: [
+    { label: "a dry run", args: { paths: ["src"], recursive: true, dryRun: true }, expect: "deletion" },
+    { label: "a file and a missing path", args: { paths: ["trash/a.txt", "nothing"] }, expect: "deletion" },
+    { label: "a directory without recursive", args: { paths: ["doc"] }, expect: "error:IS_DIRECTORY" },
+    { label: "the disk root", args: { paths: ["."], recursive: true }, expect: "error:INVALID_ARGUMENT" },
+  ],
   stat_file: [
     { label: "a file", args: { path: "doc/a.txt" }, expect: "file" },
     { label: "a directory", args: { path: "doc" }, expect: "file" },
@@ -238,6 +244,7 @@ beforeAll(async () => {
   s3.put("doc/bin", Buffer.from([0xff, 0xfe, 0x0a, 0x00]));
   s3.put("doc/edit.txt", "alpha\nbeta\n");
   s3.put("src/index.js", "x");
+  s3.put("trash/a.txt", "x");
   s3.put("node_modules/dep/index.js", "x");
   s3.put(".git/HEAD", "x");
   s3.special.add("doc/fifo");
@@ -279,6 +286,8 @@ async function invoke(name: ToolName, args: Record<string, unknown>): Promise<Re
         return await files.writeFile(schemas.write_file.parse(args));
       case "edit_file":
         return await files.editFile(schemas.edit_file.parse(args));
+      case "delete_files":
+        return await files.deleteFiles(schemas.delete_files.parse(args));
       case "list_files":
         return await files.listFiles(schemas.list_files.parse(args));
       case "stat_file":
